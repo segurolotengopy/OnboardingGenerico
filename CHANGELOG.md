@@ -5,6 +5,10 @@ Este proyecto sigue [Versionado Semántico](https://semver.org/lang/es/).
 
 ## [No publicado]
 
+### Corregido
+
+- **AAD inyectivo** (`crypto/envelope.py`): `build_aad` escapa `%`, `|` y `=` en claves y valores del contexto, de modo que contextos distintos ya no producen el mismo AAD. Los contextos sin esos caracteres generan los mismos bytes de antes; `ENVELOPE_VERSION` no cambia.
+
 ## [0.1.0] — 2026-08-21
 
 Primera generación del repositorio: arquitectura, infraestructura y núcleo funcional.

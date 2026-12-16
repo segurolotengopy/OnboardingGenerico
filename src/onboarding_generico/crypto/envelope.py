@@ -116,16 +116,23 @@ def _xor(data: bytes, stream: bytes) -> bytes:
     return bytes(a ^ b for a, b in zip(data, stream, strict=True))
 
 
+def _escape_aad_component(text: str) -> str:
+    """Escapa `%`, `|` y `=` para que la serialización del AAD sea inyectiva."""
+    return text.replace("%", "%25").replace("|", "%7C").replace("=", "%3D")
+
+
 def build_aad(tenant_id: TenantId, *, context: Mapping[str, str] | None = None) -> bytes:
     """Construye el Associated Data canónico.
 
     El AAD **siempre** empieza por el tenant. `context` añade campos extra
     (por ejemplo `field` o `session_id`) que quedan autenticados pero no
-    cifrados: cambiarlos invalida el descifrado.
+    cifrados: cambiarlos invalida el descifrado. Las claves y los valores del
+    contexto escapan `%`, `|` y `=`; sin esos caracteres el AAD es idéntico al
+    formato `og-env-v1` original.
     """
     parts = [ENVELOPE_VERSION, f"tenant={tenant_id.value}"]
     for key in sorted((context or {}).keys()):
-        parts.append(f"{key}={context[key]}")  # type: ignore[index]
+        parts.append(f"{_escape_aad_component(key)}={_escape_aad_component(context[key])}")  # type: ignore[index]
     return "|".join(parts).encode("utf-8")
 
 

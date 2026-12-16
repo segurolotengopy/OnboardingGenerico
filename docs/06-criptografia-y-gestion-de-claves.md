@@ -104,6 +104,8 @@ Propiedades que se obtienen:
 
 > **Trampa operativa.** El contexto debe coincidir **exactamente** entre cifrado y descifrado. Una discrepancia produce `AccessDeniedException` **en el descifrado**, no un error de cifrado. El dato se escribe bien y solo falla al leerlo, potencialmente semanas después. Por eso el contexto se construye en **una sola función** del núcleo, y la suite de contrato incluye un caso de *round-trip* con contexto desalineado.
 
+El AAD empieza siempre por `og-env-v1|tenant=<tenant_id>`; después van los demás campos del contexto como pares `clave=valor` ordenados por clave y unidos con `|`; para que contextos distintos nunca produzcan los mismos bytes, claves y valores escapan `%` (`%25`), `|` (`%7C`) y `=` (`%3D`). Sin esos caracteres, el AAD es idéntico al formato `og-env-v1` original.
+
 ### 3.2 Agrupación de campos
 
 Cifrar campo a campo multiplica las operaciones criptográficas. La estrategia adoptada es **agrupar los campos PII de un registro en un único blob**:
