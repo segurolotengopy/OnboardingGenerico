@@ -31,12 +31,13 @@ from ..domain.enums import (
     SessionState,
     Verdict,
 )
-from ..domain.events import AuditChain, AuditEvent
+from ..domain.events import AuditChain
 from ..domain.session import OnboardingSession
 from ..domain.value_objects import SessionId, TenantId
 from ..errors import DomainError
 from ..observability import correlation_scope, get_logger
 from ..ports.events_bus import IntegrationEvent
+from .pending_audit import PendingAudit
 
 if TYPE_CHECKING:  # pragma: no cover
     from ..container import Container
@@ -128,13 +129,11 @@ class ResolveDecision:
                 evidence_manifest=chain.manifest(),
             )
 
-            pending: list[AuditEvent] = []
-            session, review_case_id = self._apply(session, decision, chain, command, pending)
+            audit = PendingAudit(self._c.sessions, tenant_id, session_id)
+            session, review_case_id = self._apply(session, decision, command, audit)
             self._c.sessions.save(session, expected_version=read_version)
             # La auditoría va después de guardar: un guardado fallido no deja eventos huérfanos.
-            for event in pending:
-                self._c.sessions.append_audit_event(event)
-            self._publish(tenant_id, session, decision, chain)
+            self._publish(tenant_id, session, decision, audit.flush())
 
             self._c.telemetry.increment(
                 "decisions_issued",
@@ -174,9 +173,8 @@ class ResolveDecision:
         self,
         session: OnboardingSession,
         decision: Decision,
-        chain: AuditChain,
         command: ResolveDecisionCommand,
-        pending: list[AuditEvent],
+        audit: PendingAudit,
     ) -> tuple[OnboardingSession, str | None]:
         if session.state in {SessionState.CREATED, SessionState.COLLECTING}:
             session = session.transition_to(SessionState.PROCESSING)
@@ -193,39 +191,33 @@ class ResolveDecision:
                 priority=_priority(decision),
             )
             review_case_id = case.case_id
-            pending.append(
-                chain.append(
-                    EventType.REVIEW_OPENED,
-                    actor=command.principal,
-                    attributes={"case_id": case.case_id, "reasons": list(decision.reason_codes)},
-                )
+            audit.append(
+                EventType.REVIEW_OPENED,
+                actor=command.principal,
+                attributes={"case_id": case.case_id, "reasons": list(decision.reason_codes)},
             )
             return session, review_case_id
 
         if session.state in {SessionState.PROCESSING, SessionState.IN_REVIEW, SessionState.FAILED}:
             session = session.transition_to(SessionState.DECIDED)
 
-        pending.append(
-            chain.append(
-                EventType.DECISION_ISSUED,
-                actor=command.principal,
-                attributes={
-                    "outcome": str(decision.outcome),
-                    "issuer": str(decision.issuer),
-                    "risk_level": str(decision.risk_level),
-                    "reason_codes": list(decision.reason_codes),
-                    "evidence_manifest": decision.evidence_manifest,
-                },
-            )
+        audit.append(
+            EventType.DECISION_ISSUED,
+            actor=command.principal,
+            attributes={
+                "outcome": str(decision.outcome),
+                "issuer": str(decision.issuer),
+                "risk_level": str(decision.risk_level),
+                "reason_codes": list(decision.reason_codes),
+                "evidence_manifest": decision.evidence_manifest,
+            },
         )
         if command.seal and session.state is SessionState.DECIDED:
             session = session.seal()
-            pending.append(
-                chain.append(
-                    EventType.RETENTION_APPLIED,
-                    actor=command.principal,
-                    attributes={"retention_state": str(SessionState.RETAINED)},
-                )
+            audit.append(
+                EventType.RETENTION_APPLIED,
+                actor=command.principal,
+                attributes={"retention_state": str(SessionState.RETAINED)},
             )
         return session, review_case_id
 

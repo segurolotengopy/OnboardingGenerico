@@ -258,7 +258,8 @@ paths:
         envío de la selfie se rechaza con `400` si el identificador falta, no existe, pertenece a
         otro onboarding u otro inquilino, o ya se usó. La respuesta no distingue entre esos casos.
         Mientras el paso siga pendiente, volver a llamar reemplaza la prueba de vida anterior
-        (reintento). Cuando el paso ya cerró, superado o rechazado, responde `409`.
+        (reintento). Responde `409` cuando el paso ya cerró, superado o rechazado, y también
+        mientras la prueba anterior se está evaluando o si terminó en un rechazo.
 
         El `client_token` es una credencial del reto para el SDK del cliente: no lo registre.
         Con Amazon Rekognition el identificador vence a los 180 segundos como máximo.

@@ -319,6 +319,22 @@ def test_rebinding_liveness_replaces_the_previous_one() -> None:
         rebound.consume_liveness_session("liv-1")
 
 
+def test_a_used_liveness_blocks_another_one_until_it_is_released() -> None:
+    used = _session().bind_liveness_session("liv-1", "p").consume_liveness_session("liv-1")
+    with pytest.raises(DomainError):
+        used.bind_liveness_session("liv-2", "p")
+    # Liberar otra prueba no cambia nada; liberar la usada no la vuelve utilizable.
+    assert used.release_liveness_session("liv-otra") is used
+    released = used.release_liveness_session("liv-1")
+    assert released.version == used.version + 1
+    with pytest.raises(ValidationError):
+        released.consume_liveness_session("liv-1")
+    rebound = released.bind_liveness_session("liv-2", "p")
+    assert "released" not in rebound.attributes["liveness"]
+    with pytest.raises(DomainError):
+        rebound.consume_liveness_session("liv-2").bind_liveness_session("liv-3", "p")
+
+
 def test_liveness_reference_artifact_is_biometric_with_purge_date() -> None:
     built = build_liveness_reference_artifact(_ref(), purgeable_after_seconds=3600)
     assert built.slot is ArtifactSlot.LIVENESS_REFERENCE

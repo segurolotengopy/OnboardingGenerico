@@ -275,9 +275,18 @@ class OnboardingSession:
         """Ata a la sesión la prueba de vida creada para ella.
 
         Volver a atar reemplaza la atadura anterior: es el reintento legítimo
-        cuando la sesión del proveedor venció o el titular abandonó el reto.
+        cuando la sesión del proveedor venció o el titular abandonó el reto. Una
+        prueba ya usada y sin liberar bloquea la siguiente: o se está evaluando, o
+        terminó en un rechazo que no llegó a guardarse.
         """
         self._assert_mutable("atar la prueba de vida")
+        current = self.attributes.get("liveness")
+        if (
+            isinstance(current, Mapping)
+            and current.get("consumed") is not False
+            and current.get("released") is not True
+        ):
+            raise DomainError("la prueba de vida anterior ya se usó y no admite repetición")
         if not provider_session_id or not provider_id:
             raise ValidationError(
                 "la prueba de vida exige identificador y proveedor", field="liveness_session_id"
@@ -311,6 +320,26 @@ class OnboardingSession:
         return replace(
             self,
             attributes={**self.attributes, "liveness": {**binding, "consumed": True}},
+            version=self.version + 1,
+        )
+
+    def release_liveness_session(self, provider_session_id: str) -> OnboardingSession:
+        """Permite crear otra prueba de vida: la usada no terminó en un rechazo.
+
+        No la vuelve utilizable (`consumed` no cambia). Si la atadura es otra o no se
+        usó, devuelve la sesión sin cambios.
+        """
+        self._assert_mutable("liberar la prueba de vida")
+        binding = self.attributes.get("liveness")
+        if (
+            not isinstance(binding, Mapping)
+            or binding.get("provider_session_id") != provider_session_id
+            or binding.get("consumed") is not True
+        ):
+            return self
+        return replace(
+            self,
+            attributes={**self.attributes, "liveness": {**binding, "released": True}},
             version=self.version + 1,
         )
 

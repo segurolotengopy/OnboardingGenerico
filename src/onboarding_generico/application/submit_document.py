@@ -31,7 +31,6 @@ from ..domain.enums import (
     StepState,
     Verdict,
 )
-from ..domain.events import AuditChain, AuditEvent
 from ..domain.identity import IdentityClaimSet
 from ..domain.mrz import MrzCrossCheckResult, cross_check
 from ..domain.session import OnboardingSession
@@ -46,6 +45,7 @@ from ..domain.value_objects import (
 )
 from ..errors import MrzParseError, ProviderError, ValidationError
 from ..observability import correlation_scope, get_logger
+from .pending_audit import PendingAudit
 
 if TYPE_CHECKING:  # pragma: no cover
     from ..container import Container
@@ -153,46 +153,39 @@ class SubmitDocument:
             session = self._c.sessions.get(tenant_id, session_id)
             stored_version = session.version
 
-            chain = _PendingAudit(
-                AuditChain(
-                    tenant_id.value,
-                    session_id.value,
-                    self._c.sessions.audit_trail(tenant_id, session_id),
-                )
-            )
+            audit = PendingAudit(self._c.sessions, tenant_id, session_id)
             # El artefacto ya está guardado (`_register_artifact`): este evento es cierto.
-            self._c.sessions.append_audit_event(
-                chain.append_now(
-                    EventType.ARTIFACT_REGISTERED,
-                    actor=command.principal,
-                    attributes={"slot": str(slot), "size_bytes": command.size_bytes},
-                )
+            audit.append(
+                EventType.ARTIFACT_REGISTERED,
+                actor=command.principal,
+                attributes={"slot": str(slot), "size_bytes": command.size_bytes},
             )
+            audit.flush()
 
             steps: dict[str, str] = {}
             evidences: list[Evidence] = []
 
             aligned_ref, session, recapture = self._run_alignment(
-                tenant_id, session, ref, steps, evidences, chain, command
+                tenant_id, session, ref, steps, evidences, audit, command
             )
             if recapture:
-                self._persist(session, stored_version, chain)
+                self._persist(session, stored_version, audit)
                 return self._result(session, slot, steps, None, (), (), (), True)
 
             text, session = self._run_ocr(
-                tenant_id, session, aligned_ref, steps, evidences, chain, command
+                tenant_id, session, aligned_ref, steps, evidences, audit, command
             )
             claims, session = self._run_extraction(
-                tenant_id, session, aligned_ref, text, steps, evidences, chain, command
+                tenant_id, session, aligned_ref, text, steps, evidences, audit, command
             )
             mrz_result, session = self._run_mrz(
-                tenant_id, session, aligned_ref, claims, steps, evidences, chain, command
+                tenant_id, session, aligned_ref, claims, steps, evidences, audit, command
             )
             session = self._run_cross_field(
-                session, mrz_result, claims, steps, evidences, chain, command
+                session, mrz_result, claims, steps, evidences, audit, command
             )
 
-            self._persist(session, stored_version, chain)
+            self._persist(session, stored_version, audit)
             return self._result(
                 session,
                 slot,
@@ -244,7 +237,7 @@ class SubmitDocument:
         ref: ObjectRef,
         steps: dict[str, str],
         evidences: list[Evidence],
-        chain: _PendingAudit,
+        audit: PendingAudit,
         command: SubmitDocumentCommand,
     ) -> tuple[ObjectRef, OnboardingSession, bool]:
         step_id = self._find_step(session, Capability.DOCUMENT_ALIGNMENT)
@@ -274,7 +267,7 @@ class SubmitDocument:
         session = self._advance(session, step_id, ProviderRef(result.provider_id), state, evidence)
         steps[step_id] = str(state)
         evidences.append(evidence)
-        self._audit_step(chain, command, step_id, evidence)
+        self._audit_step(audit, command, step_id, evidence)
         return result.aligned, session, not meets
 
     def _run_ocr(
@@ -284,7 +277,7 @@ class SubmitDocument:
         ref: ObjectRef,
         steps: dict[str, str],
         evidences: list[Evidence],
-        chain: _PendingAudit,
+        audit: PendingAudit,
         command: SubmitDocumentCommand,
     ) -> tuple[str, OnboardingSession]:
         step_id = self._find_step(session, Capability.OCR_DOCUMENT)
@@ -328,7 +321,7 @@ class SubmitDocument:
             session = self._advance(session, step_id, provider, state, evidence)
             steps[step_id] = str(state)
             evidences.append(evidence)
-            self._audit_step(chain, command, step_id, evidence)
+            self._audit_step(audit, command, step_id, evidence)
 
         # El texto del OCR es PII: se guarda cifrado y no se registra.
         self._store_claims(tenant_id, session.session_id, {"raw_text": ocr_result.text})
@@ -342,7 +335,7 @@ class SubmitDocument:
         text: str,
         steps: dict[str, str],
         evidences: list[Evidence],
-        chain: _PendingAudit,
+        audit: PendingAudit,
         command: SubmitDocumentCommand,
     ) -> tuple[IdentityClaimSet, OnboardingSession]:
         """Extracción estructurada con LLM multimodal.
@@ -384,7 +377,7 @@ class SubmitDocument:
         session = self._advance(session, step_id, provider, state, evidence)
         steps[step_id] = str(state)
         evidences.append(evidence)
-        self._audit_step(chain, command, step_id, evidence, extra=result.audit_summary())
+        self._audit_step(audit, command, step_id, evidence, extra=result.audit_summary())
         self._store_claims(tenant_id, session.session_id, claims.as_dict())
         return claims, session
 
@@ -396,7 +389,7 @@ class SubmitDocument:
         claims: IdentityClaimSet,
         steps: dict[str, str],
         evidences: list[Evidence],
-        chain: _PendingAudit,
+        audit: PendingAudit,
         command: SubmitDocumentCommand,
     ) -> tuple[MrzCrossCheckResult | None, OnboardingSession]:
         step_id = self._find_step(session, Capability.MRZ_PARSE)
@@ -427,7 +420,7 @@ class SubmitDocument:
         session = self._advance(session, step_id, provider, state, evidence)
         steps[step_id] = str(state)
         evidences.append(evidence)
-        self._audit_step(chain, command, step_id, evidence, extra=record.audit_summary())
+        self._audit_step(audit, command, step_id, evidence, extra=record.audit_summary())
 
         self._store_claims(tenant_id, session.session_id, record.to_claims().as_dict())
         return result, session
@@ -439,7 +432,7 @@ class SubmitDocument:
         claims: IdentityClaimSet,
         steps: dict[str, str],
         evidences: list[Evidence],
-        chain: _PendingAudit,
+        audit: PendingAudit,
         command: SubmitDocumentCommand,
     ) -> OnboardingSession:
         step_id = self._find_step(session, Capability.VALIDATION_CROSSFIELD)
@@ -461,7 +454,7 @@ class SubmitDocument:
         session = self._advance(session, step_id, provider, state, evidence)
         steps[step_id] = str(state)
         evidences.append(evidence)
-        self._audit_step(chain, command, step_id, evidence, extra=mrz_result.as_dict())
+        self._audit_step(audit, command, step_id, evidence, extra=mrz_result.as_dict())
         return session
 
     # -- Auxiliares --------------------------------------------------------
@@ -482,11 +475,11 @@ class SubmitDocument:
         return running.complete_step(step_id, state=state, evidence=evidence, error_code=error_code)
 
     def _persist(
-        self, session: OnboardingSession, stored_version: int, chain: _PendingAudit
+        self, session: OnboardingSession, stored_version: int, audit: PendingAudit
     ) -> None:
         """Persiste el agregado tras la cadena de pasos y, solo entonces, audita.
 
-        Los eventos de los pasos se acumulan en `chain` y se escriben después del
+        Los eventos de los pasos se acumulan en `audit` y se escriben después del
         guardado: si este falla (por ejemplo `ConcurrencyError`), la auditoría no
         queda con evidencias que nunca se guardaron. Si falla la escritura de la
         auditoría, el error se propaga.
@@ -498,12 +491,11 @@ class SubmitDocument:
         control revertiría su cambio (`consumed` volvería a `False`).
         """
         self._c.sessions.save(session, expected_version=stored_version)
-        for event in chain.pending:
-            self._c.sessions.append_audit_event(event)
+        audit.flush()
 
     def _audit_step(
         self,
-        chain: _PendingAudit,
+        audit: PendingAudit,
         command: SubmitDocumentCommand,
         step_id: str,
         evidence: Evidence,
@@ -518,7 +510,7 @@ class SubmitDocument:
         }
         if extra:
             attributes.update(dict(extra))
-        chain.append(EventType.STEP_COMPLETED, actor=command.principal, attributes=attributes)
+        audit.append(EventType.STEP_COMPLETED, actor=command.principal, attributes=attributes)
 
     def _store_claims(
         self, tenant_id: TenantId, session_id: SessionId, data: Mapping[str, Any]
@@ -569,29 +561,6 @@ class SubmitDocument:
             evidence_ids=tuple(e.evidence_id for e in (evidences or ())),
             recapture_required=recapture,
         )
-
-
-class _PendingAudit:
-    """Cadena de auditoría que retiene los eventos hasta que se guarde el agregado.
-
-    Encadena el hash de cada evento con el anterior (como `AuditChain`), pero
-    `append` solo lo acumula en `pending`; `append_now` lo devuelve para
-    escribirlo de inmediato.
-    """
-
-    __slots__ = ("_chain", "pending")
-
-    def __init__(self, chain: AuditChain) -> None:
-        self._chain = chain
-        self.pending: list[AuditEvent] = []
-
-    def append_now(
-        self, event_type: EventType, *, actor: str, attributes: Mapping[str, Any]
-    ) -> AuditEvent:
-        return self._chain.append(event_type, actor=actor, attributes=attributes)
-
-    def append(self, event_type: EventType, *, actor: str, attributes: Mapping[str, Any]) -> None:
-        self.pending.append(self._chain.append(event_type, actor=actor, attributes=attributes))
 
 
 #: Ranuras que `SubmitDocument` procesa: solo las dos caras del documento.
