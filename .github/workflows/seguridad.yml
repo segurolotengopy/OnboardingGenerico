@@ -60,7 +60,7 @@ jobs:
         # Si un fallo anterior impidió generar el informe, no se intenta subirlo:
         # el error que importa ya se reportó en el paso que lo produjo.
         if: always() && hashFiles('bandit.sarif') != ''
-        uses: github/codeql-action/upload-sarif@9b3254085494b55a0f7c4c2b3d2d52cc712ce370 # v4.39.1
+        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with: { sarif_file: bandit.sarif }
 
   dependencias:
@@ -133,6 +133,6 @@ jobs:
           output_format: cli,sarif
           output_file_path: console,checkov.sarif
           soft_fail: true
-      - uses: github/codeql-action/upload-sarif@9b3254085494b55a0f7c4c2b3d2d52cc712ce370 # v4.39.1
+      - uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         if: always()
         with: { sarif_file: checkov.sarif }
