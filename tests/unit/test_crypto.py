@@ -112,6 +112,46 @@ def test_aad_starts_with_tenant(tenant: TenantId) -> None:
     assert aad.startswith(f"{ENVELOPE_VERSION}|tenant={tenant.value}".encode())
 
 
+def test_aad_exact_bytes_without_reserved_characters() -> None:
+    tenant = TenantId("acme")
+    assert (
+        build_aad(tenant, context={"field": "id_number", "a": "b"})
+        == b"og-env-v1|tenant=acme|a=b|field=id_number"
+    )
+    assert build_aad(tenant) == b"og-env-v1|tenant=acme"
+
+
+@pytest.mark.parametrize(
+    ("left", "right"),
+    [
+        ({"a": "b|c=d"}, {"a": "b", "c": "d"}),
+        ({"a=b": "c"}, {"a": "b=c"}),
+        ({"a": "%7C"}, {"a": "|"}),
+        ({"a": "b|tenant=x"}, {"a": "b", "tenant": "x"}),
+    ],
+)
+def test_aad_does_not_collide_for_different_contexts(
+    left: dict[str, str], right: dict[str, str]
+) -> None:
+    tenant = TenantId("acme")
+    assert build_aad(tenant, context=left) != build_aad(tenant, context=right)
+
+
+def test_aad_escapes_reserved_characters_in_keys_and_values() -> None:
+    aad = build_aad(TenantId("acme"), context={"k=|%": "v"})
+    assert aad == b"og-env-v1|tenant=acme|k%3D%7C%25=v"
+
+
+def test_roundtrip_with_reserved_characters_and_no_cross_decrypt(
+    cipher: EnvelopeCipher, tenant: TenantId
+) -> None:
+    # Antes del escape, ambos contextos se serializaban como `a=b|c=d`.
+    envelope = cipher.encrypt(tenant, b"secreto", context={"a": "b|c=d"})
+    assert cipher.decrypt(tenant, envelope, context={"a": "b|c=d"}) == b"secreto"
+    with pytest.raises(DecryptionError):
+        cipher.decrypt(tenant, envelope, context={"a": "b", "c": "d"})
+
+
 def test_deterministic_random_is_reproducible() -> None:
     left = DeterministicRandom(b"semilla")
     right = DeterministicRandom(b"semilla")
