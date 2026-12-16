@@ -8,6 +8,13 @@ Este proyecto sigue [Versionado Semántico](https://semver.org/lang/es/).
 ### Corregido
 
 - **AAD inyectivo** (`crypto/envelope.py`): `build_aad` escapa `%`, `|` y `=` en claves y valores del contexto, de modo que contextos distintos ya no producen el mismo AAD. Los contextos sin esos caracteres generan los mismos bytes de antes; `ENVELOPE_VERSION` no cambia.
+- **Prueba de vida atada a su onboarding** (`application/submit_selfie.py`): la selfie se aprobaba con un `liveness_session_id` ausente, inventado o ya usado en otro onboarding. Ahora el identificador pertenece a una sola sesión y se usa una sola vez, con bloqueo optimista.
+- **Rekognition** (`adapters/aws/ai.py`): `ClientRequestToken` es único por llamada (antes lo compartían todas las sesiones de un inquilino) y la vigencia informada no supera los 180 segundos.
+- **Rutas de GCP** (`handlers/gcp/entrypoints.py`): las rutas que reciben `request` respondían siempre 422.
+
+### Cambiado
+
+- **Integradores:** hay que crear la prueba de vida con `POST /v1/sessions/{id}/liveness` antes de enviar la selfie.
 
 ## [0.1.0] — 2026-08-21
 

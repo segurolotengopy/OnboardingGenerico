@@ -11,6 +11,7 @@ from .handle_manual_review import (
 )
 from .purge_tenant_data import PurgeCommand, PurgeResult, PurgeTenantData
 from .resolve_decision import ResolveDecision, ResolveDecisionCommand, ResolveDecisionResult
+from .start_liveness import StartLiveness, StartLivenessCommand, StartLivenessResult
 from .start_session import StartSession, StartSessionCommand, StartSessionResult
 from .submit_document import SubmitDocument, SubmitDocumentCommand, SubmitDocumentResult
 from .submit_selfie import SubmitSelfie, SubmitSelfieCommand, SubmitSelfieResult
@@ -27,6 +28,9 @@ __all__ = [
     "ResolveDecisionCommand",
     "ResolveDecisionResult",
     "ReviewCaseView",
+    "StartLiveness",
+    "StartLivenessCommand",
+    "StartLivenessResult",
     "StartSession",
     "StartSessionCommand",
     "StartSessionResult",

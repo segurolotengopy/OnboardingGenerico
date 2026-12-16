@@ -264,6 +264,51 @@ class OnboardingSession:
             version=self.version + 1,
         )
 
+    def bind_liveness_session(
+        self, provider_session_id: str, provider_id: str
+    ) -> OnboardingSession:
+        """Ata a la sesión la prueba de vida creada para ella.
+
+        Volver a atar reemplaza la atadura anterior: es el reintento legítimo
+        cuando la sesión del proveedor venció o el titular abandonó el reto.
+        """
+        self._assert_mutable("atar la prueba de vida")
+        if not provider_session_id or not provider_id:
+            raise ValidationError(
+                "la prueba de vida exige identificador y proveedor", field="liveness_session_id"
+            )
+        binding = {
+            "provider_session_id": provider_session_id,
+            "provider_id": provider_id,
+            "consumed": False,
+        }
+        return replace(
+            self, attributes={**self.attributes, "liveness": binding}, version=self.version + 1
+        )
+
+    def consume_liveness_session(self, provider_session_id: str | None) -> OnboardingSession:
+        """Marca como usada la prueba de vida atada a esta sesión (uso único).
+
+        Falta, no coincide o ya se usó: el mismo error, sin el identificador,
+        para no darle al cliente un oráculo sobre cuál de los casos ocurrió.
+        """
+        self._assert_mutable("consumir la prueba de vida")
+        binding = self.attributes.get("liveness")
+        if (
+            not provider_session_id
+            or not isinstance(binding, Mapping)
+            or binding.get("provider_session_id") != provider_session_id
+            or binding.get("consumed") is not False
+        ):
+            raise ValidationError(
+                "la prueba de vida no es válida para este onboarding", field="liveness_session_id"
+            )
+        return replace(
+            self,
+            attributes={**self.attributes, "liveness": {**binding, "consumed": True}},
+            version=self.version + 1,
+        )
+
     def start_step(
         self, step_id: str, provider: ProviderRef, *, now: datetime | None = None
     ) -> OnboardingSession:

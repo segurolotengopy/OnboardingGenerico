@@ -216,6 +216,42 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '422': { $ref: '#/components/responses/UnprocessableEntity' }
 
+  /sessions/{sessionId}/liveness:
+    parameters:
+      - $ref: '#/components/parameters/SessionId'
+    post:
+      tags: [Artefactos]
+      operationId: startLiveness
+      summary: Crea la prueba de vida de la sesión y la ata a ella
+      description: |
+        Paso previo obligatorio al envío de la selfie (`POST /sessions/{sessionId}/selfie`, que
+        procesa liveness y comparación facial). El servidor crea la sesión de liveness en el
+        proveedor y guarda en la sesión de onboarding a cuál pertenece.
+
+        El `livenessSessionId` devuelto es de **un solo uso** y solo vale para esta sesión: el
+        envío de la selfie se rechaza con `400` si el identificador falta, no existe, pertenece a
+        otro onboarding u otro inquilino, o ya se usó. La respuesta no distingue entre esos casos.
+        Volver a llamar a este endpoint reemplaza la prueba de vida anterior (reintento).
+
+        El `clientToken` es una credencial del reto para el SDK del cliente: no lo registre.
+        Con Amazon Rekognition el identificador vence a los 180 segundos como máximo.
+      responses:
+        '201':
+          description: Prueba de vida creada y atada a la sesión.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LivenessSessionTicket' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503':
+          description: El proveedor de liveness no está disponible. Reintente.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+
   /sessions/{sessionId}/decision:
     parameters:
       - $ref: '#/components/parameters/SessionId'
@@ -483,6 +519,19 @@ components:
       description: Se propaga a trazas y registros. Si no se envía, el middleware lo genera.
 
   schemas:
+
+    LivenessSessionTicket:
+      type: object
+      required: [sessionId, livenessSessionId, clientToken, expiresInSeconds]
+      properties:
+        sessionId: { type: string }
+        livenessSessionId:
+          type: string
+          description: Identificador de un solo uso que se envía con la selfie.
+        clientToken:
+          type: string
+          description: Credencial del reto para el SDK de liveness del cliente. No se registra.
+        expiresInSeconds: { type: integer, minimum: 1 }
 
     DocumentType:
       type: string

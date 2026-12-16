@@ -41,6 +41,8 @@ from onboarding_generico.application import (  # noqa: E402
     ResolveCaseCommand,
     ResolveDecision,
     ResolveDecisionCommand,
+    StartLiveness,
+    StartLivenessCommand,
     StartSession,
     StartSessionCommand,
     SubmitDocument,
@@ -606,7 +608,9 @@ def _run_selfie(
     key = f"sessions/{session_id}/SELFIE"
     data = b"selfie"
     ref = container.storage.put(tenant, key, data, content_type="image/jpeg")
-    liveness = container.liveness.create_session(tenant)
+    liveness = StartLiveness(container).execute(
+        StartLivenessCommand(tenant_id=tenant.value, session_id=session_id, principal=PRINCIPAL)
+    )
     container.liveness.script(liveness.provider_session_id, score=score, audited_image=ref)
     container.face_match.script(ref, ref, similarity)
     return SubmitSelfie(container).execute(
