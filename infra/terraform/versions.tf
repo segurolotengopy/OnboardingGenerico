@@ -24,7 +24,7 @@ terraform {
     # El provider estable de Google cubre casi todos los recursos usados.
     google = {
       source  = "hashicorp/google"
-      version = "~> 7.45"
+      version = "~> 8.12"
     }
 
     # ADVERTENCIA: los recursos `google_api_gateway_*` han vivido historicamente
@@ -33,7 +33,7 @@ terraform {
     # despliega el arbol de GCP.
     google-beta = {
       source  = "hashicorp/google-beta"
-      version = "~> 7.45"
+      version = "~> 8.12"
     }
 
     archive = {

@@ -21,8 +21,17 @@ updates:
         patterns: ["github/codeql-action/*"]
 
   - package-ecosystem: terraform
-    directory: "/infra/terraform"
+    # CI solo valida los entornos, no la raíz: si Dependabot sube la versión de
+    # un proveedor solo en versions.tf, nadie la prueba. Se vigilan raíz y
+    # entornos, y los dos proveedores de Google van en un mismo grupo para que
+    # suban juntos.
+    directories:
+      - "/infra/terraform"
+      - "/infra/terraform/envs/*"
     schedule: { interval: monthly }
+    groups:
+      google-providers:
+        patterns: ["hashicorp/google", "hashicorp/google-beta"]
 
   - package-ecosystem: docker
     directory: "/deploy/docker"
