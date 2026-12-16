@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import dataclasses
+import threading
 from typing import Any
 
 import pytest
@@ -14,20 +16,24 @@ from onboarding_generico.application import (
     ResolveCaseCommand,
     ResolveDecision,
     ResolveDecisionCommand,
+    StartLiveness,
+    StartLivenessCommand,
     StartSession,
     StartSessionCommand,
     SubmitDocument,
     SubmitDocumentCommand,
     SubmitSelfie,
     SubmitSelfieCommand,
+    SubmitSelfieResult,
 )
-from onboarding_generico.container import Container
+from onboarding_generico.container import Container, provision_demo_tenant
 from onboarding_generico.domain.enums import DecisionOutcome, SessionState, StepState
 from onboarding_generico.domain.events import verify_chain
 from onboarding_generico.domain.value_objects import SessionId, TenantId
 from onboarding_generico.errors import (
     AuthorizationError,
     CapabilityNotProvisionedError,
+    ConcurrencyError,
     DomainError,
     NoApplicableFlowSpecError,
     ValidationError,
@@ -109,7 +115,11 @@ def _submit_selfie(
 ) -> Any:
     key = f"sessions/{session_id}/SELFIE"
     ref, digest, size = upload(container, tenant, key, b"selfie")
-    liveness_session = container.liveness.create_session(tenant)
+    liveness_session = StartLiveness(container).execute(
+        StartLivenessCommand(
+            tenant_id=tenant.value, session_id=session_id, principal=TEST_PRINCIPAL
+        )
+    )
     container.liveness.script(
         liveness_session.provider_session_id,
         score=liveness_score,
@@ -387,6 +397,271 @@ def test_selfie_artifact_has_purge_date(
     selfie = session.artifact(ArtifactSlot.SELFIE)
     assert selfie is not None
     assert selfie.purgeable_from is not None
+
+
+def _selfie_command(
+    container: Container,
+    tenant: TenantId,
+    upload: Any,
+    session_id: str,
+    liveness_session_id: str | None,
+) -> SubmitSelfieCommand:
+    key = f"sessions/{session_id}/SELFIE"
+    ref, digest, size = upload(container, tenant, key, b"selfie")
+    container.face_match.script(ref, ref, 0.93)
+    return SubmitSelfieCommand(
+        tenant_id=tenant.value,
+        session_id=session_id,
+        object_key=key,
+        sha256=digest,
+        size_bytes=size,
+        liveness_session_id=liveness_session_id,
+        principal=TEST_PRINCIPAL,
+    )
+
+
+def _start_liveness(container: Container, tenant: TenantId, session_id: str) -> Any:
+    return StartLiveness(container).execute(
+        StartLivenessCommand(
+            tenant_id=tenant.value, session_id=session_id, principal=TEST_PRINCIPAL
+        )
+    )
+
+
+def test_start_liveness_binds_the_id_to_the_session(container: Container, tenant: TenantId) -> None:
+    session_id = _start(container).session_id
+    started = _start_liveness(container, tenant, session_id)
+    assert started.provider_session_id
+    assert started.client_token
+    assert started.expires_in_seconds > 0
+    session = container.sessions.get(tenant, SessionId(session_id))
+    assert session.attributes["liveness"]["provider_session_id"] == started.provider_session_id
+    assert session.attributes["liveness"]["consumed"] is False
+    trail = container.sessions.audit_trail(tenant, SessionId(session_id))
+    assert started.client_token not in str([event.attributes for event in trail])
+
+
+def test_start_liveness_requires_authorization(container: Container, tenant: TenantId) -> None:
+    session_id = _start(container).session_id
+    with pytest.raises(AuthorizationError):
+        StartLiveness(container).execute(
+            StartLivenessCommand(tenant_id=tenant.value, session_id=session_id, principal="intruso")
+        )
+
+
+def test_start_liveness_rejects_a_terminal_session(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id)
+    _submit_selfie(container, tenant, upload, session_id)
+    _to_processing(container, tenant, session_id)
+    ResolveDecision(container).execute(
+        ResolveDecisionCommand(
+            tenant_id=tenant.value, session_id=session_id, principal=TEST_PRINCIPAL
+        )
+    )
+    with pytest.raises(DomainError):
+        _start_liveness(container, tenant, session_id)
+
+
+def test_selfie_without_liveness_session_id_is_rejected(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    session_id = _start(container).session_id
+    _start_liveness(container, tenant, session_id)
+    command = _selfie_command(container, tenant, upload, session_id, None)
+    with pytest.raises(ValidationError) as caught:
+        SubmitSelfie(container).execute(command)
+    assert caught.value.details["field"] == "liveness_session_id"
+
+
+def test_selfie_without_any_binding_is_rejected(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    session_id = _start(container).session_id
+    other = _start(container, subject_ref="subj-2").session_id
+    foreign = _start_liveness(container, tenant, other).provider_session_id
+    command = _selfie_command(container, tenant, upload, session_id, foreign)
+    with pytest.raises(ValidationError):
+        SubmitSelfie(container).execute(command)
+
+
+def test_selfie_with_invented_liveness_session_id_is_rejected(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    session_id = _start(container).session_id
+    _start_liveness(container, tenant, session_id)
+    command = _selfie_command(container, tenant, upload, session_id, "liv-inventado-999")
+    with pytest.raises(ValidationError) as caught:
+        SubmitSelfie(container).execute(command)
+    assert "liv-inventado-999" not in caught.value.message
+
+
+def test_selfie_with_liveness_of_another_onboarding_is_rejected(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    mine = _start(container).session_id
+    other = _start(container, subject_ref="subj-2").session_id
+    _start_liveness(container, tenant, mine)
+    foreign = _start_liveness(container, tenant, other).provider_session_id
+    command = _selfie_command(container, tenant, upload, mine, foreign)
+    with pytest.raises(ValidationError):
+        SubmitSelfie(container).execute(command)
+    # La sesión ajena conserva su atadura intacta y sin consumir.
+    other_session = container.sessions.get(tenant, SessionId(other))
+    assert other_session.attributes["liveness"]["consumed"] is False
+
+
+def test_selfie_with_liveness_of_another_tenant_is_rejected(
+    container: Container, tenant: TenantId, other_tenant: TenantId, upload: Any
+) -> None:
+    provision_demo_tenant(container, other_tenant, principal=TEST_PRINCIPAL)
+    mine = _start(container).session_id
+    theirs = _start(container, tenant_id=other_tenant.value).session_id
+    _start_liveness(container, tenant, mine)
+    foreign = _start_liveness(container, other_tenant, theirs).provider_session_id
+    command = _selfie_command(container, tenant, upload, mine, foreign)
+    with pytest.raises(ValidationError):
+        SubmitSelfie(container).execute(command)
+
+
+def test_selfie_rejects_a_reused_liveness_session_id(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id)
+    started = _start_liveness(container, tenant, session_id)
+    command = _selfie_command(container, tenant, upload, session_id, started.provider_session_id)
+    assert SubmitSelfie(container).execute(command).liveness_passed is True
+    with pytest.raises(ValidationError):
+        SubmitSelfie(container).execute(command)
+
+
+def test_liveness_id_is_consumed_before_the_provider_is_called(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    session_id = _start(container).session_id
+    started = _start_liveness(container, tenant, session_id)
+    command = _selfie_command(container, tenant, upload, session_id, started.provider_session_id)
+    seen: dict[str, Any] = {}
+    original = container.liveness.get_result
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        seen["consumed"] = container.sessions.get(tenant, SessionId(session_id)).attributes[
+            "liveness"
+        ]["consumed"]
+        return original(*args, **kwargs)
+
+    container.liveness.get_result = spy  # type: ignore[method-assign]
+    SubmitSelfie(container).execute(command)
+    assert seen["consumed"] is True
+    final = container.sessions.get(tenant, SessionId(session_id))
+    assert final.attributes["liveness"]["consumed"] is True
+
+
+def test_rebinding_replaces_the_previous_liveness_session(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    session_id = _start(container).session_id
+    first = _start_liveness(container, tenant, session_id)
+    second = _start_liveness(container, tenant, session_id)
+    assert first.provider_session_id != second.provider_session_id
+    stale = _selfie_command(container, tenant, upload, session_id, first.provider_session_id)
+    with pytest.raises(ValidationError):
+        SubmitSelfie(container).execute(stale)
+    fresh = _selfie_command(container, tenant, upload, session_id, second.provider_session_id)
+    assert SubmitSelfie(container).execute(fresh).liveness_passed is True
+
+
+def test_concurrent_submissions_with_the_same_id_only_one_wins(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id)
+    started = _start_liveness(container, tenant, session_id)
+    command = _selfie_command(container, tenant, upload, session_id, started.provider_session_id)
+    barrier = threading.Barrier(2)
+    outcomes: list[object] = []
+
+    def attempt() -> None:
+        barrier.wait()
+        try:
+            outcomes.append(SubmitSelfie(container).execute(command))
+        except (ValidationError, ConcurrencyError) as exc:
+            outcomes.append(exc)
+
+    threads = [threading.Thread(target=attempt) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert sum(isinstance(o, SubmitSelfieResult) for o in outcomes) == 1
+    assert len(outcomes) == 2
+
+
+def test_missing_upload_does_not_burn_the_liveness_id(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    session_id = _start(container).session_id
+    started = _start_liveness(container, tenant, session_id)
+    good = _selfie_command(container, tenant, upload, session_id, started.provider_session_id)
+    missing = dataclasses.replace(good, object_key=f"sessions/{session_id}/SIN-CARGA")
+    with pytest.raises(ValidationError) as caught:
+        SubmitSelfie(container).execute(missing)
+    assert caught.value.details["field"] == "object_key"
+    stored = container.sessions.get(tenant, SessionId(session_id))
+    assert stored.attributes["liveness"]["consumed"] is False
+    assert SubmitSelfie(container).execute(good).liveness_passed is True
+
+
+def test_invalid_id_does_not_reveal_whether_the_upload_exists(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    session_id = _start(container).session_id
+    _start_liveness(container, tenant, session_id)
+    good = _selfie_command(container, tenant, upload, session_id, "liv-inventado")
+    missing = dataclasses.replace(good, object_key=f"sessions/{session_id}/SIN-CARGA")
+    for command in (good, missing):
+        with pytest.raises(ValidationError) as caught:
+            SubmitSelfie(container).execute(command)
+        assert caught.value.details["field"] == "liveness_session_id"
+
+
+def test_concurrent_selfie_during_document_processing_keeps_the_id_consumed(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    """`SubmitDocument` guardaba una copia vieja y revertía `consumed` a False."""
+    session_id = _start(container).session_id
+    started = _start_liveness(container, tenant, session_id)
+    command = _selfie_command(container, tenant, upload, session_id, started.provider_session_id)
+    real_ocr = container.ocr
+    fired: list[bool] = []
+
+    class _Hook:
+        def __getattr__(self, name: str) -> Any:
+            attr = getattr(real_ocr, name)
+            if name == "script" or not callable(attr):
+                return attr
+
+            def wrapper(*args: Any, **kwargs: Any) -> Any:
+                if not fired:
+                    fired.append(True)
+                    SubmitSelfie(container).execute(command)  # selfie concurrente
+                return attr(*args, **kwargs)
+
+            return wrapper
+
+    object.__setattr__(container, "ocr", _Hook())
+    try:
+        with pytest.raises(ConcurrencyError):
+            _submit_document(container, tenant, upload, session_id)
+    finally:
+        object.__setattr__(container, "ocr", real_ocr)
+    stored = container.sessions.get(tenant, SessionId(session_id))
+    assert stored.attributes["liveness"]["consumed"] is True
+    with pytest.raises(ValidationError):
+        SubmitSelfie(container).execute(command)
 
 
 # --------------------------------------------------------------------------

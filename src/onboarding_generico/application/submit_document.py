@@ -150,6 +150,7 @@ class SubmitDocument:
             slot = _coerce_slot(command.slot)
             ref = self._register_artifact(tenant_id, session, slot, command)
             session = self._c.sessions.get(tenant_id, session_id)
+            stored_version = session.version
 
             chain = AuditChain(
                 tenant_id.value,
@@ -171,7 +172,7 @@ class SubmitDocument:
                 tenant_id, session, ref, steps, evidences, chain, command
             )
             if recapture:
-                self._persist(session, chain)
+                self._persist(session, stored_version)
                 return self._result(session, slot, steps, None, (), (), (), True)
 
             text, session = self._run_ocr(
@@ -187,7 +188,7 @@ class SubmitDocument:
                 session, mrz_result, claims, steps, evidences, chain, command
             )
 
-            self._persist(session, chain)
+            self._persist(session, stored_version)
             return self._result(
                 session,
                 slot,
@@ -476,15 +477,16 @@ class SubmitDocument:
         running = session.start_step(step_id, provider)
         return running.complete_step(step_id, state=state, evidence=evidence, error_code=error_code)
 
-    def _persist(self, session: OnboardingSession, chain: AuditChain) -> None:
+    def _persist(self, session: OnboardingSession, stored_version: int) -> None:
         """Persiste el agregado tras la cadena de pasos.
 
-        No se pasa `expected_version` porque el agregado ya avanzó varias
-        versiones en memoria durante esta unidad de trabajo; el bloqueo
-        optimista se aplicó al registrar el artefacto, que es el punto donde
-        dos escritores concurrentes pueden colisionar.
+        `stored_version` es la versión guardada al registrar el artefacto: el
+        agregado avanzó varias versiones en memoria, pero si otro escritor
+        (por ejemplo `SubmitSelfie`, que consume la prueba de vida) guardó
+        mientras corrían OCR y extracción, esta copia es vieja y guardarla sin
+        control revertiría su cambio (`consumed` volvería a `False`).
         """
-        self._c.sessions.save(session, expected_version=None)
+        self._c.sessions.save(session, expected_version=stored_version)
 
     def _audit_step(
         self,

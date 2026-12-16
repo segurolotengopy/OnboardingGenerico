@@ -9,6 +9,8 @@ Reglas que este caso de uso hace cumplir:
 - El artefacto de selfie es de clase `BIOMETRIC` y exige `purgeable_from`
   (invariante I7): un dato biométrico sin fecha de purga es retención
   indefinida de categoría especial.
+- El `liveness_session_id` es obligatorio: debe haberlo creado `StartLiveness` para
+  esta misma sesión y solo se acepta una vez (uso único, con bloqueo optimista).
 - Una inyección detectada es terminal: **no se reintenta ni se degrada** a un
   proveedor sin certificación iBeta.
 - La similitud en banda gris no fuerza un binario: deriva a revisión humana.
@@ -110,8 +112,21 @@ class SubmitSelfie:
                 command.principal, tenant_id, "session:submit_artifact"
             )
             session = self._c.sessions.get(tenant_id, session_id)
-            selfie_ref = self._register_selfie(tenant_id, session, command)
+            provider_session_id = command.liveness_session_id or ""
+            # 1. Validar el id sin consumirlo (y antes de mirar el almacén, para
+            #    no revelar qué objetos existen a quien envía un id inválido).
+            session.consume_liveness_session(provider_session_id)
+            # 2. Comprobar la selfie y su integridad (I6) sin escribir nada: una
+            #    carga ausente no quema el id.
+            selfie_ref = self._resolve_selfie(tenant_id, command)
+            # 3. Uso único: consumir con `expected_version`; de dos envíos
+            #    simultáneos con el mismo id solo uno llega a guardar.
+            consumed = session.consume_liveness_session(provider_session_id)
+            self._c.sessions.save(consumed, expected_version=session.version)
+            # 4. Registrar el artefacto y recién entonces llamar al proveedor.
+            self._register_selfie(consumed, selfie_ref, command)
             session = self._c.sessions.get(tenant_id, session_id)
+            stored_version = session.version
 
             chain = AuditChain(
                 tenant_id.value,
@@ -122,7 +137,7 @@ class SubmitSelfie:
             evidences: list[Evidence] = []
 
             liveness, session = self._run_liveness(
-                tenant_id, session, command, steps, evidences, chain
+                tenant_id, session, provider_session_id, command, steps, evidences, chain
             )
 
             similarity = 0.0
@@ -146,7 +161,7 @@ class SubmitSelfie:
                     score=liveness.score,
                 )
 
-            self._c.sessions.save(session, expected_version=None)
+            self._c.sessions.save(session, expected_version=stored_version)
             self._c.telemetry.observe("liveness_score", liveness.score)
             if liveness.passed:
                 self._c.telemetry.observe("face_similarity", similarity)
@@ -166,9 +181,8 @@ class SubmitSelfie:
 
     # -- Pasos -------------------------------------------------------------
 
-    def _register_selfie(
-        self, tenant_id: TenantId, session: OnboardingSession, command: SubmitSelfieCommand
-    ) -> ObjectRef:
+    def _resolve_selfie(self, tenant_id: TenantId, command: SubmitSelfieCommand) -> ObjectRef:
+        """Comprueba que la selfie está en el almacén y es íntegra. No escribe."""
         ref = ObjectRef.build(
             scheme={"aws": "s3", "gcp": "gs"}.get(self._c.settings.cloud_provider, "mem"),
             bucket=self._c.settings.artifact_bucket,
@@ -183,24 +197,26 @@ class SubmitSelfie:
                 field="object_key",
             )
         self._c.storage.get(tenant_id, ref)  # I6
+        return ref
+
+    def _register_selfie(
+        self, session: OnboardingSession, ref: ObjectRef, command: SubmitSelfieCommand
+    ) -> None:
         artifact = build_selfie_artifact(ref, purgeable_after_seconds=command.purge_after_seconds)
         updated = session.register_artifact(artifact)
         self._c.sessions.save(updated, expected_version=session.version)
-        return ref
 
     def _run_liveness(
         self,
         tenant_id: TenantId,
         session: OnboardingSession,
+        provider_session_id: str,
         command: SubmitSelfieCommand,
         steps: dict[str, str],
         evidences: list[Evidence],
         chain: AuditChain,
     ) -> tuple[Any, OnboardingSession]:
         step_id = _find_step(session, Capability.BIOMETRICS_LIVENESS)
-        provider_session_id = command.liveness_session_id
-        if provider_session_id is None:
-            provider_session_id = self._c.liveness.create_session(tenant_id).provider_session_id
         result = self._c.liveness.get_result(
             tenant_id, provider_session_id, threshold=self._c.settings.liveness_min_score
         )

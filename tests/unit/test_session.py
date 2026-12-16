@@ -291,3 +291,27 @@ def test_terminal_states_set_is_consistent_with_transitions() -> None:
     """Ningún estado terminal admite volver a `PROCESSING`."""
     for state in TERMINAL_STATES:
         assert SessionState.PROCESSING not in ALLOWED_TRANSITIONS[state]
+
+
+def test_liveness_binding_is_immutable_and_single_use() -> None:
+    session = _session()
+    bound = session.bind_liveness_session("liv-1", "prov")
+    assert bound is not session and bound.version == session.version + 1
+    assert "liveness" not in session.attributes
+    consumed = bound.consume_liveness_session("liv-1")
+    assert consumed.attributes["liveness"]["consumed"] is True
+    for bad in (None, "", "liv-2"):
+        with pytest.raises(ValidationError):
+            bound.consume_liveness_session(bad)
+    with pytest.raises(ValidationError) as caught:
+        consumed.consume_liveness_session("liv-1")
+    assert "liv-1" not in caught.value.message
+    with pytest.raises(ValidationError):
+        session.consume_liveness_session("liv-1")
+
+
+def test_rebinding_liveness_replaces_the_previous_one() -> None:
+    rebound = _session().bind_liveness_session("liv-1", "p").bind_liveness_session("liv-2", "p")
+    assert rebound.attributes["liveness"]["provider_session_id"] == "liv-2"
+    with pytest.raises(ValidationError):
+        rebound.consume_liveness_session("liv-1")

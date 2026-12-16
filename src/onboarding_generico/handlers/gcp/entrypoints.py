@@ -18,10 +18,11 @@ módulo se pueda importar sin el extra `gcp` instalado.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ...application.purge_tenant_data import PurgeCommand, PurgeTenantData
 from ...application.resolve_decision import ResolveDecision, ResolveDecisionCommand
+from ...application.start_liveness import StartLiveness, StartLivenessCommand
 from ...application.start_session import StartSession, StartSessionCommand
 from ...application.submit_document import SubmitDocument, SubmitDocumentCommand
 from ...application.submit_selfie import SubmitSelfie, SubmitSelfieCommand
@@ -29,6 +30,9 @@ from ...container import Container, build_container
 from ...domain.value_objects import TenantId
 from ...errors import AuthorizationError, MissingDependencyError, OnboardingError
 from ...observability import correlation_scope, get_logger, new_correlation_id
+
+if TYPE_CHECKING:  # pragma: no cover
+    from fastapi import Request
 
 _logger = get_logger("handlers.gcp")
 
@@ -62,6 +66,11 @@ def create_app() -> Any:
     """Construye la aplicación FastAPI que sirve Cloud Run."""
     fastapi, json_response = _require_fastapi()
     app = fastapi.FastAPI(title="Onboarding Genérico", version="1.0.0")
+    # FastAPI resuelve las anotaciones (cadenas, por `from __future__`) contra los
+    # globales del módulo. Sin esto, `request: Request` no se resuelve y FastAPI lo
+    # trata como parámetro de consulta obligatorio (422). La importación sigue
+    # siendo diferida: el módulo se importa sin fastapi.
+    globals()["Request"] = fastapi.Request
     container = get_container()
 
     @app.middleware("http")
@@ -99,7 +108,7 @@ def create_app() -> Any:
         return {"status": "ok", "adapters": container.describe()}
 
     @app.post("/v1/sessions", status_code=201)
-    async def create_session(payload: dict[str, Any], request: Any) -> dict[str, Any]:
+    async def create_session(payload: dict[str, Any], request: Request) -> dict[str, Any]:
         result = StartSession(container).execute(
             StartSessionCommand(
                 tenant_id=request.state.tenant_id,
@@ -116,7 +125,7 @@ def create_app() -> Any:
 
     @app.post("/v1/sessions/{session_id}/artifacts")
     async def submit_artifact(
-        session_id: str, payload: dict[str, Any], request: Any
+        session_id: str, payload: dict[str, Any], request: Request
     ) -> dict[str, Any]:
         result = SubmitDocument(container).execute(
             SubmitDocumentCommand(
@@ -133,9 +142,21 @@ def create_app() -> Any:
         )
         return result.as_dict()
 
+    @app.post("/v1/sessions/{session_id}/liveness", status_code=201)
+    async def start_liveness(session_id: str, request: Request) -> dict[str, Any]:
+        result = StartLiveness(container).execute(
+            StartLivenessCommand(
+                tenant_id=request.state.tenant_id,
+                session_id=session_id,
+                principal=request.state.principal,
+                correlation_id=request.state.correlation_id,
+            )
+        )
+        return result.as_dict()
+
     @app.post("/v1/sessions/{session_id}/selfie")
     async def submit_selfie(
-        session_id: str, payload: dict[str, Any], request: Any
+        session_id: str, payload: dict[str, Any], request: Request
     ) -> dict[str, Any]:
         result = SubmitSelfie(container).execute(
             SubmitSelfieCommand(
@@ -152,7 +173,7 @@ def create_app() -> Any:
         return result.as_dict()
 
     @app.post("/v1/sessions/{session_id}/decision")
-    async def decide(session_id: str, request: Any) -> dict[str, Any]:
+    async def decide(session_id: str, request: Request) -> dict[str, Any]:
         result = ResolveDecision(container).execute(
             ResolveDecisionCommand(
                 tenant_id=request.state.tenant_id,
@@ -169,7 +190,7 @@ def create_app() -> Any:
 def _action_for(method: str, path: str) -> str:
     if path.endswith("/sessions") and method == "POST":
         return "session:create"
-    if "/artifacts" in path or "/selfie" in path:
+    if "/artifacts" in path or "/selfie" in path or "/liveness" in path:
         return "session:submit_artifact"
     if "/decision" in path:
         return "session:decide"

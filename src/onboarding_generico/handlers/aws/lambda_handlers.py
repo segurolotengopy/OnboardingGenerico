@@ -40,6 +40,7 @@ from ...application.handle_manual_review import (
 )
 from ...application.purge_tenant_data import PurgeCommand, PurgeTenantData
 from ...application.resolve_decision import ResolveDecision, ResolveDecisionCommand
+from ...application.start_liveness import StartLiveness, StartLivenessCommand
 from ...application.start_session import StartSession, StartSessionCommand
 from ...application.submit_document import SubmitDocument, SubmitDocumentCommand
 from ...application.submit_selfie import SubmitSelfie, SubmitSelfieCommand
@@ -124,7 +125,7 @@ def _policy(
 def _action_for(method: str, path: str) -> str:
     if path.endswith("/sessions") and method == "POST":
         return "session:create"
-    if "/artifacts" in path or "/selfie" in path:
+    if "/artifacts" in path or "/selfie" in path or "/liveness" in path:
         return "session:submit_artifact"
     if "/decision" in path:
         return "session:decide"
@@ -267,6 +268,17 @@ def api_sessions(event: Mapping[str, Any], context: Any) -> dict[str, Any]:
                     )
                 )
                 return _ok(document_result.as_dict())
+
+            if method == "POST" and path.endswith("/liveness"):
+                liveness_result = StartLiveness(container).execute(
+                    StartLivenessCommand(
+                        tenant_id=tenant_id,
+                        session_id=path.rstrip("/").split("/")[-2],
+                        principal=principal,
+                        correlation_id=correlation_id,
+                    )
+                )
+                return _ok(liveness_result.as_dict(), status=201)
 
             if method == "POST" and path.endswith("/selfie"):
                 selfie_result = SubmitSelfie(container).execute(

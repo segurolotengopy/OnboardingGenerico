@@ -18,6 +18,7 @@ Tres advertencias que este módulo respeta y que conviene no perder:
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -191,6 +192,10 @@ class BedrockLlm(LlmPort):
         )
 
 
+#: Vigencia real del `SessionId` de Face Liveness: 3 minutos (documentación de AWS).
+REKOGNITION_SESSION_TTL_SECONDS = 180
+
+
 class RekognitionLiveness(LivenessPort):
     """Face Liveness de Amazon Rekognition.
 
@@ -216,7 +221,9 @@ class RekognitionLiveness(LivenessPort):
                 },
                 "AuditImagesLimit": 1,
             },
-            ClientRequestToken=f"{tenant_id.value}-{ttl_seconds}",
+            # Reutilizar el token devuelve la MISMA sesión: debe ser único por llamada
+            # (1 a 64 caracteres, `^[a-zA-Z0-9-_]+$`).
+            ClientRequestToken=uuid.uuid4().hex,
         )
         session_id = str(response["SessionId"])
         return LivenessSession(
@@ -224,7 +231,7 @@ class RekognitionLiveness(LivenessPort):
             # El token del cliente lo emite el SDK de frontend contra esta
             # sesión; el backend solo entrega el identificador.
             client_token=session_id,
-            expires_in_seconds=ttl_seconds,
+            expires_in_seconds=min(ttl_seconds, REKOGNITION_SESSION_TTL_SECONDS),
             provider_id=self.PROVIDER_ID,
         )
 

@@ -20,7 +20,7 @@ from typing import Any
 from ...domain.enums import MrzFormat
 from ...domain.mrz import MrzRecord, normalize_lines, parse_mrz
 from ...domain.value_objects import Confidence, ObjectRef, TenantId
-from ...errors import MrzParseError, ProviderUnavailableError
+from ...errors import MrzParseError, ProviderUnavailableError, ValidationError
 from ...ports.face_match import FaceMatchPort, FaceMatchResult
 from ...ports.imaging import (
     AlignmentResult,
@@ -277,7 +277,11 @@ class InMemoryLiveness(LivenessPort):
             score, injection, audited = self._results.get(
                 provider_session_id, (self.default_score, False, None)
             )
-        if owner is not None and owner != tenant_id.value:
+        if owner is None:
+            raise ValidationError(
+                "la sesión de liveness no existe en el proveedor", field="liveness_session_id"
+            )
+        if owner != tenant_id.value:
             raise ProviderUnavailableError(
                 "la sesión de liveness pertenece a otro tenant", provider_id=self.provider_id
             )
