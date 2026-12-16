@@ -101,6 +101,7 @@ Reglas de la excepción:
 - No hay control técnico que impida usarlo con clientes de la CNBV.
 - En GCP, los flujos con comparación facial se rechazan hasta que el proveedor del ADR-0009 entregue una foto de referencia. Antes aprobaban comparando la selfie consigo misma.
 - Si la sesión de AWS vence o la foto de referencia no llega, la persona queda rechazada y no puede repetir dentro del mismo onboarding, aunque AWS recomienda reintentar. Lo primero ya ocurría; lo segundo es nuevo, porque antes se aprobaba comparando la selfie consigo misma.
+- **Corregido:** la repetición ya es posible cuando la prueba no llegó a evaluarse (creada, en curso o vencida) o AWS la dio por superada sin entregar la foto. Sigue sin serlo tras un puntaje bajo, un reto distinto, un `FAILED` o una inyección detectada; cerrado el paso no se crea otra prueba ni se reemplaza la foto.
 - La foto de referencia es un dato biométrico más que purgar y que declarar en la DPIA; el borrado por prefijo en S3 aún no está implementado (defecto previo, fuera de este cambio).
 - El cliente que integre el SDK de captura de Rekognition tendrá que rehacer esa integración al pasar al SaaS.
 

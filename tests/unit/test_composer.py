@@ -219,6 +219,34 @@ def test_v4_detects_dangling_dependency(flow_spec_document: dict[str, Any]) -> N
     assert any(issue.check == "V4" for issue in report.errors)
 
 
+def test_v4_rejects_face_match_without_liveness(flow_spec_document: dict[str, Any]) -> None:
+    document = copy.deepcopy(flow_spec_document)
+    step = next(s for s in document["steps"] if s["id"] == "biometric_matching")
+    step["depends_on"] = ["semantic_extraction"]
+    report = FlowSpecValidator().validate(FlowSpec.parse(document))
+    assert report.ok is False
+    assert any(
+        issue.check == "V4"
+        and "liveness" in issue.message
+        and "biometric_matching" in issue.message
+        for issue in report.errors
+    )
+
+
+def test_v4_accepts_face_match_that_reaches_liveness_transitively(
+    flow_spec_document: dict[str, Any],
+) -> None:
+    document = copy.deepcopy(flow_spec_document)
+    steps = {s["id"]: s for s in document["steps"]}
+    steps["semantic_extraction"]["depends_on"] = [
+        *steps["semantic_extraction"]["depends_on"],
+        "liveness_check",
+    ]
+    steps["biometric_matching"]["depends_on"] = ["semantic_extraction"]
+    report = FlowSpecValidator().validate(FlowSpec.parse(document))
+    assert not any("liveness" in issue.message for issue in report.errors if issue.check == "V4")
+
+
 def test_v5_rejects_reference_to_undeclared_output(flow_spec_document: dict[str, Any]) -> None:
     document = copy.deepcopy(flow_spec_document)
     document["steps"][1]["inputs"]["artifact_ref"] = "${steps.document_alignment.output.no_existe}"

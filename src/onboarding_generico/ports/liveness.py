@@ -57,6 +57,9 @@ class LivenessResult:
     provider_status: str = "unknown"
     #: Reto realizado, como `Tipo@Versión`.
     challenge: str = "unknown"
+    #: `True` si el intento no llegó a evaluarse (o la persona ya había pasado y solo falta la
+    #: foto) y puede repetirse. Nunca es `True` si `passed` o si hubo inyección detectada.
+    retry_allowed: bool = False
 
     def audit_summary(self) -> dict[str, object]:
         return {
@@ -69,6 +72,7 @@ class LivenessResult:
             "injection_reported": self.injection_reported,
             "provider_status": self.provider_status,
             "challenge": self.challenge,
+            "retry_allowed": self.retry_allowed,
         }
 
 

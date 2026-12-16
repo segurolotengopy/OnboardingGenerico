@@ -27,6 +27,32 @@ info:
     Las respuestas de esta API contienen datos de categoría especial. El consumidor es responsable
     de no registrarlas en claro. El middleware nunca devuelve la plantilla biométrica: solo su
     referencia y el resultado de la comparación.
+
+    ## Rutas de este contrato que todavía no coinciden con el código
+
+    Verificado contra los manejadores de AWS (`handlers/aws/lambda_handlers.py`) y de GCP
+    (`handlers/gcp/entrypoints.py`). Solo `POST /sessions/{sessionId}/liveness` y
+    `POST /sessions/{sessionId}/selfie` están alineadas con ellos, en `snake_case`. El resto
+    se corrige en un trabajo aparte; mientras tanto, no lo tome como descripción del servicio:
+
+    - `POST /sessions`: el código lee `subject_ref`, `country`, `document_type`, `tier` y
+      `external_ref`, no `subjectRef`, `countryCode`, `documentType`, `flowName`, etc.; y
+      responde `session_id`, `state`, `spec`, `upload_targets` y `warnings`, no `Session`.
+    - `POST /sessions/{sessionId}/artifacts`: el código no emite URL prefirmada; registra y
+      procesa un objeto ya cargado (`slot`, `object_key`, `sha256`, `content_type`,
+      `size_bytes`) y solo acepta `DOC_FRONT` y `DOC_BACK`.
+    - `POST /sessions/{sessionId}/decision` existe en el código; este contrato publica
+      `GET /sessions/{sessionId}/decision`, que no existe.
+    - Sin manejador en ninguna de las dos nubes: `GET` y `DELETE /sessions/{sessionId}`,
+      `POST /sessions/{sessionId}/artifacts/{artifactId}/complete`,
+      `GET /sessions/{sessionId}/audit`, `GET /reviews`, `POST /reviews/{sessionId}/resolution`,
+      `GET /capabilities`, `GET /flows`, `POST /privacy/erasure-requests`,
+      `GET /privacy/erasure-requests/{requestId}` y `GET /health`.
+    - Solo en AWS, fuera de este contrato: `POST /reviews:next` y `POST /reviews:resolve`.
+      Solo en GCP: `GET /healthz`.
+    - Autenticación: el código lee las cabeceras `x-og-principal` y `x-og-tenant`, no un token
+      `bearerAuth`, y no exige `Idempotency-Key`.
+    - Errores: salen como `{"error": {...}}`, no como `application/problem+json`.
   contact:
     name: Equipo de arquitectura de plataforma
     url: https://github.com/segurolotengopy/OnboardingGenerico
@@ -228,12 +254,14 @@ paths:
         procesa liveness y comparación facial). El servidor crea la sesión de liveness en el
         proveedor y guarda en la sesión de onboarding a cuál pertenece.
 
-        El `livenessSessionId` devuelto es de **un solo uso** y solo vale para esta sesión: el
+        El `liveness_session_id` devuelto es de **un solo uso** y solo vale para esta sesión: el
         envío de la selfie se rechaza con `400` si el identificador falta, no existe, pertenece a
         otro onboarding u otro inquilino, o ya se usó. La respuesta no distingue entre esos casos.
-        Volver a llamar a este endpoint reemplaza la prueba de vida anterior (reintento).
+        Mientras el paso siga pendiente, volver a llamar reemplaza la prueba de vida anterior
+        (reintento). Responde `409` cuando el paso ya cerró, superado o rechazado, y también
+        mientras la prueba anterior se está evaluando o si terminó en un rechazo.
 
-        El `clientToken` es una credencial del reto para el SDK del cliente: no lo registre.
+        El `client_token` es una credencial del reto para el SDK del cliente: no lo registre.
         Con Amazon Rekognition el identificador vence a los 180 segundos como máximo.
       responses:
         '201':
@@ -251,6 +279,79 @@ paths:
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
+
+  /sessions/{sessionId}/selfie:
+    parameters:
+      - $ref: '#/components/parameters/SessionId'
+    post:
+      tags: [Artefactos]
+      operationId: submitSelfie
+      summary: Procesa la selfie, la prueba de vida y la comparación facial
+      description: |
+        Requiere haber creado antes la prueba de vida con `POST /sessions/{sessionId}/liveness`
+        y haber cargado la selfie con la URL prefirmada. Los nombres de los campos son
+        `snake_case`, tal como responde hoy la API.
+
+        La respuesta lleva puntuaciones, nunca imágenes ni plantillas biométricas.
+        `liveness.retry_allowed` vale `true` cuando la prueba de vida **no llegó a evaluarse**
+        (por ejemplo, venció) o el proveedor la dio por superada sin entregar la foto, y se
+        puede crear otra con `POST /sessions/{sessionId}/liveness`;
+        vale `false` en cualquier otro caso, incluido un rechazo real.
+
+        En la ruta de AWS el identificador de la sesión se toma del cuerpo (`session_id`);
+        en la de GCP, de la ruta, y el valor del cuerpo se ignora.
+
+        Los errores salen con la forma `{"error": {"code", "message", "details"}}`
+        (en GCP además lleva `retryable`), no como `application/problem+json`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SubmitSelfieRequest' }
+      responses:
+        '200':
+          description: Selfie procesada.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SubmitSelfieResult' }
+        '400':
+          description: |
+            `OG_VALIDATION`: falta un campo del cuerpo, la selfie no está en el almacén, o la
+            prueba de vida no es válida para este onboarding (falta, no coincide o ya se usó;
+            no se distingue entre esos casos).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '401':
+          description: Faltan las cabeceras `x-og-principal` o `x-og-tenant` (solo GCP; en AWS rechaza el autorizador).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '403':
+          description: El principal no está autorizado para el inquilino (`OG_UNAUTHORIZED`) o el recurso es de otro inquilino (`OG_TENANT_ISOLATION`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '404':
+          description: La sesión no existe (`OG_SESSION_NOT_FOUND`) o el objeto no existe (`OG_OBJECT_NOT_FOUND`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '409':
+          description: La sesión no admite la operación (`OG_DOMAIN`, `OG_INVALID_TRANSITION`) o hubo un cambio simultáneo (`OG_CONCURRENCY`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '500':
+          description: El `sha256` declarado no coincide con el objeto almacenado (`OG_INTEGRITY`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '502':
+          description: Falla del proveedor (`OG_PROVIDER`, `OG_PROVIDER_UNAVAILABLE`, `OG_PROVIDER_THROTTLED`, `OG_PROVIDER_CONTRACT`, `OG_INCONCLUSIVE`). `retryable` indica si conviene reintentar.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
 
   /sessions/{sessionId}/decision:
     parameters:
@@ -522,16 +623,76 @@ components:
 
     LivenessSessionTicket:
       type: object
-      required: [sessionId, livenessSessionId, clientToken, expiresInSeconds]
+      required: [session_id, liveness_session_id, client_token, expires_in_seconds]
       properties:
-        sessionId: { type: string }
-        livenessSessionId:
+        session_id: { type: string }
+        liveness_session_id:
           type: string
           description: Identificador de un solo uso que se envía con la selfie.
-        clientToken:
+        client_token:
           type: string
           description: Credencial del reto para el SDK de liveness del cliente. No se registra.
-        expiresInSeconds: { type: integer, minimum: 1 }
+        expires_in_seconds: { type: integer, minimum: 1 }
+
+    SubmitSelfieRequest:
+      type: object
+      required: [object_key, sha256, liveness_session_id]
+      properties:
+        session_id:
+          type: string
+          description: Obligatorio en AWS (la ruta no se lee); en GCP se ignora y vale la ruta.
+        object_key: { type: string, description: Clave del objeto de la selfie ya cargada. }
+        sha256: { type: string, pattern: '^[a-f0-9]{64}$' }
+        size_bytes: { type: integer, minimum: 0, default: 0 }
+        liveness_session_id:
+          type: string
+          description: Identificador devuelto por `POST /sessions/{sessionId}/liveness`. De un solo uso.
+
+    SubmitSelfieResult:
+      type: object
+      required: [session_id, state, liveness, face_match, steps, evidence_ids]
+      properties:
+        session_id: { type: string }
+        state: { type: string }
+        liveness:
+          type: object
+          required: [score, passed, injection_detected, retry_allowed]
+          properties:
+            score: { type: number }
+            passed: { type: boolean }
+            injection_detected: { type: boolean }
+            retry_allowed:
+              type: boolean
+              description: |
+                La prueba de vida no llegó a evaluarse y se puede crear otra. Nunca vale `true`
+                tras un rechazo real, un reto distinto o una inyección detectada.
+        face_match:
+          type: object
+          required: [similarity, matched, grey_band]
+          properties:
+            similarity: { type: number }
+            matched: { type: boolean }
+            grey_band: { type: boolean }
+        steps:
+          type: object
+          additionalProperties: { type: string }
+          description: Estado de cada paso, por identificador de paso.
+        evidence_ids:
+          type: array
+          items: { type: string }
+
+    ErrorEnvelope:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code: { type: string, examples: [OG_VALIDATION] }
+            message: { type: string }
+            retryable: { type: boolean }
+            details: { type: object, additionalProperties: true }
 
     DocumentType:
       type: string

@@ -241,7 +241,7 @@ class InMemoryLiveness(LivenessPort):
     def __init__(self, provider_id: str = "inmemory_liveness", default_score: float = 0.96) -> None:
         self.provider_id = provider_id
         self.default_score = default_score
-        self._results: dict[str, tuple[float, bool, ObjectRef | None]] = {}
+        self._results: dict[str, tuple[float, bool, ObjectRef | None, bool]] = {}
         self._sessions: dict[str, str] = {}
         self._lock = threading.Lock()
         self._counter = 0
@@ -253,9 +253,15 @@ class InMemoryLiveness(LivenessPort):
         score: float,
         injection_detected: bool = False,
         audited_image: ObjectRef | None = None,
+        retry_allowed: bool = False,
     ) -> None:
         with self._lock:
-            self._results[provider_session_id] = (score, injection_detected, audited_image)
+            self._results[provider_session_id] = (
+                score,
+                injection_detected,
+                audited_image,
+                retry_allowed,
+            )
 
     def create_session(self, tenant_id: TenantId, *, ttl_seconds: int = 300) -> LivenessSession:
         with self._lock:
@@ -279,8 +285,8 @@ class InMemoryLiveness(LivenessPort):
     ) -> LivenessResult:
         with self._lock:
             owner = self._sessions.get(provider_session_id)
-            score, injection, audited = self._results.get(
-                provider_session_id, (self.default_score, False, None)
+            score, injection, audited, retry_allowed = self._results.get(
+                provider_session_id, (self.default_score, False, None, False)
             )
         if owner is None:
             raise ValidationError(
@@ -290,15 +296,17 @@ class InMemoryLiveness(LivenessPort):
             raise ProviderUnavailableError(
                 "la sesión de liveness pertenece a otro tenant", provider_id=self.provider_id
             )
+        passed = score >= threshold and not injection
         return LivenessResult(
             score=score,
             threshold=threshold,
-            passed=score >= threshold and not injection,
+            passed=passed,
             injection_detected=injection,
             audited_image=audited,
             provider_id=self.provider_id,
             pad_level="iBeta-L2",
             injection_reported=True,
+            retry_allowed=retry_allowed and not passed and not injection,
         )
 
 

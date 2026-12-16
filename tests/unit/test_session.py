@@ -23,6 +23,7 @@ from onboarding_generico.domain.session import (
     Step,
     build_liveness_reference_artifact,
     build_selfie_artifact,
+    liveness_attempt_ref,
 )
 from onboarding_generico.domain.value_objects import (
     Artifact,
@@ -318,6 +319,22 @@ def test_rebinding_liveness_replaces_the_previous_one() -> None:
         rebound.consume_liveness_session("liv-1")
 
 
+def test_a_used_liveness_blocks_another_one_until_it_is_released() -> None:
+    used = _session().bind_liveness_session("liv-1", "p").consume_liveness_session("liv-1")
+    with pytest.raises(DomainError):
+        used.bind_liveness_session("liv-2", "p")
+    # Liberar otra prueba no cambia nada; liberar la usada no la vuelve utilizable.
+    assert used.release_liveness_session("liv-otra") is used
+    released = used.release_liveness_session("liv-1")
+    assert released.version == used.version + 1
+    with pytest.raises(ValidationError):
+        released.consume_liveness_session("liv-1")
+    rebound = released.bind_liveness_session("liv-2", "p")
+    assert "released" not in rebound.attributes["liveness"]
+    with pytest.raises(DomainError):
+        rebound.consume_liveness_session("liv-2").bind_liveness_session("liv-3", "p")
+
+
 def test_liveness_reference_artifact_is_biometric_with_purge_date() -> None:
     built = build_liveness_reference_artifact(_ref(), purgeable_after_seconds=3600)
     assert built.slot is ArtifactSlot.LIVENESS_REFERENCE
@@ -325,3 +342,19 @@ def test_liveness_reference_artifact_is_biometric_with_purge_date() -> None:
     assert built.purgeable_from is not None
     selfie = build_selfie_artifact(_ref(), purgeable_after_seconds=3600, now=built.captured_at)
     assert built.purgeable_from == selfie.purgeable_from
+
+
+def test_has_open_step_is_false_once_the_step_closes() -> None:
+    session = _session()
+    assert session.has_open_step(Capability.DOCUMENT_ALIGNMENT) is True
+    assert session.has_open_step(Capability.BIOMETRICS_LIVENESS) is False
+    session = session.start_step("align", ProviderRef("p"))
+    session = session.complete_step("align", state=StepState.NEGATIVE)
+    assert session.has_open_step(Capability.DOCUMENT_ALIGNMENT) is False
+
+
+def test_liveness_attempt_ref_is_a_short_hash_that_hides_the_id() -> None:
+    reference = liveness_attempt_ref("sess-secreta-123")
+    assert len(reference) == 16 and "secreta" not in reference
+    assert reference == liveness_attempt_ref("sess-secreta-123")
+    assert reference != liveness_attempt_ref("sess-secreta-124")

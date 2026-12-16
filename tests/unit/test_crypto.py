@@ -16,6 +16,7 @@ from onboarding_generico.crypto.envelope import (
     EnvelopeFieldCipher,
     LocalKeyProvider,
     build_aad,
+    escape_component,
     shred_tenant_key,
 )
 from onboarding_generico.crypto.field_policy import (
@@ -208,6 +209,96 @@ def test_beacon_is_deterministic_and_tenant_scoped(
 
 def test_beacon_differs_per_field(field_cipher: EnvelopeFieldCipher, tenant: TenantId) -> None:
     assert field_cipher.beacon(tenant, "email", "x") != field_cipher.beacon(tenant, "phone", "x")
+
+
+# Vectores fijos generados con el código previo a escapar `derive_key` y el
+# beacon. Si estos bytes cambian, los datos y los índices ya guardados dejan de
+# poder leerse: no se ajustan, se corrige el código.
+_ROOT = b"RAIZ-DE-PRUEBA-NO-ES-SECRETA-32"
+
+_DERIVE_KEY_VECTORS = [
+    (1, "field", "4d6fa0fe200c3d334ce7eeddcf38f9511dc3ac47044b6ef3c5bc927184199d48"),
+    (1, "beacon", "b3e3faeea889680d49a58485b9e477aa5b861fa1d136f7c75477accc9248f7b4"),
+    (1, "sign", "88d6b7d8e5f08c14e9ffca9dc682abfb52bcbc1f72c5ab00771b99dba9554ce4"),
+    (2, "field", "2a25e29fb86f1bdad47783fbd7b7a1275ac0eabb563295f753f36f57931843b0"),
+    (2, "beacon", "29687c33247467b39275f7417ca658488dd58468fc7f928bc8788653e9d6c95e"),
+    (2, "sign", "1b0a3e021795b985cfdee1efd3825673927d7fd70ca57757868e433ab21f1c20"),
+]
+
+_BEACON_VECTORS = [
+    (1, "email", "acme#17f913c43817c1ce399085d7d16fa7f8"),
+    (1, "phone", "acme#82a0e4c79d1a0da80791979158cc1711"),
+    (2, "email", "acme#63395e18d8d9a0f0f1aaa893a918a929"),
+    (2, "phone", "acme#a37f706a4a7beee749f5c5ce2a617c5d"),
+]
+
+
+def _provider_at_version(version: int) -> LocalKeyProvider:
+    provider = LocalKeyProvider(_ROOT)
+    for _ in range(version - 1):
+        provider.rotate(TenantId("acme"))
+    return provider
+
+
+@pytest.mark.parametrize(("version", "purpose", "expected"), _DERIVE_KEY_VECTORS)
+def test_derive_key_bytes_do_not_change(version: int, purpose: str, expected: str) -> None:
+    provider = _provider_at_version(version)
+    assert provider.derive_key(TenantId("acme"), purpose=purpose).hex() == expected
+
+
+@pytest.mark.parametrize(("version", "field_name", "expected"), _BEACON_VECTORS)
+def test_beacon_bytes_do_not_change(version: int, field_name: str, expected: str) -> None:
+    provider = _provider_at_version(version)
+    fc = EnvelopeFieldCipher(EnvelopeCipher(provider), provider)
+    # El valor incluye `=`, `|` y `%` a propósito: el valor no se escapa.
+    assert fc.beacon(TenantId("acme"), field_name, "a=b|c%d") == expected
+
+
+def test_beacon_does_not_collide_between_field_name_and_value() -> None:
+    provider = _provider_at_version(1)
+    fc = EnvelopeFieldCipher(EnvelopeCipher(provider), provider)
+    tenant = TenantId("acme")
+    # Sin escapar el nombre, ambos se serializaban como `a=b=c`.
+    assert fc.beacon(tenant, "a=b", "c") != fc.beacon(tenant, "a", "b=c")
+
+
+def test_beacon_encoding_is_injective_when_only_the_field_name_is_escaped() -> None:
+    # El nombre escapado nunca contiene `=`, así que el primer `=` de la
+    # cadena separa el nombre del valor aunque el valor lleve `=`, `|` o `%`.
+    pairs = [("a=b", "c"), ("a", "b=c"), ("a%3Db", "c"), ("a|b", "c=d"), ("a", "b|c%d")]
+    encoded = {}
+    for name, value in pairs:
+        text = f"{escape_component(name)}={value}"
+        head, _, tail = text.partition("=")
+        assert (head, tail) == (escape_component(name), value)
+        assert text not in encoded
+        encoded[text] = (name, value)
+
+
+def test_tenant_key_info_escapes_reserved_characters_in_purpose() -> None:
+    provider = _provider_at_version(1)
+    tenant = TenantId("acme")
+    assert provider._key_info(tenant, "field") == b"tenant=acme|purpose=field|v=1"
+    assert (
+        provider._key_info(tenant, "x|v=1|purpose=y")
+        == b"tenant=acme|purpose=x%7Cv%3D1%7Cpurpose%3Dy|v=1"
+    )
+
+
+def test_derive_key_differs_for_purposes_with_reserved_characters() -> None:
+    provider = _provider_at_version(1)
+    tenant = TenantId("acme")
+    assert provider.derive_key(tenant, purpose="a|v=1") != provider.derive_key(tenant, purpose="a")
+
+
+def test_escape_component_matches_the_aad_escape() -> None:
+    assert escape_component("k=|%") == "k%3D%7C%25"
+    assert build_aad(TenantId("acme"), context={"k=|%": "k=|%"}) == (
+        b"og-env-v1|tenant=acme|"
+        + escape_component("k=|%").encode()
+        + b"="
+        + escape_component("k=|%").encode()
+    )
 
 
 # --------------------------------------------------------------------------

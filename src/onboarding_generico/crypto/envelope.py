@@ -116,8 +116,12 @@ def _xor(data: bytes, stream: bytes) -> bytes:
     return bytes(a ^ b for a, b in zip(data, stream, strict=True))
 
 
-def _escape_aad_component(text: str) -> str:
-    """Escapa `%`, `|` y `=` para que la serialización del AAD sea inyectiva."""
+def escape_component(text: str) -> str:
+    """Escapa `%`, `|` y `=` para que una cadena con separadores sea inyectiva.
+
+    La usan el AAD (`build_aad`), la cadena `info` de `derive_key` y el nombre
+    del campo del beacon. Sin esos caracteres devuelve el texto idéntico.
+    """
     return text.replace("%", "%25").replace("|", "%7C").replace("=", "%3D")
 
 
@@ -132,7 +136,7 @@ def build_aad(tenant_id: TenantId, *, context: Mapping[str, str] | None = None) 
     """
     parts = [ENVELOPE_VERSION, f"tenant={tenant_id.value}"]
     for key in sorted((context or {}).keys()):
-        parts.append(f"{_escape_aad_component(key)}={_escape_aad_component(context[key])}")  # type: ignore[index]
+        parts.append(f"{escape_component(key)}={escape_component(context[key])}")  # type: ignore[index]
     return "|".join(parts).encode("utf-8")
 
 
@@ -192,9 +196,15 @@ class LocalKeyProvider(KeyProvider):
             raise KeyDestroyedError(
                 "el material de clave del tenant fue destruido", tenant_id=tenant_id.value
             )
+        return _hkdf(self._root, info=self._key_info(tenant_id, purpose), length=DATA_KEY_BYTES)
+
+    def _key_info(self, tenant_id: TenantId, purpose: str) -> bytes:
+        """Cadena `info` de HKDF; escapa tenant y purpose para que sea inyectiva."""
         version = self._versions.get(tenant_id.value, 1)
-        info = f"tenant={tenant_id.value}|purpose={purpose}|v={version}".encode()
-        return _hkdf(self._root, info=info, length=DATA_KEY_BYTES)
+        return (
+            f"tenant={escape_component(tenant_id.value)}"
+            f"|purpose={escape_component(purpose)}|v={version}"
+        ).encode()
 
     def data_key_for(self, tenant_id: TenantId, *, purpose: str = "field") -> tuple[bytes, bytes]:
         plaintext_key = self._random.token_bytes(DATA_KEY_BYTES)
@@ -370,7 +380,10 @@ class EnvelopeFieldCipher(FieldCipher):
         clave, así que el índice sigue siendo tenant-scoped.
         """
         key = self._beacon_key(tenant_id)
-        digest = hmac.new(key, f"{field_name}={value}".encode(), hashlib.sha256).hexdigest()
+        # Solo se escapa el nombre: el primer `=` sin escapar separa el nombre
+        # del valor, y escapar el valor cambiaría los índices ya guardados.
+        message = f"{escape_component(field_name)}={value}"
+        digest = hmac.new(key, message.encode(), hashlib.sha256).hexdigest()
         return f"{tenant_id.value}#{digest[:32]}"
 
     def _beacon_key(self, tenant_id: TenantId) -> bytes:
@@ -445,5 +458,6 @@ __all__ = [
     "LocalKeyProvider",
     "SystemRandom",
     "build_aad",
+    "escape_component",
     "shred_tenant_key",
 ]

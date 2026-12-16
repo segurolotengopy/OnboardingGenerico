@@ -241,3 +241,46 @@ def test_each_liveness_check_stores_its_photo_under_its_own_key(fake: _FakeRekog
     assert first is not None and second is not None
     assert first.key != second.key
     assert "sess-1" not in first.key
+
+
+@pytest.mark.parametrize("status", ["CREATED", "IN_PROGRESS", "EXPIRED"])
+def test_unevaluated_statuses_allow_a_retry(fake: _FakeRekognition, status: str) -> None:
+    adapter, _ = _adapter()
+    fake.result = _ok(Status=status)
+    result = adapter.get_result(TENANT, "s", session_id=SESSION)
+    assert result.passed is False and result.retry_allowed is True
+    assert result.audit_summary()["retry_allowed"] is True
+
+
+@pytest.mark.parametrize("reference", [{}, {"Bytes": b""}])
+def test_success_without_a_photo_allows_a_retry(fake: _FakeRekognition, reference: Any) -> None:
+    adapter, store = _adapter()
+    fake.result = _ok(ReferenceImage=reference)
+    result = adapter.get_result(TENANT, "s", session_id=SESSION)
+    assert result.passed is False and result.retry_allowed is True
+    assert store.object_count() == 0
+
+
+def test_a_passed_check_never_allows_a_retry(fake: _FakeRekognition) -> None:
+    adapter, _ = _adapter()
+    fake.result = _ok()
+    result = adapter.get_result(TENANT, "s", session_id=SESSION)
+    assert result.passed is True and result.retry_allowed is False
+
+
+def test_failed_status_does_not_allow_a_retry(fake: _FakeRekognition) -> None:
+    adapter, _ = _adapter()
+    fake.result = _ok(Status="FAILED")
+    assert adapter.get_result(TENANT, "s", session_id=SESSION).retry_allowed is False
+
+
+def test_low_score_does_not_allow_a_retry(fake: _FakeRekognition) -> None:
+    adapter, _ = _adapter()
+    fake.result = _ok(Confidence=89.9)
+    assert adapter.get_result(TENANT, "s", session_id=SESSION).retry_allowed is False
+
+
+def test_a_different_challenge_does_not_allow_a_retry(fake: _FakeRekognition) -> None:
+    adapter, _ = _adapter()
+    fake.result = _ok(Challenge={"Type": "FaceMovementChallenge", "Version": "1.0.0"})
+    assert adapter.get_result(TENANT, "s", session_id=SESSION).retry_allowed is False
