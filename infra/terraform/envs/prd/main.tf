@@ -36,11 +36,11 @@ terraform {
     }
     google = {
       source  = "hashicorp/google"
-      version = "~> 7.45"
+      version = "~> 8.12"
     }
     google-beta = {
       source  = "hashicorp/google-beta"
-      version = "~> 7.45"
+      version = "~> 8.12"
     }
   }
 }
