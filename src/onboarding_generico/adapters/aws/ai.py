@@ -18,15 +18,22 @@ Tres advertencias que este módulo respeta y que conviene no perder:
 
 from __future__ import annotations
 
+import hashlib
 import uuid
 from collections.abc import Mapping, Sequence
 from typing import Any
 
 from ...config import Settings
-from ...domain.value_objects import Confidence, ObjectRef, TenantId
-from ...errors import ProviderContractViolationError, ProviderUnavailableError
+from ...domain.enums import ArtifactSlot
+from ...domain.value_objects import Confidence, ObjectRef, SessionId, TenantId
+from ...errors import (
+    ConfigurationError,
+    ProviderContractViolationError,
+    ProviderUnavailableError,
+)
 from ...ports.liveness import LivenessPort, LivenessResult, LivenessSession
 from ...ports.llm import ExtractionResult, LlmPort, LlmUsage
+from ...ports.object_storage import ObjectStorage
 from ...ports.ocr import BoundingBox, OcrPort, OcrResult, TextBlock
 from ._client import client
 
@@ -195,31 +202,63 @@ class BedrockLlm(LlmPort):
 #: Vigencia real del `SessionId` de Face Liveness: 3 minutos (documentación de AWS).
 REKOGNITION_SESSION_TTL_SECONDS = 180
 
+#: Reto que la plataforma exige: movimiento del rostro con luces de colores.
+REKOGNITION_CHALLENGE_TYPE = "FaceMovementAndLightChallenge"
+
+#: Nivel PAD **declarado por AWS**, no medido ni verificado por esta plataforma. Procede de la
+#: FAQ de Amazon Rekognition Face Liveness y de la carta de confirmación de iBeta del 2023-10-19
+#: (ISO/IEC 30107-3, Nivel 2, para una aplicación y un dispositivo concretos; índice de cartas en
+#: https://www.ibeta.com/iso-30107-3-presentation-attack-detection-confirmation-letters/).
+#: No acredita protección frente a ataques de inyección ni equivale a una certificación propia
+#: (ADR-0017). La fecha y el prefijo hacen visible en cada evidencia que es una cita de terceros.
+REKOGNITION_DECLARED_PAD_LEVEL = "aws-declared:iBeta-PAD-L2@2023-10-19"
+
+_JPEG_MAGIC = b"\xff\xd8\xff"
+_PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+
+
+def _sniff_image_type(data: bytes) -> str:
+    """Tipo de contenido por bytes mágicos; lo que no sea JPEG ni PNG queda como binario."""
+    if data.startswith(_JPEG_MAGIC):
+        return "image/jpeg"
+    if data.startswith(_PNG_MAGIC):
+        return "image/png"
+    return "application/octet-stream"
+
 
 class RekognitionLiveness(LivenessPort):
     """Face Liveness de Amazon Rekognition.
 
-    **Este adaptador no tiene equivalente en GCP.** Además, su parte de
-    cliente es un SDK de frontend: portarlo a GCP no es trabajo de
-    infraestructura, es trabajo de app móvil o web. Por eso la recomendación
-    de diseño es usar un SaaS certificado en ambas nubes.
+    **Excepción temporal al ADR-0009** (ADR-0017): solo AWS, mientras no haya un SaaS
+    certificado. **Este adaptador no tiene equivalente en GCP.** Su parte de cliente es un SDK
+    de frontend: portarlo a GCP no es trabajo de infraestructura, es trabajo de app móvil o web.
+
+    La foto de referencia se recibe como bytes y se guarda en el almacén propio, cifrada con la
+    clave de la plataforma (no se usa `OutputConfig`, que dejaría imágenes en un bucket aparte).
+    AWS no informa de inyección por sesión: el resultado dice «no evaluada».
     """
 
-    __slots__ = ("_settings",)
+    __slots__ = ("_settings", "_storage")
 
     PROVIDER_ID = "rekognition_liveness"
 
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, storage: ObjectStorage) -> None:
+        if not settings.storage_kms_key_arn.startswith("arn:"):
+            raise ConfigurationError(
+                "falta OG_STORAGE_KMS_KEY_ARN con el ARN de la clave de la plataforma",
+                variable="OG_STORAGE_KMS_KEY_ARN",
+            )
         self._settings = settings
+        self._storage = storage
 
     def create_session(self, tenant_id: TenantId, *, ttl_seconds: int = 300) -> LivenessSession:
         response = client("rekognition", self._settings.region).create_face_liveness_session(
+            KmsKeyId=self._settings.storage_kms_key_arn,
             Settings={
-                "OutputConfig": {
-                    "S3Bucket": self._settings.artifact_bucket,
-                    "S3KeyPrefix": f"tenants/{tenant_id.value}/liveness/",
-                },
-                "AuditImagesLimit": 1,
+                # Sin imágenes de auditoría ni `OutputConfig`: la única imagen que se conserva
+                # es la de referencia, guardada por este adaptador.
+                "AuditImagesLimit": 0,
+                "ChallengePreferences": [{"Type": REKOGNITION_CHALLENGE_TYPE}],
             },
             # Reutilizar el token devuelve la MISMA sesión: debe ser único por llamada
             # (1 a 64 caracteres, `^[a-zA-Z0-9-_]+$`).
@@ -236,31 +275,59 @@ class RekognitionLiveness(LivenessPort):
         )
 
     def get_result(
-        self, tenant_id: TenantId, provider_session_id: str, *, threshold: float = 0.90
+        self,
+        tenant_id: TenantId,
+        provider_session_id: str,
+        *,
+        session_id: SessionId,
+        threshold: float = 0.90,
     ) -> LivenessResult:
         response = client("rekognition", self._settings.region).get_face_liveness_session_results(
             SessionId=provider_session_id
         )
+        status = str(response.get("Status", "unknown"))
         confidence = float(response.get("Confidence", 0.0)) / 100.0
+        challenge_info = response.get("Challenge") or {}
+        challenge_type = str(challenge_info.get("Type", "unknown"))
+        challenge = f"{challenge_type}@{challenge_info.get('Version', 'unknown')}"
+        reference = (response.get("ReferenceImage") or {}).get("Bytes")
+        passed = (
+            status == "SUCCEEDED"
+            and confidence >= threshold
+            and challenge_type == REKOGNITION_CHALLENGE_TYPE
+            and isinstance(reference, (bytes, bytearray))
+            and len(reference) > 0
+        )
         audited: ObjectRef | None = None
-        images = response.get("AuditImages", [])
-        if images:
-            s3_object = images[0].get("S3Object", {})
-            raise NotImplementedError(
-                "Falta decidir cómo se obtiene el sha256 de la imagen auditada sin descargarla: "
-                f"Rekognition la deja en {s3_object.get('Bucket', '?')} sin devolver el digest. "
-                "Las opciones son descargar y calcular (coste de transferencia y de memoria en "
-                "Lambda) o confiar en el ETag de S3, que no es sha256 para objetos multiparte. "
-                "La invariante I6 exige un digest verificable."
+        if passed:
+            data = bytes(reference)  # type: ignore[arg-type]
+            if len(data) > self._settings.max_artifact_bytes:
+                raise ProviderContractViolationError(
+                    "la foto de referencia del proveedor supera el tamaño máximo admitido",
+                    provider_id=self.PROVIDER_ID,
+                    max_bytes=self._settings.max_artifact_bytes,
+                )
+            # Nombre único por prueba de vida: dos intentos de la misma sesión no se pisan ni se
+            # borran entre sí. Sigue bajo `sessions/{id}/`, que es lo que borra la purga. Va el
+            # hash porque en Rekognition el identificador es también el token del cliente.
+            attempt = hashlib.sha256(provider_session_id.encode()).hexdigest()[:16]
+            audited = self._storage.put(
+                tenant_id,
+                f"sessions/{session_id.value}/{ArtifactSlot.LIVENESS_REFERENCE}-{attempt}",
+                data,
+                content_type=_sniff_image_type(data),
             )
         return LivenessResult(
             score=confidence,
             threshold=threshold,
-            passed=str(response.get("Status")) == "SUCCEEDED" and confidence >= threshold,
+            passed=passed,
             injection_detected=False,
             audited_image=audited,
             provider_id=self.PROVIDER_ID,
-            pad_level="iBeta-L2",
+            pad_level=REKOGNITION_DECLARED_PAD_LEVEL,
+            injection_reported=False,
+            provider_status=status,
+            challenge=challenge,
         )
 
 

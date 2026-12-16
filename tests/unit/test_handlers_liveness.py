@@ -168,6 +168,7 @@ def test_full_flow_liveness_then_selfie_through_the_handler(
     key = f"sessions/{session_id}/SELFIE"
     data = b"selfie"
     ref = container.storage.put(tenant, key, data, content_type="image/jpeg")
+    container.liveness.script(ticket["liveness_session_id"], score=0.96, audited_image=ref)
     container.face_match.script(ref, ref, 0.93)
     body = {
         "session_id": session_id,

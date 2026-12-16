@@ -28,6 +28,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ..domain.enums import (
+    SERVER_ONLY_SLOTS,
     ArtifactSlot,
     Capability,
     DataClass,
@@ -191,6 +192,12 @@ class ArtifactSpec:
         slot = _parse_enum(
             ArtifactSlot, _require(raw, "slot", path, "ranura del artefacto"), f"{path}.slot"
         )
+        if slot in SERVER_ONLY_SLOTS:
+            raise SpecValidationError(
+                "la ranura la escribe solo el servidor; no puede declararse como carga del cliente",
+                check="V1",
+                path=f"{path}.slot",
+            )
         mime_types = _require_str_list(
             _require(raw, "mime_types", path, "lista de tipos MIME aceptados"), f"{path}.mime_types"
         )

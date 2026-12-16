@@ -84,6 +84,25 @@ def test_liveness_rejects_fallback_chain(flow_spec_document: dict[str, Any]) -> 
     assert "iBeta" in excinfo.value.message
 
 
+def test_spec_cannot_declare_the_server_only_reference_slot(
+    flow_spec_document: dict[str, Any],
+) -> None:
+    """La foto de referencia no es una carga del cliente: no genera URL ni se declara."""
+    document = copy.deepcopy(flow_spec_document)
+    document["required_artifacts"].append(
+        {
+            "slot": "LIVENESS_REFERENCE",
+            "mime_types": ["image/jpeg"],
+            "max_bytes": 8_000_000,
+            "data_class": "BIOMETRIC",
+            "purge_after_decision": True,
+        }
+    )
+    with pytest.raises(SpecValidationError) as excinfo:
+        FlowSpec.parse(document)
+    assert excinfo.value.details["path"].endswith(".slot")
+
+
 def test_biometric_artifact_requires_purge_flag(flow_spec_document: dict[str, Any]) -> None:
     document = copy.deepcopy(flow_spec_document)
     for artifact in document["required_artifacts"]:

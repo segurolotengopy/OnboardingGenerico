@@ -30,7 +30,7 @@ from __future__ import annotations
 from typing import Any
 
 from ...config import Settings
-from ...domain.value_objects import ObjectRef, TenantId
+from ...domain.value_objects import ObjectRef, SessionId, TenantId
 from ...errors import ProviderUnavailableError
 from ...ports.liveness import LivenessPort, LivenessResult, LivenessSession
 from ...ports.secrets import SecretsProvider
@@ -149,7 +149,12 @@ class SaasLivenessClient(LivenessPort):
         )
 
     def get_result(
-        self, tenant_id: TenantId, provider_session_id: str, *, threshold: float = 0.90
+        self,
+        tenant_id: TenantId,
+        provider_session_id: str,
+        *,
+        session_id: SessionId,
+        threshold: float = 0.90,
     ) -> LivenessResult:
         response = self._request("GET", f"/v1/liveness-sessions/{provider_session_id}")
         score = float(response.get("score", 0.0))
@@ -172,6 +177,7 @@ class SaasLivenessClient(LivenessPort):
             audited_image=audited,
             provider_id=self.PROVIDER_ID,
             pad_level=str(response.get("pad_level", "unknown")),
+            injection_reported="injection_detected" in response,
         )
 
 

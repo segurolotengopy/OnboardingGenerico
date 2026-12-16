@@ -114,6 +114,25 @@ def test_liveness_below_threshold_is_rejected() -> None:
     assert REASON_PAD_FAILED in decision.reason_codes
 
 
+def test_failed_liveness_verdict_is_rejected_even_with_a_high_score() -> None:
+    """Un `FAIL` del proveedor (p. ej. sin foto de referencia) no se aprueba por el puntaje."""
+    decision = _engine().evaluate(
+        [_evidence(EvidenceKind.LIVENESS, verdict=Verdict.FAIL, scores={"liveness_score": 0.97})]
+    )
+    assert decision.outcome is DecisionOutcome.REJECTED
+    assert REASON_PAD_FAILED in decision.reason_codes
+
+
+def test_injection_reported_score_does_not_change_the_decision() -> None:
+    """`injection_reported` es informativo: la decisión depende de `injection_detected`."""
+    base = {"liveness_score": 0.97, "injection_detected": 0.0}
+    for reported in (0.0, 1.0):
+        decision = _engine().evaluate(
+            [_evidence(EvidenceKind.LIVENESS, scores={**base, "injection_reported": reported})]
+        )
+        assert decision.outcome is DecisionOutcome.APPROVED
+
+
 def test_injection_detected_is_rejected_regardless_of_score() -> None:
     """El PAD no se degrada: una inyección detectada es terminal."""
     decision = _engine().evaluate(

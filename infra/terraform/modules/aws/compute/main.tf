@@ -43,6 +43,9 @@ locals {
       STAGING_BUCKET          = var.staging_bucket_name
       EVIDENCE_BUCKET         = var.evidence_bucket_name
       PLATFORM_KMS_KEY_ARN    = var.platform_kms_key_arn
+      # La lee el codigo (Settings): con el prefijo OG_ y el ARN, no el alias. La politica de los
+      # buckets compara este ARN en cada escritura y Rekognition cifra con esta misma clave.
+      OG_STORAGE_KMS_KEY_ARN = var.platform_kms_key_arn
     },
     var.extra_environment,
   )
@@ -216,6 +219,16 @@ data "aws_iam_policy_document" "execution" {
     effect    = "Allow"
     actions   = ["states:SendTaskSuccess", "states:SendTaskFailure", "states:SendTaskHeartbeat"]
     resources = ["*"] # las acciones de task token no admiten ARN de recurso
+  }
+
+  # Rekognition Face Liveness (excepcion temporal al ADR-0009, ver ADR-0017). Solo las dos
+  # acciones que usa el adaptador. Estas acciones no admiten ARN de recurso: "*" es lo unico
+  # valido.
+  statement {
+    sid       = "RekognitionFaceLiveness"
+    effect    = "Allow"
+    actions   = ["rekognition:CreateFaceLivenessSession", "rekognition:GetFaceLivenessSessionResults"]
+    resources = ["*"]
   }
 
   statement {

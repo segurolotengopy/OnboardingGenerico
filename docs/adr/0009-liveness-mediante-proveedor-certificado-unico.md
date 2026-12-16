@@ -1,5 +1,7 @@
 # ADR-0009 — Liveness mediante un único proveedor SaaS con certificación iBeta PAD para ambas nubes
 
+> Excepción temporal vigente: [ADR-0017](0017-rekognition-face-liveness-como-excepcion-temporal-al-adr-0009.md) (Rekognition Face Liveness, solo AWS, revisión a más tardar el 16/06/2027).
+
 | Campo | Valor |
 |---|---|
 | Estado | Aceptada |

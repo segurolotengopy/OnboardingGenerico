@@ -26,7 +26,7 @@ Toda pieza de dato del sistema pertenece a exactamente una clase, y la clase det
 | Clase | Contenido | Sensibilidad | Base de retención | Política por defecto |
 |---|---|---|---|---|
 | **`EXPEDIENTE_KYC`** | Datos del documento, imágenes del documento, resultado de la verificación, evidencia de auditoría (marca temporal, versión de modelo, umbrales aplicados, veredicto) | Alta | **Obligación legal AML** | 5–10 años según jurisdicción, **desde el fin de la relación** |
-| **`BIOMETRICO`** | Selfie, frames de liveness, vídeo de sesión, **plantilla biométrica**, embeddings | **Categoría especial** | Consentimiento o art. 9.2 del GDPR | **Mínima posible.** Purga tras la decisión, salvo necesidad acreditada por el responsable |
+| **`BIOMETRICO`** | Selfie, **foto de referencia de liveness (`LIVENESS_REFERENCE`)**, frames de liveness, vídeo de sesión, **plantilla biométrica**, embeddings | **Categoría especial** | Consentimiento o art. 9.2 del GDPR | **Mínima posible.** Purga tras la decisión, salvo necesidad acreditada por el responsable |
 | **`EVIDENCIA`** | Registro sellado del resultado de cada paso, sin la muestra biométrica | Alta | Con el expediente | Retención del expediente |
 | **`AUDITORIA`** | Quién hizo qué, cuándo, sobre qué sesión. **Sin PII** | Media | Responsabilidad proactiva (art. 5.2) + bitácoras exigidas por CNBV | ≥ retención del expediente |
 | **`OPERACIONAL`** | Logs de aplicación, métricas, trazas. **Sin PII por construcción** | Baja | Operación | 30–90 días |

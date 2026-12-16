@@ -276,3 +276,9 @@ def test_formatter_can_disable_redaction_explicitly() -> None:
     record = logging.LogRecord("x", logging.INFO, "f", 1, "m", None, None)
     record.og_fields = {"id_number": "D23145890"}  # type: ignore[attr-defined]
     assert "D23145890" in formatter.format(record)
+
+
+def test_storage_kms_key_arn_is_read_from_the_environment() -> None:
+    arn = "arn:aws:kms:us-east-1:111122223333:key/11111111-2222-3333-4444-555555555555"
+    assert load_settings({"OG_STORAGE_KMS_KEY_ARN": arn}).storage_kms_key_arn == arn
+    assert load_settings({}).storage_kms_key_arn == ""

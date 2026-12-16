@@ -19,7 +19,7 @@ from typing import Any
 
 from ...domain.enums import MrzFormat
 from ...domain.mrz import MrzRecord, normalize_lines, parse_mrz
-from ...domain.value_objects import Confidence, ObjectRef, TenantId
+from ...domain.value_objects import Confidence, ObjectRef, SessionId, TenantId
 from ...errors import MrzParseError, ProviderUnavailableError, ValidationError
 from ...ports.face_match import FaceMatchPort, FaceMatchResult
 from ...ports.imaging import (
@@ -270,7 +270,12 @@ class InMemoryLiveness(LivenessPort):
         )
 
     def get_result(
-        self, tenant_id: TenantId, provider_session_id: str, *, threshold: float = 0.90
+        self,
+        tenant_id: TenantId,
+        provider_session_id: str,
+        *,
+        session_id: SessionId,
+        threshold: float = 0.90,
     ) -> LivenessResult:
         with self._lock:
             owner = self._sessions.get(provider_session_id)
@@ -293,6 +298,7 @@ class InMemoryLiveness(LivenessPort):
             audited_image=audited,
             provider_id=self.provider_id,
             pad_level="iBeta-L2",
+            injection_reported=True,
         )
 
 

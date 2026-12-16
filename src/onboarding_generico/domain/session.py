@@ -430,17 +430,32 @@ def _assert_acyclic(steps: tuple[Step, ...]) -> None:
         visit(step.step_id, ())
 
 
-def build_selfie_artifact(
-    ref: ObjectRef, *, purgeable_after_seconds: int = 86_400, now: datetime | None = None
+def _build_biometric_artifact(
+    slot: ArtifactSlot, ref: ObjectRef, purgeable_after_seconds: int, now: datetime | None
 ) -> Artifact:
-    """Crea el artefacto de selfie con la fecha de purga que exige la I7."""
     moment = now or utc_now()
     return Artifact(
-        slot=ArtifactSlot.SELFIE,
+        slot=slot,
         ref=ref,
         data_class=DataClass.BIOMETRIC,
         captured_at=moment,
         purgeable_from=moment + timedelta(seconds=purgeable_after_seconds),
+    )
+
+
+def build_selfie_artifact(
+    ref: ObjectRef, *, purgeable_after_seconds: int = 86_400, now: datetime | None = None
+) -> Artifact:
+    """Crea el artefacto de selfie con la fecha de purga que exige la I7."""
+    return _build_biometric_artifact(ArtifactSlot.SELFIE, ref, purgeable_after_seconds, now)
+
+
+def build_liveness_reference_artifact(
+    ref: ObjectRef, *, purgeable_after_seconds: int = 86_400, now: datetime | None = None
+) -> Artifact:
+    """Crea el artefacto de la foto de referencia de liveness (biométrico, con purga, I7)."""
+    return _build_biometric_artifact(
+        ArtifactSlot.LIVENESS_REFERENCE, ref, purgeable_after_seconds, now
     )
 
 
@@ -451,5 +466,6 @@ __all__ = [
     "TERMINAL_STATES",
     "OnboardingSession",
     "Step",
+    "build_liveness_reference_artifact",
     "build_selfie_artifact",
 ]

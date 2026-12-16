@@ -113,6 +113,9 @@ class Settings:
     key_cache_ttl_seconds: int = 300
     key_cache_max_entries: int = 512
     kms_key_alias: str = "alias/og-dev-tenant"
+    #: ARN de la clave que la política del bucket exige en cada escritura (`SSEKMSKeyId`) y
+    #: con la que Rekognition cifra lo que genera. Un alias no sirve: la política compara el ARN.
+    storage_kms_key_arn: str = ""
 
     # Decisión
     default_decision_issuer: str = "SIGNALS_ONLY"
@@ -206,6 +209,7 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
             source, "KEY_CACHE_MAX_ENTRIES", 512, minimum=1, maximum=100_000
         ),
         kms_key_alias=_get(source, "KMS_KEY_ALIAS", "alias/og-dev-tenant"),
+        storage_kms_key_arn=_get(source, "STORAGE_KMS_KEY_ARN", ""),
         default_decision_issuer=_get(source, "DEFAULT_DECISION_ISSUER", "SIGNALS_ONLY").upper(),
         face_match_min_similarity=_get_float(
             source, "FACE_MATCH_MIN_SIMILARITY", 0.82, minimum=0.0, maximum=1.0
