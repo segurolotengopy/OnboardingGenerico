@@ -13,6 +13,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from ..domain.enums import Capability, EventType
+from ..domain.events import AuditChain
+from ..domain.session import liveness_attempt_ref
 from ..domain.value_objects import SessionId, TenantId
 from ..errors import DomainError
 from ..observability import correlation_scope, get_logger
@@ -77,9 +80,29 @@ class StartLiveness:
                     "no se puede crear la prueba de vida en una sesión terminal",
                     state=str(session.state),
                 )
+            if not session.has_open_step(Capability.BIOMETRICS_LIVENESS):
+                # Cerrado el paso (superado o rechazado) no hay segunda prueba: repetirla hasta
+                # aprobar o reemplazar la foto válida abriría una vía de ataque.
+                raise DomainError("la sesión no tiene una prueba de vida pendiente")
             created = self._c.liveness.create_session(tenant_id)
             bound = session.bind_liveness_session(created.provider_session_id, created.provider_id)
             self._c.sessions.save(bound, expected_version=session.version)
+            # La auditoría va después de guardar y sin el identificador (es también el token).
+            chain = AuditChain(
+                tenant_id.value,
+                session_id.value,
+                self._c.sessions.audit_trail(tenant_id, session_id),
+            )
+            self._c.sessions.append_audit_event(
+                chain.append(
+                    EventType.LIVENESS_SESSION_CREATED,
+                    actor=command.principal,
+                    attributes={
+                        "provider_id": created.provider_id,
+                        "attempt": liveness_attempt_ref(created.provider_session_id),
+                    },
+                )
+            )
             _logger.info(
                 "prueba de vida creada y atada a la sesión", provider_id=created.provider_id
             )

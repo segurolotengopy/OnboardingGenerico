@@ -11,6 +11,7 @@ ruta silenciosa entre estados.
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
@@ -160,6 +161,10 @@ class OnboardingSession:
 
     def has_step(self, step_id: str) -> bool:
         return any(candidate.step_id == step_id for candidate in self.steps)
+
+    def has_open_step(self, capability: Capability) -> bool:
+        """`True` si hay un paso de esa capacidad que todavía no cerró."""
+        return any(s.capability is capability and not s.is_terminal for s in self.steps)
 
     def artifact(self, slot: ArtifactSlot) -> Artifact | None:
         for candidate in self.artifacts:
@@ -459,6 +464,15 @@ def build_liveness_reference_artifact(
     )
 
 
+def liveness_attempt_ref(provider_session_id: str) -> str:
+    """Referencia auditable de una prueba de vida: nunca el identificador ni el token.
+
+    En Rekognition el identificador de la sesión es también el token del cliente, así que
+    solo se audita este hash truncado.
+    """
+    return hashlib.sha256(provider_session_id.encode()).hexdigest()[:16]
+
+
 __all__ = [
     "ALLOWED_TRANSITIONS",
     "STEP_SATISFYING_STATES",
@@ -468,4 +482,5 @@ __all__ = [
     "Step",
     "build_liveness_reference_artifact",
     "build_selfie_artifact",
+    "liveness_attempt_ref",
 ]

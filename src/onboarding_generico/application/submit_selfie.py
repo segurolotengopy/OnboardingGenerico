@@ -24,6 +24,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from ..domain.decision import DecisionThresholds
 from ..domain.enums import (
     ArtifactSlot,
     Capability,
@@ -32,14 +33,15 @@ from ..domain.enums import (
     StepState,
     Verdict,
 )
-from ..domain.events import AuditChain
+from ..domain.events import AuditChain, AuditEvent
 from ..domain.session import (
     OnboardingSession,
     build_liveness_reference_artifact,
     build_selfie_artifact,
+    liveness_attempt_ref,
 )
 from ..domain.value_objects import Evidence, ObjectRef, ProviderRef, SessionId, TenantId
-from ..errors import ValidationError
+from ..errors import DomainError, ValidationError
 from ..observability import correlation_scope, get_logger
 from ..ports.liveness import LivenessResult
 
@@ -79,6 +81,8 @@ class SubmitSelfieResult:
     grey_band: bool
     steps: Mapping[str, str]
     evidence_ids: tuple[str, ...]
+    #: `True` si la prueba no llegó a evaluarse y la persona puede repetirla.
+    liveness_retry_allowed: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -88,6 +92,7 @@ class SubmitSelfieResult:
                 "score": self.liveness_score,
                 "passed": self.liveness_passed,
                 "injection_detected": self.injection_detected,
+                "retry_allowed": self.liveness_retry_allowed,
             },
             "face_match": {
                 "similarity": self.similarity,
@@ -123,6 +128,9 @@ class SubmitSelfie:
             # 1. Validar el id sin consumirlo (y antes de mirar el almacén, para
             #    no revelar qué objetos existen a quien envía un id inválido).
             session.consume_liveness_session(provider_session_id)
+            if not session.has_open_step(Capability.BIOMETRICS_LIVENESS):
+                # Paso ya cerrado: no se admite otra selfie ni otra foto de referencia.
+                raise DomainError("la sesión no tiene una prueba de vida pendiente")
             # 2. Comprobar la selfie y su integridad (I6) sin escribir nada: una
             #    carga ausente no quema el id.
             selfie_ref = self._resolve_selfie(tenant_id, command)
@@ -130,25 +138,64 @@ class SubmitSelfie:
             #    simultáneos con el mismo id solo uno llega a guardar.
             consumed = session.consume_liveness_session(provider_session_id)
             self._c.sessions.save(consumed, expected_version=session.version)
-            # 4. Registrar el artefacto y recién entonces llamar al proveedor.
-            self._register_selfie(consumed, selfie_ref, command)
-            session = self._c.sessions.get(tenant_id, session_id)
-            stored_version = session.version
-
+            # El uso ya quedó guardado: se audita ahora, para que conste aunque el proveedor falle.
             chain = AuditChain(
                 tenant_id.value,
                 session_id.value,
                 self._c.sessions.audit_trail(tenant_id, session_id),
             )
+            attempt = liveness_attempt_ref(provider_session_id)
+            self._c.sessions.append_audit_event(
+                chain.append(
+                    EventType.LIVENESS_SESSION_CONSUMED,
+                    actor=command.principal,
+                    attributes={"provider_id": _provider_id(consumed), "attempt": attempt},
+                )
+            )
+            # 4. Registrar el artefacto y recién entonces llamar al proveedor.
+            self._register_selfie(consumed, selfie_ref, command)
+            session = self._c.sessions.get(tenant_id, session_id)
+            stored_version = session.version
+
             steps: dict[str, str] = {}
             evidences: list[Evidence] = []
+            # Los pasos se auditan después del guardado final: lo que no se guardó no se audita.
+            pending: list[AuditEvent] = []
 
+            # El umbral global es el piso: el inquilino puede exigir más, nunca menos.
+            thresholds = DecisionThresholds.from_mapping(self._c.config.get_thresholds(tenant_id))
             liveness = self._c.liveness.get_result(
                 tenant_id,
                 provider_session_id,
                 session_id=session_id,
-                threshold=self._c.settings.liveness_min_score,
+                threshold=max(self._c.settings.liveness_min_score, thresholds.liveness_min),
             )
+            if liveness.retry_allowed and not liveness.injection_detected:
+                # La prueba no llegó a evaluarse: ni evidencia, ni comparación, ni foto guardada.
+                if liveness.audited_image is not None:
+                    self._discard_photo(tenant_id, liveness.audited_image)
+                pending.append(
+                    chain.append(
+                        EventType.LIVENESS_ATTEMPT_VOID,
+                        actor=command.principal,
+                        attributes={"attempt": attempt, **liveness.audit_summary()},
+                    )
+                )
+                self._write_audit(pending)
+                _logger.warning("prueba de vida sin evaluar: se puede repetir")
+                return SubmitSelfieResult(
+                    session_id=session_id.value,
+                    state=str(session.state),
+                    liveness_score=liveness.score,
+                    liveness_passed=False,
+                    injection_detected=False,
+                    similarity=0.0,
+                    matched=False,
+                    grey_band=False,
+                    steps={},
+                    evidence_ids=(),
+                    liveness_retry_allowed=True,
+                )
             if liveness.audited_image is not None:
                 # La foto de referencia ya está en el almacén: se registra con la misma fecha
                 # de purga que la selfie, con bloqueo optimista y sin tocar la marca `consumed`.
@@ -156,7 +203,9 @@ class SubmitSelfie:
                 session = self._c.sessions.get(tenant_id, session_id)
                 stored_version = session.version
 
-            session = self._run_liveness(session, liveness, command, steps, evidences, chain)
+            session = self._run_liveness(
+                session, liveness, command, steps, evidences, chain, pending
+            )
 
             similarity = 0.0
             matched = False
@@ -170,13 +219,14 @@ class SubmitSelfie:
                     steps,
                     evidences,
                     chain,
+                    pending,
                     command,
                 )
             elif liveness.passed:
                 # Sin foto verificada no hay comparación posible: ni coincidencia ni aprobación.
                 _logger.warning("liveness superado sin foto de referencia: no hay comparación")
                 session = self._record_missing_reference(
-                    session, liveness, steps, evidences, chain, command
+                    session, liveness, steps, evidences, chain, pending, command
                 )
             else:
                 _logger.warning(
@@ -186,6 +236,7 @@ class SubmitSelfie:
                 )
 
             self._c.sessions.save(session, expected_version=stored_version)
+            self._write_audit(pending)
             self._c.telemetry.observe("liveness_score", liveness.score)
             if liveness.passed:
                 self._c.telemetry.observe("face_similarity", similarity)
@@ -204,6 +255,11 @@ class SubmitSelfie:
             )
 
     # -- Pasos -------------------------------------------------------------
+
+    def _write_audit(self, pending: list[AuditEvent]) -> None:
+        """Escribe la auditoría acumulada. Un fallo se propaga: no se calla."""
+        for event in pending:
+            self._c.sessions.append_audit_event(event)
 
     def _resolve_selfie(self, tenant_id: TenantId, command: SubmitSelfieCommand) -> ObjectRef:
         """Comprueba que la selfie está en el almacén y es íntegra. No escribe."""
@@ -271,6 +327,7 @@ class SubmitSelfie:
         steps: dict[str, str],
         evidences: list[Evidence],
         chain: AuditChain,
+        pending: list[AuditEvent],
     ) -> OnboardingSession:
         step_id = _find_step(session, Capability.BIOMETRICS_LIVENESS)
         if step_id is None:
@@ -294,7 +351,7 @@ class SubmitSelfie:
         session = _advance(session, step_id, provider, state, evidence)
         steps[step_id] = str(state)
         evidences.append(evidence)
-        self._c.sessions.append_audit_event(
+        pending.append(
             chain.append(
                 EventType.STEP_COMPLETED,
                 actor=command.principal,
@@ -310,6 +367,7 @@ class SubmitSelfie:
         steps: dict[str, str],
         evidences: list[Evidence],
         chain: AuditChain,
+        pending: list[AuditEvent],
         command: SubmitSelfieCommand,
     ) -> OnboardingSession:
         """Deja constancia de que la comparación no se hizo, con resultado negativo."""
@@ -328,7 +386,7 @@ class SubmitSelfie:
         session = _advance(session, step_id, provider, StepState.NEGATIVE, evidence)
         steps[step_id] = str(StepState.NEGATIVE)
         evidences.append(evidence)
-        self._c.sessions.append_audit_event(
+        pending.append(
             chain.append(
                 EventType.STEP_COMPLETED,
                 actor=command.principal,
@@ -346,6 +404,7 @@ class SubmitSelfie:
         steps: dict[str, str],
         evidences: list[Evidence],
         chain: AuditChain,
+        pending: list[AuditEvent],
         command: SubmitSelfieCommand,
     ) -> tuple[float, bool, bool, OnboardingSession]:
         step_id = _find_step(session, Capability.BIOMETRICS_FACEMATCH)
@@ -382,7 +441,7 @@ class SubmitSelfie:
         session = _advance(session, step_id, provider, state, evidence)
         steps[step_id] = str(state)
         evidences.append(evidence)
-        self._c.sessions.append_audit_event(
+        pending.append(
             chain.append(
                 EventType.STEP_COMPLETED,
                 actor=command.principal,
@@ -390,6 +449,13 @@ class SubmitSelfie:
             )
         )
         return result.similarity, result.matched, grey_band, session
+
+
+def _provider_id(session: OnboardingSession) -> str:
+    binding = session.attributes.get("liveness")
+    if isinstance(binding, Mapping):
+        return str(binding.get("provider_id", "unknown"))
+    return "unknown"
 
 
 def _find_step(session: OnboardingSession, capability: Capability) -> str | None:
