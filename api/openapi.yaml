@@ -257,7 +257,8 @@ paths:
         El `liveness_session_id` devuelto es de **un solo uso** y solo vale para esta sesión: el
         envío de la selfie se rechaza con `400` si el identificador falta, no existe, pertenece a
         otro onboarding u otro inquilino, o ya se usó. La respuesta no distingue entre esos casos.
-        Volver a llamar a este endpoint reemplaza la prueba de vida anterior (reintento).
+        Mientras el paso siga pendiente, volver a llamar reemplaza la prueba de vida anterior
+        (reintento). Cuando el paso ya cerró, superado o rechazado, responde `409`.
 
         El `client_token` es una credencial del reto para el SDK del cliente: no lo registre.
         Con Amazon Rekognition el identificador vence a los 180 segundos como máximo.
@@ -292,7 +293,8 @@ paths:
 
         La respuesta lleva puntuaciones, nunca imágenes ni plantillas biométricas.
         `liveness.retry_allowed` vale `true` cuando la prueba de vida **no llegó a evaluarse**
-        (por ejemplo, venció) y se puede crear otra con `POST /sessions/{sessionId}/liveness`;
+        (por ejemplo, venció) o el proveedor la dio por superada sin entregar la foto, y se
+        puede crear otra con `POST /sessions/{sessionId}/liveness`;
         vale `false` en cualquier otro caso, incluido un rechazo real.
 
         En la ruta de AWS el identificador de la sesión se toma del cuerpo (`session_id`);

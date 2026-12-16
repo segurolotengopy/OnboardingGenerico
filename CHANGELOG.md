@@ -9,6 +9,9 @@ Este proyecto sigue [Versionado Semántico](https://semver.org/lang/es/).
 
 - **Rekognition provisional en AWS** ([ADR-0017](docs/adr/0017-rekognition-face-liveness-como-excepcion-temporal-al-adr-0009.md), excepción temporal al ADR-0009, revisión a más tardar el 16/06/2027): la foto de referencia que AWS verificó se guarda como artefacto biométrico `LIVENESS_REFERENCE` en la carpeta del inquilino y de la sesión, cifrada con la clave de la plataforma y con la misma fecha de purga que la selfie. La prueba de vida solo pasa con estado `SUCCEEDED`, confianza de 0,90 o más, reto de movimiento con luces y foto de referencia. Los clientes de la CNBV quedan fuera (regla escrita, sin control técnico). Nueva variable `OG_STORAGE_KMS_KEY_ARN`; Terraform concede a las funciones solo `rekognition:CreateFaceLivenessSession` y `rekognition:GetFaceLivenessSessionResults`.
 - `LivenessResult` informa `injection_reported`, `provider_status` y `challenge`; la evidencia de liveness lleva el puntaje `injection_reported`. El nivel PAD de Rekognition se registra como `aws-declared:iBeta-PAD-L2@2023-10-19`.
+- **Repetir la prueba de vida** (`LivenessResult.retry_allowed`, `liveness.retry_allowed` en la respuesta de la selfie): la persona puede crear otra si la anterior no llegó a evaluarse (creada, en curso o vencida) o si AWS la dio por superada sin entregar la foto. Tras un puntaje bajo, un reto distinto, un `FAILED` o una inyección detectada, no.
+- La auditoría registra la creación, el uso y la anulación de cada prueba de vida con un hash, nunca con su identificador.
+- `api/openapi.yaml` documenta `POST /sessions/{sessionId}/selfie` y enumera las rutas del contrato que todavía no coinciden con el código.
 
 ### Corregido
 
@@ -20,9 +23,17 @@ Este proyecto sigue [Versionado Semántico](https://semver.org/lang/es/).
 - **GCP sin aprobación por selfie hasta integrar el SaaS:** `SaasLivenessClient` todavía no entrega foto de referencia, así que todo flujo con comparación facial termina en `FACE_NO_MATCH`. Antes aprobaba comparando la selfie consigo misma.
 - **Cifrado en S3** (`adapters/aws/persistence.py`): `SSEKMSKeyId` usa el ARN de la clave (la política del bucket compara el ARN, no un alias); sin ARN configurado falla con `ConfigurationError`.
 - La ranura `LIVENESS_REFERENCE` no se puede subir como documento ni declarar en una especificación de flujo.
+- **Foto de referencia protegida:** cerrado el paso de prueba de vida, crear otra o enviar otra selfie responde 409. Antes se podía reemplazar la foto válida.
+- **Decisión** (`application/resolve_decision.py`): se guarda con la versión leída, así que un cambio simultáneo da conflicto en vez de perderse. Una sesión con prueba de vida o comparación facial sin esa evidencia va a revisión, nunca se aprueba sola.
+- **Umbral de prueba de vida:** el global es el piso, el inquilino solo puede exigir más y el motivo informa el umbral aplicado.
+- **Auditoría después de guardar:** si falla el guardado de la sesión, ya no quedan eventos de pasos o decisiones que no se guardaron.
+- **Ranuras de documento** (`application/submit_document.py`): solo se aceptan `DOC_FRONT` y `DOC_BACK`. Antes una selfie se guardaba como documento y sin fecha de purga.
+- **Índice de búsqueda cifrado** (`crypto/envelope.py`): el nombre del campo se escapa en el beacon, porque dos pares distintos de campo y valor podían dar el mismo índice. `derive_key` y el AAD de Cloud KMS usan el mismo escape. No cambia ningún byte para los valores en uso.
 
 ### Cambiado
 
+- **Validación V4:** se rechaza un flujo cuya comparación facial no dependa de una prueba de vida.
+- `LivenessSessionTicket` figura en el contrato en `snake_case`, como ya respondía la API.
 - **`LivenessPort.get_result`** exige `session_id` (palabra clave).
 - **Integradores:** hay que crear la prueba de vida con `POST /v1/sessions/{id}/liveness` antes de enviar la selfie.
 
