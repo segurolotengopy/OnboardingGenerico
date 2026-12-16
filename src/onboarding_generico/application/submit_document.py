@@ -22,6 +22,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from ..domain.enums import (
+    SERVER_ONLY_SLOTS,
     ArtifactSlot,
     Capability,
     DataClass,
@@ -562,12 +563,16 @@ class SubmitDocument:
 
 def _coerce_slot(value: str) -> ArtifactSlot:
     try:
-        return ArtifactSlot(value.strip().upper())
+        slot = ArtifactSlot(value.strip().upper())
     except ValueError as exc:
         known = ", ".join(sorted(s.value for s in ArtifactSlot))
         raise ValidationError(
             f"ranura de artefacto desconocida '{value}'; admitidas: {known}", field="slot"
         ) from exc
+    if slot in SERVER_ONLY_SLOTS:
+        # La foto de referencia la escribe solo el servidor tras verificar al proveedor.
+        raise ValidationError("la ranura no admite cargas del cliente", field="slot")
+    return slot
 
 
 __all__ = ["SubmitDocument", "SubmitDocumentCommand", "SubmitDocumentResult"]

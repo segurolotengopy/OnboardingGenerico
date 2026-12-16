@@ -27,6 +27,7 @@ El formato es **Michael Nygard extendido**: a la plantilla original (Contexto / 
 | [0014](0014-el-middleware-es-encargado-del-tratamiento.md) | El middleware es encargado del tratamiento | Aceptada | 2026-08-21 | Cumplimiento |
 | [0015](0015-cadena-de-auditoria-con-hash-encadenado.md) | Cadena de auditoría con hash encadenado y almacenamiento WORM | Aceptada | 2026-08-21 | Auditoría |
 | [0016](0016-python-314-como-runtime-principal.md) | Python 3.14 como runtime principal | Aceptada | 2026-08-22 | Plataforma |
+| [0017](0017-rekognition-face-liveness-como-excepcion-temporal-al-adr-0009.md) | Rekognition Face Liveness como excepción temporal al ADR-0009, solo en AWS | Aceptada | 2026-12-16 | Biometría |
 
 ## Reglas del proceso
 

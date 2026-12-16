@@ -11,6 +11,8 @@ Reglas que este caso de uso hace cumplir:
   indefinida de categoría especial.
 - El `liveness_session_id` es obligatorio: debe haberlo creado `StartLiveness` para
   esta misma sesión y solo se acepta una vez (uso único, con bloqueo optimista).
+- La comparación facial usa solo la foto de referencia que verificó el proveedor de liveness.
+  Sin esa foto no hay comparación: la selfie nunca se compara consigo misma.
 - Una inyección detectada es terminal: **no se reintenta ni se degrada** a un
   proveedor sin certificación iBeta.
 - La similitud en banda gris no fuerza un binario: deriva a revisión humana.
@@ -31,10 +33,15 @@ from ..domain.enums import (
     Verdict,
 )
 from ..domain.events import AuditChain
-from ..domain.session import OnboardingSession, build_selfie_artifact
+from ..domain.session import (
+    OnboardingSession,
+    build_liveness_reference_artifact,
+    build_selfie_artifact,
+)
 from ..domain.value_objects import Evidence, ObjectRef, ProviderRef, SessionId, TenantId
 from ..errors import ValidationError
 from ..observability import correlation_scope, get_logger
+from ..ports.liveness import LivenessResult
 
 if TYPE_CHECKING:  # pragma: no cover
     from ..container import Container
@@ -136,23 +143,40 @@ class SubmitSelfie:
             steps: dict[str, str] = {}
             evidences: list[Evidence] = []
 
-            liveness, session = self._run_liveness(
-                tenant_id, session, provider_session_id, command, steps, evidences, chain
+            liveness = self._c.liveness.get_result(
+                tenant_id,
+                provider_session_id,
+                session_id=session_id,
+                threshold=self._c.settings.liveness_min_score,
             )
+            if liveness.audited_image is not None:
+                # La foto de referencia ya está en el almacén: se registra con la misma fecha
+                # de purga que la selfie, con bloqueo optimista y sin tocar la marca `consumed`.
+                self._register_reference(tenant_id, session, liveness.audited_image, command)
+                session = self._c.sessions.get(tenant_id, session_id)
+                stored_version = session.version
+
+            session = self._run_liveness(session, liveness, command, steps, evidences, chain)
 
             similarity = 0.0
             matched = False
             grey_band = False
-            if liveness.passed:
+            if liveness.passed and liveness.audited_image is not None:
                 similarity, matched, grey_band, session = self._run_face_match(
                     tenant_id,
                     session,
-                    liveness.audited_image or selfie_ref,
+                    liveness.audited_image,
                     selfie_ref,
                     steps,
                     evidences,
                     chain,
                     command,
+                )
+            elif liveness.passed:
+                # Sin foto verificada no hay comparación posible: ni coincidencia ni aprobación.
+                _logger.warning("liveness superado sin foto de referencia: no hay comparación")
+                session = self._record_missing_reference(
+                    session, liveness, steps, evidences, chain, command
                 )
             else:
                 _logger.warning(
@@ -206,22 +230,51 @@ class SubmitSelfie:
         updated = session.register_artifact(artifact)
         self._c.sessions.save(updated, expected_version=session.version)
 
-    def _run_liveness(
+    def _register_reference(
         self,
         tenant_id: TenantId,
         session: OnboardingSession,
-        provider_session_id: str,
+        ref: ObjectRef,
+        command: SubmitSelfieCommand,
+    ) -> None:
+        """Registra la foto de referencia o, si no se puede, la borra del almacén.
+
+        Un dato biométrico sin artefacto no tiene fecha de purga (invariante I7).
+        """
+        previous = session.artifact(ArtifactSlot.LIVENESS_REFERENCE)
+        try:
+            artifact = build_liveness_reference_artifact(
+                ref, purgeable_after_seconds=command.purge_after_seconds
+            )
+            updated = session.register_artifact(artifact)
+            self._c.sessions.save(updated, expected_version=session.version)
+        except Exception:
+            self._discard_photo(tenant_id, ref)
+            raise
+        if previous is not None and previous.ref.key != ref.key:
+            self._discard_photo(tenant_id, previous.ref)
+
+    def _discard_photo(self, tenant_id: TenantId, ref: ObjectRef) -> None:
+        """Borra una foto sin registro. Un fallo se avisa, pero no tapa el error original."""
+        try:
+            deleted = self._c.storage.delete_many(tenant_id, (ref,))
+        except Exception:
+            deleted = 0
+        if deleted == 0:
+            _logger.warning("no se pudo borrar una foto de referencia sin registro")
+
+    def _run_liveness(
+        self,
+        session: OnboardingSession,
+        result: LivenessResult,
         command: SubmitSelfieCommand,
         steps: dict[str, str],
         evidences: list[Evidence],
         chain: AuditChain,
-    ) -> tuple[Any, OnboardingSession]:
+    ) -> OnboardingSession:
         step_id = _find_step(session, Capability.BIOMETRICS_LIVENESS)
-        result = self._c.liveness.get_result(
-            tenant_id, provider_session_id, threshold=self._c.settings.liveness_min_score
-        )
         if step_id is None:
-            return result, session
+            return session
 
         provider = ProviderRef(result.provider_id, result.pad_level)
         evidence = Evidence.create(
@@ -232,6 +285,8 @@ class SubmitSelfie:
             scores={
                 "liveness_score": result.score,
                 "injection_detected": 1.0 if result.injection_detected else 0.0,
+                # 1.0: el proveedor evaluó la inyección; 0.0: no la evaluó (no es «sin inyección»).
+                "injection_reported": 1.0 if result.injection_reported else 0.0,
             },
             thresholds={"liveness_min": result.threshold},
         )
@@ -246,7 +301,41 @@ class SubmitSelfie:
                 attributes={"step_id": step_id, **result.audit_summary()},
             )
         )
-        return result, session
+        return session
+
+    def _record_missing_reference(
+        self,
+        session: OnboardingSession,
+        liveness: LivenessResult,
+        steps: dict[str, str],
+        evidences: list[Evidence],
+        chain: AuditChain,
+        command: SubmitSelfieCommand,
+    ) -> OnboardingSession:
+        """Deja constancia de que la comparación no se hizo, con resultado negativo."""
+        step_id = _find_step(session, Capability.BIOMETRICS_FACEMATCH)
+        if step_id is None:
+            return session
+        provider = ProviderRef(liveness.provider_id, "no-reference-image")
+        evidence = Evidence.create(
+            step_id=step_id,
+            kind=EvidenceKind.FACE_MATCH,
+            provider=provider,
+            verdict=Verdict.FAIL,
+            scores={"similarity": 0.0, "reference_missing": 1.0},
+            thresholds={"face_match_min": self._c.settings.face_match_min_similarity},
+        )
+        session = _advance(session, step_id, provider, StepState.NEGATIVE, evidence)
+        steps[step_id] = str(StepState.NEGATIVE)
+        evidences.append(evidence)
+        self._c.sessions.append_audit_event(
+            chain.append(
+                EventType.STEP_COMPLETED,
+                actor=command.principal,
+                attributes={"step_id": step_id, "reference_missing": True, "matched": False},
+            )
+        )
+        return session
 
     def _run_face_match(
         self,

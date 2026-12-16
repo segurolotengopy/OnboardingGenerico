@@ -386,6 +386,153 @@ def test_grey_band_similarity_is_inconclusive(
     assert result.steps["biometric_matching"] == str(StepState.INCONCLUSIVE)
 
 
+class _SpyFaceMatch:
+    """Cuenta las comparaciones: la selfie sin foto verificada no debe llegar a comparar."""
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+        self.calls = 0
+
+    def compare(self, *args: Any, **kwargs: Any) -> Any:
+        self.calls += 1
+        return self._inner.compare(*args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+def _submit_selfie_without_reference(
+    container: Container, tenant: TenantId, upload: Any, session_id: str
+) -> tuple[Any, _SpyFaceMatch]:
+    """Liveness superado, pero el proveedor no entrega foto de referencia."""
+    key = f"sessions/{session_id}/SELFIE"
+    ref, digest, size = upload(container, tenant, key, b"selfie")
+    started = StartLiveness(container).execute(
+        StartLivenessCommand(
+            tenant_id=tenant.value, session_id=session_id, principal=TEST_PRINCIPAL
+        )
+    )
+    container.liveness.script(started.provider_session_id, score=0.97)
+    container.face_match.script(ref, ref, 0.99)  # lo que daría comparar la selfie consigo misma
+    spy = _SpyFaceMatch(container.face_match)
+    object.__setattr__(container, "face_match", spy)
+    result = SubmitSelfie(container).execute(
+        SubmitSelfieCommand(
+            tenant_id=tenant.value,
+            session_id=session_id,
+            object_key=key,
+            sha256=digest,
+            size_bytes=size,
+            liveness_session_id=started.provider_session_id,
+            principal=TEST_PRINCIPAL,
+        )
+    )
+    return result, spy
+
+
+def test_passed_liveness_without_reference_photo_does_not_compare(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id)
+    result, spy = _submit_selfie_without_reference(container, tenant, upload, session_id)
+    assert result.liveness_passed is True
+    assert spy.calls == 0
+    assert result.matched is False
+    assert result.similarity == 0.0
+    assert result.steps["biometric_matching"] == str(StepState.NEGATIVE)
+
+
+def test_final_decision_never_approves_without_a_verified_reference_photo(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    from onboarding_generico.domain.decision import DecisionEngine, DecisionThresholds
+    from onboarding_generico.domain.enums import DecisionIssuer
+
+    session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id)
+    _submit_selfie_without_reference(container, tenant, upload, session_id)
+    _to_processing(container, tenant, session_id)
+
+    stored = container.sessions.get(tenant, SessionId(session_id))
+    decision = DecisionEngine(DecisionThresholds(), issuer=DecisionIssuer.MIDDLEWARE).evaluate(
+        stored.evidences
+    )
+    assert decision.outcome is not DecisionOutcome.APPROVED
+    assert "FACE_NO_MATCH" in decision.reason_codes
+
+    result = ResolveDecision(container).execute(
+        ResolveDecisionCommand(
+            tenant_id=tenant.value, session_id=session_id, principal=TEST_PRINCIPAL
+        )
+    )
+    assert "FACE_NO_MATCH" in [r["code"] for r in result.reasons]
+
+
+def test_reference_photo_is_registered_with_the_same_purge_date_as_the_selfie(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    from onboarding_generico.domain.enums import ArtifactSlot, DataClass
+
+    session_id = _start(container).session_id
+    _submit_selfie(container, tenant, upload, session_id)
+    session = container.sessions.get(tenant, SessionId(session_id))
+    selfie = session.artifact(ArtifactSlot.SELFIE)
+    reference = session.artifact(ArtifactSlot.LIVENESS_REFERENCE)
+    assert selfie is not None and reference is not None
+    assert reference.data_class is DataClass.BIOMETRIC
+    assert reference.purgeable_from is not None and selfie.purgeable_from is not None
+    # Las dos fechas salen de la misma duración (86 400 s); se toleran segundos de diferencia.
+    assert abs((reference.purgeable_from - selfie.purgeable_from).total_seconds()) < 5
+    # La marca de uso único sigue puesta y la versión avanzó sin romper el bloqueo optimista.
+    assert session.attributes["liveness"]["consumed"] is True
+
+
+def test_purge_deletes_the_reference_photo(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    from onboarding_generico.domain.enums import ArtifactSlot
+
+    session_id = _start(container).session_id
+    _submit_selfie(container, tenant, upload, session_id)
+    reference = container.sessions.get(tenant, SessionId(session_id)).artifact(
+        ArtifactSlot.LIVENESS_REFERENCE
+    )
+    assert reference is not None and container.storage.exists(tenant, reference.ref)
+    session = container.sessions.get(tenant, SessionId(session_id))
+    container.sessions.save(session.transition_to(SessionState.EXPIRED))
+    PurgeTenantData(container).execute(
+        PurgeCommand(tenant_id=tenant.value, principal=TEST_PRINCIPAL, session_id=session_id)
+    )
+    assert container.storage.exists(tenant, reference.ref) is False
+
+
+def test_client_cannot_upload_the_reference_slot(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    from onboarding_generico.domain.enums import ArtifactSlot
+
+    started = _start(container)
+    session_id = started.session_id
+    assert "LIVENESS_REFERENCE" not in [t.slot for t in started.upload_targets]
+    key = f"sessions/{session_id}/LIVENESS_REFERENCE"
+    _, digest, size = upload(container, tenant, key, b"foto-falsa")
+    with pytest.raises(ValidationError):
+        SubmitDocument(container).execute(
+            SubmitDocumentCommand(
+                tenant_id=tenant.value,
+                session_id=session_id,
+                slot="LIVENESS_REFERENCE",
+                object_key=key,
+                sha256=digest,
+                size_bytes=size,
+                principal=TEST_PRINCIPAL,
+            )
+        )
+    stored = container.sessions.get(tenant, SessionId(session_id))
+    assert stored.artifact(ArtifactSlot.LIVENESS_REFERENCE) is None
+
+
 def test_selfie_artifact_has_purge_date(
     container: Container, tenant: TenantId, upload: Any
 ) -> None:
@@ -957,3 +1104,75 @@ def test_storage_rejects_cross_tenant_reference(
     with pytest.raises(TenantIsolationError):
         container.storage.get(other, ref)
     assert container.storage.exists(other, ref) is False
+
+
+def test_liveness_evidence_records_whether_injection_was_evaluated(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id)
+    _submit_selfie(container, tenant, upload, session_id)
+    evidence = next(
+        e
+        for e in container.sessions.get(tenant, SessionId(session_id)).evidences
+        if str(e.kind) == "LIVENESS"
+    )
+    assert evidence.scores["injection_reported"] == 1.0  # el adaptador en memoria la evalúa
+    assert evidence.scores["injection_detected"] == 0.0
+
+
+def _photo(container: Container, tenant: TenantId, session_id: str, name: str) -> Any:
+    return container.storage.put(
+        tenant, f"sessions/{session_id}/{name}", name.encode(), content_type="image/jpeg"
+    )
+
+
+def test_reference_photo_is_deleted_when_it_cannot_be_registered(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    """Sin artefacto no hay fecha de purga: la foto no puede quedar en el almacén."""
+    session_id = _start(container).session_id
+    started = _start_liveness(container, tenant, session_id)
+    command = _selfie_command(container, tenant, upload, session_id, started.provider_session_id)
+    photo = _photo(container, tenant, session_id, "foto")
+    container.liveness.script(started.provider_session_id, score=0.97, audited_image=photo)
+    real = container.liveness
+
+    class _Hook:
+        def get_result(self, *args: Any, **kwargs: Any) -> Any:
+            result = real.get_result(*args, **kwargs)
+            _start_liveness(container, tenant, session_id)  # otro escritor avanza la versión
+            return result
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(real, name)
+
+    object.__setattr__(container, "liveness", _Hook())
+    try:
+        with pytest.raises(ConcurrencyError):
+            SubmitSelfie(container).execute(command)
+    finally:
+        object.__setattr__(container, "liveness", real)
+    assert not container.storage.exists(tenant, photo)
+
+
+def test_replaced_reference_photo_is_deleted(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    from onboarding_generico.domain.enums import ArtifactSlot
+
+    session_id = _start(container).session_id
+    photos = []
+    for name in ("foto-1", "foto-2"):
+        started = _start_liveness(container, tenant, session_id)
+        photo = _photo(container, tenant, session_id, name)
+        container.liveness.script(started.provider_session_id, score=0.97, audited_image=photo)
+        SubmitSelfie(container).execute(
+            _selfie_command(container, tenant, upload, session_id, started.provider_session_id)
+        )
+        photos.append(photo)
+    stored = container.sessions.get(tenant, SessionId(session_id))
+    reference = stored.artifact(ArtifactSlot.LIVENESS_REFERENCE)
+    assert reference is not None and reference.ref.key == photos[1].key
+    assert not container.storage.exists(tenant, photos[0])
+    assert container.storage.exists(tenant, photos[1])

@@ -26,7 +26,7 @@ from __future__ import annotations
 import abc
 from dataclasses import dataclass
 
-from ..domain.value_objects import ObjectRef, TenantId
+from ..domain.value_objects import ObjectRef, SessionId, TenantId
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,6 +50,13 @@ class LivenessResult:
     audited_image: ObjectRef | None = None
     provider_id: str = "unknown"
     pad_level: str = "unknown"
+    #: `True` solo si el proveedor informó de forma explícita si hubo inyección en esta sesión.
+    #: Con `False`, `injection_detected` no significa «no hubo»: significa «no se evaluó».
+    injection_reported: bool = False
+    #: Estado de la sesión según el proveedor (sin datos personales).
+    provider_status: str = "unknown"
+    #: Reto realizado, como `Tipo@Versión`.
+    challenge: str = "unknown"
 
     def audit_summary(self) -> dict[str, object]:
         return {
@@ -59,6 +66,9 @@ class LivenessResult:
             "injection_detected": self.injection_detected,
             "provider_id": self.provider_id,
             "pad_level": self.pad_level,
+            "injection_reported": self.injection_reported,
+            "provider_status": self.provider_status,
+            "challenge": self.challenge,
         }
 
 
@@ -71,9 +81,18 @@ class LivenessPort(abc.ABC):
 
     @abc.abstractmethod
     def get_result(
-        self, tenant_id: TenantId, provider_session_id: str, *, threshold: float = 0.90
+        self,
+        tenant_id: TenantId,
+        provider_session_id: str,
+        *,
+        session_id: SessionId,
+        threshold: float = 0.90,
     ) -> LivenessResult:
-        """Recupera el resultado del reto una vez el cliente lo completó."""
+        """Recupera el resultado del reto una vez el cliente lo completó.
+
+        `session_id` es la sesión de onboarding: el adaptador la usa para ubicar la foto de
+        referencia que guarda, en la carpeta del inquilino y de esa sesión.
+        """
 
 
 __all__ = ["LivenessPort", "LivenessResult", "LivenessSession"]

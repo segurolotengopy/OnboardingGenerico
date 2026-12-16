@@ -367,7 +367,9 @@ class DecisionEngine:
                 worst = self._worse(worst, DecisionOutcome.REJECTED)
                 continue
             score = evidence.score("liveness_score")
-            if score < self.thresholds.liveness_min:
+            # Un `FAIL` del proveedor rechaza aunque el puntaje sea alto (p. ej. reto distinto
+            # del exigido o sin foto de referencia): el puntaje solo no basta para aprobar.
+            if score < self.thresholds.liveness_min or evidence.verdict is Verdict.FAIL:
                 reasons.append(
                     DecisionReason(
                         code=REASON_PAD_FAILED,

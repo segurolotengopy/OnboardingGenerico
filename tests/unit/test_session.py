@@ -21,6 +21,7 @@ from onboarding_generico.domain.session import (
     TERMINAL_STATES,
     OnboardingSession,
     Step,
+    build_liveness_reference_artifact,
     build_selfie_artifact,
 )
 from onboarding_generico.domain.value_objects import (
@@ -315,3 +316,12 @@ def test_rebinding_liveness_replaces_the_previous_one() -> None:
     assert rebound.attributes["liveness"]["provider_session_id"] == "liv-2"
     with pytest.raises(ValidationError):
         rebound.consume_liveness_session("liv-1")
+
+
+def test_liveness_reference_artifact_is_biometric_with_purge_date() -> None:
+    built = build_liveness_reference_artifact(_ref(), purgeable_after_seconds=3600)
+    assert built.slot is ArtifactSlot.LIVENESS_REFERENCE
+    assert built.data_class is DataClass.BIOMETRIC
+    assert built.purgeable_from is not None
+    selfie = build_selfie_artifact(_ref(), purgeable_after_seconds=3600, now=built.captured_at)
+    assert built.purgeable_from == selfie.purgeable_from

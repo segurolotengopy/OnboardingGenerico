@@ -25,6 +25,8 @@ LivenessPort    → AWS: proveedor certificado (o Rekognition Face Liveness)
                 → GCP: proveedor certificado                         [NO portable si se construye]
 ```
 
+> **Excepción temporal (ADR-0017).** Hasta contratar al proveedor del ADR-0009, AWS usa Rekognition Face Liveness con reto de movimiento y luces, umbral 0,90 y la foto de referencia guardada como artefacto biométrico `LIVENESS_REFERENCE` (cifrada con la clave de la plataforma y con la misma fecha de purga que la selfie). AWS no informa de inyección por sesión: se registra «no evaluada». Los clientes de la CNBV quedan fuera. Ver [ADR-0017](adr/0017-rekognition-face-liveness-como-excepcion-temporal-al-adr-0009.md); revisión a más tardar el 16/06/2027.
+
 **Por qué separarlos.** `FaceMatchPort` se porta sin fricción: es un problema resuelto de embeddings y similitud coseno. `LivenessPort` no: GCP no tiene equivalente gestionado y el liveness incluye un SDK de cliente, de modo que cambiar de adaptador implica **cambiar el frontend**, no solo el backend. Unirlos en un `BiometricsPort` arrastraría el segundo problema al primero.
 
 **Por qué esto es el eje del documento.** La detección de vida es la brecha más grave de todo el portaje y, simultáneamente, el componente con más exigencia regulatoria. La recomendación de §7 se deriva de ambas cosas.

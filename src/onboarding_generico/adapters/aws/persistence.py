@@ -566,6 +566,16 @@ class S3ObjectStorage(ObjectStorage):
     def _bucket(self) -> str:
         return self._settings.artifact_bucket
 
+    def _kms_key_arn(self) -> str:
+        """ARN que la política del bucket exige en `SSEKMSKeyId`; un alias es rechazado."""
+        arn = self._settings.storage_kms_key_arn
+        if not arn.startswith("arn:"):
+            raise ConfigurationError(
+                "falta OG_STORAGE_KMS_KEY_ARN: el bucket exige el ARN de la clave, no un alias",
+                variable="OG_STORAGE_KMS_KEY_ARN",
+            )
+        return arn
+
     @staticmethod
     def _scoped(tenant_id: TenantId, key: str) -> str:
         prefix = f"tenants/{tenant_id.value}/"
@@ -591,7 +601,7 @@ class S3ObjectStorage(ObjectStorage):
             Body=data,
             ContentType=content_type,
             ServerSideEncryption="aws:kms",
-            SSEKMSKeyId=self._settings.kms_key_alias,
+            SSEKMSKeyId=self._kms_key_arn(),
             # El tenant viaja como metadato para el análisis forense; el
             # aislamiento real lo da el AAD del cifrado de sobre.
             Metadata={"tenant-id": tenant_id.value, **dict(metadata or {})},
@@ -650,7 +660,7 @@ class S3ObjectStorage(ObjectStorage):
             "Key": self._scoped(tenant_id, key),
             "ContentType": content_type,
             "ServerSideEncryption": "aws:kms",
-            "SSEKMSKeyId": self._settings.kms_key_alias,
+            "SSEKMSKeyId": self._kms_key_arn(),
         }
         url: str = client("s3", self._settings.region).generate_presigned_url(
             "put_object", Params=params, ExpiresIn=ttl_seconds

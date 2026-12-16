@@ -254,6 +254,9 @@ def build_aws_container(settings: Settings) -> Container:
     )
     keys: Any = CachedKeyProvider(HierarchicalKeyProvider(settings), key_cache)
 
+    # Una sola instancia de almacenamiento, compartida con el adaptador de liveness.
+    storage = S3ObjectStorage(settings)
+
     return Container(
         settings=settings,
         logger=get_logger("container", redact_pii=settings.redact_pii),
@@ -262,7 +265,7 @@ def build_aws_container(settings: Settings) -> Container:
         flow_specs=DynamoDbFlowSpecRepository(settings),
         locks=DynamoDbMutexLock(settings),
         idempotency=DynamoDbIdempotencyStore(settings),
-        storage=S3ObjectStorage(settings),
+        storage=storage,
         keys=keys,
         cipher=DbEsdkFieldCipher(settings, keys),
         field_policy=default_policy(),
@@ -276,7 +279,7 @@ def build_aws_container(settings: Settings) -> Container:
         alignment=OpenCvAlignment(),
         forgery=TruForForgery(),
         face_match=InsightFaceMatch(),
-        liveness=RekognitionLiveness(settings),
+        liveness=RekognitionLiveness(settings, storage),
         llm=BedrockLlm(settings),
         saga=StepFunctionsSaga(settings),
         # HITL propio: A2I no admite clientes nuevos.

@@ -205,7 +205,14 @@ class ArtifactSlot(StrEnum):
     DOC_BACK = "DOC_BACK"
     SELFIE = "SELFIE"
     LIVENESS_VIDEO = "LIVENESS_VIDEO"
+    #: Foto de referencia verificada por el proveedor de liveness. La escribe solo el
+    #: servidor; el cliente nunca la sube ni puede declararla en una especificación.
+    LIVENESS_REFERENCE = "LIVENESS_REFERENCE"
     PROOF_OF_ADDRESS = "PROOF_OF_ADDRESS"
+
+
+#: Ranuras que solo escribe el servidor: ni se suben, ni se declaran en una especificación.
+SERVER_ONLY_SLOTS: frozenset[ArtifactSlot] = frozenset({ArtifactSlot.LIVENESS_REFERENCE})
 
 
 class OnFailure(StrEnum):
@@ -260,6 +267,7 @@ class EventType(StrEnum):
 
 
 __all__ = [
+    "SERVER_ONLY_SLOTS",
     "ArtifactSlot",
     "Capability",
     "CompileTarget",
