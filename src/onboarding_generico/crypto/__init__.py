@@ -9,6 +9,7 @@ from .envelope import (
     LocalKeyProvider,
     SystemRandom,
     build_aad,
+    escape_component,
     shred_tenant_key,
 )
 from .field_policy import CryptoAction, FieldPolicy, apply_policy, default_policy
@@ -27,6 +28,7 @@ __all__ = [
     "apply_policy",
     "build_aad",
     "default_policy",
+    "escape_component",
     "shred_tenant_key",
     "tenant_cache_key",
 ]
