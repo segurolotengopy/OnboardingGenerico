@@ -37,3 +37,13 @@ No entregue código que no haya ejecutado.
 ## Idioma
 
 Identificadores, nombres de archivo, ramas y mensajes de commit en **inglés**. Comentarios, docstrings y documentación en **español latinoamericano sin voceo**.
+
+## Delegación entre agentes y costo
+
+La sesión principal orquesta y no codifica tareas extensas por sí misma. El modelo de cada agente está fijado en el campo `model` de su archivo en `.claude/agents/` (esa es la fuente de verdad): **Opus** para planificar y revisar, donde el razonamiento decide el resultado; **Sonnet** para ejecutar lo ya planificado.
+
+1. Cambio que toca más de un archivo, una regla de negocio, datos persistidos o una integración: `planificador` → `implementador` → `revisor-codigo` (agentes genéricos globales en `~/.claude/agents/`).
+2. Búsquedas amplias en el código: delegar en el agente integrado `Explore` (modelo económico) en vez de leer muchos archivos en la sesión principal.
+3. Al delegar, pasar rutas, el plan y el criterio de terminado; no pegar contenido extenso. Cada subagente vuelve a cargar este archivo y lee lo demás por ruta.
+4. No usar el modo rápido (*fast mode*) salvo pedido explícito: cuesta el doble por token.
+5. **Este archivo es estable.** No registrar aquí avances, estado, fechas de sesión ni pendientes (van en `CHANGELOG.md` y en los PR). Un `CLAUDE.md` que no cambia entre sesiones permite reutilizar la caché de contexto en la sesión principal y en cada subagente; cada edición la invalida.
