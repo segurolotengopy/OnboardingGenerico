@@ -213,6 +213,9 @@ REKOGNITION_CHALLENGE_TYPE = "FaceMovementAndLightChallenge"
 #: (ADR-0017). La fecha y el prefijo hacen visible en cada evidencia que es una cita de terceros.
 REKOGNITION_DECLARED_PAD_LEVEL = "aws-declared:iBeta-PAD-L2@2023-10-19"
 
+#: Estados en los que la prueba no se evaluó y, por tanto, puede repetirse.
+_REKOGNITION_RETRYABLE_STATUSES = frozenset({"CREATED", "IN_PROGRESS", "EXPIRED"})
+
 _JPEG_MAGIC = b"\xff\xd8\xff"
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 
@@ -298,6 +301,17 @@ class RekognitionLiveness(LivenessPort):
             and isinstance(reference, (bytes, bytearray))
             and len(reference) > 0
         )
+        # Se puede repetir si la prueba no llegó a evaluarse (creada, en curso o vencida) o si la
+        # persona ya la había superado y solo faltó la foto. No se repite tras un puntaje bajo,
+        # un reto distinto ni `FAILED` (AWS no documenta su significado: se elige lo conservador).
+        retry_allowed = not passed and (
+            status in _REKOGNITION_RETRYABLE_STATUSES
+            or (
+                status == "SUCCEEDED"
+                and confidence >= threshold
+                and challenge_type == REKOGNITION_CHALLENGE_TYPE
+            )
+        )
         audited: ObjectRef | None = None
         if passed:
             data = bytes(reference)  # type: ignore[arg-type]
@@ -328,6 +342,7 @@ class RekognitionLiveness(LivenessPort):
             injection_reported=False,
             provider_status=status,
             challenge=challenge,
+            retry_allowed=retry_allowed,
         )
 
 

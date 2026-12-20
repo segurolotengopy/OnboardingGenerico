@@ -34,6 +34,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from ...config import Settings
+from ...crypto.envelope import escape_component
 from ...domain.enums import Capability, SessionState
 from ...domain.events import AuditEvent
 from ...domain.session import OnboardingSession
@@ -622,6 +623,13 @@ class GcsObjectStorage(ObjectStorage):
         return len(blobs)
 
 
+def _kms_aad(tenant_id: TenantId, purpose: str) -> bytes:
+    """AAD de Cloud KMS; cifrar y descifrar usan esta misma función."""
+    return (
+        f"tenant={escape_component(tenant_id.value)}|purpose={escape_component(purpose)}"
+    ).encode()
+
+
 class TinkKeyProvider(KeyProvider):
     """Material de clave con Tink sobre Cloud KMS.
 
@@ -649,7 +657,7 @@ class TinkKeyProvider(KeyProvider):
         plaintext = os.urandom(32)
         # El AAD de Cloud KMS: el tenant va aquí, igual que en el
         # EncryptionContext de AWS KMS.
-        aad = f"tenant={tenant_id.value}|purpose={purpose}".encode()
+        aad = _kms_aad(tenant_id, purpose)
         response = kms_client().encrypt(
             request={
                 "name": self._key_name(tenant_id),
@@ -665,9 +673,7 @@ class TinkKeyProvider(KeyProvider):
                 request={
                     "name": self._key_name(tenant_id),
                     "ciphertext": wrapped_key,
-                    "additional_authenticated_data": (
-                        f"tenant={tenant_id.value}|purpose={purpose}".encode()
-                    ),
+                    "additional_authenticated_data": _kms_aad(tenant_id, purpose),
                 }
             )
         except Exception as exc:
@@ -745,7 +751,9 @@ class TinkFieldCipher(FieldCipher):
         import hmac
 
         key = self._keys.derive_key(tenant_id, purpose="beacon")
-        digest = hmac.new(key, f"{field_name}={value}".encode(), hashlib.sha256).hexdigest()
+        # Igual que en `EnvelopeFieldCipher.beacon`: solo se escapa el nombre.
+        message = f"{escape_component(field_name)}={value}"
+        digest = hmac.new(key, message.encode(), hashlib.sha256).hexdigest()
         return f"{tenant_id.value}#{digest[:32]}"
 
 

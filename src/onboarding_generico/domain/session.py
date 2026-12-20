@@ -11,6 +11,7 @@ ruta silenciosa entre estados.
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
@@ -161,6 +162,10 @@ class OnboardingSession:
     def has_step(self, step_id: str) -> bool:
         return any(candidate.step_id == step_id for candidate in self.steps)
 
+    def has_open_step(self, capability: Capability) -> bool:
+        """`True` si hay un paso de esa capacidad que todavía no cerró."""
+        return any(s.capability is capability and not s.is_terminal for s in self.steps)
+
     def artifact(self, slot: ArtifactSlot) -> Artifact | None:
         for candidate in self.artifacts:
             if candidate.slot is slot:
@@ -270,9 +275,18 @@ class OnboardingSession:
         """Ata a la sesión la prueba de vida creada para ella.
 
         Volver a atar reemplaza la atadura anterior: es el reintento legítimo
-        cuando la sesión del proveedor venció o el titular abandonó el reto.
+        cuando la sesión del proveedor venció o el titular abandonó el reto. Una
+        prueba ya usada y sin liberar bloquea la siguiente: o se está evaluando, o
+        terminó en un rechazo que no llegó a guardarse.
         """
         self._assert_mutable("atar la prueba de vida")
+        current = self.attributes.get("liveness")
+        if (
+            isinstance(current, Mapping)
+            and current.get("consumed") is not False
+            and current.get("released") is not True
+        ):
+            raise DomainError("la prueba de vida anterior ya se usó y no admite repetición")
         if not provider_session_id or not provider_id:
             raise ValidationError(
                 "la prueba de vida exige identificador y proveedor", field="liveness_session_id"
@@ -306,6 +320,26 @@ class OnboardingSession:
         return replace(
             self,
             attributes={**self.attributes, "liveness": {**binding, "consumed": True}},
+            version=self.version + 1,
+        )
+
+    def release_liveness_session(self, provider_session_id: str) -> OnboardingSession:
+        """Permite crear otra prueba de vida: la usada no terminó en un rechazo.
+
+        No la vuelve utilizable (`consumed` no cambia). Si la atadura es otra o no se
+        usó, devuelve la sesión sin cambios.
+        """
+        self._assert_mutable("liberar la prueba de vida")
+        binding = self.attributes.get("liveness")
+        if (
+            not isinstance(binding, Mapping)
+            or binding.get("provider_session_id") != provider_session_id
+            or binding.get("consumed") is not True
+        ):
+            return self
+        return replace(
+            self,
+            attributes={**self.attributes, "liveness": {**binding, "released": True}},
             version=self.version + 1,
         )
 
@@ -459,6 +493,15 @@ def build_liveness_reference_artifact(
     )
 
 
+def liveness_attempt_ref(provider_session_id: str) -> str:
+    """Referencia auditable de una prueba de vida: nunca el identificador ni el token.
+
+    En Rekognition el identificador de la sesión es también el token del cliente, así que
+    solo se audita este hash truncado.
+    """
+    return hashlib.sha256(provider_session_id.encode()).hexdigest()[:16]
+
+
 __all__ = [
     "ALLOWED_TRANSITIONS",
     "STEP_SATISFYING_STATES",
@@ -468,4 +511,5 @@ __all__ = [
     "Step",
     "build_liveness_reference_artifact",
     "build_selfie_artifact",
+    "liveness_attempt_ref",
 ]

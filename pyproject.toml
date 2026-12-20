@@ -66,6 +66,8 @@ cv = [
 dev = [
   "pytest>=8.0",
   "pytest-cov>=5.0",
+  # La prueba del contrato lee api/openapi.yaml.
+  "PyYAML>=6.0",
   # Techo de version a proposito: ruff y mypy introducen reglas y
   # comprobaciones nuevas en cada minor, asi que un rango abierto hace que el
   # CI falle sin que nadie haya tocado el codigo. Los pines coinciden con los

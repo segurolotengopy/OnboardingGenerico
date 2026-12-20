@@ -874,6 +874,7 @@ def test_decision_publishes_an_integration_event(
 def test_only_one_decision_per_session(container: Container, tenant: TenantId, upload: Any) -> None:
     """Invariante I5: una segunda decisión exige re-verificación."""
     session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id)
     _submit_selfie(container, tenant, upload, session_id)
     _to_processing(container, tenant, session_id)
     command = ResolveDecisionCommand(
@@ -1141,7 +1142,7 @@ def test_reference_photo_is_deleted_when_it_cannot_be_registered(
     class _Hook:
         def get_result(self, *args: Any, **kwargs: Any) -> Any:
             result = real.get_result(*args, **kwargs)
-            _start_liveness(container, tenant, session_id)  # otro escritor avanza la versión
+            _submit_document(container, tenant, upload, session_id)  # otro escritor guarda antes
             return result
 
         def __getattr__(self, name: str) -> Any:
@@ -1156,23 +1157,509 @@ def test_reference_photo_is_deleted_when_it_cannot_be_registered(
     assert not container.storage.exists(tenant, photo)
 
 
-def test_replaced_reference_photo_is_deleted(
+def test_a_second_liveness_after_a_closed_step_is_rejected_and_keeps_the_photo(
     container: Container, tenant: TenantId, upload: Any
 ) -> None:
+    """Cerrado el paso no hay otra prueba ni se reemplaza la foto válida (A4)."""
     from onboarding_generico.domain.enums import ArtifactSlot
 
     session_id = _start(container).session_id
-    photos = []
-    for name in ("foto-1", "foto-2"):
-        started = _start_liveness(container, tenant, session_id)
-        photo = _photo(container, tenant, session_id, name)
-        container.liveness.script(started.provider_session_id, score=0.97, audited_image=photo)
+    _submit_document(container, tenant, upload, session_id)
+    started = _start_liveness(container, tenant, session_id)
+    photo = _photo(container, tenant, session_id, "foto-1")
+    container.liveness.script(started.provider_session_id, score=0.97, audited_image=photo)
+    SubmitSelfie(container).execute(
+        _selfie_command(container, tenant, upload, session_id, started.provider_session_id)
+    )
+    with pytest.raises(DomainError):
+        _start_liveness(container, tenant, session_id)
+    stored = container.sessions.get(tenant, SessionId(session_id))
+    reference = stored.artifact(ArtifactSlot.LIVENESS_REFERENCE)
+    assert reference is not None and reference.ref.key == photo.key
+    assert container.storage.exists(tenant, photo)
+
+
+def test_reference_photo_left_by_a_failed_final_save_is_replaced_and_deleted(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    """Si el guardado final falla el paso sigue abierto; la foto huérfana no queda sin purga."""
+    from onboarding_generico.domain.enums import ArtifactSlot
+
+    session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id)
+    first = _start_liveness(container, tenant, session_id)
+    photo_1 = _photo(container, tenant, session_id, "foto-1")
+    container.liveness.script(first.provider_session_id, score=0.97, audited_image=photo_1)
+    with _FailingSave(container, fail_on=4), pytest.raises(RuntimeError):
+        SubmitSelfie(container).execute(
+            _selfie_command(container, tenant, upload, session_id, first.provider_session_id)
+        )
+    second = _start_liveness(container, tenant, session_id)
+    photo_2 = _photo(container, tenant, session_id, "foto-2")
+    container.liveness.script(second.provider_session_id, score=0.97, audited_image=photo_2)
+    SubmitSelfie(container).execute(
+        _selfie_command(container, tenant, upload, session_id, second.provider_session_id)
+    )
+    stored = container.sessions.get(tenant, SessionId(session_id))
+    reference = stored.artifact(ArtifactSlot.LIVENESS_REFERENCE)
+    assert reference is not None and reference.ref.key == photo_2.key
+    assert not container.storage.exists(tenant, photo_1)
+    assert container.storage.exists(tenant, photo_2)
+
+
+# --------------------------------------------------------------------------
+# Repetición de la prueba de vida, auditoría y decisión (A1 a A7)
+# --------------------------------------------------------------------------
+
+
+class _FailingSave:
+    """Hace fallar el n-ésimo `save` de la sesión, con la persistencia real detrás."""
+
+    def __init__(self, container: Container, *, fail_on: int) -> None:
+        self._container = container
+        self._real = container.sessions
+        self._fail_on = fail_on
+        self.calls = 0
+
+    def save(self, *args: Any, **kwargs: Any) -> Any:
+        self.calls += 1
+        if self.calls == self._fail_on:
+            raise RuntimeError("fallo de guardado simulado")
+        return self._real.save(*args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._real, name)
+
+    def __enter__(self) -> _FailingSave:
+        object.__setattr__(self._container, "sessions", self)
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        object.__setattr__(self._container, "sessions", self._real)
+
+
+def _attempt(
+    container: Container,
+    tenant: TenantId,
+    upload: Any,
+    session_id: str,
+    *,
+    score: float,
+    retry_allowed: bool = False,
+    injection: bool = False,
+    with_photo: bool = True,
+) -> Any:
+    started = _start_liveness(container, tenant, session_id)
+    photo = _photo(container, tenant, session_id, "foto") if with_photo else None
+    container.liveness.script(
+        started.provider_session_id,
+        score=score,
+        injection_detected=injection,
+        audited_image=photo,
+        retry_allowed=retry_allowed,
+    )
+    return SubmitSelfie(container).execute(
+        _selfie_command(container, tenant, upload, session_id, started.provider_session_id)
+    )
+
+
+def _events(container: Container, tenant: TenantId, session_id: str, kind: str) -> list[Any]:
+    trail = container.sessions.audit_trail(tenant, SessionId(session_id))
+    return [e for e in trail if str(e.event_type) == kind]
+
+
+def _resolve(container: Container, tenant: TenantId, session_id: str) -> Any:
+    _to_processing(container, tenant, session_id)
+    return ResolveDecision(container).execute(
+        ResolveDecisionCommand(
+            tenant_id=tenant.value, session_id=session_id, principal=TEST_PRINCIPAL
+        )
+    )
+
+
+def test_an_expired_attempt_leaves_no_evidence_and_can_be_repeated(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id)
+    voided = _attempt(
+        container, tenant, upload, session_id, score=0.0, retry_allowed=True, with_photo=False
+    )
+    assert voided.liveness_retry_allowed is True and voided.liveness_passed is False
+    assert voided.steps == {} and voided.evidence_ids == ()
+    assert voided.as_dict()["liveness"]["retry_allowed"] is True
+    stored = container.sessions.get(tenant, SessionId(session_id))
+    assert [e for e in stored.evidences if str(e.kind) == "LIVENESS"] == []
+    assert len(_events(container, tenant, session_id, "LIVENESS_ATTEMPT_VOID")) == 1
+
+    passed = _attempt(container, tenant, upload, session_id, score=0.97)
+    assert passed.liveness_passed is True and passed.liveness_retry_allowed is False
+    stored = container.sessions.get(tenant, SessionId(session_id))
+    verdicts = {str(e.kind): str(e.verdict) for e in stored.evidences}
+    assert verdicts["LIVENESS"] == "PASS" and verdicts["FACE_MATCH"] == "PASS"
+    assert stored.step("liveness_check").state is StepState.SUCCEEDED
+
+
+def test_an_expired_and_abandoned_liveness_is_never_approved(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id)
+    _attempt(container, tenant, upload, session_id, score=0.0, retry_allowed=True, with_photo=False)
+    result = _resolve(container, tenant, session_id)
+    codes = {r["code"] for r in result.reasons}
+    assert "MISSING_REQUIRED_EVIDENCE" in codes
+    assert result.state == str(SessionState.PENDING_REVIEW)
+    assert result.review_case_id is not None
+
+
+def test_a_detected_injection_stays_terminal_even_if_the_adapter_allows_a_retry(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    from dataclasses import replace
+
+    session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id)
+    real = container.liveness
+
+    class _Lenient:
+        def get_result(self, *args: Any, **kwargs: Any) -> Any:
+            return replace(real.get_result(*args, **kwargs), retry_allowed=True)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(real, name)
+
+    object.__setattr__(container, "liveness", _Lenient())
+    try:
+        result = _attempt(
+            container, tenant, upload, session_id, score=0.99, injection=True, with_photo=False
+        )
+    finally:
+        object.__setattr__(container, "liveness", real)
+    assert result.liveness_retry_allowed is False and result.injection_detected is True
+    assert result.steps["liveness_check"] == str(StepState.NEGATIVE)
+    with pytest.raises(DomainError):
+        _start_liveness(container, tenant, session_id)
+
+
+def test_a_low_score_is_a_real_rejection_and_cannot_be_repeated(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id)
+    result = _attempt(container, tenant, upload, session_id, score=0.50, with_photo=False)
+    assert result.liveness_retry_allowed is False
+    assert result.steps["liveness_check"] == str(StepState.NEGATIVE)
+    with pytest.raises(DomainError):
+        _start_liveness(container, tenant, session_id)
+
+
+def test_selfie_is_rejected_when_the_liveness_step_is_already_closed(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    session_id = _start(container).session_id
+    started = _start_liveness(container, tenant, session_id)
+    session = container.sessions.get(tenant, SessionId(session_id))
+    closed = tuple(
+        dataclasses.replace(step, state=StepState.NEGATIVE)
+        if step.step_id == "liveness_check"
+        else step
+        for step in session.steps
+    )
+    container.sessions.save(dataclasses.replace(session, steps=closed))
+    with pytest.raises(DomainError):
         SubmitSelfie(container).execute(
             _selfie_command(container, tenant, upload, session_id, started.provider_session_id)
         )
-        photos.append(photo)
+
+
+def test_a_failed_final_save_leaves_no_step_events(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id)
+    before = len(container.sessions.audit_trail(tenant, SessionId(session_id)))
+    started = _start_liveness(container, tenant, session_id)
+    photo = _photo(container, tenant, session_id, "foto")
+    container.liveness.script(started.provider_session_id, score=0.97, audited_image=photo)
+    command = _selfie_command(container, tenant, upload, session_id, started.provider_session_id)
+    with _FailingSave(container, fail_on=4), pytest.raises(RuntimeError):
+        SubmitSelfie(container).execute(command)
+    trail = container.sessions.audit_trail(tenant, SessionId(session_id))
+    # La creación y el uso de la prueba de vida sí se guardaron antes; los pasos, no.
+    assert [str(e.event_type) for e in trail[before:]] == [
+        "LIVENESS_SESSION_CREATED",
+        "LIVENESS_SESSION_CONSUMED",
+    ]
+    verify_chain(trail)
+
+
+def test_a_provider_failure_leaves_the_used_attempt_audited(
+    container: Container, tenant: TenantId, upload: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id)
+    started = _start_liveness(container, tenant, session_id)
+
+    def _down(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("proveedor caído")
+
+    monkeypatch.setattr(container.liveness, "get_result", _down)
+    with pytest.raises(RuntimeError):
+        SubmitSelfie(container).execute(
+            _selfie_command(container, tenant, upload, session_id, started.provider_session_id)
+        )
+    assert len(_events(container, tenant, session_id, "LIVENESS_SESSION_CONSUMED")) == 1
+    verify_chain(container.sessions.audit_trail(tenant, SessionId(session_id)))
+    # El intento quedó usado, pero la persona puede crear otra prueba de vida.
+    again = _start_liveness(container, tenant, session_id)
+    assert again.provider_session_id != started.provider_session_id
+
+
+def test_liveness_creation_and_use_are_audited_without_the_id(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id)
+    started = _start_liveness(container, tenant, session_id)
+    container.liveness.script(started.provider_session_id, score=0.97)
+    SubmitSelfie(container).execute(
+        _selfie_command(container, tenant, upload, session_id, started.provider_session_id)
+    )
+    trail = container.sessions.audit_trail(tenant, SessionId(session_id))
+    kinds = [str(e.event_type) for e in trail]
+    assert kinds.index("LIVENESS_SESSION_CREATED") < kinds.index("LIVENESS_SESSION_CONSUMED")
+    assert kinds.index("LIVENESS_SESSION_CONSUMED") < kinds.index(
+        "STEP_COMPLETED", kinds.index("LIVENESS_SESSION_CONSUMED")
+    )
+    created = _events(container, tenant, session_id, "LIVENESS_SESSION_CREATED")[0]
+    consumed = _events(container, tenant, session_id, "LIVENESS_SESSION_CONSUMED")[0]
+    assert created.attributes["attempt"] == consumed.attributes["attempt"]
+    assert len(created.attributes["attempt"]) == 16
+    for event in trail:
+        assert started.provider_session_id not in repr(event.attributes)
+        assert started.client_token not in repr(event.attributes)
+    verify_chain(trail)
+
+
+def test_decision_with_a_concurrent_writer_raises_a_concurrency_error(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id)
+    _submit_selfie(container, tenant, upload, session_id)
+    _to_processing(container, tenant, session_id)
+    real = container.sessions
+
+    class _Racing:
+        def audit_trail(self, *args: Any, **kwargs: Any) -> Any:
+            other = real.get(tenant, SessionId(session_id))
+            real.save(dataclasses.replace(other, version=other.version + 1))
+            return real.audit_trail(*args, **kwargs)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(real, name)
+
+    object.__setattr__(container, "sessions", _Racing())
+    try:
+        with pytest.raises(ConcurrencyError):
+            ResolveDecision(container).execute(
+                ResolveDecisionCommand(
+                    tenant_id=tenant.value, session_id=session_id, principal=TEST_PRINCIPAL
+                )
+            )
+    finally:
+        object.__setattr__(container, "sessions", real)
+    assert _events(container, tenant, session_id, "DECISION_ISSUED") == []
+
+
+def test_the_global_liveness_threshold_is_the_floor_for_a_lenient_tenant(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    container.config.register_tenant(  # type: ignore[attr-defined]
+        tenant, {"jurisdiction": "MX", "thresholds": {"liveness_min": 0.80}}
+    )
+    session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id)
+    result = _attempt(container, tenant, upload, session_id, score=0.85, with_photo=False)
+    assert result.liveness_passed is False
+    decision = _resolve(container, tenant, session_id)
+    failed = [r for r in decision.reasons if r["code"] == "PAD_FAILED"]
+    assert failed and failed[0]["threshold"] == pytest.approx(0.90)
+
+
+def test_a_flow_without_liveness_is_never_approved_on_its_own(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id)
+    session = container.sessions.get(tenant, SessionId(session_id))
+    without = tuple(s for s in session.steps if s.step_id != "liveness_check")
+    without = tuple(
+        dataclasses.replace(s, depends_on=tuple(d for d in s.depends_on if d != "liveness_check"))
+        for s in without
+    )
+    container.sessions.save(dataclasses.replace(session, steps=without))
+    result = _resolve(container, tenant, session_id)
+    assert "MISSING_REQUIRED_EVIDENCE" in {r["code"] for r in result.reasons}
+    assert result.state == str(SessionState.PENDING_REVIEW)
+
+
+# --------------------------------------------------------------------------
+# Llamadas simultáneas: ni se repite un rechazo ni se rompe la auditoría
+# --------------------------------------------------------------------------
+
+
+def _evaluate_while(
+    container: Container,
+    tenant: TenantId,
+    upload: Any,
+    session_id: str,
+    meanwhile: Any,
+    *,
+    score: float,
+    retry_allowed: bool = False,
+    similarity: float | None = None,
+) -> Any:
+    """Envía una selfie y ejecuta `meanwhile` justo después de que responde el proveedor."""
+    started = _start_liveness(container, tenant, session_id)
+    command = _selfie_command(container, tenant, upload, session_id, started.provider_session_id)
+    photo = _photo(container, tenant, session_id, "foto")
+    container.liveness.script(
+        started.provider_session_id, score=score, audited_image=photo, retry_allowed=retry_allowed
+    )
+    if similarity is not None:
+        container.face_match.default_similarity = similarity  # type: ignore[attr-defined]
+    real_liveness, real_compare = container.liveness, container.face_match
+
+    class _Liveness:
+        def get_result(self, *args: Any, **kwargs: Any) -> Any:
+            result = real_liveness.get_result(*args, **kwargs)
+            if similarity is None:
+                meanwhile()
+            return result
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(real_liveness, name)
+
+    class _FaceMatch:
+        def compare(self, *args: Any, **kwargs: Any) -> Any:
+            result = real_compare.compare(*args, **kwargs)
+            if similarity is not None:
+                meanwhile()
+            return result
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(real_compare, name)
+
+    object.__setattr__(container, "liveness", _Liveness())
+    object.__setattr__(container, "face_match", _FaceMatch())
+    try:
+        return SubmitSelfie(container).execute(command)
+    finally:
+        object.__setattr__(container, "liveness", real_liveness)
+        object.__setattr__(container, "face_match", real_compare)
+
+
+def test_a_rejection_cannot_be_dodged_by_creating_another_liveness_meanwhile(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id)
+
+    def _another() -> None:
+        with pytest.raises(DomainError):
+            _start_liveness(container, tenant, session_id)
+
+    result = _evaluate_while(container, tenant, upload, session_id, _another, score=0.50)
+    assert result.liveness_passed is False
     stored = container.sessions.get(tenant, SessionId(session_id))
-    reference = stored.artifact(ArtifactSlot.LIVENESS_REFERENCE)
-    assert reference is not None and reference.ref.key == photos[1].key
-    assert not container.storage.exists(tenant, photos[0])
-    assert container.storage.exists(tenant, photos[1])
+    assert stored.step("liveness_check").state is StepState.NEGATIVE
+    assert "PAD_FAILED" in {r["code"] for r in _resolve(container, tenant, session_id).reasons}
+
+
+@pytest.mark.parametrize(
+    ("score", "similarity"), [(0.50, None), (0.97, 0.10)], ids=["liveness", "rostro"]
+)
+def test_a_rejection_that_could_not_be_saved_still_blocks_the_retry(
+    container: Container, tenant: TenantId, upload: Any, score: float, similarity: float | None
+) -> None:
+    session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id)
+
+    def _document() -> None:
+        _submit_document(container, tenant, upload, session_id)
+
+    with pytest.raises(ConcurrencyError):
+        _evaluate_while(
+            container, tenant, upload, session_id, _document, score=score, similarity=similarity
+        )
+    with pytest.raises(DomainError):
+        _start_liveness(container, tenant, session_id)
+    result = _resolve(container, tenant, session_id)
+    assert result.state == str(SessionState.PENDING_REVIEW)
+    verify_chain(container.sessions.audit_trail(tenant, SessionId(session_id)))
+
+
+def test_a_void_attempt_with_a_concurrent_document_keeps_the_chain_valid(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    session_id = _start(container).session_id
+
+    def _document() -> None:
+        _submit_document(container, tenant, upload, session_id)
+
+    voided = _evaluate_while(
+        container, tenant, upload, session_id, _document, score=0.0, retry_allowed=True
+    )
+    assert voided.liveness_retry_allowed is True
+    verify_chain(container.sessions.audit_trail(tenant, SessionId(session_id)))
+    assert _attempt(container, tenant, upload, session_id, score=0.97).liveness_passed is True
+
+
+def test_a_decision_between_the_save_and_its_audit_keeps_the_chain_valid(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    session_id = _start(container).session_id
+    _submit_selfie(container, tenant, upload, session_id)
+    real = container.sessions
+
+    class _Interleaved:
+        fired = False
+
+        def save(self, session: Any, **kwargs: Any) -> Any:
+            saved = real.save(session, **kwargs)
+            if not self.fired and len(session.evidences) >= 3:
+                self.fired = True
+                object.__setattr__(container, "sessions", real)
+                try:
+                    _resolve(container, tenant, session_id)
+                finally:
+                    object.__setattr__(container, "sessions", self)
+            return saved
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(real, name)
+
+    hook = _Interleaved()
+    object.__setattr__(container, "sessions", hook)
+    try:
+        _submit_document(container, tenant, upload, session_id)
+    finally:
+        object.__setattr__(container, "sessions", real)
+    assert hook.fired
+    verify_chain(container.sessions.audit_trail(tenant, SessionId(session_id)))
+
+
+def test_a_selfie_sent_before_the_document_can_be_repeated_and_closed(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    """Sin el documento los pasos no cierran: la persona debe poder repetir y cerrar."""
+    session_id = _start(container).session_id
+    assert _attempt(container, tenant, upload, session_id, score=0.97).liveness_passed is True
+    _submit_document(container, tenant, upload, session_id)
+    assert _attempt(container, tenant, upload, session_id, score=0.97).matched is True
+    # El inquilino de prueba solo emite señales: aprobar es cerrar sin revisión.
+    result = _resolve(container, tenant, session_id)
+    assert result.state == str(SessionState.RETAINED)
+    assert not {"MISSING_REQUIRED_EVIDENCE", "PAD_FAILED"} & {r["code"] for r in result.reasons}

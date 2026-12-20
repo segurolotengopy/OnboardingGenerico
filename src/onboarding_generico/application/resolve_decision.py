@@ -15,17 +15,21 @@ Puntos con consecuencias legales, no solo técnicas:
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from ..domain.decision import Decision, DecisionEngine, DecisionThresholds
 from ..domain.enums import (
+    Capability,
     DecisionIssuer,
     DecisionOutcome,
     DecisionSource,
     EventType,
+    EvidenceKind,
     SessionState,
+    Verdict,
 )
 from ..domain.events import AuditChain
 from ..domain.session import OnboardingSession
@@ -33,6 +37,7 @@ from ..domain.value_objects import SessionId, TenantId
 from ..errors import DomainError
 from ..observability import correlation_scope, get_logger
 from ..ports.events_bus import IntegrationEvent
+from .pending_audit import PendingAudit
 
 if TYPE_CHECKING:  # pragma: no cover
     from ..container import Container
@@ -96,10 +101,22 @@ class ResolveDecision:
             self._c.authorization.assert_authorized(command.principal, tenant_id, "session:decide")
             session = self._c.sessions.get(tenant_id, session_id)
             self._assert_single_decision(session)
+            read_version = session.version
 
+            tenant_thresholds = DecisionThresholds.from_mapping(
+                self._c.config.get_thresholds(tenant_id)
+            )
+            # El umbral global es el piso: el inquilino puede exigir más, nunca menos.
+            thresholds = dataclasses.replace(
+                tenant_thresholds,
+                liveness_min=max(
+                    self._c.settings.liveness_min_score, tenant_thresholds.liveness_min
+                ),
+            )
             engine = DecisionEngine(
-                DecisionThresholds.from_mapping(self._c.config.get_thresholds(tenant_id)),
+                thresholds,
                 issuer=self._c.config.get_decision_issuer(tenant_id),
+                required_kinds=_required_kinds(session),
             )
             trail = self._c.sessions.audit_trail(tenant_id, session_id)
             chain = AuditChain(tenant_id.value, session_id.value, trail)
@@ -112,9 +129,11 @@ class ResolveDecision:
                 evidence_manifest=chain.manifest(),
             )
 
-            session, review_case_id = self._apply(session, decision, chain, command)
-            self._c.sessions.save(session, expected_version=None)
-            self._publish(tenant_id, session, decision, chain)
+            audit = PendingAudit(self._c.sessions, tenant_id, session_id)
+            session, review_case_id = self._apply(session, decision, command, audit)
+            self._c.sessions.save(session, expected_version=read_version)
+            # La auditoría va después de guardar: un guardado fallido no deja eventos huérfanos.
+            self._publish(tenant_id, session, decision, audit.flush())
 
             self._c.telemetry.increment(
                 "decisions_issued",
@@ -154,8 +173,8 @@ class ResolveDecision:
         self,
         session: OnboardingSession,
         decision: Decision,
-        chain: AuditChain,
         command: ResolveDecisionCommand,
+        audit: PendingAudit,
     ) -> tuple[OnboardingSession, str | None]:
         if session.state in {SessionState.CREATED, SessionState.COLLECTING}:
             session = session.transition_to(SessionState.PROCESSING)
@@ -172,39 +191,33 @@ class ResolveDecision:
                 priority=_priority(decision),
             )
             review_case_id = case.case_id
-            self._c.sessions.append_audit_event(
-                chain.append(
-                    EventType.REVIEW_OPENED,
-                    actor=command.principal,
-                    attributes={"case_id": case.case_id, "reasons": list(decision.reason_codes)},
-                )
+            audit.append(
+                EventType.REVIEW_OPENED,
+                actor=command.principal,
+                attributes={"case_id": case.case_id, "reasons": list(decision.reason_codes)},
             )
             return session, review_case_id
 
         if session.state in {SessionState.PROCESSING, SessionState.IN_REVIEW, SessionState.FAILED}:
             session = session.transition_to(SessionState.DECIDED)
 
-        self._c.sessions.append_audit_event(
-            chain.append(
-                EventType.DECISION_ISSUED,
-                actor=command.principal,
-                attributes={
-                    "outcome": str(decision.outcome),
-                    "issuer": str(decision.issuer),
-                    "risk_level": str(decision.risk_level),
-                    "reason_codes": list(decision.reason_codes),
-                    "evidence_manifest": decision.evidence_manifest,
-                },
-            )
+        audit.append(
+            EventType.DECISION_ISSUED,
+            actor=command.principal,
+            attributes={
+                "outcome": str(decision.outcome),
+                "issuer": str(decision.issuer),
+                "risk_level": str(decision.risk_level),
+                "reason_codes": list(decision.reason_codes),
+                "evidence_manifest": decision.evidence_manifest,
+            },
         )
         if command.seal and session.state is SessionState.DECIDED:
             session = session.seal()
-            self._c.sessions.append_audit_event(
-                chain.append(
-                    EventType.RETENTION_APPLIED,
-                    actor=command.principal,
-                    attributes={"retention_state": str(SessionState.RETAINED)},
-                )
+            audit.append(
+                EventType.RETENTION_APPLIED,
+                actor=command.principal,
+                attributes={"retention_state": str(SessionState.RETAINED)},
             )
         return session, review_case_id
 
@@ -233,6 +246,26 @@ class ResolveDecision:
                 },
             )
         )
+
+
+def _required_kinds(session: OnboardingSession) -> tuple[EvidenceKind, ...]:
+    """Evidencias sin las cuales la sesión nunca se aprueba sola.
+
+    Una prueba de vida abandonada, o un flujo con comparación facial y sin liveness, no deja la
+    evidencia que el flujo prometía: el vacío no puede leerse como «nada que objetar».
+    """
+    has_liveness = any(s.capability is Capability.BIOMETRICS_LIVENESS for s in session.steps)
+    has_face_match = any(s.capability is Capability.BIOMETRICS_FACEMATCH for s in session.steps)
+    required: list[EvidenceKind] = []
+    if has_liveness or has_face_match:
+        required.append(EvidenceKind.LIVENESS)
+    liveness_rejected = any(
+        e.kind is EvidenceKind.LIVENESS and e.verdict is Verdict.FAIL for e in session.evidences
+    )
+    # Si el liveness se rechazó, la comparación se omite a propósito: no es evidencia faltante.
+    if has_face_match and not liveness_rejected:
+        required.append(EvidenceKind.FACE_MATCH)
+    return tuple(required)
 
 
 def _needs_review(decision: Decision) -> bool:

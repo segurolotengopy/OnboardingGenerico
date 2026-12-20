@@ -302,6 +302,30 @@ class FlowSpecValidator:
             )
             return
 
+        # Comparar contra una imagen que no superó el reto de vivacidad produce una similitud
+        # alta con una presentación de ataque: la comparación facial debe depender del liveness.
+        liveness_ids = {
+            step.step_id
+            for step in spec.steps
+            if step.capability.capability is Capability.BIOMETRICS_LIVENESS
+        }
+        by_id = {step.step_id: step for step in spec.steps}
+        for index, step in enumerate(spec.steps):
+            if step.capability.capability is not Capability.BIOMETRICS_FACEMATCH:
+                continue
+            if not _depends_on_any(step.step_id, liveness_ids, by_id):
+                errors.append(
+                    ValidationIssue(
+                        check="V4",
+                        severity="error",
+                        message=(
+                            f"el paso '{step.step_id}' compara rostros y no depende, directa ni "
+                            "transitivamente, de un paso de liveness"
+                        ),
+                        path=f"$.steps[{index}].depends_on",
+                    )
+                )
+
         # Todo paso debe ser alcanzable: o es raíz, o alguien depende de él, o
         # depende de alguien. Un paso aislado en una spec con varios pasos es
         # casi siempre un error de edición.
@@ -527,6 +551,21 @@ def assert_tenant_provisioned(
                 spec=spec.key,
                 inactive_providers=unavailable,
             )
+
+
+def _depends_on_any(start: str, targets: set[str], by_id: Mapping[str, StepSpec]) -> bool:
+    """`True` si `start` depende, directa o transitivamente, de alguno de `targets`."""
+    seen: set[str] = set()
+    stack = [d for d in by_id[start].depends_on if d in by_id]
+    while stack:
+        current = stack.pop()
+        if current in targets:
+            return True
+        if current in seen:
+            continue
+        seen.add(current)
+        stack.extend(d for d in by_id[current].depends_on if d in by_id)
+    return False
 
 
 def _find_cycle(spec: FlowSpec) -> list[str]:
