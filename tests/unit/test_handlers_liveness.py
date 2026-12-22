@@ -109,6 +109,40 @@ def _gcp_call(
     return int(status), json.loads(raw)
 
 
+#: Ejemplo canónico ICAO TD1 y los datos que el LLM simulado extrae de él.
+_TD1 = (
+    "I<UTOD231458907<<<<<<<<<<<<<<<\n7408122F1204159UTO<<<<<<<<<<<6\nERIKSSON<<ANNA<MARIA<<<<<<<<<<"
+)
+_CLAIMS = {
+    "first_name": "ANNA MARIA",
+    "last_name": "ERIKSSON",
+    "id_number": "D23145890",
+    "birth_date": "1974-08-12",
+    "expiry_date": "2012-04-15",
+    "issuing_state": "UTO",
+    "nationality": "UTO",
+    "sex": "F",
+}
+
+
+def _submit_document(call: Any, container: Container, tenant: TenantId, session_id: str) -> None:
+    """Procesa la cara frontal por el manejador, como lo haría un cliente."""
+    key = f"sessions/{session_id}/DOC_FRONT"
+    data = b"imagen-frontal"
+    ref = container.storage.put(tenant, key, data, content_type="image/jpeg")
+    container.ocr.script(ref, _TD1)
+    container.mrz.script(ref, _TD1)
+    container.llm.script("MX/INE_2019", dict(_CLAIMS))
+    body = {
+        "slot": "DOC_FRONT",
+        "object_key": key,
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "size_bytes": len(data),
+    }
+    status, result = call(f"/v1/sessions/{session_id}/artifacts", tenant.value, body=body)
+    assert status == 200, result
+
+
 CALLS = pytest.mark.parametrize("call", [_aws_call, _gcp_call], ids=["aws", "gcp"])
 
 
@@ -164,6 +198,7 @@ def test_full_flow_liveness_then_selfie_through_the_handler(
     call: Any, container: Container, tenant: TenantId
 ) -> None:
     session_id = _new_session(container, tenant)
+    _submit_document(call, container, tenant, session_id)
     _, ticket = call(f"/v1/sessions/{session_id}/liveness", tenant.value)
     key = f"sessions/{session_id}/SELFIE"
     data = b"selfie"
@@ -227,3 +262,35 @@ def test_routes_with_request_do_not_answer_422(
     session_id = _new_session(container, tenant)
     status, payload = call(f"/v1/sessions/{session_id}/decision", tenant.value)
     assert status != 422, payload
+
+
+@CALLS
+def test_selfie_before_the_document_is_a_409_with_the_error_envelope(
+    call: Any, container: Container, tenant: TenantId
+) -> None:
+    session_id = _new_session(container, tenant)
+    _, ticket = call(f"/v1/sessions/{session_id}/liveness", tenant.value)
+    key = f"sessions/{session_id}/SELFIE"
+    data = b"selfie"
+    container.storage.put(tenant, key, data, content_type="image/jpeg")
+    body = {
+        "object_key": key,
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "size_bytes": len(data),
+        "liveness_session_id": ticket["liveness_session_id"],
+    }
+    status, payload = call(f"/v1/sessions/{session_id}/selfie", tenant.value, body=body)
+    assert status == 409, payload
+    assert _error_code(payload) == "OG_DOMAIN"
+    assert {"code", "message", "details"} <= set(payload["error"])
+
+
+@CALLS
+def test_decision_with_open_steps_is_a_409_with_the_error_envelope(
+    call: Any, container: Container, tenant: TenantId
+) -> None:
+    session_id = _new_session(container, tenant)
+    status, payload = call(f"/v1/sessions/{session_id}/decision", tenant.value)
+    assert status == 409, payload
+    assert _error_code(payload) == "OG_DOMAIN"
+    assert {"code", "message", "details"} <= set(payload["error"])
