@@ -1321,12 +1321,29 @@ def test_an_expired_and_abandoned_liveness_is_never_approved(
 ) -> None:
     session_id = _start(container).session_id
     _submit_document(container, tenant, upload, session_id)
+    # Prueba de vida abandonada: usada y sin liberar, la persona no puede terminarla.
+    started = _start_liveness(container, tenant, session_id)
+    current = container.sessions.get(tenant, SessionId(session_id))
+    container.sessions.save(
+        current.consume_liveness_session(started.provider_session_id),
+        expected_version=current.version,
+    )
+    result = _resolve(container, tenant, session_id)
+    assert "MISSING_REQUIRED_EVIDENCE" in {r["code"] for r in result.reasons}
+    assert result.state == str(SessionState.PENDING_REVIEW)
+    assert result.review_case_id is not None
+
+
+def test_a_voided_attempt_that_can_still_be_repeated_blocks_the_decision(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    """Una prueba sin evaluar queda liberada: la persona puede terminar, así que no se decide."""
+    session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id)
     _attempt(container, tenant, upload, session_id, score=0.0, retry_allowed=True, with_photo=False)
     with pytest.raises(DomainError) as caught:
         _resolve(container, tenant, session_id)
     assert "liveness_check" in caught.value.details["open_steps"]
-    stored = container.sessions.get(tenant, SessionId(session_id))
-    assert stored.state is not SessionState.DECIDED and stored.evidences
 
 
 def test_a_detected_injection_stays_terminal_even_if_the_adapter_allows_a_retry(
@@ -1620,10 +1637,11 @@ def test_a_rejection_that_could_not_be_saved_still_blocks_the_retry(
         )
     with pytest.raises(DomainError):
         _start_liveness(container, tenant, session_id)
-    # El rechazo no quedó guardado: los pasos siguen abiertos y todavía no se puede decidir.
-    with pytest.raises(DomainError) as caught:
-        _resolve(container, tenant, session_id)
-    assert "liveness_check" in caught.value.details["open_steps"]
+    # La persona ya no puede terminar (la atadura quedó usada): la decisión va a revisión.
+    result = _resolve(container, tenant, session_id)
+    assert result.state == str(SessionState.PENDING_REVIEW)
+    assert result.review_case_id is not None
+    assert "MISSING_REQUIRED_EVIDENCE" in {r["code"] for r in result.reasons}
     verify_chain(container.sessions.audit_trail(tenant, SessionId(session_id)))
 
 
@@ -1818,3 +1836,132 @@ def test_an_unevaluated_attempt_is_voided_with_its_reason(
     _attempt(container, tenant, upload, session_id, score=0.0, retry_allowed=True, with_photo=False)
     void = _events(container, tenant, session_id, "LIVENESS_ATTEMPT_VOID")[0]
     assert void.attributes["reason"] == "not_evaluated"
+
+
+def _scripted_document(
+    container: Container, tenant: TenantId, upload: Any, session_id: str, **ocr: Any
+) -> None:
+    key = f"sessions/{session_id}/DOC_FRONT"
+    ref, digest, size = upload(container, tenant, key, b"imagen-frontal")
+    container.ocr.script(ref, TD1_CANONICAL, **ocr)
+    container.mrz.script(ref, TD1_CANONICAL)
+    container.llm.script("MX/INE_2019", dict(CLAIMS))
+    SubmitDocument(container).execute(
+        SubmitDocumentCommand(
+            tenant_id=tenant.value,
+            session_id=session_id,
+            slot="DOC_FRONT",
+            object_key=key,
+            sha256=digest,
+            size_bytes=size,
+            principal=TEST_PRINCIPAL,
+        )
+    )
+
+
+def test_a_doubtful_document_reading_goes_to_review_instead_of_a_dead_end(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    session_id = _start(container).session_id
+    _scripted_document(container, tenant, upload, session_id, confidence=0.30)
+    _submit_selfie(container, tenant, upload, session_id)
+    result = _resolve(container, tenant, session_id)
+    assert result.state == str(SessionState.PENDING_REVIEW)
+    assert result.review_case_id is not None
+    codes = {r["code"] for r in result.reasons}
+    assert {"MISSING_REQUIRED_EVIDENCE", "OCR_LOW_CONFIDENCE"} <= codes
+
+
+def _set_steps(
+    container: Container, tenant: TenantId, session_id: str, state: StepState, *step_ids: str
+) -> None:
+    """Deja los pasos indicados en ese estado, como tras un fallo del proveedor."""
+    session = container.sessions.get(tenant, SessionId(session_id))
+    steps = tuple(
+        dataclasses.replace(s, state=state) if s.step_id in step_ids else s for s in session.steps
+    )
+    container.sessions.save(dataclasses.replace(session, steps=steps))
+
+
+def test_a_document_failed_by_the_provider_goes_to_review(
+    container: Container, tenant: TenantId, upload: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from onboarding_generico.errors import ProviderError
+
+    session_id = _start(container).session_id
+
+    def _down(*_args: Any, **_kwargs: Any) -> Any:
+        raise ProviderError("proveedor de OCR caído")
+
+    monkeypatch.setattr(container.ocr, "detect_text", _down)
+    with pytest.raises(ProviderError):
+        _submit_document(container, tenant, upload, session_id)
+    _set_steps(container, tenant, session_id, StepState.SUCCEEDED, "document_alignment")
+    _set_steps(container, tenant, session_id, StepState.FAILED, "data_extraction_ocr")
+    _submit_selfie(container, tenant, upload, session_id)
+    result = _resolve(container, tenant, session_id)
+    assert result.state == str(SessionState.PENDING_REVIEW)
+    assert result.review_case_id is not None
+
+
+def test_a_healthy_session_with_the_selfie_pending_still_answers_409(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id)
+    with pytest.raises(DomainError) as caught:
+        _resolve(container, tenant, session_id)
+    assert "liveness_check" in caught.value.details["open_steps"]
+
+
+def test_a_selfie_when_the_liveness_step_is_unreachable_says_so_without_consuming(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id)
+    session = container.sessions.get(tenant, SessionId(session_id))
+    # Con el paso previo de la prueba de vida fallido, esta no podrá correr nunca.
+    reopened = tuple(
+        dataclasses.replace(s, state=StepState.PENDING) if s.step_id == "liveness_check" else s
+        for s in session.steps
+    )
+    container.sessions.save(dataclasses.replace(session, steps=reopened))
+    _set_steps(container, tenant, session_id, StepState.FAILED, "document_alignment")
+    started = _start_liveness(container, tenant, session_id)
+    command = _selfie_command(container, tenant, upload, session_id, started.provider_session_id)
+    with pytest.raises(DomainError, match="ya no puede realizarse"):
+        SubmitSelfie(container).execute(command)
+    stored = container.sessions.get(tenant, SessionId(session_id))
+    assert stored.attributes["liveness"]["consumed"] is False
+
+
+def test_a_failed_audit_after_the_final_save_does_not_void_the_saved_attempt(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id)
+    started = _start_liveness(container, tenant, session_id)
+    photo = _photo(container, tenant, session_id, "foto")
+    container.liveness.script(started.provider_session_id, score=0.97, audited_image=photo)
+    command = _selfie_command(container, tenant, upload, session_id, started.provider_session_id)
+    real = container.sessions
+
+    class _StepAuditDown:
+        def append_audit_event(self, event: Any) -> Any:
+            if str(event.event_type) == "STEP_COMPLETED":
+                raise OSError("auditoría caída")
+            return real.append_audit_event(event)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(real, name)
+
+    object.__setattr__(container, "sessions", _StepAuditDown())
+    try:
+        with pytest.raises(OSError, match="auditoría caída"):
+            SubmitSelfie(container).execute(command)
+    finally:
+        object.__setattr__(container, "sessions", real)
+    stored = container.sessions.get(tenant, SessionId(session_id))
+    assert stored.step("liveness_check").state is StepState.SUCCEEDED
+    assert stored.attributes["liveness"].get("released") is not True
+    assert _events(container, tenant, session_id, "LIVENESS_ATTEMPT_VOID") == []

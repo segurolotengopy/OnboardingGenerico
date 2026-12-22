@@ -172,8 +172,12 @@ class ResolveDecision:
 
     @staticmethod
     def _assert_no_open_steps(session: OnboardingSession) -> None:
-        """Exige que todos los pasos requeridos hayan cerrado antes de decidir."""
-        open_steps = [s.step_id for s in session.steps if s.required and not s.is_terminal]
+        """Exige cerrar los pasos requeridos que la persona todavía puede completar.
+
+        Los que ya no pueden completarse (dependencia dudosa o fallida, prueba de vida
+        perdida) no bloquean: la decisión sigue y deriva a revisión humana.
+        """
+        open_steps = list(session.reachable_required_steps())
         if open_steps:
             raise DomainError(
                 "no se puede decidir: quedan pasos requeridos sin cerrar",
