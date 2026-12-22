@@ -6,6 +6,7 @@ hace por servicio y el error indica el extra concreto.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from functools import lru_cache
 from typing import Any
 
@@ -34,6 +35,18 @@ def firestore_client(project: str, database: str = "(default)") -> Any:
     """
     module = require("google.cloud.firestore", "google-cloud-firestore")
     return module.Client(project=project, database=database)
+
+
+def firestore_transactional(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """Envuelve `fn(transaction)` con el decorador transaccional del SDK.
+
+    El SDK reejecuta `fn` ante `Aborted`, así que `fn` no debe tener efectos
+    externos. Se importa dentro de la función para no exigir el extra al
+    importar el paquete.
+    """
+    module = require("google.cloud.firestore", "google-cloud-firestore")
+    wrapped: Callable[..., Any] = module.transactional(fn)
+    return wrapped
 
 
 @lru_cache(maxsize=1)
@@ -84,6 +97,7 @@ __all__ = [
     "EXTRA",
     "documentai_client",
     "firestore_client",
+    "firestore_transactional",
     "kms_client",
     "publisher_client",
     "require",

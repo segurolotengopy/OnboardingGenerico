@@ -39,7 +39,15 @@ from ...domain.enums import Capability, SessionState
 from ...domain.events import AuditEvent
 from ...domain.session import OnboardingSession
 from ...domain.value_objects import ObjectRef, ProviderRef, SessionId, TenantId
-from ...errors import ConfigurationError, DecryptionError, LockAcquisitionError
+from ...errors import (
+    AuditSequenceConflictError,
+    ConcurrencyError,
+    ConfigurationError,
+    DecryptionError,
+    LockAcquisitionError,
+    TenantIsolationError,
+    ValidationError,
+)
 from ...ports.crypto import FieldCipher, KeyProvider
 from ...ports.object_storage import ObjectStorage
 from ...ports.repository import (
@@ -50,7 +58,33 @@ from ...ports.repository import (
     SessionRepository,
 )
 from ...ports.secrets import SecretsProvider
-from ._client import firestore_client, kms_client, secret_manager_client, storage_client
+from ..session_codec import (
+    audit_event_from_document,
+    audit_event_to_document,
+    session_from_document,
+    session_to_document,
+)
+from ._client import (
+    firestore_client,
+    firestore_transactional,
+    kms_client,
+    secret_manager_client,
+    storage_client,
+)
+
+
+def _has_class_name(exc: BaseException | None, name: str) -> bool:
+    """Indica si `exc` (o su causa encadenada) es de una clase con ese nombre.
+
+    Se compara por nombre para no importar `google.api_core` a nivel de módulo.
+    """
+    seen = 0
+    while exc is not None and seen < 5:
+        if any(cls.__name__ == name for cls in type(exc).__mro__):
+            return True
+        exc = exc.__cause__ or exc.__context__
+        seen += 1
+    return False
 
 
 def _tenant_root(db: Any, tenant_id: TenantId) -> Any:
@@ -85,15 +119,23 @@ class FirestoreSessionRepository(SessionRepository):
             )
         return session
 
+    def _decode(self, tenant_id: TenantId, snapshot: Any) -> OnboardingSession:
+        data = snapshot.to_dict() or {}
+        aggregate = data.get("aggregate")
+        if not isinstance(aggregate, Mapping):
+            raise ValidationError("el documento de sesión no tiene agregado", field="aggregate")
+        return session_from_document(aggregate, tenant_id=tenant_id)
+
     def find(self, tenant_id: TenantId, session_id: SessionId) -> OnboardingSession | None:
-        raise NotImplementedError(
-            "Falta decidir la estrategia de lectura del agregado. En DynamoDB una sola Query con "
-            "begins_with trae cabecera, pasos, artefactos y evidencias; en Firestore serían "
-            "subcolecciones separadas y por tanto varias lecturas. Las opciones son: (a) "
-            "desnormalizar todo en un único documento, con el tope de 1 MiB por documento y "
-            "contención de escritura; (b) subcolecciones y varias lecturas por sesión. Es una "
-            "decisión de coste y latencia que depende del tamaño real del expediente."
+        snapshot = (
+            _tenant_root(self._db(), tenant_id)
+            .collection("sessions")
+            .document(session_id.value)
+            .get()
         )
+        if not snapshot.exists:
+            return None
+        return self._decode(tenant_id, snapshot)
 
     def save(
         self, session: OnboardingSession, *, expected_version: int | None = None
@@ -104,40 +146,44 @@ class FirestoreSessionRepository(SessionRepository):
             .collection("sessions")
             .document(session.session_id.value)
         )
+        # Campos de consulta en la raíz (con índice); el agregado completo va
+        # codificado en `aggregate`. `created_at` es una fecha nativa para
+        # poder ordenar y comparar en las consultas.
         payload = {
             "state": str(session.state),
-            "version": session.version,
-            "country": session.country,
-            "document_type": str(session.document_type),
-            "tier": session.tier,
-            "spec_key": session.spec_ref.key,
-            "spec_version": session.spec_ref.version,
-            "spec_hash": session.spec_ref.content_hash,
             "created_at": session.created_at,
-            "expires_at": session.expires_at,
             "external_ref": session.external_ref,
-            # Número de secuencia explícito: Eventarc no garantiza orden, así
-            # que el consumidor reordena por este campo.
-            "sequence": session.version,
+            "version": session.version,
+            "aggregate": session_to_document(session),
         }
 
-        transaction = db.transaction()
-
-        @transaction
         def _write(tx: Any) -> None:
-            from ...errors import ConcurrencyError
-
+            # Todas las lecturas antes de cualquier escritura y sin efectos
+            # externos: el SDK puede reejecutar esta función ante `Aborted`.
             if expected_version is not None:
                 snapshot = document.get(transaction=tx)
-                actual = snapshot.get("version") if snapshot.exists else 0
+                actual = int((snapshot.to_dict() or {}).get("version", 0)) if snapshot.exists else 0
                 if actual != expected_version:
                     raise ConcurrencyError(
                         "otro escritor avanzó la versión de la sesión",
                         expected_version=expected_version,
                         actual_version=actual,
                     )
-            tx.set(document, payload, merge=True)
+            tx.set(document, payload)
 
+        try:
+            firestore_transactional(_write)(db.transaction())
+        except ConcurrencyError:
+            raise
+        except Exception as exc:
+            if _has_class_name(exc, "Aborted"):
+                # Con contención persistente el SDK agota los reintentos y
+                # lanza `ValueError` encadenado a `Aborted`.
+                raise ConcurrencyError(
+                    "otro escritor avanzó la versión de la sesión",
+                    expected_version=expected_version,
+                ) from exc
+            raise
         return session
 
     def list_by_state(
@@ -149,23 +195,11 @@ class FirestoreSessionRepository(SessionRepository):
         older_than: datetime | None = None,
     ) -> tuple[OnboardingSession, ...]:
         db = self._db()
-        query = (
-            _tenant_root(db, tenant_id)
-            .collection("sessions")
-            .where("state", "==", str(state))
-            .order_by("created_at")
-            .limit(limit)
-        )
+        query = _tenant_root(db, tenant_id).collection("sessions").where("state", "==", str(state))
         if older_than is not None:
             query = query.where("created_at", "<", older_than)
-        documents = list(query.stream())
-        if not documents:
-            return ()
-        raise NotImplementedError(
-            "Misma decisión pendiente que en `find`: cómo se rehidrata el agregado. Aquí además "
-            "hay que decidir si esta consulta devuelve el agregado completo (N+1 lecturas de "
-            "subcolección) o una proyección ligera."
-        )
+        query = query.order_by("created_at").limit(limit)
+        return tuple(self._decode(tenant_id, document) for document in query.stream())
 
     def find_by_external_ref(
         self, tenant_id: TenantId, external_ref: str
@@ -180,51 +214,55 @@ class FirestoreSessionRepository(SessionRepository):
         )
         if not results:
             return None
-        return self.find(tenant_id, SessionId(results[0].id))
+        return self._decode(tenant_id, results[0])
 
     def append_audit_event(self, event: AuditEvent) -> AuditEvent:
         """Append-only con `create()`: falla si el documento ya existe."""
         db = self._db()
-        (
+        reference = (
             _tenant_root(db, TenantId(event.tenant_id))
             .collection("audit")
             .document(f"{event.session_id}-{event.sequence:06d}")
-            .create(
-                {
-                    "event_id": event.event_id,
-                    "session_id": event.session_id,
-                    "event_type": str(event.event_type),
-                    "actor": event.actor,
-                    "occurred_at": event.occurred_at,
-                    "sequence": event.sequence,
-                    "previous_hash": event.previous_hash,
-                    "event_hash": event.event_hash,
-                    "attributes": dict(event.attributes),
-                }
-            )
         )
+        try:
+            reference.create(audit_event_to_document(event))
+        except Exception as exc:
+            if _has_class_name(exc, "AlreadyExists"):
+                raise AuditSequenceConflictError(
+                    "ese número de secuencia ya está ocupado en la cadena de auditoría",
+                    session_id=event.session_id,
+                    sequence=event.sequence,
+                ) from exc
+            raise
         return event
 
     def audit_trail(self, tenant_id: TenantId, session_id: SessionId) -> tuple[AuditEvent, ...]:
         db = self._db()
-        list(
+        documents = (
             _tenant_root(db, tenant_id)
             .collection("audit")
             .where("session_id", "==", session_id.value)
             .order_by("sequence")
             .stream()
         )
-        raise NotImplementedError(
-            "Falta decidir si la traza se reconstruye a `AuditEvent` verificando la cadena en cada "
-            "lectura o solo al sellar. En Firestore cada verificación son N lecturas facturables."
-        )
+        events = []
+        for document in documents:
+            data = document.to_dict() or {}
+            if data.get("tenant_id") != tenant_id.value:
+                raise TenantIsolationError("el evento no pertenece al inquilino solicitado")
+            events.append(audit_event_from_document(data))
+        events.sort(key=lambda e: e.sequence)
+        return tuple(events)
 
     def delete_session_data(self, tenant_id: TenantId, session_id: SessionId) -> int:
-        raise NotImplementedError(
-            "Firestore no borra subcolecciones en cascada: hay que enumerarlas y borrarlas. Falta "
-            "decidir si el borrado va en línea (latencia proporcional al expediente) o se delega "
-            "a un trabajo por lotes con reintentos. El SLA de supresión determina la elección."
+        """Borra el expediente y **conserva** la auditoría (la marca de purga es de W8)."""
+        document = (
+            _tenant_root(self._db(), tenant_id).collection("sessions").document(session_id.value)
         )
+        if not document.get().exists:
+            return 0
+        document.delete()
+        return 1
 
     def list_session_ids(self, tenant_id: TenantId, *, limit: int = 1000) -> tuple[SessionId, ...]:
         db = self._db()
@@ -594,6 +632,8 @@ class GcsObjectStorage(ObjectStorage):
     def presign_get(self, tenant_id: TenantId, ref: ObjectRef, *, ttl_seconds: int = 900) -> str:
         from datetime import timedelta
 
+        if not ref.key.startswith(f"tenants/{tenant_id.value}/"):
+            raise TenantIsolationError("el objeto no pertenece al inquilino solicitado")
         url: str = (
             self._bucket()
             .blob(ref.key)
@@ -616,11 +656,25 @@ class GcsObjectStorage(ObjectStorage):
         return deleted
 
     def delete_prefix(self, tenant_id: TenantId, prefix: str) -> int:
+        """Borra todas las generaciones de cada objeto bajo el prefijo del inquilino.
+
+        Devuelve cuántas generaciones se borraron; una ya inexistente no cuenta.
+        """
         bucket = self._bucket()
-        blobs = list(bucket.list_blobs(prefix=self._scoped(tenant_id, prefix)))
-        for blob in blobs:
-            blob.delete()
-        return len(blobs)
+        scoped = self._scoped(tenant_id, prefix)
+        tenant_prefix = f"tenants/{tenant_id.value}/"
+        deleted = 0
+        for blob in list(bucket.list_blobs(prefix=scoped, versions=True)):
+            if not blob.name.startswith(tenant_prefix):
+                continue  # nunca salir del prefijo del inquilino
+            try:
+                bucket.delete_blob(blob.name, generation=blob.generation)
+            except Exception as exc:
+                if _has_class_name(exc, "NotFound"):
+                    continue
+                raise
+            deleted += 1
+        return deleted
 
 
 def _kms_aad(tenant_id: TenantId, purpose: str) -> bytes:
