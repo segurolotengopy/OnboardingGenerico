@@ -167,3 +167,33 @@ def test_audit_sequence_conflict_error() -> None:
     error = AuditSequenceConflictError("conflicto")
     assert isinstance(error, ConcurrencyError)
     assert error.code == "OG_AUDIT_SEQUENCE_CONFLICT"
+
+
+@pytest.mark.parametrize("field", ["subject", "spec_ref", "steps", "created_at", "attributes"])
+def test_session_document_missing_field_is_a_validation_error(field: str) -> None:
+    doc = session_to_document(_session())
+    del doc[field]
+    with pytest.raises(ValidationError) as info:
+        session_from_document(doc, tenant_id=TENANT)
+    assert info.value.details["field"] == field
+    assert "sujeto-1" not in str(info.value.to_dict())
+
+
+def test_nested_missing_field_is_named() -> None:
+    doc = session_to_document(_session())
+    del doc["steps"][0]["capability"]
+    with pytest.raises(ValidationError) as info:
+        session_from_document(doc, tenant_id=TENANT)
+    assert info.value.details["field"] == "capability"
+
+
+@pytest.mark.parametrize("field", ["event_id", "attributes_json", "occurred_at", "event_hash"])
+def test_audit_document_missing_field_is_a_validation_error(field: str) -> None:
+    event = AuditChain("acme", "a" * 32).append(
+        event_type=next(iter(EventType)), actor="sistema", attributes={"n": 1}
+    )
+    doc = audit_event_to_document(event)
+    del doc[field]
+    with pytest.raises(ValidationError) as info:
+        audit_event_from_document(doc)
+    assert info.value.details["field"] == field

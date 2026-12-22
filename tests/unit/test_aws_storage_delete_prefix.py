@@ -264,3 +264,26 @@ def test_reads_by_key_never_leave_the_tenant(s3: _FakeS3, key: str) -> None:
     assert storage.delete_many(TENANT, [foreign]) == 0
     assert s3.presigns == [] and s3.delete_calls == []
     assert len(s3.entries[DOCS]) == 1
+
+
+def test_delete_many_removes_every_version_of_exactly_the_requested_key(s3: _FakeS3) -> None:
+    base = f"tenants/acme/sessions/{SID}"
+    s3.add(BIO, f"{base}/SELFIE", versions=3, marker=True)
+    s3.add(BIO, f"{base}/SELFIE-2", versions=2)  # empieza igual: no debe tocarse
+    s3.add(BIO, f"{base}/SELFIE/hijo")
+    s3.add(DOCS, f"{base}/DOC_FRONT", versions=2)
+    refs = [_ref(BIO, f"{base}/SELFIE"), _ref(DOCS, f"{base}/DOC_FRONT")]
+    assert _storage().delete_many(TENANT, refs) == 2
+    assert sorted({e[0] for e in s3.entries[BIO]}) == [f"{base}/SELFIE-2", f"{base}/SELFIE/hijo"]
+    assert len([e for e in s3.entries[BIO] if e[0] == f"{base}/SELFIE-2"]) == 2
+    assert s3.entries[DOCS] == []
+
+
+def test_delete_many_keeps_the_tenant_filter_and_reports_failures(s3: _FakeS3) -> None:
+    base = f"tenants/acme/sessions/{SID}"
+    s3.add(DOCS, f"tenants/otro/sessions/{SID}/DOC_FRONT", versions=2)
+    s3.add(DOCS, f"{base}/DOC_BACK")
+    s3.fail_keys = {f"{base}/DOC_BACK"}
+    refs = [_ref(DOCS, f"tenants/otro/sessions/{SID}/DOC_FRONT"), _ref(DOCS, f"{base}/DOC_BACK")]
+    assert _storage().delete_many(TENANT, refs) == 0
+    assert len(s3.entries[DOCS]) == 3
