@@ -46,7 +46,7 @@ from ...application.submit_document import SubmitDocument, SubmitDocumentCommand
 from ...application.submit_selfie import SubmitSelfie, SubmitSelfieCommand
 from ...container import Container, build_container
 from ...domain.value_objects import TenantId
-from ...errors import OnboardingError
+from ...errors import OnboardingError, ValidationError
 from ...observability import correlation_scope, get_logger, new_correlation_id
 
 _logger = get_logger("handlers.aws")
@@ -232,9 +232,13 @@ def api_sessions(event: Mapping[str, Any], context: Any) -> dict[str, Any]:
     path = str(event.get("path", "/"))
     body = _body(event)
     authorizer = dict((event.get("requestContext") or {}).get("authorizer") or {})
-    tenant_id = str(authorizer.get("tenant_id") or body.get("tenant_id", ""))
-    principal = str(authorizer.get("principal") or body.get("principal", "svc-requester"))
+    # La identidad sale solo del contexto del autorizador. Nunca del cuerpo: un
+    # cliente podría declarar el inquilino o el principal que quisiera.
+    tenant_id = str(authorizer.get("tenant_id") or "")
+    principal = str(authorizer.get("principal") or "")
     correlation_id = _correlation_id(event)
+    if not tenant_id or not principal:
+        return _error_response(401, "OG_UNAUTHORIZED", "faltan credenciales")
 
     try:
         with correlation_scope(correlation_id=correlation_id, tenant_id=tenant_id or None):
@@ -257,7 +261,7 @@ def api_sessions(event: Mapping[str, Any], context: Any) -> dict[str, Any]:
                 document_result = SubmitDocument(container).execute(
                     SubmitDocumentCommand(
                         tenant_id=tenant_id,
-                        session_id=str(body["session_id"]),
+                        session_id=_session_id_from_path(path),
                         slot=str(body["slot"]),
                         object_key=str(body["object_key"]),
                         sha256=str(body["sha256"]),
@@ -273,7 +277,7 @@ def api_sessions(event: Mapping[str, Any], context: Any) -> dict[str, Any]:
                 liveness_result = StartLiveness(container).execute(
                     StartLivenessCommand(
                         tenant_id=tenant_id,
-                        session_id=path.rstrip("/").split("/")[-2],
+                        session_id=_session_id_from_path(path),
                         principal=principal,
                         correlation_id=correlation_id,
                     )
@@ -284,7 +288,7 @@ def api_sessions(event: Mapping[str, Any], context: Any) -> dict[str, Any]:
                 selfie_result = SubmitSelfie(container).execute(
                     SubmitSelfieCommand(
                         tenant_id=tenant_id,
-                        session_id=str(body["session_id"]),
+                        session_id=_session_id_from_path(path),
                         object_key=str(body["object_key"]),
                         sha256=str(body["sha256"]),
                         liveness_session_id=body.get("liveness_session_id"),
@@ -299,7 +303,7 @@ def api_sessions(event: Mapping[str, Any], context: Any) -> dict[str, Any]:
                 decision = ResolveDecision(container).execute(
                     ResolveDecisionCommand(
                         tenant_id=tenant_id,
-                        session_id=str(body["session_id"]),
+                        session_id=_session_id_from_path(path),
                         principal=principal,
                         correlation_id=correlation_id,
                     )
@@ -342,6 +346,16 @@ def api_sessions(event: Mapping[str, Any], context: Any) -> dict[str, Any]:
 # --------------------------------------------------------------------------
 # Auxiliares
 # --------------------------------------------------------------------------
+
+
+def _session_id_from_path(path: str) -> str:
+    """Identificador de sesión de la ruta `.../sessions/{id}/...`; nunca del cuerpo."""
+    segments = [segment for segment in path.split("/") if segment]
+    if "sessions" in segments:
+        index = segments.index("sessions") + 1
+        if index < len(segments):
+            return segments[index]
+    raise ValidationError("falta el identificador de sesión en la ruta", field="session_id")
 
 
 def _body(event: Mapping[str, Any]) -> dict[str, Any]:
