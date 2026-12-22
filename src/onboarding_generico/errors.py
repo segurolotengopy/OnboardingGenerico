@@ -160,6 +160,12 @@ class ConcurrencyError(OnboardingError):
     http_status = 409
 
 
+class AuditSequenceConflictError(ConcurrencyError):
+    """Otro escritor ya ocupó ese número de secuencia en la cadena de auditoría."""
+
+    code = "OG_AUDIT_SEQUENCE_CONFLICT"
+
+
 class LockAcquisitionError(OnboardingError):
     """No se pudo adquirir el mutex distribuido."""
 
