@@ -133,8 +133,10 @@ class SubmitSelfie:
                 raise DomainError("la sesión no tiene una prueba de vida pendiente")
             liveness_step = _find_step(session, Capability.BIOMETRICS_LIVENESS)
             if liveness_step is not None and not session.can_run(liveness_step):
-                # Sin el documento el paso no puede cerrar: se rechaza sin consumir el id.
-                raise DomainError("el documento debe procesarse antes de la prueba de vida")
+                # El paso no puede correr: se rechaza sin consumir el id.
+                if session.is_reachable(liveness_step):
+                    raise DomainError("el documento debe procesarse antes de la prueba de vida")
+                raise DomainError("la prueba de vida ya no puede realizarse en esta sesión")
             # 2. Comprobar la selfie y su integridad (I6) sin escribir nada: una
             #    carga ausente no quema el id.
             selfie_ref = self._resolve_selfie(tenant_id, command)
@@ -148,7 +150,7 @@ class SubmitSelfie:
             except Exception:
                 # Un fallo técnico no le quita el intento a la persona; un rechazo que no
                 # se pudo guardar, sí: si no, bastaría provocar el fallo para repetir.
-                if not attempt.rejected:
+                if not attempt.rejected and not attempt.saved:
                     self._release_after_failure(
                         tenant_id, session_id, provider_session_id, command.principal
                     )
@@ -271,6 +273,8 @@ class SubmitSelfie:
             # depende): no quedó evidencia, así que hará falta otra prueba de vida.
             session = session.release_liveness_session(provider_session_id)
         self._c.sessions.save(session, expected_version=stored_version)
+        # Con el resultado ya guardado, un fallo de la auditoría no anula ni libera el intento.
+        attempt.saved = True
         audit.flush()
         self._c.telemetry.observe("liveness_score", liveness.score)
         if liveness.passed:
@@ -526,10 +530,14 @@ _RELEASE_ATTEMPTS = 3
 
 @dataclass(slots=True)
 class _Attempt:
-    """Prueba de vida en evaluación; `rejected` indica que ya hubo un rechazo real."""
+    """Prueba de vida en evaluación.
+
+    `rejected` indica que ya hubo un rechazo real; `saved`, que el resultado final ya se guardó.
+    """
 
     provider_session_id: str
     rejected: bool = False
+    saved: bool = False
 
 
 def _provider_id(session: OnboardingSession) -> str:
