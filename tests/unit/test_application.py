@@ -475,6 +475,7 @@ def test_reference_photo_is_registered_with_the_same_purge_date_as_the_selfie(
     from onboarding_generico.domain.enums import ArtifactSlot, DataClass
 
     session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id)
     _submit_selfie(container, tenant, upload, session_id)
     session = container.sessions.get(tenant, SessionId(session_id))
     selfie = session.artifact(ArtifactSlot.SELFIE)
@@ -494,6 +495,7 @@ def test_purge_deletes_the_reference_photo(
     from onboarding_generico.domain.enums import ArtifactSlot
 
     session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id)
     _submit_selfie(container, tenant, upload, session_id)
     reference = container.sessions.get(tenant, SessionId(session_id)).artifact(
         ArtifactSlot.LIVENESS_REFERENCE
@@ -539,6 +541,7 @@ def test_selfie_artifact_has_purge_date(
     from onboarding_generico.domain.enums import ArtifactSlot
 
     session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id)
     _submit_selfie(container, tenant, upload, session_id)
     session = container.sessions.get(tenant, SessionId(session_id))
     selfie = session.artifact(ArtifactSlot.SELFIE)
@@ -689,6 +692,7 @@ def test_liveness_id_is_consumed_before_the_provider_is_called(
     container: Container, tenant: TenantId, upload: Any
 ) -> None:
     session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id)
     started = _start_liveness(container, tenant, session_id)
     command = _selfie_command(container, tenant, upload, session_id, started.provider_session_id)
     seen: dict[str, Any] = {}
@@ -711,6 +715,7 @@ def test_rebinding_replaces_the_previous_liveness_session(
     container: Container, tenant: TenantId, upload: Any
 ) -> None:
     session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id)
     first = _start_liveness(container, tenant, session_id)
     second = _start_liveness(container, tenant, session_id)
     assert first.provider_session_id != second.provider_session_id
@@ -751,6 +756,7 @@ def test_missing_upload_does_not_burn_the_liveness_id(
     container: Container, tenant: TenantId, upload: Any
 ) -> None:
     session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id)
     started = _start_liveness(container, tenant, session_id)
     good = _selfie_command(container, tenant, upload, session_id, started.provider_session_id)
     missing = dataclasses.replace(good, object_key=f"sessions/{session_id}/SIN-CARGA")
@@ -778,7 +784,11 @@ def test_invalid_id_does_not_reveal_whether_the_upload_exists(
 def test_concurrent_selfie_during_document_processing_keeps_the_id_consumed(
     container: Container, tenant: TenantId, upload: Any
 ) -> None:
-    """`SubmitDocument` guardaba una copia vieja y revertía `consumed` a False."""
+    """`SubmitDocument` guardaba una copia vieja y revertía `consumed` a False.
+
+    La selfie concurrente se simula guardando el consumo directo en el repositorio: por la vía
+    normal se rechazaría, porque el documento aún no cerró sus pasos.
+    """
     session_id = _start(container).session_id
     started = _start_liveness(container, tenant, session_id)
     command = _selfie_command(container, tenant, upload, session_id, started.provider_session_id)
@@ -794,7 +804,11 @@ def test_concurrent_selfie_during_document_processing_keeps_the_id_consumed(
             def wrapper(*args: Any, **kwargs: Any) -> Any:
                 if not fired:
                     fired.append(True)
-                    SubmitSelfie(container).execute(command)  # selfie concurrente
+                    current = container.sessions.get(tenant, SessionId(session_id))
+                    container.sessions.save(
+                        current.consume_liveness_session(started.provider_session_id),
+                        expected_version=current.version,
+                    )  # consumo concurrente
                 return attr(*args, **kwargs)
 
             return wrapper
@@ -892,6 +906,7 @@ def test_decision_requires_an_intact_audit_chain(
 
     session_id = _start(container).session_id
     _submit_document(container, tenant, upload, session_id)
+    _submit_selfie(container, tenant, upload, session_id)
     _to_processing(container, tenant, session_id)
 
     trail = container.sessions.audit_trail(tenant, SessionId(session_id))
@@ -1133,6 +1148,7 @@ def test_reference_photo_is_deleted_when_it_cannot_be_registered(
 ) -> None:
     """Sin artefacto no hay fecha de purga: la foto no puede quedar en el almacén."""
     session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id)
     started = _start_liveness(container, tenant, session_id)
     command = _selfie_command(container, tenant, upload, session_id, started.provider_session_id)
     photo = _photo(container, tenant, session_id, "foto")
@@ -1306,11 +1322,11 @@ def test_an_expired_and_abandoned_liveness_is_never_approved(
     session_id = _start(container).session_id
     _submit_document(container, tenant, upload, session_id)
     _attempt(container, tenant, upload, session_id, score=0.0, retry_allowed=True, with_photo=False)
-    result = _resolve(container, tenant, session_id)
-    codes = {r["code"] for r in result.reasons}
-    assert "MISSING_REQUIRED_EVIDENCE" in codes
-    assert result.state == str(SessionState.PENDING_REVIEW)
-    assert result.review_case_id is not None
+    with pytest.raises(DomainError) as caught:
+        _resolve(container, tenant, session_id)
+    assert "liveness_check" in caught.value.details["open_steps"]
+    stored = container.sessions.get(tenant, SessionId(session_id))
+    assert stored.state is not SessionState.DECIDED and stored.evidences
 
 
 def test_a_detected_injection_stays_terminal_even_if_the_adapter_allows_a_retry(
@@ -1387,10 +1403,13 @@ def test_a_failed_final_save_leaves_no_step_events(
         SubmitSelfie(container).execute(command)
     trail = container.sessions.audit_trail(tenant, SessionId(session_id))
     # La creación y el uso de la prueba de vida sí se guardaron antes; los pasos, no.
+    # El fallo técnico libera la prueba y la anula en la auditoría, con su motivo.
     assert [str(e.event_type) for e in trail[before:]] == [
         "LIVENESS_SESSION_CREATED",
         "LIVENESS_SESSION_CONSUMED",
+        "LIVENESS_ATTEMPT_VOID",
     ]
+    assert trail[-1].attributes["reason"] == "technical_failure"
     verify_chain(trail)
 
 
@@ -1496,7 +1515,12 @@ def test_a_flow_without_liveness_is_never_approved_on_its_own(
     session = container.sessions.get(tenant, SessionId(session_id))
     without = tuple(s for s in session.steps if s.step_id != "liveness_check")
     without = tuple(
-        dataclasses.replace(s, depends_on=tuple(d for d in s.depends_on if d != "liveness_check"))
+        dataclasses.replace(
+            s,
+            depends_on=tuple(d for d in s.depends_on if d != "liveness_check"),
+            # Los pasos que quedaban abiertos se cierran: decidir exige que no haya ninguno.
+            state=s.state if s.is_terminal else StepState.SKIPPED,
+        )
         for s in without
     )
     container.sessions.save(dataclasses.replace(session, steps=without))
@@ -1596,8 +1620,10 @@ def test_a_rejection_that_could_not_be_saved_still_blocks_the_retry(
         )
     with pytest.raises(DomainError):
         _start_liveness(container, tenant, session_id)
-    result = _resolve(container, tenant, session_id)
-    assert result.state == str(SessionState.PENDING_REVIEW)
+    # El rechazo no quedó guardado: los pasos siguen abiertos y todavía no se puede decidir.
+    with pytest.raises(DomainError) as caught:
+        _resolve(container, tenant, session_id)
+    assert "liveness_check" in caught.value.details["open_steps"]
     verify_chain(container.sessions.audit_trail(tenant, SessionId(session_id)))
 
 
@@ -1605,6 +1631,7 @@ def test_a_void_attempt_with_a_concurrent_document_keeps_the_chain_valid(
     container: Container, tenant: TenantId, upload: Any
 ) -> None:
     session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id)
 
     def _document() -> None:
         _submit_document(container, tenant, upload, session_id)
@@ -1621,6 +1648,7 @@ def test_a_decision_between_the_save_and_its_audit_keeps_the_chain_valid(
     container: Container, tenant: TenantId, upload: Any
 ) -> None:
     session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id)
     _submit_selfie(container, tenant, upload, session_id)
     real = container.sessions
 
@@ -1651,15 +1679,142 @@ def test_a_decision_between_the_save_and_its_audit_keeps_the_chain_valid(
     verify_chain(container.sessions.audit_trail(tenant, SessionId(session_id)))
 
 
-def test_a_selfie_sent_before_the_document_can_be_repeated_and_closed(
+def test_a_selfie_sent_before_the_document_is_rejected_without_consuming_the_id(
     container: Container, tenant: TenantId, upload: Any
 ) -> None:
-    """Sin el documento los pasos no cierran: la persona debe poder repetir y cerrar."""
+    """Sin el documento la prueba de vida no puede correr: 409 y el id sigue siendo utilizable."""
     session_id = _start(container).session_id
-    assert _attempt(container, tenant, upload, session_id, score=0.97).liveness_passed is True
+    started = _start_liveness(container, tenant, session_id)
+    command = _selfie_command(container, tenant, upload, session_id, started.provider_session_id)
+    spy = _SpyFaceMatch(container.face_match)
+    object.__setattr__(container, "face_match", spy)
+    with pytest.raises(DomainError, match="el documento debe procesarse antes"):
+        SubmitSelfie(container).execute(command)
+    assert spy.calls == 0
+    stored = container.sessions.get(tenant, SessionId(session_id))
+    assert stored.attributes["liveness"]["consumed"] is False
+    assert _events(container, tenant, session_id, "STEP_COMPLETED") == []
+    assert _events(container, tenant, session_id, "LIVENESS_SESSION_CONSUMED") == []
+
+    # Con el documento procesado, el mismo id sirve y la sesión se puede decidir.
     _submit_document(container, tenant, upload, session_id)
-    assert _attempt(container, tenant, upload, session_id, score=0.97).matched is True
+    photo = _photo(container, tenant, session_id, "foto")
+    container.liveness.script(started.provider_session_id, score=0.97, audited_image=photo)
+    assert SubmitSelfie(container).execute(command).matched is True
     # El inquilino de prueba solo emite señales: aprobar es cerrar sin revisión.
     result = _resolve(container, tenant, session_id)
     assert result.state == str(SessionState.RETAINED)
     assert not {"MISSING_REQUIRED_EVIDENCE", "PAD_FAILED"} & {r["code"] for r in result.reasons}
+
+
+def test_a_decision_with_open_required_steps_is_rejected(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    session_id = _start(container).session_id
+    command = ResolveDecisionCommand(
+        tenant_id=tenant.value, session_id=session_id, principal=TEST_PRINCIPAL
+    )
+    # Recién creada (CREATED): todos los pasos están abiertos.
+    with pytest.raises(DomainError, match="pasos requeridos sin cerrar") as created:
+        ResolveDecision(container).execute(command)
+    assert "liveness_check" in created.value.details["open_steps"]
+    # Con el documento procesado, aún falta la biometría.
+    _submit_document(container, tenant, upload, session_id)
+    _to_processing(container, tenant, session_id)
+    with pytest.raises(DomainError) as partial:
+        ResolveDecision(container).execute(command)
+    assert set(partial.value.details["open_steps"]) >= {"liveness_check"}
+    stored = container.sessions.get(tenant, SessionId(session_id))
+    assert stored.state is SessionState.PROCESSING
+    assert _events(container, tenant, session_id, "DECISION_ISSUED") == []
+
+
+def test_a_rejected_liveness_skips_the_face_match_and_the_session_can_be_decided(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id)
+    result = _attempt(container, tenant, upload, session_id, score=0.50)
+    assert result.liveness_passed is False
+    stored = container.sessions.get(tenant, SessionId(session_id))
+    assert stored.step("biometric_matching").state is StepState.SKIPPED
+    decision = _resolve(container, tenant, session_id)
+    assert "PAD_FAILED" in {r["code"] for r in decision.reasons}
+    assert decision.state in {str(SessionState.RETAINED), str(SessionState.PENDING_REVIEW)}
+
+
+def _fail_the_provider(container: Container, monkeypatch: pytest.MonkeyPatch) -> None:
+    def _down(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("proveedor caído")
+
+    monkeypatch.setattr(container.liveness, "get_result", _down)
+
+
+def test_a_technical_failure_voids_the_attempt_with_its_reason(
+    container: Container, tenant: TenantId, upload: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id)
+    started = _start_liveness(container, tenant, session_id)
+    _fail_the_provider(container, monkeypatch)
+    with pytest.raises(RuntimeError, match="proveedor caído"):
+        SubmitSelfie(container).execute(
+            _selfie_command(container, tenant, upload, session_id, started.provider_session_id)
+        )
+    voids = _events(container, tenant, session_id, "LIVENESS_ATTEMPT_VOID")
+    consumed = _events(container, tenant, session_id, "LIVENESS_SESSION_CONSUMED")
+    assert len(voids) == 1
+    assert dict(voids[0].attributes) == {
+        "attempt": consumed[0].attributes["attempt"],
+        "reason": "technical_failure",
+    }
+    assert started.provider_session_id not in repr(voids[0].attributes)
+    verify_chain(container.sessions.audit_trail(tenant, SessionId(session_id)))
+
+
+def test_a_technical_failure_reports_the_original_error_even_if_the_audit_fails_too(
+    container: Container, tenant: TenantId, upload: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id)
+    started = _start_liveness(container, tenant, session_id)
+    command = _selfie_command(container, tenant, upload, session_id, started.provider_session_id)
+    _fail_the_provider(container, monkeypatch)
+    real = container.sessions
+
+    class _AuditDown:
+        def append_audit_event(self, event: Any) -> Any:
+            if str(event.event_type) == "LIVENESS_ATTEMPT_VOID":
+                raise OSError("auditoría caída")
+            return real.append_audit_event(event)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(real, name)
+
+    object.__setattr__(container, "sessions", _AuditDown())
+    try:
+        with pytest.raises(RuntimeError, match="proveedor caído"):
+            SubmitSelfie(container).execute(command)
+    finally:
+        object.__setattr__(container, "sessions", real)
+    assert _events(container, tenant, session_id, "LIVENESS_ATTEMPT_VOID") == []
+    verify_chain(container.sessions.audit_trail(tenant, SessionId(session_id)))
+
+
+def test_a_real_rejection_leaves_no_void_event(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id)
+    _attempt(container, tenant, upload, session_id, score=0.50)
+    assert _events(container, tenant, session_id, "LIVENESS_ATTEMPT_VOID") == []
+
+
+def test_an_unevaluated_attempt_is_voided_with_its_reason(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id)
+    _attempt(container, tenant, upload, session_id, score=0.0, retry_allowed=True, with_photo=False)
+    void = _events(container, tenant, session_id, "LIVENESS_ATTEMPT_VOID")[0]
+    assert void.attributes["reason"] == "not_evaluated"

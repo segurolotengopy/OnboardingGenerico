@@ -101,6 +101,7 @@ class ResolveDecision:
             self._c.authorization.assert_authorized(command.principal, tenant_id, "session:decide")
             session = self._c.sessions.get(tenant_id, session_id)
             self._assert_single_decision(session)
+            self._assert_no_open_steps(session)
             read_version = session.version
 
             tenant_thresholds = DecisionThresholds.from_mapping(
@@ -166,6 +167,17 @@ class ResolveDecision:
             raise DomainError(
                 "la sesión ya tiene decisión; una segunda exige una sesión de re-verificación "
                 "(invariante I5)",
+                state=str(session.state),
+            )
+
+    @staticmethod
+    def _assert_no_open_steps(session: OnboardingSession) -> None:
+        """Exige que todos los pasos requeridos hayan cerrado antes de decidir."""
+        open_steps = [s.step_id for s in session.steps if s.required and not s.is_terminal]
+        if open_steps:
+            raise DomainError(
+                "no se puede decidir: quedan pasos requeridos sin cerrar",
+                open_steps=open_steps,
                 state=str(session.state),
             )
 
