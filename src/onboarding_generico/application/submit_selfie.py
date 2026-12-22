@@ -131,6 +131,10 @@ class SubmitSelfie:
             if not session.has_open_step(Capability.BIOMETRICS_LIVENESS):
                 # Paso ya cerrado: no se admite otra selfie ni otra foto de referencia.
                 raise DomainError("la sesión no tiene una prueba de vida pendiente")
+            liveness_step = _find_step(session, Capability.BIOMETRICS_LIVENESS)
+            if liveness_step is not None and not session.can_run(liveness_step):
+                # Sin el documento el paso no puede cerrar: se rechaza sin consumir el id.
+                raise DomainError("el documento debe procesarse antes de la prueba de vida")
             # 2. Comprobar la selfie y su integridad (I6) sin escribir nada: una
             #    carga ausente no quema el id.
             selfie_ref = self._resolve_selfie(tenant_id, command)
@@ -145,7 +149,9 @@ class SubmitSelfie:
                 # Un fallo técnico no le quita el intento a la persona; un rechazo que no
                 # se pudo guardar, sí: si no, bastaría provocar el fallo para repetir.
                 if not attempt.rejected:
-                    self._release_after_failure(tenant_id, session_id, provider_session_id)
+                    self._release_after_failure(
+                        tenant_id, session_id, provider_session_id, command.principal
+                    )
                 raise
 
     def _evaluate(
@@ -193,7 +199,11 @@ class SubmitSelfie:
             audit.append(
                 EventType.LIVENESS_ATTEMPT_VOID,
                 actor=command.principal,
-                attributes={"attempt": attempt_ref, **liveness.audit_summary()},
+                attributes={
+                    "attempt": attempt_ref,
+                    "reason": "not_evaluated",
+                    **liveness.audit_summary(),
+                },
             )
             audit.flush()
             _logger.warning("prueba de vida sin evaluar: se puede repetir")
@@ -224,7 +234,7 @@ class SubmitSelfie:
         matched = False
         grey_band = False
         if liveness.passed and liveness.audited_image is not None:
-            similarity, matched, grey_band, session = self._run_face_match(
+            face = self._run_face_match(
                 tenant_id,
                 session,
                 liveness.audited_image,
@@ -234,7 +244,12 @@ class SubmitSelfie:
                 audit,
                 command,
             )
-            attempt.rejected = not matched
+            if face is None:
+                # El paso no puede correr (dependencias abiertas): no hubo comparación ni rechazo.
+                _logger.warning("comparación facial omitida: el paso no puede ejecutarse")
+            else:
+                similarity, matched, grey_band, session = face
+                attempt.rejected = not matched
         elif liveness.passed:
             # Sin foto verificada no hay comparación posible: ni coincidencia ni aprobación.
             attempt.rejected = True
@@ -248,6 +263,8 @@ class SubmitSelfie:
                 injection_detected=liveness.injection_detected,
                 score=liveness.score,
             )
+            # La comparación se omite a propósito: se cierra para que la sesión se pueda decidir.
+            session = _skip_step(session, Capability.BIOMETRICS_FACEMATCH)
 
         if not attempt.rejected and session.has_open_step(Capability.BIOMETRICS_LIVENESS):
             # Superada, pero el paso no pudo cerrar (por ejemplo, falta el documento del que
@@ -295,11 +312,24 @@ class SubmitSelfie:
         return released
 
     def _release_after_failure(
-        self, tenant_id: TenantId, session_id: SessionId, provider_session_id: str
+        self, tenant_id: TenantId, session_id: SessionId, provider_session_id: str, actor: str
     ) -> None:
-        """Libera la prueba tras un fallo técnico, sin tapar el error original."""
+        """Libera la prueba tras un fallo técnico y la anula en la auditoría.
+
+        Un fallo al liberar o al auditar se avisa en el registro, sin tapar el error original.
+        """
         try:
             self._release(tenant_id, session_id, provider_session_id)
+            audit = PendingAudit(self._c.sessions, tenant_id, session_id)
+            audit.append(
+                EventType.LIVENESS_ATTEMPT_VOID,
+                actor=actor,
+                attributes={
+                    "attempt": liveness_attempt_ref(provider_session_id),
+                    "reason": "technical_failure",
+                },
+            )
+            audit.flush()
         except Exception:
             _logger.warning("no se pudo liberar la prueba de vida tras un fallo")
 
@@ -389,14 +419,15 @@ class SubmitSelfie:
             thresholds={"liveness_min": result.threshold},
         )
         state = StepState.SUCCEEDED if result.passed else StepState.NEGATIVE
-        session = _advance(session, step_id, provider, state, evidence)
-        steps[step_id] = str(state)
-        evidences.append(evidence)
-        audit.append(
-            EventType.STEP_COMPLETED,
-            actor=command.principal,
-            attributes={"step_id": step_id, **result.audit_summary()},
-        )
+        session, advanced = _advance(session, step_id, provider, state, evidence)
+        if advanced:
+            steps[step_id] = str(state)
+            evidences.append(evidence)
+            audit.append(
+                EventType.STEP_COMPLETED,
+                actor=command.principal,
+                attributes={"step_id": step_id, **result.audit_summary()},
+            )
         return session
 
     def _record_missing_reference(
@@ -421,14 +452,15 @@ class SubmitSelfie:
             scores={"similarity": 0.0, "reference_missing": 1.0},
             thresholds={"face_match_min": self._c.settings.face_match_min_similarity},
         )
-        session = _advance(session, step_id, provider, StepState.NEGATIVE, evidence)
-        steps[step_id] = str(StepState.NEGATIVE)
-        evidences.append(evidence)
-        audit.append(
-            EventType.STEP_COMPLETED,
-            actor=command.principal,
-            attributes={"step_id": step_id, "reference_missing": True, "matched": False},
-        )
+        session, advanced = _advance(session, step_id, provider, StepState.NEGATIVE, evidence)
+        if advanced:
+            steps[step_id] = str(StepState.NEGATIVE)
+            evidences.append(evidence)
+            audit.append(
+                EventType.STEP_COMPLETED,
+                actor=command.principal,
+                attributes={"step_id": step_id, "reference_missing": True, "matched": False},
+            )
         return session
 
     def _run_face_match(
@@ -441,8 +473,11 @@ class SubmitSelfie:
         evidences: list[Evidence],
         audit: PendingAudit,
         command: SubmitSelfieCommand,
-    ) -> tuple[float, bool, bool, OnboardingSession]:
+    ) -> tuple[float, bool, bool, OnboardingSession] | None:
+        """Compara los rostros; `None` si el paso existe pero no puede correr todavía."""
         step_id = _find_step(session, Capability.BIOMETRICS_FACEMATCH)
+        if step_id is not None and not session.can_run(step_id):
+            return None
         threshold = self._c.settings.face_match_min_similarity
         grey_low = self._c.settings.face_match_grey_band_low
         result = self._c.face_match.compare(tenant_id, reference, candidate, threshold=threshold)
@@ -473,14 +508,15 @@ class SubmitSelfie:
             if result.matched
             else (StepState.INCONCLUSIVE if grey_band else StepState.NEGATIVE)
         )
-        session = _advance(session, step_id, provider, state, evidence)
-        steps[step_id] = str(state)
-        evidences.append(evidence)
-        audit.append(
-            EventType.STEP_COMPLETED,
-            actor=command.principal,
-            attributes={"step_id": step_id, "grey_band": grey_band, **result.audit_summary()},
-        )
+        session, advanced = _advance(session, step_id, provider, state, evidence)
+        if advanced:
+            steps[step_id] = str(state)
+            evidences.append(evidence)
+            audit.append(
+                EventType.STEP_COMPLETED,
+                actor=command.principal,
+                attributes={"step_id": step_id, "grey_band": grey_band, **result.audit_summary()},
+            )
         return result.similarity, result.matched, grey_band, session
 
 
@@ -516,12 +552,22 @@ def _advance(
     provider: ProviderRef,
     state: StepState,
     evidence: Evidence | None,
-) -> OnboardingSession:
+) -> tuple[OnboardingSession, bool]:
+    """Avanza el paso si sus dependencias cerraron; `False` indica que no se tocó nada."""
     if not session.can_run(step_id):
-        return session
-    return session.start_step(step_id, provider).complete_step(
+        return session, False
+    advanced = session.start_step(step_id, provider).complete_step(
         step_id, state=state, evidence=evidence
     )
+    return advanced, True
+
+
+def _skip_step(session: OnboardingSession, capability: Capability) -> OnboardingSession:
+    """Cierra como omitido el paso abierto de esa capacidad, si sus dependencias lo permiten."""
+    step_id = _find_step(session, capability)
+    if step_id is None or not session.can_run(step_id):
+        return session
+    return session.complete_step(step_id, state=StepState.SKIPPED)
 
 
 def _scoped_key(tenant_id: TenantId, key: str) -> str:
