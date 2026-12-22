@@ -29,20 +29,22 @@ locals {
 
   # Variables de entorno comunes a todas las funciones. El limite agregado de
   # variables de entorno es 4 KB: no meta aqui configuracion voluminosa.
+  #
+  # Solo se pasan variables que el codigo lee (`config.py`, prefijo OG_). Los
+  # nombres de tabla no se pasan: el codigo los arma con `og-{env}-{componente}`,
+  # que es el mismo patron con el que Terraform nombra las tablas.
   common_environment = merge(
     {
-      ENV                     = var.env
-      LOG_LEVEL               = var.log_level
-      POWERTOOLS_SERVICE_NAME = "onboarding-generico"
-      CORE_TABLE_NAME         = var.core_table_name
-      CAPABILITIES_TABLE_NAME = var.capabilities_table_name
-      LOCKS_TABLE_NAME        = var.locks_table_name
-      KEYSTORE_TABLE_NAME     = var.keystore_table_name == null ? "" : var.keystore_table_name
-      DOCUMENTS_BUCKET        = var.documents_bucket_name
-      BIOMETRICS_BUCKET       = var.biometrics_bucket_name
-      STAGING_BUCKET          = var.staging_bucket_name
-      EVIDENCE_BUCKET         = var.evidence_bucket_name
-      PLATFORM_KMS_KEY_ARN    = var.platform_kms_key_arn
+      OG_ENVIRONMENT    = var.env
+      OG_CLOUD_PROVIDER = "aws"
+      OG_REGION         = data.aws_region.current.region
+      OG_LOG_LEVEL      = var.log_level
+      OG_SERVICE_NAME   = "onboarding-generico"
+      # Deposito de documentos de identidad. El nombre OG_ARTIFACT_BUCKET es el que lee el codigo.
+      OG_ARTIFACT_BUCKET = var.documents_bucket_name
+      # Deposito de selfies y foto de referencia. Lo lee el adaptador de almacenamiento
+      # (si falta, usa el de artefactos).
+      OG_BIOMETRICS_BUCKET = var.biometrics_bucket_name
       # La lee el codigo (Settings): con el prefijo OG_ y el ARN, no el alias. La politica de los
       # buckets compara este ARN en cada escritura y Rekognition cifra con esta misma clave.
       OG_STORAGE_KMS_KEY_ARN = var.platform_kms_key_arn
@@ -254,6 +256,80 @@ data "aws_iam_policy_document" "execution" {
       "s3:DeleteObject",
     ]
     resources = ["${var.staging_bucket_arn}/*"]
+  }
+
+  # Tabla `core`: sesiones, auditoria, idempotencia y specs publicadas. El codigo usa GetItem,
+  # PutItem, DeleteItem, UpdateItem (registro del resultado idempotente) y Query (tambien por
+  # los indices GSI). No usa Scan.
+  statement {
+    sid    = "CoreTableAccess"
+    effect = "Allow"
+    actions = [
+      "dynamodb:GetItem",
+      "dynamodb:PutItem",
+      "dynamodb:UpdateItem",
+      "dynamodb:DeleteItem",
+      "dynamodb:Query",
+    ]
+    resources = [
+      var.core_table_arn,
+      "${var.core_table_arn}/index/*",
+    ]
+  }
+
+  # Depositos de documentos y de biometria. El codigo escribe bajo `tenants/<tenant>/`.
+  statement {
+    sid    = "TenantObjects"
+    effect = "Allow"
+    actions = [
+      "s3:GetObject",
+      "s3:PutObject",
+      "s3:DeleteObject",
+      # La purga borra todas las versiones de cada objeto, no solo la vigente.
+      "s3:DeleteObjectVersion",
+    ]
+    resources = [
+      "${var.documents_bucket_arn}/tenants/*",
+      "${var.biometrics_bucket_arn}/tenants/*",
+    ]
+  }
+
+  statement {
+    sid    = "TenantObjectListing"
+    effect = "Allow"
+    actions = [
+      "s3:ListBucket",
+      "s3:ListBucketVersions",
+    ]
+    resources = [
+      var.documents_bucket_arn,
+      var.biometrics_bucket_arn,
+    ]
+
+    condition {
+      test     = "StringLike"
+      variable = "s3:prefix"
+      values   = ["tenants/*"]
+    }
+  }
+
+  # Toda escritura en los dos depositos debe llevar la clave de plataforma. La politica del
+  # bucket ya lo exige; esta negacion lo repite en el rol para que el error sea del lado del
+  # llamador. Sin la cabecera, `StringNotEquals` se cumple y la peticion se niega.
+  statement {
+    sid     = "DenyPutWithoutPlatformKey"
+    effect  = "Deny"
+    actions = ["s3:PutObject"]
+    resources = [
+      "${var.documents_bucket_arn}/*",
+      "${var.biometrics_bucket_arn}/*",
+    ]
+
+    condition {
+      test     = "StringNotEquals"
+      variable = "s3:x-amz-server-side-encryption-aws-kms-key-id"
+      values   = [var.platform_kms_key_arn]
+    }
   }
 
   # La evidencia se escribe una vez y no se borra: WORM. Sin DeleteObject.

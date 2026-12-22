@@ -241,7 +241,7 @@ data "aws_iam_policy_document" "tenant_dynamodb" {
 }
 
 # ---------------------------------------------------------------------------
-# Politica ABAC sobre S3: scoping por prefijo ${TenantID}/
+# Politica ABAC sobre S3: scoping por prefijo tenants/${TenantID}/
 # ---------------------------------------------------------------------------
 
 data "aws_iam_policy_document" "tenant_s3" {
@@ -256,7 +256,7 @@ data "aws_iam_policy_document" "tenant_s3" {
       "s3:GetObjectVersion",
     ]
 
-    resources = [for arn in var.tenant_bucket_arns : "${arn}/$${aws:PrincipalTag/TenantID}/*"]
+    resources = [for arn in var.tenant_bucket_arns : "${arn}/tenants/$${aws:PrincipalTag/TenantID}/*"]
   }
 
   # ListBucket actua sobre el bucket, no sobre el objeto: se condiciona por
@@ -270,7 +270,7 @@ data "aws_iam_policy_document" "tenant_s3" {
     condition {
       test     = "StringLike"
       variable = "s3:prefix"
-      values   = ["$${aws:PrincipalTag/TenantID}/*"]
+      values   = ["tenants/$${aws:PrincipalTag/TenantID}/*"]
     }
   }
 

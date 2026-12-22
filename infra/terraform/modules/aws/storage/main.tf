@@ -8,10 +8,10 @@
 #
 # Convencion de claves obligatoria en los tres primeros:
 #
-#   <tenantId>/<caseId>/<tipo>/<objeto>
+#   tenants/<tenantId>/<caseId>/<tipo>/<objeto>
 #
-# El primer segmento debe ser el tenant porque la politica ABAC del modulo
-# `aws/identity` restringe por prefijo `${aws:PrincipalTag/TenantID}/`. Ningun
+# Los dos primeros segmentos son `tenants/` y el tenant porque la politica ABAC del modulo
+# `aws/identity` restringe por prefijo `tenants/${aws:PrincipalTag/TenantID}/`. Ningun
 # objeto puede escribirse fuera de ese prefijo.
 # ---------------------------------------------------------------------------
 
