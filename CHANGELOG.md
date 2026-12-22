@@ -7,6 +7,13 @@ Este proyecto sigue [Versionado Semántico](https://semver.org/lang/es/).
 
 ### Añadido
 
+- **Persistencia real de sesiones en AWS y Google.** Hasta ahora ninguno de los dos adaptadores podía leer una sesión, y el de Firestore tampoco la escribía. Un códec común (`adapters/session_codec.py`) guarda el agregado entero —sujeto, pasos, artefactos, evidencias y atributos, incluida la atadura de la prueba de vida— con versión de esquema.
+  - **DynamoDB** (`adapters/aws/persistence.py`): la sesión es un solo ítem `SESSION#<id>`; lectura consistente, listado por estado y por referencia externa, traza de auditoría paginada y borrado del expediente. Ya no se escribe texto en el atributo de TTL.
+  - **Firestore** (`adapters/gcp/persistence.py`): un documento por sesión escrito dentro de una transacción, con control de versión.
+  - **Auditoría sin secuencias duplicadas:** la clave del evento depende solo de la sesión y de su número de secuencia, y la escritura es condicional. Dos escritores con la misma secuencia ya no escriben los dos: el segundo recibe `AuditSequenceConflictError`.
+- **Borrado por carpeta en S3 y en Cloud Storage** (`delete_prefix`): elimina todas las versiones (y marcadores de borrado) de cada objeto, nunca sale de la carpeta del inquilino y falla si algo no se pudo borrar.
+- **Depósitos separados en AWS:** los documentos van al depósito de artefactos y la selfie, el video y la foto de referencia de la prueba de vida al de biometría (`OG_BIOMETRICS_BUCKET`; si no está definida se usa el de artefactos).
+
 - **Rekognition provisional en AWS** ([ADR-0017](docs/adr/0017-rekognition-face-liveness-como-excepcion-temporal-al-adr-0009.md), excepción temporal al ADR-0009, revisión a más tardar el 16/06/2027): la foto de referencia que AWS verificó se guarda como artefacto biométrico `LIVENESS_REFERENCE` en la carpeta del inquilino y de la sesión, cifrada con la clave de la plataforma y con la misma fecha de purga que la selfie. La prueba de vida solo pasa con estado `SUCCEEDED`, confianza de 0,90 o más, reto de movimiento con luces y foto de referencia. Los clientes de la CNBV quedan fuera (regla escrita, sin control técnico). Nueva variable `OG_STORAGE_KMS_KEY_ARN`; Terraform concede a las funciones solo `rekognition:CreateFaceLivenessSession` y `rekognition:GetFaceLivenessSessionResults`.
 - `LivenessResult` informa `injection_reported`, `provider_status` y `challenge`; la evidencia de liveness lleva el puntaje `injection_reported`. El nivel PAD de Rekognition se registra como `aws-declared:iBeta-PAD-L2@2023-10-19`.
 - **Repetir la prueba de vida** (`LivenessResult.retry_allowed`, `liveness.retry_allowed` en la respuesta de la selfie): la persona puede crear otra si la anterior no llegó a evaluarse (creada, en curso o vencida) o si AWS la dio por superada sin entregar la foto. Tras un puntaje bajo, un reto distinto, un `FAILED` o una inyección detectada, no.
@@ -15,6 +22,7 @@ Este proyecto sigue [Versionado Semántico](https://semver.org/lang/es/).
 
 ### Corregido
 
+- **Enlaces de descarga de otro inquilino** (`presign_get` en S3 y en Cloud Storage): se generaba el enlace sin comprobar que la clave fuera del inquilino que lo pedía. Ahora falla con `TenantIsolationError` antes de llamar al proveedor, igual que la lectura; también se rechazan las claves con `..`.
 - **AAD inyectivo** (`crypto/envelope.py`): `build_aad` escapa `%`, `|` y `=` en claves y valores del contexto, de modo que contextos distintos ya no producen el mismo AAD. Los contextos sin esos caracteres generan los mismos bytes de antes; `ENVELOPE_VERSION` no cambia.
 - **Prueba de vida atada a su onboarding** (`application/submit_selfie.py`): la selfie se aprobaba con un `liveness_session_id` ausente, inventado o ya usado en otro onboarding. Ahora el identificador pertenece a una sola sesión y se usa una sola vez, con bloqueo optimista.
 - **Rekognition** (`adapters/aws/ai.py`): `ClientRequestToken` es único por llamada (antes lo compartían todas las sesiones de un inquilino) y la vigencia informada no supera los 180 segundos.
