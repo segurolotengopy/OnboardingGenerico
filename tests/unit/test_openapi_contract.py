@@ -1,18 +1,26 @@
-"""El contrato OpenAPI debe describir los campos que la API responde hoy (snake_case).
+"""El contrato OpenAPI debe describir las rutas y los campos que la API tiene hoy (snake_case).
 
-Solo cubre las rutas de liveness y selfie: el resto del contrato todavía no coincide
-con los manejadores y así lo declara `info.description`.
+Cubre todas las rutas del contrato: sesiones, artefactos, liveness, selfie, decisión,
+revisión y salud. Las rutas sin manejador no figuran en él.
 """
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
 import yaml
 
+from onboarding_generico.application.handle_manual_review import (
+    ResolveCaseResult,
+    ReviewCaseView,
+)
+from onboarding_generico.application.resolve_decision import ResolveDecisionResult
 from onboarding_generico.application.start_liveness import StartLivenessResult
+from onboarding_generico.application.start_session import StartSessionResult, UploadTarget
+from onboarding_generico.application.submit_document import SubmitDocumentResult
 from onboarding_generico.application.submit_selfie import SubmitSelfieResult
 
 _SPEC = Path(__file__).resolve().parents[2] / "api" / "openapi.yaml"
@@ -79,7 +87,6 @@ def test_selfie_result_matches_the_response(spec: dict[str, Any]) -> None:
 def test_selfie_request_uses_the_fields_the_handlers_read(spec: dict[str, Any]) -> None:
     schema = _schema(spec, "SubmitSelfieRequest")
     assert set(schema["properties"]) == {
-        "session_id",
         "object_key",
         "sha256",
         "size_bytes",
@@ -90,3 +97,179 @@ def test_selfie_request_uses_the_fields_the_handlers_read(spec: dict[str, Any]) 
 def test_selfie_path_is_documented(spec: dict[str, Any]) -> None:
     operation = spec["paths"]["/sessions/{sessionId}/selfie"]["post"]
     assert {"200", "400", "403", "404", "409", "502"} <= set(operation["responses"])
+
+
+def _walk_refs(node: Any) -> Iterator[str]:
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key == "$ref" and isinstance(value, str):
+                yield value
+            else:
+                yield from _walk_refs(value)
+    elif isinstance(node, list):
+        for item in node:
+            yield from _walk_refs(item)
+
+
+def _resolve(spec: dict[str, Any], ref: str) -> Any:
+    assert ref.startswith("#/"), ref
+    node: Any = spec
+    for part in ref[2:].split("/"):
+        node = node[part]
+    return node
+
+
+def test_every_reference_resolves(spec: dict[str, Any]) -> None:
+    refs = set(_walk_refs(spec))
+    assert refs
+    for ref in refs:
+        _resolve(spec, ref)
+
+
+def test_paths_match_the_handlers(spec: dict[str, Any]) -> None:
+    """Cada ruta del contrato tiene manejador y no hay rutas sin manejador."""
+    operations = {
+        (path, method.upper())
+        for path, item in spec["paths"].items()
+        for method in item
+        if method in {"get", "post", "put", "delete", "patch"}
+    }
+    assert operations == {
+        ("/sessions", "POST"),
+        ("/sessions/{sessionId}/artifacts", "POST"),
+        ("/sessions/{sessionId}/liveness", "POST"),
+        ("/sessions/{sessionId}/selfie", "POST"),
+        ("/sessions/{sessionId}/decision", "POST"),
+        ("/reviews:next", "POST"),
+        ("/reviews:resolve", "POST"),
+        ("/healthz", "GET"),
+    }
+
+
+def test_description_does_not_list_stale_differences(spec: dict[str, Any]) -> None:
+    assert "todavía no coinciden" not in spec["info"]["description"]
+
+
+def test_create_session_matches_the_response_and_request(spec: dict[str, Any]) -> None:
+    result = StartSessionResult(
+        session_id="s",
+        state="CREATED",
+        spec_key="k",
+        spec_version="1",
+        spec_hash="h",
+        upload_targets=(
+            UploadTarget(
+                slot="DOC_FRONT",
+                url="u",
+                max_bytes=1,
+                mime_types=("image/jpeg",),
+                expires_in_seconds=60,
+            ),
+        ),
+    )
+    schema = _schema(spec, "CreateSessionResult")
+    payload = result.as_dict()
+    assert set(schema["properties"]) == set(payload)
+    assert set(schema["required"]) == set(payload)
+    assert set(schema["properties"]["spec"]["properties"]) == set(payload["spec"])
+    target = schema["properties"]["upload_targets"]["items"]
+    assert set(target["properties"]) == set(payload["upload_targets"][0])
+    request = _schema(spec, "CreateSessionRequest")
+    assert set(request["properties"]) == {
+        "subject_ref",
+        "country",
+        "document_type",
+        "tier",
+        "external_ref",
+    }
+    assert set(request["required"]) == {"subject_ref", "country", "document_type"}
+
+
+def test_document_request_and_result(spec: dict[str, Any]) -> None:
+    request = _schema(spec, "SubmitDocumentRequest")
+    assert set(request["properties"]) == {
+        "slot",
+        "object_key",
+        "sha256",
+        "content_type",
+        "size_bytes",
+    }
+    assert request["properties"]["slot"]["enum"] == ["DOC_FRONT", "DOC_BACK"]
+    result = SubmitDocumentResult(
+        session_id="s",
+        state="COLLECTING",
+        slot="DOC_FRONT",
+        steps={},
+        mrz_valid=None,
+        mrz_failed_checks=(),
+        discrepancies=(),
+        minor_discrepancies=(),
+        evidence_ids=(),
+        recapture_required=False,
+    )
+    schema = _schema(spec, "SubmitDocumentResult")
+    payload = result.as_dict()
+    assert set(schema["properties"]) == set(payload)
+    assert set(schema["required"]) == set(payload)
+    for nested in ("mrz", "cross_check"):
+        assert set(schema["properties"][nested]["properties"]) == set(payload[nested])
+
+
+def test_decision_result_matches_the_response(spec: dict[str, Any]) -> None:
+    result = ResolveDecisionResult(
+        session_id="s",
+        state="DECIDED",
+        outcome="SIGNALS_ONLY",
+        issuer="SIGNALS_ONLY",
+        risk_level="LOW",
+        reasons=(),
+        evidence_manifest="m",
+    )
+    schema = _schema(spec, "DecisionResult")
+    assert set(schema["properties"]) == set(result.as_dict())
+    assert set(schema["required"]) == set(result.as_dict())
+
+
+def test_decision_is_a_post_that_documents_the_open_steps_conflict(spec: dict[str, Any]) -> None:
+    item = spec["paths"]["/sessions/{sessionId}/decision"]
+    assert "get" not in item
+    responses = item["post"]["responses"]
+    assert {"200", "401", "403", "404", "409"} <= set(responses)
+    assert "pasos requeridos" in responses["409"]["description"]
+
+
+def test_selfie_documents_the_document_first_conflict(spec: dict[str, Any]) -> None:
+    description = spec["paths"]["/sessions/{sessionId}/selfie"]["post"]["responses"]["409"]
+    assert "documento" in description["description"]
+
+
+def test_review_routes_match_the_handler(spec: dict[str, Any]) -> None:
+    case = ReviewCaseView(
+        case_id="c",
+        session_id="s",
+        state="PENDING",
+        priority=1,
+        reasons=(),
+        assigned_to=None,
+        sla_due_at=None,
+    )
+    assert set(_schema(spec, "ReviewCase")["properties"]) == set(case.as_dict())
+    resolved = ResolveCaseResult(
+        case_id="c", session_id="s", outcome="APPROVED", session_state="DECIDED", resumed=True
+    )
+    assert set(_schema(spec, "ReviewResolveResult")["properties"]) == set(resolved.as_dict())
+    assert set(_schema(spec, "ReviewResolveRequest")["properties"]) == {
+        "case_id",
+        "reviewer",
+        "outcome",
+        "notes_digest",
+    }
+    assert set(_schema(spec, "ReviewNextRequest")["properties"]) == {"reviewer"}
+    assert "204" in spec["paths"]["/reviews:next"]["post"]["responses"]
+
+
+def test_identity_is_not_taken_from_the_request_body(spec: dict[str, Any]) -> None:
+    """Ningún cuerpo de petición declara `tenant_id`, `principal` ni `session_id`."""
+    for name, schema in spec["components"]["schemas"].items():
+        if name.endswith("Request"):
+            assert not {"tenant_id", "principal", "session_id"} & set(schema["properties"]), name
