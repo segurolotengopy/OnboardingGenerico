@@ -103,6 +103,20 @@ def create_app() -> Any:
         _logger.warning("error de dominio", code=exc.code)
         return json_response(status_code=exc.http_status, content={"error": exc.to_dict()})
 
+    @app.exception_handler(KeyError)
+    async def missing_field_handler(request: Any, exc: KeyError) -> Any:
+        """Campo obligatorio ausente: 400 con el mismo sobre que AWS, solo con el nombre."""
+        return json_response(
+            status_code=400,
+            content={
+                "error": {
+                    "code": "OG_VALIDATION",
+                    "message": f"falta el campo {exc}",
+                    "details": {},
+                }
+            },
+        )
+
     @app.get("/healthz")
     async def healthz() -> dict[str, Any]:
         return {"status": "ok", "adapters": container.describe()}
