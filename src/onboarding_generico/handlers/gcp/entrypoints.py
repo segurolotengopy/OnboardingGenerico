@@ -28,7 +28,12 @@ from ...application.submit_document import SubmitDocument, SubmitDocumentCommand
 from ...application.submit_selfie import SubmitSelfie, SubmitSelfieCommand
 from ...container import Container, build_container
 from ...domain.value_objects import TenantId
-from ...errors import AuthorizationError, MissingDependencyError, OnboardingError
+from ...errors import (
+    AuthorizationError,
+    MissingDependencyError,
+    OnboardingError,
+    ValidationError,
+)
 from ...observability import correlation_scope, get_logger, new_correlation_id
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -103,20 +108,6 @@ def create_app() -> Any:
         _logger.warning("error de dominio", code=exc.code)
         return json_response(status_code=exc.http_status, content={"error": exc.to_dict()})
 
-    @app.exception_handler(KeyError)
-    async def missing_field_handler(request: Any, exc: KeyError) -> Any:
-        """Campo obligatorio ausente: 400 con el mismo sobre que AWS, solo con el nombre."""
-        return json_response(
-            status_code=400,
-            content={
-                "error": {
-                    "code": "OG_VALIDATION",
-                    "message": f"falta el campo {exc}",
-                    "details": {},
-                }
-            },
-        )
-
     @app.get("/healthz")
     async def healthz() -> dict[str, Any]:
         return {"status": "ok", "adapters": container.describe()}
@@ -126,9 +117,9 @@ def create_app() -> Any:
         result = StartSession(container).execute(
             StartSessionCommand(
                 tenant_id=request.state.tenant_id,
-                subject_ref=str(payload["subject_ref"]),
-                country=str(payload["country"]),
-                document_type=str(payload["document_type"]),
+                subject_ref=str(_required(payload, "subject_ref")),
+                country=str(_required(payload, "country")),
+                document_type=str(_required(payload, "document_type")),
                 tier=str(payload.get("tier", "IAL2")),
                 external_ref=payload.get("external_ref"),
                 principal=request.state.principal,
@@ -145,9 +136,9 @@ def create_app() -> Any:
             SubmitDocumentCommand(
                 tenant_id=request.state.tenant_id,
                 session_id=session_id,
-                slot=str(payload["slot"]),
-                object_key=str(payload["object_key"]),
-                sha256=str(payload["sha256"]),
+                slot=str(_required(payload, "slot")),
+                object_key=str(_required(payload, "object_key")),
+                sha256=str(_required(payload, "sha256")),
                 content_type=str(payload.get("content_type", "image/jpeg")),
                 size_bytes=int(payload.get("size_bytes", 0)),
                 principal=request.state.principal,
@@ -176,8 +167,8 @@ def create_app() -> Any:
             SubmitSelfieCommand(
                 tenant_id=request.state.tenant_id,
                 session_id=session_id,
-                object_key=str(payload["object_key"]),
-                sha256=str(payload["sha256"]),
+                object_key=str(_required(payload, "object_key")),
+                sha256=str(_required(payload, "sha256")),
                 liveness_session_id=payload.get("liveness_session_id"),
                 size_bytes=int(payload.get("size_bytes", 0)),
                 principal=request.state.principal,
@@ -199,6 +190,17 @@ def create_app() -> Any:
         return result.as_dict()
 
     return app
+
+
+def _required(payload: Mapping[str, Any], name: str) -> Any:
+    """Campo obligatorio del cuerpo; si falta, 400 con solo el nombre del campo.
+
+    Es explícito a propósito: un `KeyError` que nazca dentro de un caso de uso es
+    un error de programación y debe seguir siendo un 500, no esconderse como 400.
+    """
+    if name not in payload:
+        raise ValidationError(f"falta el campo '{name}'")
+    return payload[name]
 
 
 def _action_for(method: str, path: str) -> str:

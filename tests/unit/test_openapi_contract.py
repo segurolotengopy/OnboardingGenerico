@@ -260,11 +260,11 @@ def test_review_routes_match_the_handler(spec: dict[str, Any]) -> None:
     assert set(_schema(spec, "ReviewResolveResult")["properties"]) == set(resolved.as_dict())
     assert set(_schema(spec, "ReviewResolveRequest")["properties"]) == {
         "case_id",
-        "reviewer",
         "outcome",
         "notes_digest",
     }
-    assert set(_schema(spec, "ReviewNextRequest")["properties"]) == {"reviewer"}
+    assert "ReviewNextRequest" not in spec["components"]["schemas"]
+    assert "requestBody" not in spec["paths"]["/reviews:next"]["post"]
     assert "204" in spec["paths"]["/reviews:next"]["post"]["responses"]
 
 
@@ -273,3 +273,9 @@ def test_identity_is_not_taken_from_the_request_body(spec: dict[str, Any]) -> No
     for name, schema in spec["components"]["schemas"].items():
         if name.endswith("Request"):
             assert not {"tenant_id", "principal", "session_id"} & set(schema["properties"]), name
+
+
+def test_liveness_documents_only_statuses_the_code_returns(spec: dict[str, Any]) -> None:
+    responses = spec["paths"]["/sessions/{sessionId}/liveness"]["post"]["responses"]
+    assert "503" not in responses
+    assert "502" in responses
