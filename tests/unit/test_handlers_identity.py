@@ -208,3 +208,29 @@ def test_gcp_body_identity_and_session_id_are_ignored(
     _gcp(f"/v1/sessions/{target}/selfie", selfie, headers)
     after = container.sessions.get(tenant, SessionId(victim))
     assert (after.state, after.version) == (before.state, before.version)
+
+
+def test_gcp_missing_required_field_is_a_400_without_the_body(
+    container: Container, tenant: TenantId
+) -> None:
+    headers = {"x-og-tenant": tenant.value, "x-og-principal": PRINCIPAL}
+    session = _new_session(container, tenant, "subj-target")
+    status, payload = _gcp(
+        f"/v1/sessions/{session}/selfie", {"sha256": "secreto-del-cuerpo"}, headers
+    )
+    assert status == 400
+    assert payload["error"]["code"] == "OG_VALIDATION"
+    assert "object_key" in payload["error"]["message"]
+    assert "secreto-del-cuerpo" not in json.dumps(payload)
+
+
+def test_aws_and_gcp_missing_field_envelopes_match(container: Container, tenant: TenantId) -> None:
+    session = _new_session(container, tenant, "subj-target")
+    path = f"/v1/sessions/{session}/selfie"
+    _, aws_payload = _aws(
+        "POST", path, {"sha256": "x"}, {"tenant_id": tenant.value, "principal": PRINCIPAL}
+    )
+    _, gcp_payload = _gcp(
+        path, {"sha256": "x"}, {"x-og-tenant": tenant.value, "x-og-principal": PRINCIPAL}
+    )
+    assert aws_payload == gcp_payload

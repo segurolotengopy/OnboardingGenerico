@@ -50,8 +50,8 @@ info:
 
     - `POST /reviews:next` y `POST /reviews:resolve` solo existen en AWS.
     - `GET /healthz` solo existe en GCP.
-    - Un campo obligatorio ausente responde `400` en AWS; en GCP todavía produce un error
-      interno `500`, salvo `422` de FastAPI cuando el cuerpo no es un objeto JSON.
+    - Un campo obligatorio ausente responde `400` (`OG_VALIDATION`, con el nombre del campo) en
+      las dos nubes; en GCP, un cuerpo que no es un objeto JSON responde `422` de FastAPI.
 
     ## Rutas sin manejador (no implementado)
 
