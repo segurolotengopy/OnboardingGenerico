@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
+from ..crypto.material_cache import tenant_cache_prefix
 from ..domain.enums import EventType, SessionState
 from ..domain.events import AuditChain
 from ..domain.value_objects import SessionId, TenantId, utc_now
@@ -163,7 +164,7 @@ class PurgeTenantData:
         key_shredded = False
         if command.shred_tenant_key and not command.dry_run:
             key_shredded = self._c.keys.shred_tenant_key(tenant_id)
-            self._c.key_cache.invalidate_prefix(f"{tenant_id.value}:")
+            self._c.key_cache.invalidate_prefix(tenant_cache_prefix(tenant_id.value))
             _logger.warning(
                 "material de clave del tenant destruido: los datos cifrados son irrecuperables",
                 key_shredded=key_shredded,
