@@ -27,8 +27,9 @@ module "storage" {
 }
 ```
 
-Convencion de claves obligatoria: `<tenantId>/<caseId>/<tipo>/<objeto>`. El primer segmento **debe**
-ser el tenant, porque la politica ABAC restringe por prefijo `${aws:PrincipalTag/TenantID}/`.
+Convencion de claves obligatoria: `tenants/<tenantId>/<caseId>/<tipo>/<objeto>`. Los dos primeros
+segmentos son `tenants/` y el tenant, porque la politica ABAC restringe por prefijo
+`tenants/${aws:PrincipalTag/TenantID}/` (es el prefijo que escribe el adaptador `S3ObjectStorage`).
 
 ## Advertencias
 

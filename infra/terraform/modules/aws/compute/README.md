@@ -9,8 +9,16 @@
   (tags inmutables, escaneo al hacer push, cifrado con la llave de plataforma) y su politica de ciclo
   de vida.
 - **Capa compartida** opcional con el nucleo hexagonal.
-- **Rol de ejecucion compartido** de menor privilegio: **no** accede a datos de tenant con su propia
-  identidad; solo puede `sts:AssumeRole` + `sts:TagSession` sobre el rol tenant-scoped.
+- **Rol de ejecucion compartido** de menor privilegio. Ademas de poder `sts:AssumeRole` +
+  `sts:TagSession` sobre el rol tenant-scoped, el codigo de la aplicacion opera con este rol sobre la
+  tabla `core` (`GetItem`, `PutItem`, `UpdateItem`, `DeleteItem`, `Query`) y sobre los depositos de
+  documentos y biometria, siempre bajo el prefijo `tenants/*` (objetos, `ListBucket` con
+  `s3:prefix`, y `ListBucketVersions`/`DeleteObjectVersion` para la purga). Niega `PutObject`
+  sin la clave KMS de plataforma. El aislamiento por tenant lo aporta el cifrado (`tenant_id` como
+  Associated Data), no este rol.
+- **Variables de entorno** comunes, todas con prefijo `OG_` y todas leidas por `config.py`:
+  `OG_ENVIRONMENT`, `OG_CLOUD_PROVIDER`, `OG_REGION`, `OG_LOG_LEVEL`, `OG_SERVICE_NAME`,
+  `OG_ARTIFACT_BUCKET` (documentos), `OG_BIOMETRICS_BUCKET` (biometria) y `OG_STORAGE_KMS_KEY_ARN`.
 - **Log groups explicitos** con retencion y cifrado controlados.
 - **Alias `live` y concurrencia aprovisionada** para las funciones que lo declaren.
 
@@ -42,9 +50,8 @@ module "compute" {
 
   inference_memory_mb = 4096 # punto de partida: perfile antes de fijarlo
 
-  core_table_name         = module.data.core_table_name
-  capabilities_table_name = module.data.capabilities_table_name
-  capabilities_table_arn  = module.data.capabilities_table_arn
+  core_table_arn         = module.data.core_table_arn
+  capabilities_table_arn = module.data.capabilities_table_arn
   # ... resto de referencias a data / storage / kms / identity
 }
 ```

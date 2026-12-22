@@ -323,13 +323,18 @@ aws dynamodb describe-table --table-name "og-${OG_ENV}-core" \
 >
 > **Recomendación: bajo demanda.** El tráfico de onboarding es irregular por naturaleza (campañas, horarios, estacionalidad) y el coste de aprovisionar para el pico supera al de pagar por uso. Reevalúe cuando el volumen sea estable y predecible.
 
-El módulo `aws_storage` crea los buckets:
+El módulo `aws_storage` crea los buckets (el sufijo es el identificador de la cuenta):
 
 | Bucket | Propósito | Configuración crítica |
 |---|---|---|
-| `og-{env}-artifacts` | Documentos, selfies, frames | Versionado, cifrado con la CMK, sin acceso público, ciclo de vida por clase de dato |
-| `og-{env}-evidence` | Evidencias selladas | Ídem + **Object Lock en modo de cumplimiento** |
-| `og-{env}-audit` | Log de decisiones WORM | Ídem + Object Lock |
+| `og-{env}-documents-{cuenta}` | Imágenes de documentos de identidad | Versionado, cifrado con la CMK de plataforma, sin acceso público, ciclo de vida por clase de dato |
+| `og-{env}-biometrics-{cuenta}` | Selfie y foto de referencia | Ídem, con retención propia |
+| `og-{env}-staging-{cuenta}` | Artefactos intermedios efímeros | Ídem, retención corta |
+| `og-{env}-evidence-{cuenta}` | Evidencias selladas | Ídem + **Object Lock** |
+
+Las claves de objeto de los tres primeros llevan el prefijo `tenants/<tenant>/...`, que es el que escribe el adaptador de almacenamiento y el que restringen las políticas ABAC (`tenants/${aws:PrincipalTag/TenantID}/*`). El adaptador usa el bucket de documentos para los documentos y el de biometría para la selfie y la foto de referencia.
+
+Las funciones Lambda reciben solo variables con prefijo `OG_` que `config.py` lee: `OG_ENVIRONMENT`, `OG_CLOUD_PROVIDER` (`aws`), `OG_REGION`, `OG_LOG_LEVEL`, `OG_SERVICE_NAME`, `OG_ARTIFACT_BUCKET` (bucket de documentos), `OG_BIOMETRICS_BUCKET` (bucket de biometría) y `OG_STORAGE_KMS_KEY_ARN`. Los nombres de tabla no se pasan: el código los arma como `og-{env}-{componente}`.
 
 > **Decisión requerida: ¿Object Lock en modo de gobernanza o de cumplimiento?**
 >

@@ -10,7 +10,7 @@
 - **Rol tenant-scoped** cuya trust policy permite `sts:AssumeRoleWithWebIdentity` **y** `sts:TagSession`,
   con `aud` fijado al cliente y `sts:TransitiveTagKeys` limitado a `TenantID`.
 - **Politicas ABAC**: DynamoDB por `dynamodb:LeadingKeys` (con `Deny` explicito de `Scan`) y S3 por
-  prefijo `${aws:PrincipalTag/TenantID}/`, mas uso de KMS condicionado por
+  prefijo `tenants/${aws:PrincipalTag/TenantID}/`, mas uso de KMS condicionado por
   `kms:EncryptionContext:tenant`.
 - **Rol de plataforma** opcional para operaciones transversales sin tenant.
 

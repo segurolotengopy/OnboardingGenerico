@@ -80,13 +80,8 @@ variable "vpc_config" {
   default = null
 }
 
-variable "core_table_name" {
-  description = "Nombre de la tabla single-table del dominio."
-  type        = string
-}
-
-variable "capabilities_table_name" {
-  description = "Nombre de la tabla del Registro de Capacidades."
+variable "core_table_arn" {
+  description = "ARN de la tabla single-table del dominio. El rol de ejecucion la usa con GetItem, PutItem, UpdateItem, DeleteItem y Query (tambien sobre sus indices)."
   type        = string
 }
 
@@ -95,20 +90,9 @@ variable "capabilities_table_arn" {
   type        = string
 }
 
-variable "locks_table_name" {
-  description = "Nombre de la tabla de mutex distribuido."
-  type        = string
-}
-
 variable "locks_table_arn" {
   description = "ARN de la tabla de mutex distribuido."
   type        = string
-}
-
-variable "keystore_table_name" {
-  description = "Nombre de la tabla de branch keys del hierarchical keyring, o nulo si no se usa."
-  type        = string
-  default     = null
 }
 
 variable "keystore_table_arn" {
@@ -122,23 +106,23 @@ variable "documents_bucket_name" {
   type        = string
 }
 
+variable "documents_bucket_arn" {
+  description = "ARN del bucket de imagenes de documentos."
+  type        = string
+}
+
+variable "biometrics_bucket_arn" {
+  description = "ARN del bucket de datos biometricos."
+  type        = string
+}
+
 variable "biometrics_bucket_name" {
   description = "Nombre del bucket de datos biometricos."
   type        = string
 }
 
-variable "staging_bucket_name" {
-  description = "Nombre del bucket de artefactos intermedios."
-  type        = string
-}
-
 variable "staging_bucket_arn" {
   description = "ARN del bucket de artefactos intermedios."
-  type        = string
-}
-
-variable "evidence_bucket_name" {
-  description = "Nombre del bucket WORM de evidencia."
   type        = string
 }
 
@@ -189,7 +173,7 @@ variable "log_kms_key_arn" {
 }
 
 variable "log_level" {
-  description = "Nivel de registro que se inyecta como variable de entorno LOG_LEVEL."
+  description = "Nivel de registro que se inyecta como variable de entorno OG_LOG_LEVEL."
   type        = string
   default     = "INFO"
 }

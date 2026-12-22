@@ -11,9 +11,9 @@
         "s3:DeleteObject"
       ],
       "Resource": [
-        "arn:aws:s3:::og-ENV-documents-SUFFIX/${aws:PrincipalTag/TenantID}/*",
-        "arn:aws:s3:::og-ENV-biometrics-SUFFIX/${aws:PrincipalTag/TenantID}/*",
-        "arn:aws:s3:::og-ENV-staging-SUFFIX/${aws:PrincipalTag/TenantID}/*"
+        "arn:aws:s3:::og-ENV-documents-SUFFIX/tenants/${aws:PrincipalTag/TenantID}/*",
+        "arn:aws:s3:::og-ENV-biometrics-SUFFIX/tenants/${aws:PrincipalTag/TenantID}/*",
+        "arn:aws:s3:::og-ENV-staging-SUFFIX/tenants/${aws:PrincipalTag/TenantID}/*"
       ]
     },
     {
@@ -30,7 +30,7 @@
       "Condition": {
         "StringLike": {
           "s3:prefix": [
-            "${aws:PrincipalTag/TenantID}/*"
+            "tenants/${aws:PrincipalTag/TenantID}/*"
           ]
         }
       }
@@ -43,7 +43,7 @@
         "s3:PutObjectRetention"
       ],
       "Resource": [
-        "arn:aws:s3:::og-ENV-evidence-SUFFIX/${aws:PrincipalTag/TenantID}/*"
+        "arn:aws:s3:::og-ENV-evidence-SUFFIX/tenants/${aws:PrincipalTag/TenantID}/*"
       ]
     },
     {

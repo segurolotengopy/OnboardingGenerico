@@ -15,6 +15,13 @@ Este proyecto sigue [Versionado Semántico](https://semver.org/lang/es/).
 
 ### Corregido
 
+- **Terraform de AWS alineado con el código** (`infra/terraform`):
+  - Las políticas por inquilino usan el prefijo `tenants/<inquilino>/`, que es donde el código escribe; antes apuntaban a `<inquilino>/` y no habrían autorizado ningún objeto.
+  - Las funciones reciben las variables que el código lee: `OG_ENVIRONMENT`, `OG_CLOUD_PROVIDER=aws` (sin ella arrancaban con los adaptadores en memoria), `OG_REGION`, `OG_LOG_LEVEL`, `OG_SERVICE_NAME`, `OG_ARTIFACT_BUCKET` (documentos) y `OG_BIOMETRICS_BUCKET`. Se retiraron las que nadie leía.
+  - El rol de ejecución puede leer, escribir y borrar (incluidas las versiones) en `tenants/*` de los depósitos de documentos y de biometría, listar solo ese prefijo, y operar sobre la tabla `core` y sus índices. Se niega toda subida que no use la clave KMS de la plataforma.
+  - Nueva prueba `tests/unit/test_terraform_wiring.py`, que falla si Terraform pasa una variable que el código no lee o si una política pierde el prefijo `tenants/`.
+  - **Pendiente, todavía sin coincidir entre Terraform y el código:** el depósito de especificaciones (el código espera `og-{env}-specs` y Terraform no lo crea); la máquina de estados (el código arma un ARN con el sufijo `-onboarding` y Terraform la llama `-onboarding-saga`); el alias de KMS (el código usa por defecto `alias/og-dev-tenant`, que no existe; Terraform crea `alias/og-{env}-platform` y uno por inquilino); y el contexto de cifrado (las políticas exigen la clave `tenant` y el código envía `tenant_id`).
+  - La separación de depósitos tiene efecto cuando el adaptador lee `OG_BIOMETRICS_BUCKET`; ese cambio de código va en un PR aparte.
 - **AAD inyectivo** (`crypto/envelope.py`): `build_aad` escapa `%`, `|` y `=` en claves y valores del contexto, de modo que contextos distintos ya no producen el mismo AAD. Los contextos sin esos caracteres generan los mismos bytes de antes; `ENVELOPE_VERSION` no cambia.
 - **Prueba de vida atada a su onboarding** (`application/submit_selfie.py`): la selfie se aprobaba con un `liveness_session_id` ausente, inventado o ya usado en otro onboarding. Ahora el identificador pertenece a una sola sesión y se usa una sola vez, con bloqueo optimista.
 - **Rekognition** (`adapters/aws/ai.py`): `ClientRequestToken` es único por llamada (antes lo compartían todas las sesiones de un inquilino) y la vigencia informada no supera los 180 segundos.

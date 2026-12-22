@@ -215,19 +215,16 @@ module "aws_compute" {
   container_functions   = var.aws_container_functions
   artifacts_bucket_name = var.aws_artifacts_bucket_name
 
-  core_table_name         = module.aws_data[0].core_table_name
-  capabilities_table_name = module.aws_data[0].capabilities_table_name
-  capabilities_table_arn  = module.aws_data[0].capabilities_table_arn
-  locks_table_name        = module.aws_data[0].locks_table_name
-  locks_table_arn         = module.aws_data[0].locks_table_arn
-  keystore_table_name     = module.aws_data[0].keystore_table_name
-  keystore_table_arn      = module.aws_data[0].keystore_table_arn
+  core_table_arn         = module.aws_data[0].core_table_arn
+  capabilities_table_arn = module.aws_data[0].capabilities_table_arn
+  locks_table_arn        = module.aws_data[0].locks_table_arn
+  keystore_table_arn     = module.aws_data[0].keystore_table_arn
 
   documents_bucket_name  = module.aws_storage[0].documents_bucket_name
+  documents_bucket_arn   = module.aws_storage[0].documents_bucket_arn
   biometrics_bucket_name = module.aws_storage[0].biometrics_bucket_name
-  staging_bucket_name    = module.aws_storage[0].staging_bucket_name
+  biometrics_bucket_arn  = module.aws_storage[0].biometrics_bucket_arn
   staging_bucket_arn     = module.aws_storage[0].staging_bucket_arn
-  evidence_bucket_name   = module.aws_storage[0].evidence_bucket_name
   evidence_bucket_arn    = module.aws_storage[0].evidence_bucket_arn
 
   platform_kms_key_arn = module.aws_kms[0].platform_key_arn
