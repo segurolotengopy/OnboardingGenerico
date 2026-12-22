@@ -118,6 +118,12 @@ def _check_schema(doc: Mapping[str, Any]) -> None:
         )
 
 
+def _missing_field(exc: KeyError) -> ValidationError:
+    """Error de dominio para un campo obligatorio ausente; nombra el campo, no el documento."""
+    name = str(exc.args[0]) if exc.args else "?"
+    return ValidationError("falta un campo obligatorio en el documento", field=name)
+
+
 def _step_out(step: Step) -> dict[str, Any]:
     return {
         "step_id": step.step_id,
@@ -252,6 +258,13 @@ def session_from_document(doc: Mapping[str, Any], *, tenant_id: TenantId) -> Onb
     _check_schema(doc)
     if doc.get("tenant_id") != tenant_id.value:
         raise TenantIsolationError("el documento no pertenece al inquilino solicitado")
+    try:
+        return _session_from_fields(doc, tenant_id)
+    except KeyError as exc:
+        raise _missing_field(exc) from None
+
+
+def _session_from_fields(doc: Mapping[str, Any], tenant_id: TenantId) -> OnboardingSession:
     spec = doc["spec_ref"]
     return OnboardingSession(
         session_id=SessionId(doc["session_id"]),
@@ -299,6 +312,13 @@ def audit_event_to_document(event: AuditEvent) -> dict[str, Any]:
 def audit_event_from_document(doc: Mapping[str, Any]) -> AuditEvent:
     """Reconstruye el evento de auditoría; `is_intact()` sigue siendo verdadero."""
     _check_schema(doc)
+    try:
+        return _audit_event_from_fields(doc)
+    except KeyError as exc:
+        raise _missing_field(exc) from None
+
+
+def _audit_event_from_fields(doc: Mapping[str, Any]) -> AuditEvent:
     attributes = json.loads(doc["attributes_json"])
     if not isinstance(attributes, dict):
         raise ValidationError("atributos de evento inválidos", field="attributes_json")

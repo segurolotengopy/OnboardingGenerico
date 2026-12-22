@@ -25,8 +25,10 @@ los LSI, pero **no los GSI**.
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping, Sequence
+import operator
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
+from functools import partial
 from typing import Any, Final
 
 from ...config import Settings
@@ -173,7 +175,8 @@ class DynamoDbSessionRepository(SessionRepository):
             if expected_version == 0:
                 kwargs["ConditionExpression"] = "attribute_not_exists(SK)"
             else:
-                kwargs["ConditionExpression"] = "version = :v"
+                kwargs["ConditionExpression"] = "#v = :v"
+                kwargs["ExpressionAttributeNames"] = {"#v": "version"}
                 kwargs["ExpressionAttributeValues"] = {":v": expected_version}
         try:
             self._table().put_item(**kwargs)
@@ -813,17 +816,57 @@ class S3ObjectStorage(ObjectStorage):
         return url
 
     def delete_many(self, tenant_id: TenantId, refs: Sequence[ObjectRef]) -> int:
-        in_scope = [r for r in refs if self._in_scope(tenant_id, r.key)]
-        by_bucket: dict[str, list[dict[str, str]]] = {}
-        for ref in in_scope:
-            by_bucket.setdefault(self._bucket_for_key(ref.key), []).append({"Key": ref.key})
-        deleted = 0
-        for bucket, objects in by_bucket.items():
-            response = client("s3", self._settings.region).delete_objects(
-                Bucket=bucket, Delete={"Objects": objects, "Quiet": True}
+        """Borra **todas las versiones y marcadores** de cada clave pedida (y solo de ella).
+
+        Devuelve cuántas claves quedaron sin ningún error de borrado. Las claves fuera del
+        alcance del tenant se omiten.
+        """
+        s3 = client("s3", self._settings.region)
+        done = 0
+        for key in dict.fromkeys(r.key for r in refs if self._in_scope(tenant_id, r.key)):
+            _, failed = self._purge_versions(
+                s3, self._bucket_for_key(key), key, partial(operator.eq, key)
             )
-            deleted += len(objects) - len(response.get("Errors", []))
-        return deleted
+            done += 0 if failed else 1
+        return done
+
+    @staticmethod
+    def _purge_versions(
+        s3: Any, bucket: str, prefix: str, keep: Callable[[str], bool]
+    ) -> tuple[int, int]:
+        """Borra versiones y marcadores bajo `prefix` cuya clave cumpla `keep`.
+
+        Devuelve `(borrados, con_error)`. Pagina el listado y borra en lotes de 1000.
+        """
+        deleted = 0
+        failed = 0
+        key_marker: str | None = None
+        version_marker: str | None = None
+        while True:
+            kwargs: dict[str, Any] = {"Bucket": bucket, "Prefix": prefix}
+            if key_marker is not None:
+                kwargs["KeyMarker"] = key_marker
+            if version_marker is not None:
+                kwargs["VersionIdMarker"] = version_marker
+            page = s3.list_object_versions(**kwargs)
+            entries = [
+                {"Key": e["Key"], "VersionId": e["VersionId"]}
+                for e in (*page.get("Versions", []), *page.get("DeleteMarkers", []))
+                if keep(str(e["Key"]))
+            ]
+            for start in range(0, len(entries), 1000):
+                batch = entries[start : start + 1000]
+                response = s3.delete_objects(
+                    Bucket=bucket, Delete={"Objects": batch, "Quiet": True}
+                )
+                errors = response.get("Errors", [])
+                failed += len(errors)
+                deleted += len(batch) - len(errors)
+            if not page.get("IsTruncated"):
+                break
+            key_marker = page.get("NextKeyMarker")
+            version_marker = page.get("NextVersionIdMarker")
+        return deleted, failed
 
     def delete_prefix(self, tenant_id: TenantId, prefix: str) -> int:
         """Borra bajo un prefijo del tenant **todas las versiones y marcadores de borrado**.
@@ -848,32 +891,11 @@ class S3ObjectStorage(ObjectStorage):
         deleted = 0
         failed = 0
         for bucket in self._all_buckets():
-            key_marker: str | None = None
-            version_marker: str | None = None
-            while True:
-                kwargs: dict[str, Any] = {"Bucket": bucket, "Prefix": scoped}
-                if key_marker is not None:
-                    kwargs["KeyMarker"] = key_marker
-                if version_marker is not None:
-                    kwargs["VersionIdMarker"] = version_marker
-                page = s3.list_object_versions(**kwargs)
-                entries = [
-                    {"Key": e["Key"], "VersionId": e["VersionId"]}
-                    for e in (*page.get("Versions", []), *page.get("DeleteMarkers", []))
-                    if str(e["Key"]).startswith(tenant_root)
-                ]
-                for start in range(0, len(entries), 1000):
-                    batch = entries[start : start + 1000]
-                    response = s3.delete_objects(
-                        Bucket=bucket, Delete={"Objects": batch, "Quiet": True}
-                    )
-                    errors = response.get("Errors", [])
-                    failed += len(errors)
-                    deleted += len(batch) - len(errors)
-                if not page.get("IsTruncated"):
-                    break
-                key_marker = page.get("NextKeyMarker")
-                version_marker = page.get("NextVersionIdMarker")
+            done, errors = self._purge_versions(
+                s3, bucket, scoped, lambda candidate: candidate.startswith(tenant_root)
+            )
+            deleted += done
+            failed += errors
         if failed:
             raise OnboardingError(
                 "no se pudieron borrar todos los objetos del prefijo",

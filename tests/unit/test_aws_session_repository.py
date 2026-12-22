@@ -70,10 +70,14 @@ class _FakeTable:
         current = self.items.get(key)
         if cond == "attribute_not_exists(SK)" and current is not None:
             raise _ClientError("ConditionalCheckFailedException")
-        if cond == "version = :v" and (
-            current is None or current["version"] != kw["ExpressionAttributeValues"][":v"]
-        ):
-            raise _ClientError("ConditionalCheckFailedException")
+        if cond is not None and cond.startswith("#"):
+            attr, value = re.fullmatch(r"(#\w+) = (:\w+)", cond).groups()  # type: ignore[union-attr]
+            name = kw["ExpressionAttributeNames"][attr]
+            if current is None or current[name] != kw["ExpressionAttributeValues"][value]:
+                raise _ClientError("ConditionalCheckFailedException")
+        else:
+            # Una palabra reservada sin alias haría fallar la expresión en DynamoDB real.
+            assert cond is None or "version" not in cond
         assert not any(isinstance(v, float) for v in item.values())
         self.items[key] = dict(item)
         return {}
