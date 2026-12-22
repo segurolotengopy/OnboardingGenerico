@@ -314,19 +314,22 @@ def api_sessions(event: Mapping[str, Any], context: Any) -> dict[str, Any]:
                 case = HandleManualReview(container).assign_next(
                     AssignCaseCommand(
                         tenant_id=tenant_id,
-                        reviewer=str(body["reviewer"]),
+                        reviewer=principal,
                         principal=principal,
                         correlation_id=correlation_id,
                     )
                 )
-                return _ok(case.as_dict() if case else {}, status=200 if case else 204)
+                if case is None:
+                    # Un 204 no lleva cuerpo.
+                    return {"statusCode": 204, "headers": {}, "body": ""}
+                return _ok(case.as_dict())
 
             if method == "POST" and path.endswith("/reviews:resolve"):
                 resolution = HandleManualReview(container).resolve(
                     ResolveCaseCommand(
                         tenant_id=tenant_id,
                         case_id=str(body["case_id"]),
-                        reviewer=str(body["reviewer"]),
+                        reviewer=principal,
                         outcome=str(body["outcome"]),
                         notes_digest=str(body.get("notes_digest", "")),
                         principal=principal,

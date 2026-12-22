@@ -218,11 +218,6 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
         '502': { $ref: '#/components/responses/BadGateway' }
-        '503':
-          description: El proveedor de liveness no está disponible. Reintente.
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
 
   /sessions/{sessionId}/selfie:
     parameters:
@@ -341,15 +336,11 @@ paths:
       operationId: assignNextReview
       summary: Asigna al revisor el siguiente caso de la cola (solo AWS)
       description: |
-        Toma el siguiente caso por prioridad y SLA. Si la cola está vacía responde `204`.
-        Requiere la acción `review:read`.
+        Toma el siguiente caso por prioridad y SLA. Si la cola está vacía responde `204` sin
+        cuerpo. Requiere la acción `review:read`. El revisor es el principal autenticado: no se
+        lee del cuerpo, que no lleva campos.
       parameters:
         - $ref: '#/components/parameters/CorrelationId'
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: '#/components/schemas/ReviewNextRequest' }
       responses:
         '200':
           description: Caso asignado.
@@ -367,7 +358,8 @@ paths:
       operationId: resolveReview
       summary: Registra la resolución de un analista de cumplimiento (solo AWS)
       description: |
-        Cierra el caso y reanuda el flujo. El veredicto del revisor solo puede ser `APPROVED`,
+        Cierra el caso y reanuda el flujo. El revisor es el principal autenticado, no un campo
+        del cuerpo: un caso asignado a otro revisor responde `409`. El veredicto del revisor solo puede ser `APPROVED`,
         `REJECTED` o `INCONCLUSIVE`.
       parameters:
         - $ref: '#/components/parameters/CorrelationId'
@@ -631,12 +623,6 @@ components:
         evidence_manifest: { type: string, description: Resumen del manifiesto de evidencias sellado. }
         review_case_id: { type: [string, 'null'], description: Caso de revisión creado, si el resultado es `MANUAL_REVIEW`. }
 
-    ReviewNextRequest:
-      type: object
-      required: [reviewer]
-      properties:
-        reviewer: { type: string, description: Identidad del analista que toma el caso. }
-
     ReviewCase:
       type: object
       required: [case_id, session_id, state, priority, reasons, assigned_to, sla_due_at, artifact_urls]
@@ -652,10 +638,9 @@ components:
 
     ReviewResolveRequest:
       type: object
-      required: [case_id, reviewer, outcome]
+      required: [case_id, outcome]
       properties:
         case_id: { type: string }
-        reviewer: { type: string }
         outcome: { type: string, enum: [APPROVED, REJECTED, INCONCLUSIVE] }
         notes_digest: { type: string, default: '', description: Resumen de las notas del analista, nunca el texto. }
 

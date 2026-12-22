@@ -6,6 +6,7 @@ Y el identificador de sesión sale de la ruta, nunca del cuerpo.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 from collections.abc import Iterator
 from typing import Any
@@ -79,10 +80,15 @@ def _gcp(path: str, body: dict[str, Any], headers: dict[str, str]) -> tuple[int,
 
         await app(scope, receive, send)
 
-    asyncio.run(run())
+    # Un error interno no capturado: Starlette responde 500 y vuelve a lanzarlo.
+    with contextlib.suppress(KeyError):
+        asyncio.run(run())
     status = next(m["status"] for m in sent if m["type"] == "http.response.start")
     raw = b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
-    return int(status), json.loads(raw)
+    try:
+        return int(status), json.loads(raw)
+    except ValueError:
+        return int(status), {"raw": raw.decode()}
 
 
 def _new_session(container: Container, tenant: TenantId, subject: str) -> str:
@@ -233,4 +239,77 @@ def test_aws_and_gcp_missing_field_envelopes_match(container: Container, tenant:
     _, gcp_payload = _gcp(
         path, {"sha256": "x"}, {"x-og-tenant": tenant.value, "x-og-principal": PRINCIPAL}
     )
+    # GCP agrega `retryable` al objeto de error; el resto es idéntico.
+    assert gcp_payload["error"].pop("retryable") is False
     assert aws_payload == gcp_payload
+
+
+def test_gcp_internal_key_error_stays_a_500(
+    container: Container, tenant: TenantId, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Un `KeyError` nacido dentro de un caso de uso es un error de programación."""
+
+    def boom(self: Any, command: Any) -> Any:
+        raise KeyError("campo-interno")
+
+    monkeypatch.setattr(StartSession, "execute", boom)
+    status, payload = _gcp(
+        "/v1/sessions",
+        _CREATE_BODY,
+        {"x-og-tenant": tenant.value, "x-og-principal": PRINCIPAL},
+    )
+    assert status == 500
+    assert "campo-interno" not in json.dumps(payload)
+
+
+def _open_case(container: Container, tenant: TenantId) -> str:
+    session = _new_session(container, tenant, "subj-review")
+    case = container.human_review.open_case(tenant, SessionId(session), reasons=["TEST"])
+    return case.case_id
+
+
+def test_aws_reviewer_is_the_authenticated_principal_not_the_body(
+    container: Container, tenant: TenantId
+) -> None:
+    case_id = _open_case(container, tenant)
+    status, payload = _aws(
+        "POST",
+        "/v1/reviews:next",
+        {"reviewer": "victima@ejemplo.com"},
+        {"tenant_id": tenant.value, "principal": PRINCIPAL},
+    )
+    assert status == 200, payload
+    assert payload["case_id"] == case_id
+    assert payload["assigned_to"] == PRINCIPAL
+
+
+def test_aws_non_assigned_reviewer_cannot_resolve_even_if_declared(
+    container: Container, tenant: TenantId
+) -> None:
+    case_id = _open_case(container, tenant)
+    _aws("POST", "/v1/reviews:next", {}, {"tenant_id": tenant.value, "principal": PRINCIPAL})
+    container.authorization.grant("otro-revisor", tenant, "*")  # type: ignore[attr-defined]
+    status, payload = _aws(
+        "POST",
+        "/v1/reviews:resolve",
+        {"case_id": case_id, "reviewer": PRINCIPAL, "outcome": "APPROVED"},
+        {"tenant_id": tenant.value, "principal": "otro-revisor"},
+    )
+    assert status == 409, payload
+    assert payload["error"]["code"] == "OG_DOMAIN"
+    case = container.human_review.get_case(tenant, case_id)
+    assert case is not None and case.state != "RESOLVED"
+
+
+def test_aws_empty_review_queue_is_a_204_without_a_body(
+    container: Container, tenant: TenantId
+) -> None:
+    event = {
+        "httpMethod": "POST",
+        "path": "/v1/reviews:next",
+        "body": "{}",
+        "requestContext": {"authorizer": {"tenant_id": tenant.value, "principal": PRINCIPAL}},
+    }
+    response = aws.api_sessions(event, None)
+    assert response["statusCode"] == 204
+    assert response["body"] == ""
