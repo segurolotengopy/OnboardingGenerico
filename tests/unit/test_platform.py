@@ -282,3 +282,15 @@ def test_storage_kms_key_arn_is_read_from_the_environment() -> None:
     arn = "arn:aws:kms:us-east-1:111122223333:key/11111111-2222-3333-4444-555555555555"
     assert load_settings({"OG_STORAGE_KMS_KEY_ARN": arn}).storage_kms_key_arn == arn
     assert load_settings({}).storage_kms_key_arn == ""
+
+
+@pytest.mark.parametrize(
+    ("environment", "expected"),
+    [("prd", True), ("prod", True), ("production", True), ("stg", False), ("dev", False)],
+)
+def test_production_is_recognized_by_the_name_terraform_uses(
+    environment: str, expected: bool
+) -> None:
+    """Terraform pasa `OG_ENVIRONMENT=prd`; debe contar como producción."""
+    settings = load_settings({"OG_ENVIRONMENT": environment})
+    assert settings.is_production is expected

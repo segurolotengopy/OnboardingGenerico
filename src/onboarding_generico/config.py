@@ -167,7 +167,8 @@ class Settings:
 
     @property
     def is_production(self) -> bool:
-        return self.environment in {"prod", "production"}
+        # `prd` es el nombre del entorno en Terraform (`envs/prd`).
+        return self.environment in {"prd", "prod", "production"}
 
     @property
     def biometrics_bucket_name(self) -> str:
