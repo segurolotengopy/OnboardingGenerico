@@ -404,6 +404,35 @@ terraform apply -target=module.aws_compute
 >
 > Reduce el arranque en frío en la ruta síncrona a costa de un pago fijo. **Recomendación: sí para `api-service` y `token-hook`** en producción, dimensionada al p50 de concurrencia. Para el resto, no.
 
+### 4.5.1 Firma de los paquetes zip (ADR-0018)
+
+Las funciones zip solo se despliegan si su paquete está firmado por el perfil de AWS Signer del entorno (`code_signing_policy = "Enforce"`). El depósito de artefactos debe tener versionado habilitado. Como el perfil lo crea este mismo módulo, se aplica primero solo el perfil:
+
+```bash
+terraform apply -target=module.aws_compute.aws_signer_signing_profile.lambda
+# Nombre del perfil creado (tambien es la salida `aws_signing_profile_name` tras un apply completo)
+export OG_SIGNING_PROFILE=$(aws signer list-signing-profiles --profile "$OG_PROFILE" \
+  --query "profiles[?starts_with(profileName, 'og_${OG_ENV}_lambda_')].profileName | [0]" --output text)
+
+# 1. Subir el zip sin firmar y anotar su versión de objeto
+VERSION=$(aws s3api put-object --profile "$OG_PROFILE" --bucket "$OG_ARTIFACTS" \
+  --key unsigned/api-v1.zip --body api-v1.zip --query VersionId --output text)
+
+# 2. Iniciar el trabajo de firma
+JOB=$(aws signer start-signing-job --profile "$OG_PROFILE" --profile-name "$OG_SIGNING_PROFILE" \
+  --source "s3={bucketName=$OG_ARTIFACTS,key=unsigned/api-v1.zip,version=$VERSION}" \
+  --destination "s3={bucketName=$OG_ARTIFACTS,prefix=lambdas/}" --query jobId --output text)
+
+# 3. Esperar a que termine (consulta cada 20 s)
+aws signer wait successful-signing-job --profile "$OG_PROFILE" --job-id "$JOB"
+
+# 4. Obtener la clave del objeto firmado y usarla como s3_key
+aws signer describe-signing-job --profile "$OG_PROFILE" --job-id "$JOB" \
+  --query signedObject.s3.key --output text
+```
+
+Ponga esa clave firmada en el `s3_key` de la función en `terraform.tfvars` y aplique. La capa compartida (`shared_layer_s3_key`) también debe firmarse con el mismo perfil. Un zip sin firma válida hace fallar el despliegue; solo se bloquean despliegues nuevos, no el código ya desplegado. Las funciones de imagen de contenedor no admiten esta firma (ver el ADR-0018 y la compensación allí descrita). El flujo automático de publicación queda para el primer despliegue, porque exige un rol OIDC y una cuenta.
+
 ### 4.6 `aws_orchestration`, `aws_api`, `aws_observability` y `aws_gdpr`
 
 ```bash

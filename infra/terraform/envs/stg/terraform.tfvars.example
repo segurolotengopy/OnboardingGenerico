@@ -42,6 +42,9 @@ key_administrator_arns = [
 
 aws_artifacts_bucket_name = "REEMPLAZAR-og-artifacts-stg"
 
+# Firma de codigo (ADR-0018, docs/16): cada `s3_key` debe apuntar al objeto FIRMADO por
+# el perfil de AWS Signer del entorno (salida `signing_profile_name`), no al zip sin firmar.
+# Con la politica `Enforce`, un zip sin firma valida hace fallar el despliegue.
 aws_zip_functions = {
   "pre-token-generation" = {
     description = "Inyecta el tenant como principal tag. Falla cerrado si no hay tenant."

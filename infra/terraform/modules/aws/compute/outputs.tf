@@ -46,3 +46,13 @@ output "log_group_names" {
   description = "Mapa de nombre logico a nombre del log group de la funcion."
   value       = { for k, v in aws_cloudwatch_log_group.functions : k => v.name }
 }
+
+output "signing_profile_name" {
+  description = "Nombre del perfil de AWS Signer que firma los paquetes zip de Lambda. Es el valor para `start-signing-job`."
+  value       = aws_signer_signing_profile.lambda.name
+}
+
+output "code_signing_config_arn" {
+  description = "ARN de la configuracion de firma de codigo asociada a las funciones zip."
+  value       = aws_lambda_code_signing_config.this.arn
+}

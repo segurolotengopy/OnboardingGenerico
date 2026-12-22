@@ -189,3 +189,14 @@ variable "tags" {
   type        = map(string)
   default     = {}
 }
+
+variable "code_signing_policy" {
+  description = "Politica de la configuracion de firma de codigo ante un artefacto sin firma valida. `Enforce` rechaza el despliegue; `Warn` lo permite y deja registro. Aplica a las funciones zip y a su capa."
+  type        = string
+  default     = "Enforce"
+
+  validation {
+    condition     = contains(["Warn", "Enforce"], var.code_signing_policy)
+    error_message = "code_signing_policy debe ser Warn o Enforce."
+  }
+}

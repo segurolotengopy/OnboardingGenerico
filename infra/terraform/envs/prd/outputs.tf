@@ -53,6 +53,11 @@ output "aws_ecr_repository_urls" {
   value       = try(module.aws_compute[0].ecr_repository_urls, {})
 }
 
+output "aws_signing_profile_name" {
+  description = "Nombre del perfil de AWS Signer que firma los zip de Lambda (ADR-0018). Es el valor para `start-signing-job`."
+  value       = try(module.aws_compute[0].signing_profile_name, null)
+}
+
 output "aws_tenant_api_key_values" {
   description = "Mapa de tenant_id al valor de su clave de API. Entreguelas por un canal seguro."
   value       = try(module.aws_api[0].tenant_api_key_values, {})

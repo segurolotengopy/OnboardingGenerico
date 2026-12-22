@@ -109,6 +109,34 @@ resource "aws_ecr_lifecycle_policy" "this" {
 }
 
 # ---------------------------------------------------------------------------
+# Firma de codigo (ADR-0018)
+#
+# Solo aplica a las funciones zip y a su capa. Las funciones con imagen de
+# contenedor no admiten firma de codigo y quedan con una excepcion escrita.
+# ---------------------------------------------------------------------------
+
+resource "aws_signer_signing_profile" "lambda" {
+  platform_id = "AWSLambda-SHA384-ECDSA"
+  name_prefix = "og_${var.env}_lambda_"
+
+  tags = var.tags
+}
+
+resource "aws_lambda_code_signing_config" "this" {
+  description = "Firma de codigo de las funciones zip de ${local.name}."
+
+  allowed_publishers {
+    signing_profile_version_arns = [aws_signer_signing_profile.lambda.version_arn]
+  }
+
+  policies {
+    untrusted_artifact_on_deployment = var.code_signing_policy
+  }
+
+  tags = var.tags
+}
+
+# ---------------------------------------------------------------------------
 # Capa compartida (solo para funciones zip)
 # ---------------------------------------------------------------------------
 
@@ -371,7 +399,6 @@ resource "aws_lambda_function" "zip" {
   # integracion de API Gateway y desde `arn:aws:states:::lambda:invoke`.
   # `dead_letter_config` solo actua en invocaciones asincronas, asi que la cola
   # nunca recibiria nada; los fallos los maneja el `Catch` de la maquina de estados.
-  # CKV_AWS_272 (firma de codigo) NO se suprime: es un hallazgo real, ver issue #14.
   for_each = var.zip_functions
 
   function_name = "${local.name}-${each.key}"
@@ -380,6 +407,10 @@ resource "aws_lambda_function" "zip" {
 
   s3_bucket = var.artifacts_bucket_name
   s3_key    = each.value.s3_key
+
+  # El objeto de s3_key debe ser el artefacto FIRMADO por el perfil de este
+  # entorno; con `Enforce`, un zip sin firma valida se rechaza al desplegar.
+  code_signing_config_arn = aws_lambda_code_signing_config.this.arn
 
   handler       = each.value.handler
   runtime       = var.python_runtime
@@ -431,7 +462,9 @@ resource "aws_lambda_function" "container" {
   # integracion de API Gateway y desde `arn:aws:states:::lambda:invoke`.
   # `dead_letter_config` solo actua en invocaciones asincronas, asi que la cola
   # nunca recibiria nada; los fallos los maneja el `Catch` de la maquina de estados.
-  # CKV_AWS_272 (firma de codigo) NO se suprime: es un hallazgo real, ver issue #14.
+  # checkov:skip=CKV_AWS_272:Lambda no admite firma de codigo en funciones con imagen
+  # de contenedor (la API responde 400 si se asocia una configuracion). La
+  # compensacion esta en el ADR-0018.
   for_each = var.container_functions
 
   function_name = "${local.name}-${each.key}"
