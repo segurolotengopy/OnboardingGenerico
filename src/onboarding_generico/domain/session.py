@@ -195,6 +195,40 @@ class OnboardingSession:
                 return False
         return True
 
+    def is_reachable(self, step_id: str) -> bool:
+        """`True` si el paso está abierto y la persona todavía puede completarlo.
+
+        Un paso abierto es alcanzable si cada dependencia ya lo satisface o es a su vez
+        alcanzable. Una dependencia terminal que no satisface (`INCONCLUSIVE`, `FAILED`)
+        lo deja sin salida. La prueba de vida tampoco lo es si su atadura quedó usada
+        y sin liberar: no se puede crear otra.
+        """
+        return self._is_reachable(step_id, frozenset())
+
+    def reachable_required_steps(self) -> tuple[str, ...]:
+        """Identificadores de los pasos requeridos abiertos que todavía se pueden completar."""
+        return tuple(s.step_id for s in self.steps if s.required and self.is_reachable(s.step_id))
+
+    def _is_reachable(self, step_id: str, visiting: frozenset[str]) -> bool:
+        target = self.step(step_id)
+        if target.is_terminal or step_id in visiting:
+            return False
+        if target.capability is Capability.BIOMETRICS_LIVENESS:
+            binding = self.attributes.get("liveness")
+            if (
+                isinstance(binding, Mapping)
+                and binding.get("consumed") is True
+                and binding.get("released") is not True
+            ):
+                return False
+        for dependency_id in target.depends_on:
+            dependency = self.step(dependency_id)
+            if dependency.satisfies_dependency:
+                continue
+            if not self._is_reachable(dependency_id, visiting | {step_id}):
+                return False
+        return True
+
     def ready_steps(self) -> tuple[Step, ...]:
         """Pasos cuyas dependencias ya están satisfechas."""
         return tuple(s for s in self.steps if not s.is_terminal and self.can_run(s.step_id))

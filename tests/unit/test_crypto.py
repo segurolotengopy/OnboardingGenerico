@@ -30,6 +30,7 @@ from onboarding_generico.crypto.material_cache import (
     AtomicMaterialCache,
     CachedKeyProvider,
     tenant_cache_key,
+    tenant_cache_prefix,
 )
 from onboarding_generico.domain.value_objects import TenantId
 from onboarding_generico.errors import DecryptionError, KeyDestroyedError, ValidationError
@@ -474,8 +475,23 @@ def test_invalidate_prefix_clears_a_tenant() -> None:
     cache.get_or_load(tenant_cache_key("acme", "field"), lambda: 1)
     cache.get_or_load(tenant_cache_key("acme", "sign"), lambda: 2)
     cache.get_or_load(tenant_cache_key("globex", "field"), lambda: 3)
-    assert cache.invalidate_prefix("acme:") == 2
+    assert cache.invalidate_prefix(tenant_cache_prefix("acme")) == 2
     assert tenant_cache_key("globex", "field") in cache
+
+
+def test_tenant_cache_key_is_injective_across_separators() -> None:
+    assert tenant_cache_key("a|b", "c") != tenant_cache_key("a", "b|c")
+    assert tenant_cache_key("a:b", "c") != tenant_cache_key("a", "b:c")
+
+
+def test_invalidating_a_tenant_does_not_reach_a_prefix_lookalike() -> None:
+    cache: AtomicMaterialCache[int] = AtomicMaterialCache(ttl_seconds=60)
+    cache.get_or_load(tenant_cache_key("a", "x"), lambda: 1)
+    cache.get_or_load(tenant_cache_key("a|b", "x"), lambda: 2)
+    cache.get_or_load(tenant_cache_key("ab", "x"), lambda: 3)
+    assert cache.invalidate_prefix(tenant_cache_prefix("a")) == 1
+    assert tenant_cache_key("a|b", "x") in cache
+    assert tenant_cache_key("ab", "x") in cache
 
 
 def test_cache_rejects_invalid_configuration() -> None:
