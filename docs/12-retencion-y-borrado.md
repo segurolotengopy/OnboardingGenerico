@@ -290,7 +290,7 @@ El orden no es arbitrario:
 | Paso | Por qué en ese orden |
 |---|---|
 | 1. Registrar `INICIO_PURGA` con el inventario | Si el proceso muere a mitad, el inventario permite reconciliar qué faltó |
-| 2. Borrar objetos | Es la operación más lenta y la más propensa a fallo parcial. Hacerla primero deja la tabla como registro de qué debía borrarse |
+| 2. Borrar objetos | Es la operación más lenta y la más propensa a fallo parcial. Hacerla primero deja la tabla como registro de qué debía borrarse. En AWS, `delete_prefix` recorre los dos depósitos (documentos y biometría), borra **todas las versiones y los marcadores de borrado** de cada objeto, en lotes de hasta 1000, y no sale de `tenants/<t>/`; si queda algún error lanza una excepción en vez de devolver un conteo parcial |
 | 3. **Verificar** ausencia | Un borrado no verificado no es un borrado. Se comprueba con `HEAD` y se confirma que el soft-delete está desactivado en el bucket |
 | 4. Destruir la DEK del titular | Tras este paso, cualquier objeto residual es irrecuperable. Es la garantía real |
 | 5. Borrar registros de la tabla | Ya no protegen nada |

@@ -361,7 +361,7 @@ El plano de datos son cuatro tablas, no una. La single-table cubre el **dominio 
 |---|---|---|---|---|
 | Tenant | `TENANT#<tid>` | `META` | `nombre_legal`, `jurisdiccion`, `tier`, `retencion`, `enrutamiento` | Plano de control |
 | Vínculo de capacidad | `TENANT#<tid>` | `CAP#<capability_id>#<version>` | `proveedor_primario`, `fallback[]`, `presupuesto` | |
-| Sesión | `TENANT#<tid>` | `SESSION#<session_id>` | `estado`, `version`, `pais`, `tipo_doc`, `tier`, `spec_ref`, `creada_en`, `expira_en`, `GSI1PK`, `GSI1SK`, `GSI2PK`, `GSI2SK` | Bloqueo optimista sobre `version` |
+| Sesión | `TENANT#<tid>` | `SESSION#<session_id>` | `state`, `version`, `created_at` (UTC), `session_expires_at`, `GSI1PK`, `GSI1SK`, `GSI2PK`, `GSI2SK`, `aggregate` | Un solo ítem: `aggregate` es el JSON del códec con la sesión completa (pasos, artefactos, evidencias, atributos). Tope de 350 000 bytes; si lo supera, `ValidationError`. **No lleva `expires_at`**: ese es el atributo de TTL de la tabla. Bloqueo optimista sobre `version`. Los ítems `#STEP#`, `#ART#`, etc. de abajo son el diseño de referencia de un agregado dividido; hoy el adaptador de AWS no los escribe |
 | Paso | `TENANT#<tid>` | `SESSION#<sid>#STEP#<step_id>` | `estado`, `capacidad`, `proveedor`, `intentos`, `lock_expires_at`, `evidence_ref` | |
 | Artefacto | `TENANT#<tid>` | `SESSION#<sid>#ART#<slot>` | `puntero`, `sha256`, `bytes`, `clase_dato`, `purgable_desde` | |
 | Conjunto de claims | `TENANT#<tid>` | `SESSION#<sid>#CLAIMS` | `claims_canonicos` (cifrado), `identificadores_pais` (cifrado), `procedencias`, `conflictos`, `version` | Un único ítem por sesión; los campos PII van agrupados en un solo blob cifrado ([06 §3.2](06-criptografia-y-gestion-de-claves.md)) |
@@ -369,7 +369,7 @@ El plano de datos son cuatro tablas, no una. La single-table cubre el **dominio 
 | Evidencia (índice) | `TENANT#<tid>` | `SESSION#<sid>#EVI#<evidence_id>` | `proveedor`, `version_modelo`, `umbrales`, `puntuaciones`, `sello`, `puntero_worm` | El detalle completo va al almacén WORM |
 | Decisión | `TENANT#<tid>` | `SESSION#<sid>#DECISION` | `veredicto`, `motivos[]`, `origen`, `decidida_en` | Escritura condicional: una sola |
 | Caso de revisión | `TENANT#<tid>` | `REVIEW#<review_id>` | `session_id`, `prioridad`, `estado`, `asignado_a`, `sla_vence_en`, `token`, `GSI1PK`, `GSI1SK` | Se proyecta a `GSI1` con `STATE#PENDING_REVIEW` |
-| Evento de auditoría | `TENANT#<tid>` | `AUDIT#<session_id>#<ts>#<seq>` | `tipo`, `actor`, `atributos_no_pii`, `hash_anterior` | *Append-only*; sin `UpdateItem` en la política IAM |
+| Evento de auditoría | `TENANT#<tid>` | `AUDIT#<session_id>#<seq:010d>` | `schema`, `event_id`, `tenant_id`, `session_id`, `event_type`, `actor`, `occurred_at` (texto ISO exacto del hash), `sequence`, `previous_hash`, `event_hash`, `attributes_json` (JSON canónico en texto) | *Append-only*; sin `UpdateItem` en la política IAM. Escritura con `attribute_not_exists(SK)`: la clave no lleva fecha, así que dos escritores con la misma secuencia chocan y el segundo recibe `AuditSequenceConflictError`. El relleno con ceros hace que el orden de la clave sea el de la secuencia |
 | Clave de idempotencia | `TENANT#<tid>` | `IDEM#<scope>#<key>` | `resultado_ref`, `expires_at` | **El único uso legítimo del TTL**: los ítems de expediente nunca llevan `expires_at` |
 | Vínculo de clave | `TENANT#<tid>` | `SUBJKEY#<subject_ref>` | `branch_key_id`, `estado`, `destruccion_programada` | |
 | Especificación publicada | `SPEC#<tenant_o_GLOBAL>` | `FLOW#<clave_resolucion>#v<semver>` | `hash_contenido`, `puntero_asl`, `puntero_yaml`, `publicada_en`, `estado` | Plano de control, sin PII |
@@ -397,7 +397,7 @@ Notas sobre esta forma concreta:
 | AP-01 | Cargar la configuración de un tenant | `GetItem(TENANT#t, META)` | Base |
 | AP-02 | Resolver proveedor para una capacidad | `Query(TENANT#t, begins_with(SK,'CAP#'))` | Base |
 | AP-03 | Cargar el agregado completo de una sesión | `Query(TENANT#t, begins_with(SK,'SESSION#s'))` | Base |
-| AP-04 | Leer solo la cabecera de sesión | `GetItem(TENANT#t, SESSION#s)` | Base |
+| AP-04 | Leer la sesión (la cabecera lleva el agregado) | `GetItem(TENANT#t, SESSION#s)` con lectura consistente | Base |
 | AP-05 | Avanzar un paso con bloqueo optimista | `UpdateItem` con `ConditionExpression: version = :v` | Base |
 | AP-06 | Registrar artefacto de forma idempotente | `PutItem` con `attribute_not_exists(SK) OR sha256 = :h` | Base |
 | AP-07 | Emitir decisión una sola vez | `PutItem` con `attribute_not_exists(SK)` | Base |
@@ -409,7 +409,7 @@ Notas sobre esta forma concreta:
 | AP-13 | Reservar clave de idempotencia | `PutItem` con `attribute_not_exists(SK)` + TTL | Base |
 | AP-14 | Enumerar candidatos a purga | `Query(GSI1, TENANT#t#STATE#RETAINED)` filtrando `purgable_desde` | GSI1 |
 | AP-15 | Resolver la especificación vigente | `Query(SPEC#t, begins_with(SK,'FLOW#<clave>#'), orden desc, límite 1)` | Base |
-| AP-16 | Reconstruir la traza de auditoría de una sesión | `Query(TENANT#t, begins_with(SK,'AUDIT#s#'))` | Base |
+| AP-16 | Reconstruir la traza de auditoría de una sesión | `Query(TENANT#t, begins_with(SK,'AUDIT#s#'))`, paginada y con lectura consistente | Base |
 | AP-17 | Consultar el catálogo de capacidades por país y documento | `Query(CAPABILITY#<id>, begins_with(SK,'COUNTRY#MX#DOCTYPE#…'))` | Tabla `capability-registry` |
 | AP-18 | Adquirir el mutex de purga | `PutItem` condicional sobre `LOCK#<tenant>#<recurso>` | Tabla `locks` |
 | AP-19 | Consolidar o leer el conjunto de claims de una sesión | `GetItem` / `UpdateItem` condicional sobre `SESSION#<sid>#CLAIMS` con `version` | Base |
