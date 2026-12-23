@@ -477,6 +477,15 @@ module "gcp_compute" {
   platform_kms_key_id     = module.gcp_kms[0].platform_key_id
   kms_key_ring_id         = module.gcp_kms[0].key_ring_id
 
+  # Los mismos valores que valida la pasarela (modulo gcp/api).
+  oidc_issuer   = var.gcp_oidc_issuer_uri
+  oidc_jwks_uri = var.gcp_jwks_uri
+  oidc_audience = var.gcp_oidc_audience
+
+  documentai_processor_id = var.gcp_documentai_processor_id
+  documentai_location     = var.gcp_documentai_location
+  tenant_ids              = keys(var.tenants)
+
   # La misma cuenta que recibe el modulo gcp/api.
   gateway_service_account_email = module.gcp_identity[0].runtime_service_account_email
 

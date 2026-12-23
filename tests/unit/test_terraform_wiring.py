@@ -24,11 +24,7 @@ _COMPUTE = _TERRAFORM / "modules" / "aws" / "compute" / "main.tf"
 _CONFIG = _ROOT / "src" / "onboarding_generico" / "config.py"
 
 #: Variables que Terraform pasa y que `config.py` todavía no lee. Lista explícita y cerrada.
-#: `OG_FIRESTORE_DATABASE` y `OG_SIGNER_SERVICE_ACCOUNT` las agrega el trabajo G-cod
-#: (código de Google) a `config.py`; al fusionarlo, ese trabajo las quita de aquí.
-_VARIABLES_PENDING_IN_CONFIG: frozenset[str] = frozenset(
-    {"OG_FIRESTORE_DATABASE", "OG_SIGNER_SERVICE_ACCOUNT"}
-)
+_VARIABLES_PENDING_IN_CONFIG: frozenset[str] = frozenset()
 
 
 def _common_environment_keys() -> list[str]:
@@ -178,10 +174,32 @@ def test_gcp_passes_exactly_the_environment_the_code_needs() -> None:
             "KMS_KEY_ALIAS",
             "FIRESTORE_DATABASE",
             "SIGNER_SERVICE_ACCOUNT",
+            "OIDC_ISSUER",
+            "OIDC_JWKS_URI",
+            "OIDC_AUDIENCE",
+            "DOCUMENTAI_PROCESSOR_ID",
+            "DOCUMENTAI_LOCATION",
+            "TENANT_IDS",
         )
     )
     unknown = set(keys) - _config_variables() - _VARIABLES_PENDING_IN_CONFIG
     assert unknown == set(), f"Terraform pasa variables que el código no lee: {unknown}"
+
+
+def test_gcp_compute_receives_the_identity_values_of_the_gateway() -> None:
+    compute = _gcp("compute")
+    assert _attribute(compute, "OG_TENANT_IDS") == 'join(",", sort(var.tenant_ids))'
+    for env in _ENVS:
+        body, gateway = _env_module(env, "gcp_compute"), _env_module(env, "gcp_api")
+        for passed, validated in (
+            ("oidc_issuer", "jwt_issuer"),
+            ("oidc_jwks_uri", "jwt_jwks_uri"),
+            ("oidc_audience", "jwt_audience"),
+        ):
+            assert _attribute(body, passed) == _attribute(gateway, validated), (env, passed)
+        assert _attribute(body, "tenant_ids") == "keys(var.tenants)", env
+        assert _attribute(body, "documentai_processor_id") == "var.gcp_documentai_processor_id"
+        assert _attribute(body, "documentai_location") == "var.gcp_documentai_location"
 
 
 def test_gcp_service_and_purge_job_have_no_variable_outside_the_common_environment() -> None:

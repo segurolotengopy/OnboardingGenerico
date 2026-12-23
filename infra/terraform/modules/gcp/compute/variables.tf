@@ -115,6 +115,38 @@ variable "extra_environment" {
   default     = {}
 }
 
+variable "oidc_issuer" {
+  description = "Emisor esperado de los tokens de los comercios. Debe ser el mismo que recibe gcp/api."
+  type        = string
+}
+
+variable "oidc_jwks_uri" {
+  description = "URI de las claves publicas del emisor."
+  type        = string
+}
+
+variable "oidc_audience" {
+  description = "Audiencia esperada en el token."
+  type        = string
+}
+
+variable "documentai_processor_id" {
+  description = "Identificador del procesador de Document AI. Vacio mientras no exista uno."
+  type        = string
+  default     = ""
+}
+
+variable "documentai_location" {
+  description = "Ubicacion del procesador de Document AI."
+  type        = string
+  default     = "us"
+}
+
+variable "tenant_ids" {
+  description = "Inquilinos que recorren los trabajos por lotes."
+  type        = list(string)
+}
+
 variable "log_level" {
   description = "Nivel de registro que se inyecta como variable de entorno."
   type        = string
