@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterator
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -99,6 +100,24 @@ def test_a_record_without_sequence_fails_the_batch_after_the_others(
         aws.gdpr_purge({"Records": records}, None)
     session = container.sessions.find(tenant, SessionId(session_id))
     assert session is None or session.state is SessionState.PURGED
+
+
+def test_a_retained_file_is_reported_and_not_retried(
+    container: Container, tenant: TenantId
+) -> None:
+    session_id = _session(container, tenant)
+    session = container.sessions.get(tenant, SessionId(session_id))
+    container.sessions.save(
+        replace(session, state=SessionState.RETAINED, version=session.version + 1),
+        expected_version=session.version,
+    )
+
+    response = aws.gdpr_purge({"Records": [_record("1", tenant.value, session_id)]}, None)
+
+    assert response["batchItemFailures"] == [] and response["failed"] == []
+    assert response["results"][0]["retained"] == [
+        {"session_id": session_id, "code": "OG_RETENTION_ACTIVE", "purgeable_from": None}
+    ]
 
 
 def test_an_incomplete_purge_is_returned_for_retry(

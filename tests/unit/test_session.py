@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -174,6 +174,78 @@ def test_blocked_is_reversible_and_is_not_deletion() -> None:
     assert blocked.state is SessionState.BLOCKED
     assert blocked.transition_to(SessionState.RETAINED).state is SessionState.RETAINED
     assert blocked.artifacts == session.artifacts
+
+
+# --------------------------------------------------------------------------
+# Retención legal: restricción y borrado de la biometría
+# --------------------------------------------------------------------------
+
+_NOW = datetime(2026, 12, 23, 10, 0, tzinfo=UTC)
+
+
+def _retained_with_biometrics() -> OnboardingSession:
+    session = _session().with_capture_policy({"DOC_FRONT": {}, "SELFIE": {}}, ())
+    session = session.record_upload_key(ArtifactSlot.SELFIE, "sessions/x/SELFIE-1")
+    session = session.record_upload_key(ArtifactSlot.DOC_FRONT, "sessions/x/DOC_FRONT-1")
+    session = session.bind_liveness_session("live-1", "p")
+    session = session.register_artifact(
+        Artifact(ArtifactSlot.DOC_FRONT, _ref(), DataClass.DOCUMENT)
+    )
+    session = session.register_artifact(build_selfie_artifact(_ref()))
+    session = session.register_artifact(build_liveness_reference_artifact(_ref()))
+    session = session.transition_to(SessionState.PROCESSING)
+    return session.transition_to(SessionState.DECIDED).seal()
+
+
+def test_an_erasure_request_restricts_the_file_and_then_drops_only_biometrics() -> None:
+    session = _retained_with_biometrics()
+
+    blocked = session.restrict_for_erasure(_NOW)
+    assert blocked.state is SessionState.BLOCKED
+    assert blocked.version == session.version + 1
+    assert blocked.attributes["erasure_requested_at"] == _NOW.isoformat()
+    assert blocked.artifacts == session.artifacts
+
+    minimized = blocked.without_biometrics(_NOW)
+    assert minimized.state is SessionState.BLOCKED
+    assert minimized.version == blocked.version + 1
+    assert [a.slot for a in minimized.artifacts] == [ArtifactSlot.DOC_FRONT]
+    assert "liveness" not in minimized.attributes
+    assert minimized.attributes["biometrics_erased_at"] == _NOW.isoformat()
+
+
+def test_only_a_blocked_file_is_minimized_and_only_a_retained_one_is_restricted() -> None:
+    session = _retained_with_biometrics()
+    with pytest.raises(DomainError):
+        session.without_biometrics(_NOW)
+    with pytest.raises(InvalidStateTransitionError):
+        _session().restrict_for_erasure(_NOW)
+
+
+def test_the_keys_to_seal_can_be_limited_to_some_slots() -> None:
+    session = _retained_with_biometrics()
+    biometric = (ArtifactSlot.SELFIE, ArtifactSlot.LIVENESS_VIDEO)
+    prefix = f"sessions/{session.session_id.value}"
+
+    assert session.upload_keys_to_seal(biometric) == (f"{prefix}/SELFIE", "sessions/x/SELFIE-1")
+    assert set(session.upload_keys_to_seal()) == {
+        f"{prefix}/SELFIE",
+        f"{prefix}/DOC_FRONT",
+        "sessions/x/SELFIE-1",
+        "sessions/x/DOC_FRONT-1",
+    }
+
+
+def test_the_end_of_the_relationship_needs_a_date_with_time_zone() -> None:
+    session = _session()
+    assert session.relationship_ended_at is None
+    ended = replace(session, attributes={"relationship_ended_at": _NOW.isoformat()})
+    assert ended.relationship_ended_at == _NOW
+    for invalid in ("", "ayer", "2026-12-23T10:00:00", 1_700_000_000, True):
+        with pytest.raises(ValidationError):
+            _ = replace(
+                session, attributes={"relationship_ended_at": invalid}
+            ).relationship_ended_at
 
 
 # --------------------------------------------------------------------------

@@ -52,7 +52,9 @@ platform_role_trusted_principals = [
 # debe quedar registrada en el control de versiones y derivarse de la
 # obligacion de la jurisdiccion mas exigente entre los tenants del entorno.
 
-document_retention_days  = 2555 # ~7 anios
+# No menor que el plazo de retencion mas largo (10 anios, sin verificar con asesoria legal).
+# Ojo: el ciclo de vida cuenta desde la carga, no desde el fin de la relacion comercial.
+document_retention_days  = 3653 # 10 anios
 biometric_retention_days = 1095 # 3 anios
 
 # IRREVERSIBLE. Con Object Lock en modo COMPLIANCE y la politica de Cloud

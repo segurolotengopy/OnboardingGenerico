@@ -21,7 +21,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from ...domain.value_objects import ObjectRef, TenantId
+from ...domain.enums import ArtifactSlot
+from ...domain.value_objects import ObjectRef, SessionId, TenantId
 from ...errors import (
     AuthorizationError,
     ConcurrencyError,
@@ -186,6 +187,15 @@ class InMemoryObjectStorage(ObjectStorage):
         with self._lock:
             targets = [k for k in self._objects if k.startswith(scoped_prefix)]
             # Las marcas de sellado se borran pero no se cuentan.
+            removed = [self._objects.pop(key) for key in targets]
+        return sum(1 for stored in removed if not stored.sealed)
+
+    def delete_session_slot(
+        self, tenant_id: TenantId, session_id: SessionId, slot: ArtifactSlot
+    ) -> int:
+        base = self._scoped_key(tenant_id, f"sessions/{session_id.value}/{slot}")
+        with self._lock:
+            targets = [k for k in self._objects if k == base or k.startswith(f"{base}-")]
             removed = [self._objects.pop(key) for key in targets]
         return sum(1 for stored in removed if not stored.sealed)
 
