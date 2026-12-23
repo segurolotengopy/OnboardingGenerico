@@ -148,6 +148,7 @@ class SubmitDocument:
                 command.principal, tenant_id, "session:submit_artifact"
             )
             session = self._c.sessions.get(tenant_id, session_id)
+            session.assert_not_expired()
             slot = _coerce_slot(command.slot)
             ref = self._register_artifact(tenant_id, session, slot, command)
             session = self._c.sessions.get(tenant_id, session_id)

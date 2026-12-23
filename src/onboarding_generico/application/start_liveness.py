@@ -80,6 +80,7 @@ class StartLiveness:
                     "no se puede crear la prueba de vida en una sesión terminal",
                     state=str(session.state),
                 )
+            session.assert_not_expired()
             if not session.has_open_step(Capability.BIOMETRICS_LIVENESS):
                 # Cerrado el paso (superado o rechazado) no hay segunda prueba: repetirla hasta
                 # aprobar o reemplazar la foto válida abriría una vía de ataque.

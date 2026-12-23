@@ -101,6 +101,7 @@ class ResolveDecision:
             self._c.authorization.assert_authorized(command.principal, tenant_id, "session:decide")
             session = self._c.sessions.get(tenant_id, session_id)
             self._assert_single_decision(session)
+            self._assert_alive(session)
             self._assert_no_open_steps(session)
             read_version = session.version
 
@@ -170,6 +171,20 @@ class ResolveDecision:
                 "(invariante I5)",
                 state=str(session.state),
             )
+
+    @staticmethod
+    def _assert_alive(session: OnboardingSession) -> None:
+        """Una sesión vencida, abandonada o cancelada no se decide: su salida es la purga."""
+        if session.state in {
+            SessionState.EXPIRED,
+            SessionState.ABANDONED,
+            SessionState.CANCELLED,
+        }:
+            raise DomainError(
+                "la sesión se cerró sin decisión: hay que iniciar un onboarding nuevo",
+                state=str(session.state),
+            )
+        session.assert_not_expired()
 
     @staticmethod
     def _assert_no_open_steps(session: OnboardingSession) -> None:

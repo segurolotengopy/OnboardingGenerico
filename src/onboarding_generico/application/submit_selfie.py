@@ -124,6 +124,7 @@ class SubmitSelfie:
                 command.principal, tenant_id, "session:submit_artifact"
             )
             session = self._c.sessions.get(tenant_id, session_id)
+            session.assert_not_expired()
             provider_session_id = command.liveness_session_id or ""
             # 1. Validar el id sin consumirlo (y antes de mirar el almacén, para
             #    no revelar qué objetos existen a quien envía un id inválido).

@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+from .expire_stale_sessions import (
+    ExpireStaleSessions,
+    ExpireStaleSessionsCommand,
+    ExpireStaleSessionsResult,
+)
 from .handle_manual_review import (
     AssignCaseCommand,
     HandleManualReview,
@@ -18,6 +23,9 @@ from .submit_selfie import SubmitSelfie, SubmitSelfieCommand, SubmitSelfieResult
 
 __all__ = [
     "AssignCaseCommand",
+    "ExpireStaleSessions",
+    "ExpireStaleSessionsCommand",
+    "ExpireStaleSessionsResult",
     "HandleManualReview",
     "PurgeCommand",
     "PurgeResult",

@@ -91,6 +91,11 @@ TERMINAL_STATES: frozenset[SessionState] = frozenset(
     }
 )
 
+#: Estados desde los que una sesión vence (doc 03 §3): captura sin terminar ni decidir.
+EXPIRABLE_STATES: frozenset[SessionState] = frozenset(
+    {SessionState.CREATED, SessionState.COLLECTING, SessionState.AWAITING_SUBJECT}
+)
+
 #: Estados terminales de un paso.
 STEP_TERMINAL_STATES: frozenset[StepState] = frozenset(
     {
@@ -202,6 +207,17 @@ class OnboardingSession:
         if self.expires_at is None:
             return False
         return (now or utc_now()) >= self.expires_at
+
+    def is_overdue(self, *, now: datetime | None = None) -> bool:
+        """`True` si la sesión venció y todavía no se la marcó `EXPIRED`."""
+        return self.state in EXPIRABLE_STATES and self.is_expired(now=now)
+
+    def assert_not_expired(self, *, now: datetime | None = None) -> None:
+        """Rechaza operar sobre una sesión vencida, la haya marcado el barrido o no."""
+        if self.state is SessionState.EXPIRED or self.is_overdue(now=now):
+            raise DomainError(
+                "la sesión venció: hay que iniciar un onboarding nuevo", state=str(self.state)
+            )
 
     def can_run(self, step_id: str) -> bool:
         """Invariante I2: un paso solo corre si todas sus dependencias cerraron bien."""
@@ -569,6 +585,7 @@ def liveness_attempt_ref(provider_session_id: str) -> str:
 
 __all__ = [
     "ALLOWED_TRANSITIONS",
+    "EXPIRABLE_STATES",
     "PURGED_SUBJECT",
     "STEP_SATISFYING_STATES",
     "STEP_TERMINAL_STATES",

@@ -1,0 +1,218 @@
+"""Pruebas del vencimiento de altas abandonadas y de los rechazos a sesiones vencidas."""
+
+from __future__ import annotations
+
+import dataclasses
+from datetime import timedelta
+from typing import Any
+
+import pytest
+
+from onboarding_generico.application import (
+    ExpireStaleSessions,
+    ExpireStaleSessionsCommand,
+    PurgeCommand,
+    PurgeTenantData,
+    ResolveDecision,
+    ResolveDecisionCommand,
+    StartLiveness,
+    StartLivenessCommand,
+    StartSession,
+    StartSessionCommand,
+    SubmitDocument,
+    SubmitDocumentCommand,
+    SubmitSelfie,
+    SubmitSelfieCommand,
+)
+from onboarding_generico.container import Container
+from onboarding_generico.domain.enums import SessionState
+from onboarding_generico.domain.events import verify_chain
+from onboarding_generico.domain.value_objects import SessionId, TenantId, utc_now
+from onboarding_generico.errors import (
+    AuthorizationError,
+    ConcurrencyError,
+    DomainError,
+    ValidationError,
+)
+
+PRINCIPAL = "svc-requester"
+
+
+def _start(container: Container) -> str:
+    result = StartSession(container).execute(
+        StartSessionCommand(
+            tenant_id="acme",
+            subject_ref="subj-1",
+            country="MX",
+            document_type="INE_2019",
+            principal=PRINCIPAL,
+        )
+    )
+    return result.session_id
+
+
+def _get(container: Container, tenant: TenantId, session_id: str) -> Any:
+    return container.sessions.get(tenant, SessionId(session_id))
+
+
+def _age(
+    container: Container,
+    tenant: TenantId,
+    session_id: str,
+    *,
+    state: SessionState | None = None,
+    overdue: timedelta = timedelta(seconds=1),
+) -> None:
+    session = _get(container, tenant, session_id)
+    container.sessions.save(
+        dataclasses.replace(
+            session,
+            state=state or session.state,
+            expires_at=utc_now() - overdue,
+            version=session.version + 1,
+        )
+    )
+
+
+def _sweep(container: Container, **overrides: Any) -> Any:
+    return ExpireStaleSessions(container).execute(
+        ExpireStaleSessionsCommand(tenant_id="acme", principal=PRINCIPAL, **overrides)
+    )
+
+
+@pytest.mark.parametrize(
+    "state", [SessionState.CREATED, SessionState.COLLECTING, SessionState.AWAITING_SUBJECT]
+)
+def test_an_overdue_session_expires_with_its_audit_event(
+    container: Container, tenant: TenantId, state: SessionState
+) -> None:
+    session_id = _start(container)
+    _age(container, tenant, session_id, state=state)
+    result = _sweep(container)
+    assert result.sessions_expired == (session_id,) and result.skipped_changed == ()
+    assert result.as_dict()["expired_count"] == 1
+    assert _get(container, tenant, session_id).state is SessionState.EXPIRED
+    trail = container.sessions.audit_trail(tenant, SessionId(session_id))
+    assert str(trail[-1].event_type) == "SESSION_STATE_CHANGED"
+    assert dict(trail[-1].attributes) == {
+        "previous_state": str(state),
+        "state": "EXPIRED",
+        "reason": "ttl_expired",
+    }
+    verify_chain(trail)
+
+    again = _sweep(container)
+    assert again.sessions_expired == ()
+    assert len(container.sessions.audit_trail(tenant, SessionId(session_id))) == len(trail)
+
+
+@pytest.mark.parametrize(
+    "state",
+    [
+        SessionState.PROCESSING,
+        SessionState.PENDING_REVIEW,
+        SessionState.IN_REVIEW,
+        SessionState.DECIDED,
+        SessionState.RETAINED,
+        SessionState.BLOCKED,
+        SessionState.CANCELLED,
+    ],
+)
+def test_the_sweep_leaves_other_states_alone(
+    container: Container, tenant: TenantId, state: SessionState
+) -> None:
+    session_id = _start(container)
+    _age(container, tenant, session_id, state=state)
+    assert _sweep(container).sessions_expired == ()
+    assert _get(container, tenant, session_id).state is state
+
+
+def test_the_sweep_ignores_live_sessions_and_honours_the_cap(
+    container: Container, tenant: TenantId
+) -> None:
+    live = _start(container)
+    newer, older = _start(container), _start(container)
+    _age(container, tenant, newer, overdue=timedelta(minutes=1))
+    _age(container, tenant, older, overdue=timedelta(hours=1))
+    assert _sweep(container, max_sessions=1).sessions_expired == (older,)
+    assert _sweep(container, max_sessions=1).sessions_expired == (newer,)
+    assert _get(container, tenant, live).state is SessionState.CREATED
+
+
+def test_a_session_changed_during_the_sweep_is_skipped_and_the_rest_continue(
+    container: Container, tenant: TenantId
+) -> None:
+    first, second = _start(container), _start(container)
+    _age(container, tenant, first, overdue=timedelta(hours=1))
+    _age(container, tenant, second)
+    real = container.sessions
+
+    class _Changed:
+        def save_with_audit(self, session: Any, events: Any, **kwargs: Any) -> Any:
+            if session.session_id.value == first:
+                raise ConcurrencyError("cambió entretanto")
+            return real.save_with_audit(session, events, **kwargs)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(real, name)
+
+    object.__setattr__(container, "sessions", _Changed())
+    try:
+        result = _sweep(container)
+    finally:
+        object.__setattr__(container, "sessions", real)
+    assert result.sessions_expired == (second,) and result.skipped_changed == (first,)
+    assert _get(container, tenant, first).state is SessionState.CREATED
+
+
+def test_the_sweep_requires_authorization_and_a_positive_cap(container: Container) -> None:
+    with pytest.raises(AuthorizationError):
+        ExpireStaleSessions(container).execute(
+            ExpireStaleSessionsCommand(tenant_id="acme", principal="intruso")
+        )
+    with pytest.raises(ValidationError):
+        _sweep(container, max_sessions=0)
+
+
+def test_an_expired_session_can_then_be_purged(container: Container, tenant: TenantId) -> None:
+    session_id = _start(container)
+    _age(container, tenant, session_id)
+    _sweep(container)
+    purged = PurgeTenantData(container).execute(
+        PurgeCommand(tenant_id="acme", principal=PRINCIPAL, incomplete_older_than_seconds=0)
+    )
+    assert session_id in purged.sessions_purged
+
+
+@pytest.mark.parametrize("swept", [False, True])
+def test_an_expired_session_rejects_every_step_with_409(
+    container: Container, tenant: TenantId, swept: bool
+) -> None:
+    session_id = _start(container)
+    _age(container, tenant, session_id)
+    if swept:
+        _sweep(container)
+    version = _get(container, tenant, session_id).version
+    common: dict[str, Any] = {
+        "tenant_id": "acme",
+        "session_id": session_id,
+        "principal": PRINCIPAL,
+    }
+    attempts = (
+        lambda: SubmitDocument(container).execute(
+            SubmitDocumentCommand(slot="DOC_FRONT", object_key="x", sha256="0" * 64, **common)
+        ),
+        lambda: StartLiveness(container).execute(StartLivenessCommand(**common)),
+        lambda: SubmitSelfie(container).execute(
+            SubmitSelfieCommand(
+                object_key="x", sha256="0" * 64, liveness_session_id="liv-1", **common
+            )
+        ),
+        lambda: ResolveDecision(container).execute(ResolveDecisionCommand(**common)),
+    )
+    for attempt in attempts:
+        with pytest.raises(DomainError) as caught:
+            attempt()
+        assert caught.value.http_status == 409
+    stored = _get(container, tenant, session_id)
+    assert stored.version == version and stored.artifacts == ()
