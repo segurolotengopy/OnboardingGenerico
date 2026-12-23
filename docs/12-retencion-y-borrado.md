@@ -160,9 +160,7 @@ Ver §5.
 
 Esto tiene una consecuencia arquitectónica fuerte: **el middleware no puede gestionar la retención de forma autónoma**, porque solo el requirente sabe cuándo termina la relación con su cliente final.
 
-> ⚠️ **Límite conocido (anotado el 23/12/2026; responsable: sesión principal de OnboardingGenerico).** Hoy una purga pedida por identificador de sesión borra un expediente `RETAINED` sin comprobar que terminó el plazo de retención legal, contra lo que establece el §4. Se resolverá en un PR propio con su diseño (cómo sabe el sistema que la retención terminó y si el comercio es sujeto obligado). **No debe usarse con expedientes reales hasta cerrarlo.**
->
-> Además, si una purga por identificador de un `RETAINED` se corta después de reservar la sesión, el barrido no la retoma (sin fin de la relación comercial no es candidata): **hay que repetir la purga**.
+> ⚠️ **No debe usarse con expedientes reales todavía.** La purga ya respeta la retención (§5.3), pero falta registrar el fin de la relación comercial (§5.1) y definir el techo sin aviso (§5.2), y **los plazos no están verificados con asesoría legal**. Responsable: sesión principal de OnboardingGenerico.
 
 ### 5.1 El contrato de API
 
@@ -198,6 +196,49 @@ Controles adoptados:
 | **Informe periódico de expedientes sin notificación** | Trimestral, al responsable, listando titulares con actividad antigua y sin evento de fin de relación |
 | **Cláusula en el DPA** | La obligación de notificar el fin de la relación es del responsable y consta por escrito |
 | **Alarma operativa** | Un tenant activo que nunca ha llamado al endpoint tras seis meses genera alerta comercial |
+
+### 5.3 Qué hace hoy la purga con un expediente decidido
+
+> ⚠️ **Los plazos de la tabla son configuración sin verificar con asesoría legal.** No son un hecho legal; hay que confirmarlos antes de tratar expedientes reales.
+
+| Jurisdicción | Años que se aplican si el comercio no configuró otro |
+|---|---|
+| `BO` | 10 |
+| `MX` | 10 |
+| `PY` | 5 |
+| `EU` | 5 (el comercio puede alargarlo hasta 10) |
+
+La regla (`domain/retention.py`) lee tres datos de la configuración del inquilino:
+
+| Dato | Efecto |
+|---|---|
+| `jurisdiction` | Elige el plazo. Una jurisdicción que no está en la tabla **no permite borrar**: la sesión se informa en `failed` |
+| `retention.kyc_file_years` | Solo puede alargar el plazo. Un valor no entero, menor que el de la tabla, mayor que 100 (10 en `EU`) tampoco permite borrar |
+| `retention.regulated_entity` | Se presume obligado. Solo el booleano `false`, por instrucción escrita del responsable, exime |
+
+`retention.min_years` se ignora. El alta de inquilinos todavía **no admite** `kyc_file_years` ni `regulated_entity`, así que en la práctica rigen el plazo de la tabla y la presunción de obligado. Los campos `kyc_file_retention_days` y `biometric_retention_days`, que el alta sí admite, no intervienen en esta regla.
+
+El plazo vence en `max(creación de la sesión, fin de la relación) + años` (un 29 de febrero sin equivalente pasa al 1 de marzo). **Sin fin de relación registrado no vence nunca**, y hoy ningún caso de uso lo registra.
+
+| Situación de un expediente `RETAINED`, o `BLOCKED` por un pedido de borrado | Pedido sobre la sesión | Barrido y baja del inquilino |
+|---|---|---|
+| Plazo vencido | Purga completa | Purga completa |
+| Comercio no obligado | Purga completa | Purga completa solo con fin de relación registrado |
+| Plazo vigente o sin fin registrado | Se borra solo la biometría y el expediente queda `BLOCKED` | No se toca; solo se termina un borrado de biometría interrumpido |
+| Configuración o fecha inválida | No se borra; `failed` | No se borra; `failed` |
+
+- Lo que queda bajo retención se informa en `retained` (`session_id`, `code: OG_RETENTION_ACTIVE`, `purgeable_from`, que es `null` sin fin registrado). No es un fallo: el lote no lo reintenta. **Nadie puede forzar el borrado total.**
+- Un `BLOCKED` sin pedido de borrado (limitación del tratamiento) se sigue omitiendo, también ante un pedido de borrado, y se informa en `skipped_blocked`.
+- Un expediente `BLOCKED` no admite otra decisión ni nuevos artefactos.
+- La baja no destruye la clave del inquilino mientras quede un expediente `DECIDED`, `RETAINED` o `BLOCKED`, y lo informa con `key_withheld`.
+
+Pendiente y límites conocidos:
+
+- Registro del fin de la relación (§5.1) y techo sin aviso (§5.2): PR posterior.
+- La baja del inquilino no borra la biometría de los expedientes sin pedido de borrado: se pide por sesión.
+- Si la purga completa de un expediente sin fin de relación (comercio no obligado) se corta, hay que repetir el pedido.
+- El barrido revisa como máximo 500 expedientes `RETAINED` por inquilino y avisa en el registro al llegar al tope.
+- El ciclo de vida del almacén de objetos puede borrar documentos antes del plazo: revisarlo antes de producción.
 
 ## 6. Mecanismos de purga
 
@@ -299,6 +340,17 @@ El orden no es arbitrario:
 | 4 bis. **Sellar las claves de subida** | Cada clave entregada, usada o no, recibe una marca vacía y pierde las versiones con contenido; nunca se borra otra marca, por si dos purgas coinciden. Así una dirección de subida todavía vigente no puede dejar contenido después de la purga. Si falla, no se guarda la marca de purga y la sesión se informa en `failed` |
 | 5. Guardar la **marca de purga** y registrar `FIN_PURGA` en el mismo acto | El expediente se reemplaza, con el guardado normal y bloqueo optimista, por un registro mínimo del alta: identificador, inquilino, estado `PURGED`, fechas, versión y la clasificación del flujo (país, tipo de documento, nivel, especificación). El sujeto pasa a la constante `purged`; no quedan referencia externa, pasos, artefactos, evidencias ni atributos salvo `purged_at`. Al guardarse sin referencia externa, se limpia el índice por referencia. La marca no lleva vencimiento |
 | 6. Idempotencia | Una sesión que ya es marca se omite y se informa en `skipped_purged`; si dos purgas coinciden, la que pierde por versión relee, ve `PURGED` y la omite. El registro de que la sesión existió y fue purgada **sobrevive**, sin PII |
+
+Antes del paso 1, un expediente `RETAINED` o `BLOCKED` por pedido de borrado pasa por la regla de retención (§5.3). Si el plazo sigue vigente, el orden es otro y no hay marca de purga:
+
+| Paso | Qué se hace |
+|---|---|
+| 1 | Guardar `BLOCKED` con `erasure_requested_at`, junto con `PURGE_REQUESTED` y `RETENTION_APPLIED` |
+| 2 | Borrar los objetos `SELFIE`, `LIVENESS_VIDEO` y `LIVENESS_REFERENCE` de la sesión |
+| 3 | Sellar las claves de subida de `SELFIE` y `LIVENESS_VIDEO`. **Nunca las del documento: sellar borra su contenido** |
+| 4 | Guardar el expediente sin artefactos biométricos ni atadura de prueba de vida, con `biometrics_erased_at`, junto con `SESSION_STATE_CHANGED` (`reason: biometrics_erased`) |
+
+Un corte se retoma repitiendo el pedido o con el barrido. El documento, los datos cifrados, las evidencias y los casos de revisión no se tocan.
 
 La operación `delete_session_data` ya no existe en el puerto: purgar es guardar la marca, no borrar la fila. `INICIO_PURGA` (`PURGE_REQUESTED`) se registra, en el guardado que reserva la sesión, antes de borrar los objetos y `FIN_PURGA` (`PURGE_COMPLETED`) va junto con la marca, de modo que sin la constancia la marca no se guarda y la purga se puede repetir.
 

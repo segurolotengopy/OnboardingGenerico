@@ -311,11 +311,11 @@ stateDiagram-v2
 | `AWAITING_SUBJECT` vs. `COLLECTING` | `COLLECTING` es la captura inicial; `AWAITING_SUBJECT` es una petición **derivada del pipeline** (recaptura por calidad insuficiente, reto de liveness adicional). Métricas y SLA distintos: la fricción del segundo es la que mide el BPCER efectivo. |
 | `PENDING_REVIEW` vs. `IN_REVIEW` | Sin la distinción no se puede medir tiempo de cola frente a tiempo de trabajo, ni detectar revisores que acaparan casos. |
 | `DECIDED` vs. `RETAINED` | `DECIDED` cierra el proceso; `RETAINED` es la fase de custodia legal, con controles distintos: solo lectura, acceso auditado, y sin uso analítico. |
-| `BLOCKED` | Corresponde a la limitación del tratamiento del art. 18 del GDPR y a la figura de bloqueo previa a la supresión. **No es un borrado**: los datos se conservan pero su tratamiento queda restringido a cumplir la obligación legal. Ver [12](12-retencion-y-borrado.md). |
+| `BLOCKED` | Corresponde a la limitación del tratamiento del art. 18 del GDPR y a la figura de bloqueo previa a la supresión. **No es un borrado**: los datos se conservan pero su tratamiento queda restringido a cumplir la obligación legal. Un pedido de borrado con la retención vigente lleva el expediente a este estado y elimina solo la biometría. No admite otra decisión. Ver [12](12-retencion-y-borrado.md) §5.3. |
 | `CANCELLED` | Cierre sin decisión. Una solicitud de supresión sobre una sesión sin decidir (cualquier estado anterior a `DECIDED`) la cancela y la purga en el mismo acto: primero guarda `CANCELLED` y recién después borra, de modo que una decisión simultánea ya no puede guardar. La baja de un inquilino sigue el mismo camino. |
 | `PURGED` | Estado terminal con expediente eliminado o crypto-shredded. El registro de que la sesión existió y fue purgada **sobrevive** en el log de auditoría, sin PII. |
 
-> **El reloj de retención no arranca en `DECIDED`.** Los plazos AML se computan desde la **finalización de la relación comercial**, y solo el requirente sabe cuándo ocurre. Por eso `RETAINED → PURGED` depende de un evento externo (`POST /v1/subjects/{ref}/relationship-ended`) más el plazo de la jurisdicción, no de la fecha de la sesión.
+> **El reloj de retención no arranca en `DECIDED`.** Los plazos AML se computan desde la **finalización de la relación comercial**, y solo el requirente sabe cuándo ocurre. Por eso `RETAINED → PURGED` depende de un evento externo (`POST /v1/subjects/{ref}/relationship-ended`) más el plazo de la jurisdicción, no de la fecha de la sesión. Ese evento todavía no está implementado: sin él, el plazo no vence. Los plazos configurados no están verificados con asesoría legal ([12](12-retencion-y-borrado.md) §5.3).
 
 ### 3.2 Estados del paso
 
