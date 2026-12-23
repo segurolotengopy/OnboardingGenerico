@@ -30,6 +30,7 @@ El formato es **Michael Nygard extendido**: a la plantilla original (Contexto / 
 | [0017](0017-rekognition-face-liveness-como-excepcion-temporal-al-adr-0009.md) | Rekognition Face Liveness como excepción temporal al ADR-0009, solo en AWS | Aceptada | 2026-12-16 | Biometría |
 | [0018](0018-firma-de-codigo-en-lambda.md) | Firma de código en las funciones Lambda zip, con excepción escrita para las imágenes de contenedor | Aceptada | 2026-12-22 | Plataforma |
 | [0019](0019-cifrado-de-campos-propio-en-aws.md) | Cifrado de campos propio en AWS: AES-256-GCM con clave por inquilino protegida por KMS | Aceptada | 2026-12-23 | Criptografía |
+| [0020](0020-alta-de-inquilinos-como-operacion-del-paquete.md) | El alta de inquilinos es una operación del paquete y el plano de control enumera inquilinos | Aceptada | 2026-12-23 | Plataforma / Seguridad |
 
 ## Reglas del proceso
 
