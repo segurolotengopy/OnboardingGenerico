@@ -21,12 +21,14 @@ from ..composer.validator import CapabilityCatalog, FlowSpecValidator
 from ..domain.enums import Capability, DecisionIssuer, DocumentType
 from ..domain.tenancy import (
     DEFAULT_TENANT_CONFIG,
+    DELEGATION_PROHIBITED_JURISDICTIONS,
     KNOWN_TIERS,
     PURGE_ACTIONS,
     PURGE_PRINCIPAL,
     REQUESTER_ACTIONS,
     REVIEWER_ACTIONS,
     merge_tenant_config,
+    prohibits_delegation,
 )
 from ..domain.value_objects import TenantId
 from ..errors import ConcurrencyError, DomainError, OnboardingError, ValidationError
@@ -70,7 +72,6 @@ _RETENTION_RANGES = {
 _PROVIDER_TOKEN = re.compile(r"[A-Za-z0-9_.\-]{1,64}")
 _COUNTRY = re.compile(r"[A-Z]{2}|\*")
 _DOCUMENT_TYPES = frozenset(str(member) for member in DocumentType) | {"*"}
-_DELEGATION_PROHIBITED = "BO"
 
 
 @dataclass(frozen=True, slots=True)
@@ -626,7 +627,8 @@ def _check_delegation(
         return
     tiers = sorted({key.tier for key in key_space(before, after)})
     keys = [
-        ResolutionKey(_DELEGATION_PROHIBITED, str(document_type), tier)
+        ResolutionKey(country, str(document_type), tier)
+        for country in sorted(DELEGATION_PROHIBITED_JURISDICTIONS)
         for document_type in DocumentType
         for tier in tiers
     ]
@@ -643,7 +645,7 @@ def _check_delegation(
         )
         executable = {key for key in keys if new[name, key].kind is OutcomeKind.EXECUTABLE}
         already = {key for key in keys if existed and old[name, key].kind is OutcomeKind.EXECUTABLE}
-        declared = config.get("jurisdiction") == _DELEGATION_PROHIBITED
+        declared = prohibits_delegation(config.get("jurisdiction"))
         if executable - already or (name == onboarded and (executable or declared)):
             blockers.append(f"Bolivia no admite 'MIDDLEWARE' como emisor del veredicto: {name}")
         elif executable or declared:

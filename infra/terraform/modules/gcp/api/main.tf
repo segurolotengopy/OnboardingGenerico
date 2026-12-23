@@ -24,6 +24,26 @@
 locals {
   name = "og-${var.env}"
 
+  # Rutas POST de api/openapi.yaml, con su operationId y el codigo de exito. El
+  # contrato publica `/healthz` en la raiz y el resto bajo `/v1`.
+  post_routes = {
+    "/v1/sessions"                       = { operation_id = "createSession", success = "201" }
+    "/v1/sessions/{sessionId}/uploads"   = { operation_id = "requestUpload", success = "201" }
+    "/v1/sessions/{sessionId}/artifacts" = { operation_id = "submitDocument", success = "200" }
+    "/v1/sessions/{sessionId}/liveness"  = { operation_id = "startLiveness", success = "201" }
+    "/v1/sessions/{sessionId}/selfie"    = { operation_id = "submitSelfie", success = "200" }
+    "/v1/sessions/{sessionId}/decision"  = { operation_id = "resolveDecision", success = "200" }
+    "/v1/reviews:next"                   = { operation_id = "assignNextReview", success = "200" }
+    "/v1/reviews:resolve"                = { operation_id = "resolveReview", success = "200" }
+  }
+
+  session_id_parameter = {
+    name     = "sessionId"
+    in       = "path"
+    required = true
+    type     = "string"
+  }
+
   # OpenAPI 2.0 (Swagger): es el unico formato que acepta API Gateway de GCP.
   # Se construye con yamlencode para que las URLs de backend y el emisor sean
   # variables y no cadenas cableadas.
@@ -38,8 +58,8 @@ locals {
     produces = ["application/json"]
     consumes = ["application/json"]
 
-    # Validacion declarativa del JWT. Es todo lo que el gateway puede hacer: la
-    # resolucion de tenant y las politicas se aplican dentro del Cloud Run.
+    # Validacion declarativa del token de identidad de la cuenta de servicio del
+    # comercio. La aplicacion lo verifica de nuevo y resuelve ahi el inquilino.
     securityDefinitions = {
       tenant_jwt = {
         authorizationUrl     = ""
@@ -49,98 +69,50 @@ locals {
         "x-google-jwks_uri"  = var.jwt_jwks_uri
         "x-google-audiences" = var.jwt_audience
       }
-      api_key = {
-        type = "apiKey"
-        name = "x-api-key"
-        in   = "header"
-      }
     }
 
-    paths = {
-      "/v1/onboarding/cases" = {
-        post = {
-          summary     = "Inicia un caso de onboarding"
-          operationId = "startCase"
-          security = [
-            { tenant_jwt = [] },
-            { api_key = [] },
-          ]
-          "x-google-backend" = {
-            address = "${var.composer_service_url}/v1/onboarding/cases"
-            # El deadline del backend debe ser menor que el timeout del servicio
-            # de Cloud Run, o el gateway cortara antes de que el servicio
-            # responda.
-            deadline         = var.backend_deadline_seconds
-            path_translation = "APPEND_PATH_TO_ADDRESS"
-          }
-          responses = {
-            "202" = { description = "Caso aceptado" }
-            "400" = { description = "Peticion invalida" }
-            "401" = { description = "Token ausente o invalido" }
-            "429" = { description = "Cuota del tenant excedida" }
-          }
-        }
-      }
-
-      "/v1/onboarding/cases/{caseId}" = {
-        get = {
-          summary     = "Consulta el estado de un caso"
-          operationId = "getCase"
-          security    = [{ tenant_jwt = [] }]
-          parameters = [
-            {
-              name     = "caseId"
-              in       = "path"
-              required = true
-              type     = "string"
+    # Las imagenes NO pasan por el gateway: el cliente sube directamente a Cloud
+    # Storage con una URL firmada.
+    #
+    # `address` es la URL base del servicio, sin ruta: con
+    # APPEND_PATH_TO_ADDRESS la pasarela agrega la ruta de la peticion, y esa
+    # misma URL es la audiencia del token con el que invoca a Cloud Run.
+    paths = merge(
+      {
+        for path, route in local.post_routes : path => {
+          post = {
+            operationId = route.operation_id
+            security    = [{ tenant_jwt = [] }]
+            parameters  = [for parameter in [local.session_id_parameter] : parameter if strcontains(path, "{sessionId}")]
+            "x-google-backend" = {
+              address = var.composer_service_url
+              # Menor que el timeout del servicio de Cloud Run, o el gateway
+              # cortara antes de que el servicio responda.
+              deadline         = var.backend_deadline_seconds
+              path_translation = "APPEND_PATH_TO_ADDRESS"
             }
-          ]
-          "x-google-backend" = {
-            address          = "${var.composer_service_url}/v1/onboarding/cases"
-            deadline         = var.backend_deadline_seconds
-            path_translation = "APPEND_PATH_TO_ADDRESS"
+            responses = {
+              (route.success) = { description = "Correcto" }
+            }
           }
-          responses = {
-            "200" = { description = "Estado del caso" }
-            "404" = { description = "Caso no encontrado o fuera del alcance del tenant" }
+        }
+      },
+      {
+        "/healthz" = {
+          get = {
+            operationId = "healthz"
+            "x-google-backend" = {
+              address          = var.composer_service_url
+              deadline         = 10
+              path_translation = "APPEND_PATH_TO_ADDRESS"
+            }
+            responses = {
+              "200" = { description = "Servicio disponible" }
+            }
           }
         }
       }
-
-      # Las imagenes NO pasan por el gateway: el cliente pide una URL firmada de
-      # Cloud Storage y sube directamente. Ademas de esquivar el limite de 32 MB
-      # por peticion, saca los binarios del camino critico.
-      "/v1/onboarding/uploads" = {
-        post = {
-          summary     = "Solicita una URL firmada para subir un documento"
-          operationId = "createUploadUrl"
-          security    = [{ tenant_jwt = [] }]
-          "x-google-backend" = {
-            address          = "${var.composer_service_url}/v1/onboarding/uploads"
-            deadline         = 30
-            path_translation = "APPEND_PATH_TO_ADDRESS"
-          }
-          responses = {
-            "201" = { description = "URL firmada emitida" }
-          }
-        }
-      }
-
-      "/v1/healthz" = {
-        get = {
-          summary     = "Sonda de salud"
-          operationId = "healthz"
-          "x-google-backend" = {
-            address          = "${var.composer_service_url}/healthz"
-            deadline         = 10
-            path_translation = "APPEND_PATH_TO_ADDRESS"
-          }
-          responses = {
-            "200" = { description = "Servicio disponible" }
-          }
-        }
-      }
-    }
+    )
   })
 }
 

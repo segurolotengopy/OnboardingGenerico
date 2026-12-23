@@ -49,6 +49,8 @@ locals {
       OG_DOCUMENTAI_LOCATION     = var.documentai_location
       # Inquilinos que recorren los trabajos por lotes (purga y vencimiento).
       OG_TENANT_IDS = join(",", sort(var.tenant_ids))
+      # Inquilinos del plan dedicado: sin esto su cifrado falla.
+      OG_DEDICATED_KEY_TENANTS = join(",", sort(var.dedicated_tenant_ids))
     },
     var.extra_environment,
   )

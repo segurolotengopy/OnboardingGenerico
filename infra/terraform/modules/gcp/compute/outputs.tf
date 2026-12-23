@@ -27,3 +27,8 @@ output "common_environment" {
   description = "Variables de entorno comunes; el job de purga de gcp/gdpr recibe las mismas."
   value       = local.common_env
 }
+
+output "gateway_service_image" {
+  description = "Imagen del servicio que publica API Gateway (la de la API); la usan los jobs de gcp/gdpr."
+  value       = try(google_cloud_run_v2_service.this[var.gateway_service_key].template[0].containers[0].image, null)
+}

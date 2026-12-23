@@ -8,6 +8,10 @@
   modelos ONNX de calidad de imagen y embeddings faciales. Cada una con su repositorio de **ECR**
   (tags inmutables, escaneo al hacer push, cifrado con la llave de plataforma) y su politica de ciclo
   de vida.
+- **Dos artefactos zip**: las funciones cuyo manejador esta en `local.vision_handlers`
+  (`api_sessions`) miden la calidad de la foto del documento y usan `var.vision_zip_s3_key`
+  (zip con OpenCV y numpy) sin declarar `s3_key`; las demas usan su `s3_key`. Los dos zips van
+  firmados con el mismo perfil.
 - **Capa compartida** opcional con el nucleo hexagonal.
 - **Firma de codigo** (ADR-0018): un perfil de AWS Signer (`AWSLambda-SHA384-ECDSA`) y una
   configuracion de firma de codigo asociada a todas las funciones zip. Con `code_signing_policy =
@@ -49,10 +53,10 @@ module "compute" {
     "api" = {
       description = "API de sesiones"
       handler     = "onboarding_generico.handlers.aws.lambda_handlers.api_sessions"
-      s3_key      = "lambdas/api-v1.zip"
       memory_mb   = 1024
     }
   }
+  vision_zip_s3_key = "lambdas/api-vision-v1.zip"
 
   container_functions = {
     "face-match" = {

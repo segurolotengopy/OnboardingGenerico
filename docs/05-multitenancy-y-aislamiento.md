@@ -401,7 +401,7 @@ Ordenados por lo que realmente aportan:
 Toda consulta pasa por un `TenantScopedRepository` que inyecta el `tenant_id` en el prefijo del identificador de documento antes de tocar el adaptador. **Ningún otro código puede construir una referencia a Firestore.** Se refuerza con una prueba de arquitectura que falla si el cliente de Firestore se importa fuera del módulo del adaptador. Es un control de la capa 2 y hereda todas sus limitaciones (§5.1), pero es la vía de acceso normal.
 
 **C2 — Cifrado de sobre por tenant con `tenant_id` como Associated Data (obligatorio, y el que de verdad cambia el resultado).**
-Un error de alcance devuelve un texto cifrado que **no se puede descifrar** con la clave del tenant equivocado. Convierte una fuga de datos en un error de descifrado, que además es alertable. En GCP se implementa con Tink `KmsEnvelopeAead` y AAD `tenant_id|record_id`. Ver [06](06-criptografia-y-gestion-de-claves.md) §7.
+Un error de alcance devuelve un texto cifrado que **no se puede descifrar** con la clave del tenant equivocado. Convierte una fuga de datos en un error de descifrado, que además es alertable. En GCP se implementa con el mismo cifrador que en AWS, con el tenant, el registro y el campo como datos asociados ([ADR-0022](adr/0022-cifrado-de-campos-propio-en-google.md)).
 
 **C3 — Base de datos o proyecto dedicado para tenants de alto valor.**
 Con WIF `attribute.tenant` y VPC Service Controls. Es el único control que reproduce la propiedad de la capa 3, y solo escala hasta 100 tenants por proyecto (base de datos) o hasta donde llegue la fábrica de proyectos.
@@ -557,7 +557,7 @@ Esta es la tabla que se lleva a una auditoría, y la que hay que leer antes de r
 | **CI-02** | `Deny` explícito de operaciones de barrido | Plataforma | ✅ `Deny` de `Scan` en la política del rol | ❌ Sin equivalente: la consulta sin filtro es legítima para IAM | A-01, en su variante de barrido |
 | **CI-03** | Etiqueta de sesión con el `tenant_id` en la identidad asumida | Plataforma | ✅ `sts:TagSession` + `aws:PrincipalTag/TenantID` | ⚠️ Parcial: WIF con `attribute.tenant` gobierna **recursos**, no filas | A-10 |
 | **CI-04** | Prefijo de tenant en el almacén de objetos | Plataforma | ✅ Condición sobre el prefijo de clave | ✅ IAM Conditions con `resource.name.startsWith` | A-03, A-04 |
-| **CI-05** | Cifrado de sobre con `tenant_id` como Associated Data | **Criptográfico** | ✅ DB-ESDK con contexto de cifrado | ✅ Tink con AAD equivalente | **A-06**, A-05 |
+| **CI-05** | Cifrado de sobre con `tenant_id` como Associated Data | **Criptográfico** | ✅ DB-ESDK con contexto de cifrado | ✅ Cifrador propio con la misma AAD ([ADR-0022](adr/0022-cifrado-de-campos-propio-en-google.md)) | **A-06**, A-05 |
 | **CI-06** | Clave por tenant con destrucción programable | **Criptográfico** | ✅ *Branch key* por tenant sobre CMK | ✅ CryptoKey por tenant | A-16 |
 | **CI-07** | Restricción del uso de la clave al contexto del tenant | **Criptográfico** + Plataforma | ✅ *Grant* de KMS con `EncryptionContextEquals` | ⚠️ Sin condición equivalente sobre el contexto; se compensa con clave por tenant | A-05 |
 | **CI-08** | Repositorio único con alcance de tenant | Aplicación | ✅ | ✅ **Es el control primario en GCP** | A-07, A-11 |

@@ -20,19 +20,20 @@ from typing import Any
 
 from ...config import Settings
 from ...domain.enums import DecisionIssuer
-from ...domain.tenancy import DEDICATED_TIERS, DEFAULT_TENANT_CONFIG, KNOWN_TIERS
+from ...domain.tenancy import (
+    DEDICATED_TIERS,
+    DEFAULT_TENANT_CONFIG,
+    KNOWN_TIERS,
+    prohibits_delegation,
+    require_known_tier,
+    require_valid_jurisdiction,
+)
 from ...domain.value_objects import TenantId
 from ...errors import AuthorizationError, ConfigurationError, TenantIsolationError
 from ...ports.config_port import AuthorizationProvider, ConfigProvider
 from ..inmemory.security import InMemoryAuthorizationProvider
 from ._client import resource
 from .persistence import _pk
-
-
-def require_known_tier(tenant_id: TenantId, config: Mapping[str, Any]) -> None:
-    tier = config.get("tier")
-    if tier is not None and (not isinstance(tier, str) or tier.lower() not in KNOWN_TIERS):
-        raise ConfigurationError("plan del inquilino desconocido", tenant_id=tenant_id.value)
 
 
 def tenant_config_item(tenant_id: TenantId, config: Mapping[str, Any]) -> dict[str, Any]:
@@ -104,7 +105,9 @@ class DynamoDbConfigProvider(_CoreTable, ConfigProvider):
         if stored is None:
             raise ConfigurationError("el tenant no está configurado", tenant_id=tenant_id.value)
         require_known_tier(tenant_id, stored)
-        return {**DEFAULT_TENANT_CONFIG, **stored}
+        merged = {**DEFAULT_TENANT_CONFIG, **stored}
+        require_valid_jurisdiction(tenant_id, merged)
+        return merged
 
     def get_thresholds(self, tenant_id: TenantId) -> Mapping[str, float]:
         thresholds = self.get_tenant_config(tenant_id).get("thresholds", {})
@@ -116,7 +119,7 @@ class DynamoDbConfigProvider(_CoreTable, ConfigProvider):
             str(config.get("decision_issuer", DecisionIssuer.SIGNALS_ONLY.value))
         )
         # Art. 32(II) del Instructivo UIF: en Bolivia la Debida Diligencia no se delega.
-        if config.get("jurisdiction") == "BO" and issuer is DecisionIssuer.MIDDLEWARE:
+        if prohibits_delegation(config.get("jurisdiction")) and issuer is DecisionIssuer.MIDDLEWARE:
             raise ConfigurationError(
                 "un tenant con jurisdicción BO no admite 'MIDDLEWARE' como emisor del veredicto",
                 tenant_id=tenant_id.value,
@@ -177,4 +180,5 @@ __all__ = [
     "KNOWN_TIERS",
     "DynamoDbAuthorizationProvider",
     "DynamoDbConfigProvider",
+    "require_known_tier",
 ]

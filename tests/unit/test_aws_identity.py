@@ -362,3 +362,9 @@ def test_settings_read_the_pool_and_the_client_list() -> None:
     assert settings.cognito_allowed_client_ids == ("a", "b")
     assert load_settings({}).cognito_allowed_client_ids == ()
     assert load_settings({"OG_COGNITO_ALLOWED_CLIENT_IDS": ""}).cognito_allowed_client_ids == ()
+
+
+def test_a_weak_rsa_key_is_rejected_even_if_the_jwks_publishes_it() -> None:
+    weak = rsa.generate_private_key(public_exponent=65537, key_size=1024)  # noqa: S505 - clave débil a propósito
+    with pytest.raises(AuthenticationError):
+        _verifier(_Jwks(_jwk(weak))).verify(_token(weak))

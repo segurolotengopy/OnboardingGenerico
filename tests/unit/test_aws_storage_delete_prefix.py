@@ -287,3 +287,12 @@ def test_delete_many_keeps_the_tenant_filter_and_reports_failures(s3: _FakeS3) -
     refs = [_ref(DOCS, f"tenants/otro/sessions/{SID}/DOC_FRONT"), _ref(DOCS, f"{base}/DOC_BACK")]
     assert _storage().delete_many(TENANT, refs) == 0
     assert len(s3.entries[DOCS]) == 3
+
+
+def test_delete_prefix_treats_the_prefix_as_a_directory(s3: _FakeS3) -> None:
+    for bucket in (DOCS, BIO):
+        s3.add(bucket, "tenants/acme/a/b/uno")
+        s3.add(bucket, "tenants/acme/a/bc/uno")
+    assert _storage().delete_prefix(TENANT, "a/b") == 2
+    for bucket in (DOCS, BIO):
+        assert [e[0] for e in s3.entries[bucket]] == ["tenants/acme/a/bc/uno"]

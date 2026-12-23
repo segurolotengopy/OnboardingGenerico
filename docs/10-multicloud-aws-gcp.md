@@ -41,7 +41,7 @@ Síntesis derivada de la investigación de referencia. El detalle completo, con 
 | 3 | Cómputo en contenedor | Lambda: 10 GB de imagen, 10.240 MB, 15 min | Cloud Run: **32 GiB, 8 vCPU, 60 min**, jobs hasta 168 h, GPU | ✅ **GCP superior** | Adaptadores de visión más cómodos en GCP |
 | 4 | NoSQL con streams y TTL | DynamoDB + Streams + TTL | Firestore + Eventarc + TTL | ⚠️ Parcial — streams con semántica distinta | Consumidores idempotentes y reentrantes |
 | 5 | Objetos con ciclo de vida | S3 + Lifecycle + Glacier | Cloud Storage + OLM + Coldline/Archive | ✅ Buena (**Archive mejor**: recuperación en ms) | Cuidado con soft-delete (§5.6) |
-| 6 | Gestión de claves y cifrado de campo | KMS + **DB-ESDK** | Cloud KMS + **Tink** | ⚠️ Parcial — **no existe DB-ESDK** | Firma y beacons a mano ([06](06-criptografia-y-gestion-de-claves.md) §7) |
+| 6 | Gestión de claves y cifrado de campo | KMS + **DB-ESDK** | Cloud KMS + cifrador propio | ⚠️ Parcial — **no existe DB-ESDK** | Firma propia ([ADR-0022](adr/0022-cifrado-de-campos-propio-en-google.md)) |
 | 7 | Aislamiento multi-tenant en plano de datos | Session tags + `dynamodb:LeadingKeys` | — | ❌ **Sin equivalente directo** | **Brecha crítica** ([05](05-multitenancy-y-aislamiento.md) §6) |
 | 8 | OCR de documentos de identidad | Textract `DetectDocumentText` / `AnalyzeID` | Document AI (OCR + procesadores de identidad) | ⚠️ OCR sí; **cobertura de países mucho menor en ambos** | Patrón OCR + LLM ([08](08-ia-y-extraccion-semantica.md)) |
 | 9 | LLM multimodal con caché | Bedrock + Claude + prompt caching | Agent Platform + **Claude** + caché | ✅ **Buena** — la que mejor se porta | `LlmPort` casi idéntico |
@@ -63,8 +63,8 @@ Síntesis derivada de la investigación de referencia. El detalle completo, con 
 | `ObjectStoragePort` | S3 | GCS | Sistema de archivos temporal | 🟢 Bajo |
 | `SagaPort` | Step Functions Standard + Express | Cloud Workflows + Cloud Tasks + patrón de relanzamiento | Ejecutor secuencial | 🔴 **Alto** |
 | `QueuePort` | SQS | Cloud Tasks | Cola en memoria | 🟢 Bajo |
-| `KeyManagementPort` | KMS + hierarchical keyring | Cloud KMS + Tink | Claves en memoria | 🟡 Medio |
-| `EnvelopeCryptoPort` | AWS DB-ESDK | Tink `KmsEnvelopeAead` + firma propia | AEAD local | 🔴 **Alto** |
+| `KeyManagementPort` | KMS + hierarchical keyring | Claves en Firestore envueltas por Cloud KMS ([ADR-0022](adr/0022-cifrado-de-campos-propio-en-google.md)) | Claves en memoria | 🟡 Medio |
+| `EnvelopeCryptoPort` | AWS DB-ESDK | `AesGcmFieldCipher` propio ([ADR-0022](adr/0022-cifrado-de-campos-propio-en-google.md)) | AEAD local | 🔴 **Alto** |
 | `DeterministicIndexPort` | Beacons del DB-ESDK | HMAC determinista propio | HMAC local | 🔴 **Alto** |
 | `SecretPort` | Secrets Manager | Secret Manager | Diccionario | 🟢 Bajo |
 | `ConfigPort` | Parameter Store | Variables de entorno + documento con caché | Diccionario | 🟡 Medio |
@@ -118,7 +118,7 @@ Ordenadas por impacto sobre el producto, no por severidad técnica abstracta. El
 | **1** | Liveness facial gestionado | 🔴 | Bloquea una capacidad **exigida por el regulador mexicano**; además arrastra trabajo de frontend | Contratar proveedor certificado e integrar su SDK | No | §5.1 |
 | **2** | Aislamiento multi-tenant en el plano de datos | 🔴 | Elimina un nivel de garantía completo; cambia lo que se puede afirmar ante una auditoría | Cuatro controles compensatorios y sus pruebas | **Sí** ⚠️ | §5.2 |
 | **3** | Revisión humana gestionada | 🔴 | Ninguna de las dos nubes lo ofrece ya: **la brecha es simétrica** y se convierte en decisión de construir | Construcción propia (también en AWS) | No | §5.3 |
-| **4** | Biblioteca de cifrado a nivel de atributo | 🟡 | Obliga a reimplementar firma de registro y atributos firmados-no-cifrados | Sobre con Tink, firma propia, índice determinista propio | No | §5.4 |
+| **4** | Biblioteca de cifrado a nivel de atributo | 🟡 | Obliga a reimplementar firma de registro y atributos firmados-no-cifrados | Cifrador propio con firma de registro ([ADR-0022](adr/0022-cifrado-de-campos-propio-en-google.md)), índice determinista propio | No | §5.4 |
 | **5** | Autorizador de código arbitrario en el gateway | 🟡 | Fuerza la autorización al núcleo — que resulta ser **la decisión correcta** | Middleware in-process | No | §5.5 |
 | **6** | Semántica de *streams* y patrón de tabla única | 🟡 | Sin orden garantizado ni *replay*; el diseño de claves cambia de forma | Identificadores compuestos, índices explícitos, consumidores idempotentes | Parcial | §5.6 |
 | **7** | Espera larga con horizonte superior a 12 horas | 🟡 | Afecta a todo flujo con revisión humana, que es el caso normal, no el excepcional | Patrón persistir-terminar-relanzar | No | §5.7 |
@@ -161,11 +161,11 @@ Ordenadas por impacto sobre el producto, no por severidad técnica abstracta. El
 
 ### 5.4 🟡 Brecha 4 — AWS Database Encryption SDK
 
-**Hecho:** no existe equivalente. Tink cubre el cifrado de sobre y el AAD, pero **no** la firma del registro completo, ni los atributos firmados-pero-no-cifrados, ni los beacons de búsqueda.
+**Hecho:** no existe equivalente. Google no ofrece la firma del registro completo, ni los atributos firmados-pero-no-cifrados, ni los beacons de búsqueda.
 
 **En AWS** tampoco se usa: no hay una vía utilizable desde Python, y el adaptador cifra con código propio ([ADR-0019](adr/0019-cifrado-de-campos-propio-en-aws.md)).
 
-**Mitigación en GCP:** ver [06](06-criptografia-y-gestion-de-claves.md) §7 — Tink `KmsEnvelopeAead`, firma de registro propia con MAC sobre serialización canónica versionada, e índice determinista con HMAC truncado.
+**Mitigación en GCP:** el mismo cifrador propio que en AWS, con firma de registro ([ADR-0022](adr/0022-cifrado-de-campos-propio-en-google.md)).
 
 **Riesgos residuales:**
 
@@ -173,8 +173,7 @@ Ordenadas por impacto sobre el producto, no por severidad técnica abstracta. El
 |---|---|
 | El análisis de fuga de frecuencia del índice pasa a ser responsabilidad propia | Se aplican las mismas fórmulas de dimensionado y las mismas exclusiones de campos de baja cardinalidad |
 | La inmutabilidad de la longitud del índice **no está impuesta por ninguna biblioteca** | Se impone por proceso: ADR más prueba que verifica la longitud configurada |
-| La caché de material criptográfico hay que implementarla | Con carga atómica; existe un problema de rendimiento conocido del Envelope AEAD de Tink sobre Cloud KMS por la latencia por operación |
-| Tink no tiene versión JavaScript/TypeScript mantenida | Irrelevante aquí (Python 3.14), pero bloqueante para componentes auxiliares en Node.js |
+| La caché de material criptográfico hay que implementarla | Con carga atómica; la latencia de una llamada a Cloud KMS por operación la hace obligatoria |
 | La ventana de destrucción de clave difiere | AWS: 7–30 días, mínimo 7. GCP: 30 días por defecto, configurable. El SLA de borrado se fija por el mayor |
 
 ### 5.5 🟡 Brecha 5 — Autorizador de código arbitrario
