@@ -111,3 +111,43 @@ def test_only_a_technical_failure_to_close_the_case_is_tolerated(
             _resolve(client, case_id, "ana")
     else:
         assert _resolve(client, case_id, "ana").session_state == str(SessionState.RETAINED)
+
+
+@pytest.mark.parametrize(
+    ("after_reads", "error"), [(0, DomainError), (2, ConcurrencyError)], ids=["antes", "durante"]
+)
+def test_the_previous_reviewer_cannot_decide_a_reassigned_case(
+    client: _Client, after_reads: int, error: type[Exception]
+) -> None:
+    """La sesión ya está `IN_REVIEW`: la reasignación llega antes de resolver o a la mitad."""
+    case_id = _to_review(client)
+    _assign(client, "ana")
+    real = client.c.human_review
+    reads: list[None] = []
+
+    def reassign() -> None:
+        real.release_case(client.tenant, case_id)
+        _assign(client, "bea")
+
+    class _Reassigning:
+        def __getattr__(self, name: str) -> Any:
+            return getattr(real, name)
+
+        def get_case(self, *args: Any) -> Any:
+            found = real.get_case(*args)
+            reads.append(None)
+            if len(reads) == after_reads:
+                reassign()
+            return found
+
+    if after_reads:
+        object.__setattr__(client.c, "human_review", _Reassigning())
+    else:
+        reassign()
+
+    with pytest.raises(error):
+        _resolve(client, case_id, "ana")
+
+    assert client.session().state is SessionState.IN_REVIEW
+    case = real.get_case(client.tenant, case_id)
+    assert case is not None and (case.state, case.assigned_to) == ("IN_REVIEW", "bea")

@@ -127,7 +127,10 @@ class HandleManualReview:
 
             session_id = SessionId(case.session_id)
             session = self._c.sessions.find(tenant_id, session_id)
-            if session is not None and session.state is SessionState.PENDING_REVIEW:
+            if session is not None and session.state in {
+                SessionState.PENDING_REVIEW,
+                SessionState.IN_REVIEW,
+            }:
                 audit = PendingAudit(self._c.sessions, tenant_id, session_id)
                 audit.append(
                     EventType.SESSION_STATE_CHANGED,
@@ -140,10 +143,7 @@ class HandleManualReview:
                     },
                 )
                 try:
-                    audit.commit(
-                        session.transition_to(SessionState.IN_REVIEW),
-                        expected_version=session.version,
-                    )
+                    audit.commit(session.claim_for_review(), expected_version=session.version)
                 except ConcurrencyError:
                     # La sesión cambió (por ejemplo, se purgó): no se entrega el caso.
                     with contextlib.suppress(DomainError):

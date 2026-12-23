@@ -709,6 +709,15 @@ class OnboardingSession:
         """Limitación del tratamiento (art. 18 GDPR). **No es un borrado.**"""
         return self.transition_to(SessionState.BLOCKED)
 
+    def claim_for_review(self) -> OnboardingSession:
+        """Cada asignación avanza la versión, también si la sesión ya estaba en revisión.
+
+        Así quien leyó la sesión antes de una reasignación ya no puede guardar su resolución.
+        """
+        if self.state is SessionState.IN_REVIEW:
+            return replace(self, version=self.version + 1)
+        return self.transition_to(SessionState.IN_REVIEW)
+
     def claim_for_purge(self) -> OnboardingSession:
         """Reserva la sesión antes de borrar nada: se guarda con la versión leída.
 

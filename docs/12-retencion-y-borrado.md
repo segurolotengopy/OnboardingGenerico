@@ -161,6 +161,8 @@ Ver §5.
 Esto tiene una consecuencia arquitectónica fuerte: **el middleware no puede gestionar la retención de forma autónoma**, porque solo el requirente sabe cuándo termina la relación con su cliente final.
 
 > ⚠️ **Límite conocido (anotado el 23/12/2026; responsable: sesión principal de OnboardingGenerico).** Hoy una purga pedida por identificador de sesión borra un expediente `RETAINED` sin comprobar que terminó el plazo de retención legal, contra lo que establece el §4. Se resolverá en un PR propio con su diseño (cómo sabe el sistema que la retención terminó y si el comercio es sujeto obligado). **No debe usarse con expedientes reales hasta cerrarlo.**
+>
+> Además, si una purga por identificador de un `RETAINED` se corta después de reservar la sesión, el barrido no la retoma (sin fin de la relación comercial no es candidata): **hay que repetir la purga**.
 
 ### 5.1 El contrato de API
 
