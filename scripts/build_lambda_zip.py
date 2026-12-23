@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""Arma el paquete zip de las funciones Lambda que llevan firma de código (ADR-0018).
+
+Un solo zip sirve a todas las funciones zip: contiene el paquete y las dependencias del
+extra `aws`; cada función elige su manejador con `handler`
+(`onboarding_generico.handlers.aws.lambda_handlers.<nombre>`).
+
+La versión de Python y la arquitectura se leen de los valores por defecto del módulo
+`infra/terraform/modules/aws/compute`. Si un entorno los sobrescribe, el script se detiene.
+
+El zip es reproducible: con las mismas entradas da los mismos bytes. Las versiones de las
+dependencias no están fijadas, así que dos descargas en fechas distintas pueden diferir.
+El artefacto se firma después con AWS Signer (guía 16, sección 4.5.1).
+
+Uso:
+    python scripts/build_lambda_zip.py --output dist/lambda/onboarding-aws.zip
+    python scripts/build_lambda_zip.py --deps-dir DIR   # dependencias ya instaladas, sin red
+"""
+
+from __future__ import annotations
+
+import argparse
+import re
+import subprocess
+import sys
+import tempfile
+import tomllib
+import zipfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+PACKAGE = "onboarding_generico"
+
+#: Límite de Lambda para el paquete descomprimido, capas incluidas.
+MAX_UNZIPPED_BYTES = 262_144_000
+
+#: Etiquetas de rueda admitidas por el runtime (Amazon Linux 2023, glibc 2.34).
+PLATFORMS = {
+    "arm64": "aarch64",
+    "x86_64": "x86_64",
+}
+MANYLINUX = ("manylinux2014", "manylinux_2_28", "manylinux_2_34")
+
+
+class BuildError(Exception):
+    """El paquete no se puede armar de forma correcta."""
+
+
+def terraform_target(root: Path = ROOT) -> tuple[str, str]:
+    """`(versión de Python, arquitectura)` de las funciones zip, según Terraform."""
+    infra = root / "infra" / "terraform"
+    variables = (infra / "modules" / "aws" / "compute" / "variables.tf").read_text("utf-8")
+
+    def default_of(name: str) -> str:
+        match = re.search(rf'variable "{name}" \{{[^}}]*?\bdefault\s*=\s*"([^"]+)"', variables)
+        if match is None:
+            raise BuildError(f"Terraform no declara un valor por defecto para '{name}'")
+        return match.group(1)
+
+    runtime = default_of("python_runtime")
+    architecture = default_of("zip_architecture")
+    for main in sorted(infra.glob("envs/*/*.tf")):
+        if re.search(r"^\s*(python_runtime|zip_architecture)\s*=", main.read_text("utf-8"), re.M):
+            raise BuildError(
+                f"{main.relative_to(root)} sobrescribe el runtime o la arquitectura: "
+                "este script solo lee los valores por defecto del módulo"
+            )
+    if not runtime.startswith("python") or architecture not in PLATFORMS:
+        raise BuildError(f"runtime o arquitectura no admitidos: {runtime}, {architecture}")
+    return runtime.removeprefix("python"), architecture
+
+
+def aws_requirements(root: Path = ROOT) -> list[str]:
+    """Dependencias de ejecución: las básicas más el extra `aws`."""
+    project = tomllib.loads((root / "pyproject.toml").read_text("utf-8"))["project"]
+    return [*project.get("dependencies", []), *project["optional-dependencies"]["aws"]]
+
+
+def pip_command(target: Path, python_version: str, architecture: str) -> list[str]:
+    """Instalación de ruedas binarias para el runtime de destino, no para este equipo."""
+    command = [sys.executable, "-m", "pip", "install", "--target", str(target)]
+    for tag in MANYLINUX:
+        command += ["--platform", f"{tag}_{PLATFORMS[architecture]}"]
+    command += ["--implementation", "cp", "--python-version", python_version]
+    command += ["--only-binary=:all:", "--disable-pip-version-check"]
+    return [*command, *aws_requirements()]
+
+
+def _included(relative: Path) -> bool:
+    # `bin/` y `RECORD` llevan rutas del intérprete local: romperían la reproducibilidad.
+    return not (
+        "__pycache__" in relative.parts
+        or relative.suffix == ".pyc"
+        or relative.parts[0] == "bin"
+        or (relative.name == "RECORD" and relative.parent.name.endswith(".dist-info"))
+    )
+
+
+def _files(base: Path) -> dict[str, Path]:
+    return {
+        path.relative_to(base).as_posix(): path
+        for path in base.rglob("*")
+        if path.is_file() and _included(path.relative_to(base))
+    }
+
+
+def build_zip(deps_dir: Path, output: Path, root: Path = ROOT) -> list[str]:
+    """Escribe el zip y devuelve sus entradas, en orden."""
+    if not deps_dir.is_dir():
+        raise BuildError(f"no existe el directorio de dependencias: {deps_dir}")
+    entries = _files(deps_dir)
+    source = _files(root / "src" / PACKAGE)
+    if any(name.split("/", 1)[0] == PACKAGE for name in entries):
+        raise BuildError(f"el directorio de dependencias ya contiene '{PACKAGE}'")
+    entries.update({f"{PACKAGE}/{name}": path for name, path in source.items()})
+
+    size = sum(path.stat().st_size for path in entries.values())
+    if size > MAX_UNZIPPED_BYTES:
+        raise BuildError(f"el paquete descomprimido ({size} bytes) supera el límite de Lambda")
+
+    output.parent.mkdir(parents=True, exist_ok=True)
+    names = sorted(entries)
+    with zipfile.ZipFile(output, "w") as archive:
+        for name in names:
+            info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+            info.create_system = 3
+            info.external_attr = 0o100644 << 16
+            info.compress_type = zipfile.ZIP_DEFLATED
+            archive.writestr(info, entries[name].read_bytes(), compresslevel=9)
+    return names
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("--output", type=Path, default=ROOT / "dist/lambda/onboarding-aws.zip")
+    parser.add_argument(
+        "--deps-dir",
+        type=Path,
+        help="Dependencias ya instaladas para el runtime de destino (no usa la red).",
+    )
+    args = parser.parse_args(argv)
+
+    try:
+        python_version, architecture = terraform_target()
+        print(f"Destino según Terraform: Python {python_version}, {architecture}")
+        if args.deps_dir is not None:
+            names = build_zip(args.deps_dir, args.output)
+        else:
+            with tempfile.TemporaryDirectory() as temporary:
+                deps = Path(temporary)
+                subprocess.run(  # noqa: S603 - argumentos propios, sin shell
+                    pip_command(deps, python_version, architecture), check=True
+                )
+                names = build_zip(deps, args.output)
+    except (BuildError, subprocess.CalledProcessError) as error:
+        print(f"No se pudo armar el paquete: {error}", file=sys.stderr)
+        return 1
+
+    print(f"{args.output}: {len(names)} archivos, {args.output.stat().st_size} bytes")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
