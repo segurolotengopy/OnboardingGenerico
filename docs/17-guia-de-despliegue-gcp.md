@@ -303,7 +303,7 @@ Se crean: el workflow padre, las colas de tareas para el trabajo asíncrono, y l
 >
 > Activar el modelo de lenguaje en el catálogo de modelos **requiere aceptar un acuerdo en el mercado de la plataforma**. **No hay recurso de Terraform que lo haga.** Es un paso manual que debe quedar documentado en el runbook de arranque y ejecutarse **antes** del primer despliegue funcional, o los pasos de extracción fallarán con un error de permisos poco informativo.
 
-**Antes del primer despliegue**, elija un modelo que se ofrezca en el punto de acceso configurado, acepte su acuerdo y compruebe en la consola del catálogo de modelos que está habilitado y con cuota. El identificador es configuración (`gcp_vertex_model_id` → `OG_VERTEX_MODEL_ID`) y no tiene valor por defecto: sin él la aplicación **no arranca**.
+**Antes del primer despliegue**, elija un modelo que se ofrezca en el punto de acceso configurado, acepte su acuerdo y compruebe en la consola del catálogo de modelos que está habilitado y con cuota. El identificador es configuración (`gcp_vertex_model_id` → `OG_VERTEX_MODEL_ID`) y no tiene valor por defecto. Terraform rechaza el plan si falta para el servicio que publica la pasarela. La aplicación arranca sin él y los trabajos de purga y vencimiento funcionan; el envío de un documento falla con `OG_CONFIGURATION` y no se aprueba nada. Lo mismo ocurre con un `OG_VERTEX_LOCATION` mal formado.
 
 El punto de acceso es `gcp_vertex_location` → `OG_VERTEX_LOCATION`:
 
@@ -318,7 +318,7 @@ Según la [documentación de Claude en Google Cloud](https://platform.claude.com
 
 Notas de configuración:
 
-- **Imagen:** JPEG o PNG de hasta 5 MB, el [límite que documenta Google](https://docs.cloud.google.com/vertex-ai/generative-ai/docs/partner-models/claude/use-claude) (Anthropic documenta 10 MB en base64; se usa el menor). El sistema admite subidas de hasta 12 MB (`OG_MAX_ARTIFACT_BYTES`): una foto mayor de 5 MB se rechaza al extraer los campos.
+- **Imagen:** JPEG o PNG de hasta 5 MB, el [límite que documenta Google](https://docs.cloud.google.com/vertex-ai/generative-ai/docs/partner-models/claude/use-claude) (Anthropic documenta 10 MB en base64; se usa el menor). El sistema admite subidas de hasta 12 MB (`OG_MAX_ARTIFACT_BYTES`): una foto mayor de 5 MB se reduce (lado mayor y calidad JPEG, con la orientación EXIF aplicada) solo para enviarla al modelo; el objeto guardado, el OCR y el control del retrato usan el original. Requiere OpenCV, que la imagen de la API instala. No se reduce una imagen de menos de 5 MB, aunque sus dimensiones superen las que admita el modelo.\n- **Herramienta:** `tool_choice` va en `auto`, con la instrucción de usar la herramienta, porque la [documentación de Anthropic](https://platform.claude.com/docs/en/agents-and-tools/tool-use/define-tools), consultada el 23/12/2026, indica que forzarla da error 400 en Claude Fable 5.1 y 5.2, Mythos 5.1 y 5.2, Opus 5.5 y 5.6 y Sonnet 5.5 y 5.6. Una respuesta sin la llamada, o que no cumpla el esquema, da `OG_PROVIDER_CONTRACT` y nunca aprueba. Con `auto` el modelo puede contestar sin llamarla: mida esa frecuencia con el modelo elegido.\n- **Límite del cruce con el OCR:** un texto que un atacante imprima en el documento respalda un campo, igual que en AWS. Con una MRZ que discrepa, el caso va a revisión; sin MRZ no hay otro control automático.
 - **Payload máximo: 30 MB** por petición.
 - **Retención cero de datos** disponible en algunos modelos: relevante para el análisis de subencargados del DPA.
 - Los mínimos de tokens de caché son **los mismos que en la otra nube**, así que el portaje no cambia los umbrales ([08](08-ia-y-extraccion-semantica.md) §5.2).
@@ -625,7 +625,7 @@ Con esos tres valores vacíos la aplicación **no arranca**. API Gateway usa su 
 | `OG_DEDICATED_KEY_TENANTS` | Inquilinos del plan dedicado; acorta la caché de su clave. Si un inquilino de plan dedicado falta en la lista, su cifrado falla |
 | `OG_TENANT_IDS` | Inquilinos que recorren los trabajos por lotes |
 | `OG_DOCUMENTAI_PROCESSOR_ID`, `OG_DOCUMENTAI_LOCATION` | Procesador de OCR. Sin procesador, el envío de un documento falla |
-| `OG_VERTEX_MODEL_ID`, `OG_VERTEX_LOCATION` | Modelo y punto de acceso de Claude (§4.6). Los jobs también los necesitan |
+| `OG_VERTEX_MODEL_ID`, `OG_VERTEX_LOCATION` | Modelo y punto de acceso de Claude (§4.6). Los jobs no los necesitan |
 
 ### 14.3 Salud
 
@@ -642,7 +642,7 @@ Con lo que hay hoy, un despliegue en Google **no atiende altas reales**.
 - **Procesador y modelo:** hay que crear el procesador Enterprise Document OCR y declararlo en `gcp_documentai_processor_id` (Terraform no lo crea), y elegir y habilitar el modelo (§4.6).
 - **Geometría del OCR:** si Document AI endereza la imagen (`transforms`), las cajas no corresponden a la original y se descartan. Falta medir con fotos reales con qué frecuencia ocurre.
 - **Alta de inquilinos:** nadie escribe configuración, concesiones (incluida `tenant:purge` para `svc-gdpr`), catálogo ni flujos; `build_provisioning` no admite Google.
-- **Prueba de vida y comparación de rostro:** la comparación (`InsightFaceMatch`) tampoco está configurada en Google. Por decisión del titular, Google queda «solo documento» hasta contratar un proveedor; un flujo con selfie no puede completarse. Un flujo solo documento puede terminar aprobado sin comparar ningún rostro si el flujo publicado así lo define: es política del núcleo, igual que en AWS.
+- **Prueba de vida y comparación de rostro:** la comparación (`InsightFaceMatch`) tampoco está configurada en Google. Por decisión del titular, Google queda «solo documento» hasta contratar un proveedor; un flujo con selfie no puede completarse. Un flujo solo documento puede terminar `APPROVED`, también con emisor `MIDDLEWARE`, sin comparar ningún rostro si el flujo publicado así lo define: es la consecuencia aceptada de «Google solo documento» y es política del núcleo, igual que en AWS.
 - **Barridos programados:** `enable_retention_sweep` y `enable_expiry_sweep` siguen apagados hasta que existan las concesiones de `svc-gdpr`. La alerta de fallos de purga no cubre el job `expire`.
 - **Solicitudes de supresión:** `/internal/erasure-requested` no existe, así que `enable_eventarc_trigger` debe seguir apagado; el barrido de retención no lee solicitudes. Una supresión se atiende ejecutando el job de la API con `purge --tenant-id T [--session-id S]`. La baja completa de un inquilino (destruir su clave) no tiene argumento en la línea de comandos.
 - **Publicación de imágenes:** ningún flujo publica en Artifact Registry (`imagenes.yml` publica en GHCR); hay que construir y subir la imagen de la API a mano. Los jobs usan la misma imagen que el servicio.

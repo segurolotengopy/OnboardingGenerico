@@ -7,7 +7,7 @@ Este proyecto sigue [Versionado Semántico](https://semver.org/lang/es/).
 
 ### Añadido
 
-- **Google, IA:** Claude en Vertex recibe la imagen del documento y la confianza de cada campo se cruza con el texto del OCR (sin respaldo vale 0), como en AWS; Document AI usa el procesador configurado y la MRZ se lee con ese OCR. Variables nuevas `OG_VERTEX_MODEL_ID` (obligatoria: **sin ella el contenedor de Google no arranca**) y `OG_VERTEX_LOCATION` (por defecto `us`), que Terraform entrega. La imagen de la API instala OpenCV y numpy. Probado con dobles; sin llamadas reales a Google.
+- **Google, IA:** Claude en Vertex recibe la imagen del documento y la confianza de cada campo se cruza con el texto del OCR (sin respaldo vale 0), como en AWS; Document AI usa el procesador configurado y la MRZ se lee con ese OCR. Variables nuevas `OG_VERTEX_MODEL_ID` (sin ella no se extrae ningún documento y Terraform no despliega el servicio; los trabajos de purga y vencimiento funcionan igual) y `OG_VERTEX_LOCATION` (por defecto `us`), que Terraform entrega. La herramienta no se fuerza y la respuesta se valida contra el esquema. Una foto mayor de 5 MB se reduce solo para el modelo. La imagen de la API instala OpenCV y numpy. Probado con dobles; sin llamadas reales a Google.
 - **Google, base:** `Settings` lee la base de Firestore, la cuenta firmante, el emisor, las claves y la audiencia de los tokens y el procesador de Document AI; Terraform entrega esas variables y `OG_TENANT_IDS`; índice de la cola de revisión, mapa de clientes en `platform_config` y dependencias de Google que faltaban.
 - **Google, persistencia:** dos depósitos (documentos y biometría), borrado de todas las generaciones, URL firmadas por IAM sin clave local, mutex transaccional, idempotencia que no oculta errores y specs publicadas verificadas por hash.
 - **Google, configuración y permisos:** `FirestoreConfigProvider` y `FirestoreAuthorizationProvider`, sin caché y denegando por defecto. Antes todo pedido respondía 403.
@@ -104,6 +104,8 @@ Este proyecto sigue [Versionado Semántico](https://semver.org/lang/es/).
 
 ### Límites conocidos
 
+- **Google solo documento:** un flujo sin rostro puede terminar `APPROVED` con emisor `MIDDLEWARE` sin comparar ningún rostro. Un texto impreso en el documento respalda un campo ante el cruce con el OCR, igual que en AWS; sin MRZ no hay otro control automático.
+- **Pendiente** (responsable: sesión principal de OnboardingGenerico): en AWS, `BedrockLlm` envía la imagen sin reducirla, y una foto que la subida acepta puede superar el límite por imagen de Bedrock.
 - Las sesiones creadas antes del registro de ranuras no aceptan envíos y salen solo por vencimiento.
 - Nada de este cambio se ejecutó contra AWS ni Google: las pruebas usan dobles en memoria.
 - **Retención legal sin comprobar** (anotado el 23/12/2026; responsable: sesión principal de OnboardingGenerico): una purga por identificador borra un expediente `RETAINED` sin comprobar que terminó el plazo de retención, contra [`docs/12`](docs/12-retencion-y-borrado.md) §4. Se resolverá en un PR propio con su diseño (cómo sabe el sistema que la retención terminó y si el comercio es sujeto obligado). No debe usarse con expedientes reales hasta cerrarlo.
