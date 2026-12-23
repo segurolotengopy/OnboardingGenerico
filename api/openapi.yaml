@@ -350,6 +350,9 @@ paths:
         Cuando el flujo está configurado con `decisionIssuer = SIGNALS_ONLY`, el campo `outcome`
         vale `SIGNALS_ONLY` y la responsabilidad de decidir queda en el sistema requirente.
         Si el resultado es `MANUAL_REVIEW`, `review_case_id` identifica el caso en cola.
+
+        Una sesión en `PENDING_REVIEW` o `IN_REVIEW` no se vuelve a decidir por esta ruta: responde
+        `409` (`OG_DOMAIN`) y no cambia nada; la decide el revisor.
       parameters:
         - $ref: '#/components/parameters/CorrelationId'
       responses:
@@ -364,7 +367,8 @@ paths:
         '409':
           description: |
             Quedan pasos requeridos abiertos, la sesión no admite la decisión en su estado
-            actual (`OG_DOMAIN`, `OG_INVALID_TRANSITION`) o hubo un cambio simultáneo
+            actual (`OG_DOMAIN`, `OG_INVALID_TRANSITION`; por ejemplo, ya espera revisión humana)
+            o hubo un cambio simultáneo
             (`OG_CONCURRENCY`).
           content:
             application/json:
@@ -536,8 +540,19 @@ components:
           required: [similarity, matched, grey_band]
           properties:
             similarity: { type: number }
-            matched: { type: boolean }
-            grey_band: { type: boolean }
+            matched:
+              type: boolean
+              description: |
+                `true` solo si el cotejo quedó aprobado: coincide, el rostro está en la zona del
+                documento y la aprobación automática está encendida. Con ella apagada (valor por
+                defecto) vale `false` y la coincidencia va a revisión humana; `false` no es por sí
+                solo un rechazo.
+            grey_band:
+              type: boolean
+              description: |
+                `true` si la similitud cae en la banda gris o la coincidencia es parcial. Una
+                coincidencia retenida para revisión humana por el documento o por la aprobación
+                automática apagada vale `false`, igual que `matched`.
         steps:
           type: object
           additionalProperties: { type: string }

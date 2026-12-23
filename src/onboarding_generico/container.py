@@ -230,7 +230,12 @@ def build_aws_container(settings: Settings) -> Container:
     `ModuleNotFoundError` al importar el paquete.
     """
     from .adapters.aead import AesGcmFieldCipher
-    from .adapters.aws.ai import BedrockLlm, RekognitionLiveness, TextractOcr
+    from .adapters.aws.ai import (
+        BedrockLlm,
+        RekognitionFaceMatch,
+        RekognitionLiveness,
+        TextractOcr,
+    )
     from .adapters.aws.field_crypto import KmsBranchKeyProvider
     from .adapters.aws.human_review import DynamoDbHumanReview
     from .adapters.aws.orchestration import EventBridgeBus, StepFunctionsSaga
@@ -246,7 +251,7 @@ def build_aws_container(settings: Settings) -> Container:
     from .adapters.aws.spec_registry import load_flow_spec_registry
     from .adapters.aws.tenant_config import DynamoDbAuthorizationProvider, DynamoDbConfigProvider
     from .adapters.inmemory import InMemoryTelemetry
-    from .adapters.providers.cv_providers import InsightFaceMatch, OpenCvAlignment, TruForForgery
+    from .adapters.providers.cv_providers import OpenCvAlignment, TruForForgery
     from .adapters.providers.local_mrz import LocalMrzReader
 
     key_cache: AtomicMaterialCache[bytes] = AtomicMaterialCache(
@@ -262,8 +267,8 @@ def build_aws_container(settings: Settings) -> Container:
     storage = S3ObjectStorage(settings)
 
     # Proveedores de rostro y de alineación de AWS: es el único punto donde se eligen.
-    face_match: FaceMatchPort = InsightFaceMatch()
-    alignment: DocumentAlignmentPort = OpenCvAlignment()
+    face_match: FaceMatchPort = RekognitionFaceMatch(settings)
+    alignment: DocumentAlignmentPort = OpenCvAlignment(storage)
     ocr = TextractOcr(settings)
 
     # Sin `OG_SPECS_BUCKET` no hay specs publicadas que cargar y el registro queda vacío.

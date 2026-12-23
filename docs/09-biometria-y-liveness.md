@@ -49,6 +49,10 @@ flowchart LR
     H -->|"< umbral_inferior"| K["NO COINCIDE"]
 ```
 
+**El rostro debe estar dentro del documento** ([ADR-0021](adr/0021-ubicacion-del-retrato-en-el-documento.md)). El diagrama describe la comparación; su resultado no basta para aprobar. El caso de uso comprueba que los rostros del anverso caigan en la zona de los campos reconocidos por el OCR. Si hay coincidencia parcial, no hay retrato, falta geometría o el rostro queda fuera o con un tamaño implausible, decide una persona. La razón del caso dice por qué: `FACE_PORTRAIT_OUTSIDE`, `FACE_PORTRAIT_NOT_FOUND`, `FACE_PORTRAIT_NO_GEOMETRY`, `FACE_PORTRAIT_IMPLAUSIBLE_SIZE`, `FACE_PARTIAL_MATCH` o, si el rostro está dentro y falta que alguien lo confirme, `FACE_PORTRAIT_UNCONFIRMED`. Mientras `OG_DOCUMENT_FACE_AUTO_MATCH` esté apagado (el valor por defecto), toda coincidencia va a revisión humana. En las plantillas de dos caras cuya extracción espera al dorso, y en los flujos sin extracción en el anverso, no hay región: el cotejo siempre va a revisión humana. Lo mismo pasa con un anverso que trae los nombres también en la MRZ: aparecen en más de un bloque, no anclan y el alta va siempre a revisión. Es un filtro: no detecta una foto pegada sobre el retrato, y texto impreso junto a una cara externa puede desplazar la región. Antes de encender el interruptor hacen falta antifalsificación activa, orientación de imagen normalizada o verificada igual en el OCR y en el comparador, y calibración con fotos reales.
+
+Abierto el caso de revisión (`PENDING_REVIEW` o `IN_REVIEW`), la sesión ya no se decide con `POST /sessions/{id}/decision`, que responde 409 sin cambiar nada: la decide la resolución del revisor. Encender el interruptor entre medio no salta el caso.
+
 Puntos que determinan la calidad del resultado y que suelen descuidarse:
 
 | Etapa | Riesgo si se hace mal |
