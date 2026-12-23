@@ -478,6 +478,16 @@ aws cloudtrail put-event-selectors \
 
 Sin esto **no hay traza de quién leyó datos de qué tenant**, que es un fallo de cumplimiento silencioso.
 
+### 4.7 Declarado y hoy sin uso
+
+Recursos que Terraform declara o que el repositorio conserva y que el código actual no usa. No se borran; queda pendiente la decisión del titular.
+
+- Índice `GSI3-beacon` de la tabla `core`.
+- Módulo de red (`aws_networking`): las funciones no se conectan a la VPC.
+- Cliente de aplicación con SRP (`backend`): el disparador no emite token a ese flujo.
+- Rol tenant-scoped (ABAC), sus políticas y el proveedor OIDC de IAM.
+- `infra/terraform/policies/cognito-pre-token-generation.md`: describe el disparador V2.0.
+
 ## 5. Creación del primer tenant
 
 El aprovisionamiento de un tenant es un procedimiento, no un `INSERT`.

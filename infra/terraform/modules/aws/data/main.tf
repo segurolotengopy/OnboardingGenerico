@@ -282,14 +282,14 @@ resource "aws_dynamodb_table" "capabilities" {
 # Evita que dos ejecuciones procesen el mismo caso a la vez (reintentos
 # at-least-once de los workflows Express, reproceso de stream, doble entrega de
 # webhook). El patron es: PutItem condicional sobre attribute_not_exists(PK) OR
-# lock_expires_at < now, con `fencing_token` incremental para detectar
+# expires_at < now, con `fencing_token` incremental para detectar
 # titulares obsoletos.
 #
 #   PK = LOCK#<tenantId>#<recurso>
 #
 # El TTL es la red de seguridad ante un proceso que muera con el lock tomado.
 # ADVERTENCIA: el borrado por TTL puede tardar horas; la expiracion real debe
-# evaluarse en la condicion de escritura leyendo `lock_expires_at`, nunca
+# evaluarse en la condicion de escritura leyendo `expires_at`, nunca
 # confiando en que el item ya no exista.
 # ---------------------------------------------------------------------------
 
@@ -309,7 +309,7 @@ resource "aws_dynamodb_table" "locks" {
   }
 
   ttl {
-    attribute_name = "lock_expires_at"
+    attribute_name = "expires_at"
     enabled        = true
   }
 

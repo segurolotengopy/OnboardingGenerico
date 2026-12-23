@@ -774,3 +774,41 @@ def test_aws_client_uploads_are_write_once() -> None:
     for name in ("documents", "biometrics"):
         bucket = _block(storage, f"{name} =")
         assert _attribute(bucket, "versioning") == "true", name
+
+
+def _code_class(module: str, name: str) -> str:
+    source = _read(_SRC / "adapters" / "aws" / module)
+    start = source.index(f"class {name}(")
+    end = source.find("\nclass ", start + 1)
+    return source[start:] if end == -1 else source[start:end]
+
+
+@pytest.mark.parametrize(
+    ("table", "writer"),
+    [
+        ("core", "DynamoDbIdempotencyStore"),
+        ("core_protected", "DynamoDbIdempotencyStore"),
+        ("locks", "DynamoDbMutexLock"),
+    ],
+)
+def test_aws_ttl_attribute_is_the_one_the_code_writes(table: str, writer: str) -> None:
+    written = set(re.findall(r'"(\w*expires_at)": ', _code_class("persistence.py", writer)))
+    assert len(written) == 1, written
+    resource = _block(_aws("data"), f'resource "aws_dynamodb_table" "{table}"')
+    ttl = _block(resource, "ttl")
+    assert _attribute(ttl, "attribute_name").strip('"') == written.pop()
+    assert _attribute(ttl, "enabled") == "true"
+
+
+def test_aws_event_rule_matches_the_source_the_code_sends() -> None:
+    sent = re.findall(r'"Source": "([^"]+)"', _read(_SRC / "adapters" / "aws" / "orchestration.py"))
+    assert len(sent) == 1, sent
+    rule = _block(_aws("observability"), 'resource "aws_cloudwatch_event_rule" "capture_all"')
+    asl = re.findall(r'Source\s*=\s*"([^"]+)"', _aws("orchestration"))
+    base, saga = re.search(
+        r"source = concat\(\[(.*?)\], var\.enable_saga \? \[(.*?)\]", rule
+    ).groups()
+    assert re.findall(r'"([^"]+)"', base) == sent
+    assert set(re.findall(r'"([^"]+)"', saga)) == set(asl)
+    # Sin filtro por tipo de detalle: la regla copia todos los eventos.
+    assert "detail-type" not in rule

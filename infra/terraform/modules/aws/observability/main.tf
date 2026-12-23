@@ -50,7 +50,9 @@ resource "aws_cloudwatch_event_rule" "capture_all" {
   event_bus_name = aws_cloudwatch_event_bus.domain.name
 
   event_pattern = jsonencode({
-    source = [{ prefix = "onboarding." }]
+    # `onboarding-generico` es el origen que envia `EventBridgeBus` (tipo de detalle
+    # `og.session.decided`); `onboarding.saga`, el de la maquina de estados.
+    source = concat(["onboarding-generico"], var.enable_saga ? ["onboarding.saga"] : [])
   })
 
   tags = var.tags
