@@ -23,7 +23,6 @@ Reglas que este caso de uso hace cumplir:
 
 from __future__ import annotations
 
-import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -161,7 +160,7 @@ class SubmitSelfie:
                 raise DomainError("el documento debe procesarse antes de la prueba de vida")
             # 2. Comprobar la selfie y su integridad (I6) sin escribir nada: una
             #    carga ausente no quema el id.
-            selfie_ref = self._resolve_selfie(tenant_id, session_id, command)
+            selfie_ref = self._resolve_selfie(tenant_id, session, command)
             # 3. Uso único: consumir con `expected_version`; de dos envíos
             #    simultáneos con el mismo id solo uno llega a guardar.
             consumed = session.consume_liveness_session(provider_session_id)
@@ -368,7 +367,7 @@ class SubmitSelfie:
             _logger.warning("no se pudo liberar la prueba de vida tras un fallo")
 
     def _resolve_selfie(
-        self, tenant_id: TenantId, session_id: SessionId, command: SubmitSelfieCommand
+        self, tenant_id: TenantId, session: OnboardingSession, command: SubmitSelfieCommand
     ) -> ObjectRef:
         """Comprueba que la selfie está en el almacén y es íntegra. No escribe.
 
@@ -377,9 +376,8 @@ class SubmitSelfie:
         biometría.
         """
         key = _scoped_key(tenant_id, command.object_key)
-        expected = _scoped_key(tenant_id, f"sessions/{session_id.value}/{ArtifactSlot.SELFIE}")
-        # La primera carga usa la clave de la ranura; las siguientes, la que entregó el sistema.
-        if not re.fullmatch(re.escape(expected) + r"(-[0-9a-f]{16})?", key):
+        issued = key.removeprefix(f"tenants/{tenant_id.value}/")
+        if not session.is_issued_upload(ArtifactSlot.SELFIE, issued):
             raise ValidationError(
                 "la clave no es la de la selfie de esta sesión: use la URL prefirmada",
                 field="object_key",

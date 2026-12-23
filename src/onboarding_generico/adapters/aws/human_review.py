@@ -137,6 +137,9 @@ class DynamoDbHumanReview(HumanReviewPort):
         found = self._read(tenant_id, case_id)
         return found[0] if found else None
 
+    def discard_case(self, tenant_id: TenantId, case_id: str) -> None:
+        self._table().delete_item(Key={"PK": _pk(tenant_id), "SK": f"REVIEW#{case_id}"})
+
     def discard_session_cases(self, tenant_id: TenantId, session_id: SessionId) -> int:
         deleted = 0
         start_key: dict[str, Any] | None = None

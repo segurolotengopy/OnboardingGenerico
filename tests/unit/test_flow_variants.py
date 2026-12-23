@@ -155,6 +155,34 @@ def _two_face_variants(template: dict[str, Any]) -> Iterator[tuple[str, dict[str
         yield f"dos caras {flags}", document
 
 
+def _slot_variants(template: dict[str, Any]) -> Iterator[tuple[str, dict[str, Any]]]:
+    """Formas de flujo representativas, con cada combinación de ranuras quitada."""
+    full = dict(_variants(template))
+    complete = f"{'+'.join(DOCUMENT_STEPS)}|vida<-{ALIGN}|cotejo<-{CROSS}"
+    documents_only = copy.deepcopy(full[complete])
+    documents_only["steps"] = [
+        s for s in documents_only["steps"] if s["id"] not in {LIVENESS, FACE}
+    ]
+    liveness_only = copy.deepcopy(full[complete])
+    liveness_only["steps"] = [s for s in liveness_only["steps"] if s["id"] == LIVENESS]
+    liveness_only["steps"][0]["depends_on"] = []
+    shapes = {
+        "completo": full[complete],
+        "solo documento": documents_only,
+        "solo vida": liveness_only,
+        "dos caras": dict(_two_face_variants(template))["dos caras TrueTrueTrueTrueTrue"],
+    }
+    slots = [a["slot"] for a in template["required_artifacts"]]
+    for name, shape in shapes.items():
+        for size in range(1, len(slots) + 1):
+            for removed in itertools.combinations(slots, size):
+                document = copy.deepcopy(shape)
+                document["required_artifacts"] = [
+                    a for a in document["required_artifacts"] if a["slot"] not in removed
+                ]
+                yield f"{name} sin {'+'.join(removed)}", document
+
+
 class _Client:
     """Las acciones de un cliente, que solo usa las claves que le entregó el sistema."""
 
@@ -344,11 +372,15 @@ def _check(
         client = _Client(container, tenant)
         for action in prefix:
             client.act(action)
-        # El camino normal: anverso bueno, dorso si el flujo lo lee, selfie y decisión.
-        client.act("good")
-        if client.session().back_steps:
+        # El camino normal: anverso bueno, dorso si el flujo lo lee, selfie y decisión, con
+        # las ranuras que el flujo declara.
+        session = client.session()
+        if session.upload_slot(ArtifactSlot.DOC_FRONT) is not None:
+            client.act("good")
+        if session.back_steps:
             client.act("back")
-        client.act("selfie")
+        if session.has_step(LIVENESS):
+            client.act("selfie")
         try:
             result = client.decide()
         except DomainError as exc:
@@ -357,6 +389,8 @@ def _check(
                 continue
             result = None
         session = client.session()
+        if not session.has_step(FACE):
+            continue
         face = session.step(FACE).state
         # Una ranura agotada puede dejar el cotejo sin hacer, pero nunca aprobado.
         closed = client.exhausted & {"DOC_FRONT", "SELFIE"}
@@ -371,7 +405,7 @@ def _check(
 def test_no_accepted_flow_leaves_a_session_without_a_way_out(
     settings: Settings, tenant: TenantId, flow_spec_document: dict[str, Any]
 ) -> None:
-    accepted = two_face = 0
+    accepted = two_face = reduced = 0
     failures: list[str] = []
     for name, document in _variants(flow_spec_document):
         spec = FlowSpec.parse(document)
@@ -384,10 +418,18 @@ def test_no_accepted_flow_leaves_a_session_without_a_way_out(
         assert report.ok, report
         two_face += 1
         _check(settings, tenant, name, spec, failures)
+    for name, document in _slot_variants(flow_spec_document):
+        spec = FlowSpec.parse(document)
+        if FlowSpecValidator().validate(spec).ok:
+            reduced += 1
+            _check(settings, tenant, name, spec, failures)
     assert failures == []
+    assert reduced == REDUCED_VARIANTS
     assert accepted == ACCEPTED_VARIANTS
     assert two_face == 32
 
 
 #: Variantes de la plantilla que el validador acepta.
 ACCEPTED_VARIANTS = 432
+#: Variantes con ranuras quitadas que el validador acepta.
+REDUCED_VARIANTS = 6

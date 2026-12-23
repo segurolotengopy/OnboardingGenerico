@@ -7,6 +7,21 @@ Este proyecto sigue [Versionado Semántico](https://semver.org/lang/es/).
 
 ### Añadido
 
+- **Cifrado de campos propio en AWS** ([ADR-0019](docs/adr/0019-cifrado-de-campos-propio-en-aws.md), sustituye de ADR-0006 el llavero de AWS): AES-256-GCM campo a campo con firma HMAC del registro; `tenant_id`, el identificador del registro y el nombre del campo son datos asociados. Cada inquilino tiene una clave versionada en `og-{env}-keystore`, envuelta por KMS; la de la plataforma nunca se programa para borrado. Los datos de sesión cifrados se guardan en la misma transacción que la sesión.
+- **Cableado de AWS:** configuración del inquilino, autorización, revisión humana, catálogo de capacidades y especificaciones publicadas en DynamoDB y S3; depósito de especificaciones, máquina de estados, clave KMS y bus de eventos salen de la configuración.
+- **Cargas de una sola escritura** en los tres almacenes: cada clave admite una sola subida y cada destino trae `required_headers`, que el cliente debe enviar tal cual. **Integradores:** sin esas cabeceras la carga falla.
+- **`POST /v1/sessions/{id}/uploads`** (AWS y Google): entrega una dirección nueva para una ranura no aceptada, con el tipo y el tamaño máximo del flujo. Hay un tope de 5 por ranura y sesión; la petición siguiente cierra como inconclusos los pasos que dependían de la ranura y la sesión va a revisión humana. Documento y selfie solo aceptan claves de la sesión entregadas por el sistema para esa ranura.
+- **Documentos de dos caras:** un paso de OCR por cara y MRZ leída del dorso. El anverso se envía primero; los datos que identifican a la persona salen solo del anverso, que es la imagen contra la que se compara el rostro, y la MRZ del dorso se contrasta con ellos.
+- **Vencimiento de sesiones:** las altas sin decidir pasan a `EXPIRED` y toda operación sobre ellas responde 409. Manejadores `expire_sessions` (AWS) y `expire_sessions_job` (Google). Falta programarlos en la infraestructura.
+
+### Sin probar contra una nube real
+
+- Nada de lo anterior se ejecutó contra AWS ni Google: las pruebas usan dobles en memoria.
+
+### Pendiente
+
+- La purga solo alcanza sesiones cerradas (`RETAINED`, `EXPIRED`, `ABANDONED`, `CANCELLED`); pedirla para una sesión en curso falla sin borrar nada. Hasta que venza, sus datos no se pueden suprimir a pedido.
+
 - **Identidad verificada en AWS** (`adapters/aws/identity.py`, `handlers/aws/lambda_handlers.py`): el autorizador de Lambda ya no confía en cabeceras `x-og-*`. Verifica el token de acceso de Cognito (`Authorization: Bearer`): firma RS256 con las claves públicas del grupo de usuarios, emisor exacto, vigencia, `token_use=access`, cliente permitido y claim `tenant_id`. Cualquier fallo niega el acceso sin detallar el motivo. Variables nuevas: `OG_COGNITO_USER_POOL_ID` y `OG_COGNITO_ALLOWED_CLIENT_IDS`. Dependencia nueva en el extra `aws`: `PyJWT[crypto]`.
 - **Manejadores de AWS:** `pre_token_generation` (disparador V3 de Cognito que agrega `tenant_id` al token de los clientes máquina a máquina, a partir de un mapa cliente→inquilino que el cliente no controla), `GET /healthz` sin identidad, y `gdpr_purge` acepta las tres formas de evento que emite la infraestructura (directa, lote del stream con fallos parciales y barrido programado).
 - **Sesión y auditoría en un solo guardado** (`save_with_audit` en el puerto de repositorio, `PendingAudit.commit`): el guardado final de documento, selfie y decisión escribe la sesión y sus eventos de auditoría todo o nada. Si la auditoría no se puede escribir, la sesión no queda guardada; antes quedaba la evidencia sin sus eventos. En DynamoDB es una transacción; en Firestore, una transacción con lecturas antes de escrituras. Ante una secuencia de auditoría tomada por otro escritor se reencadena y se reintenta hasta tres veces. En DynamoDB un conflicto entre transacciones se informa como conflicto de versión, y los eventos de otra sesión o de otro inquilino se rechazan antes de llamar a AWS.
@@ -25,6 +40,11 @@ Este proyecto sigue [Versionado Semántico](https://semver.org/lang/es/).
 - `api/openapi.yaml` documenta `POST /sessions/{sessionId}/selfie` y enumera las rutas del contrato que todavía no coinciden con el código.
 
 ### Corregido
+
+- **Comparación facial contra el anverso aceptado:** la foto verificada de la prueba de vida se compara con la imagen del documento que se leyó y validó, no con la selfie. Una comparación fallida o parcial nunca aprueba sola.
+- **Umbrales:** los globales de prueba de vida y comparación facial son el piso; el inquilino solo puede exigir más.
+- **Flujos sin salida:** el validador rechaza un flujo con prueba de vida sin la ranura `SELFIE`, y un flujo con documento o comparación facial sin `DOC_FRONT`.
+- **Caso de revisión huérfano:** si la decisión no llega a guardarse, se descarta el caso que abrió esa ejecución.
 
 - **Terraform de Google alineado con el código** (`infra/terraform/modules/gcp/**`, `envs/*`): un primer despliegue en Google habría fallado. Ahora Cloud Run y el job de purga reciben las variables `OG_*` que el código lee; la condición de IAM de los objetos usa el prefijo `tenants/<inquilino>/`; los índices de Firestore son los que el adaptador consulta (`sessions` por estado y fecha, `audit` por sesión y secuencia), el campo `aggregate` queda exento de indexación y el TTL va sobre `idempotency`; las claves por inquilino se llaman como el código las busca y los agentes de servicio pueden usar la clave de la plataforma; los nombres de tópico y de flujo coinciden con el código. Base de datos, depósitos y claves van en `us-central1`. La recuperación a un punto en el tiempo de Firestore queda apagada para que lo purgado desaparezca de inmediato. El flujo de Workflows, sus suscripciones y el disparador de purga quedan apagados por defecto (`enable_saga = false`). La purga usa una cuenta de servicio propia. Dos defectos anteriores corregidos de paso: la condición de la base por inquilino usaba un prefijo sin límite (la cuenta de `acme` alcanzaba la base de `acme-2`), y un `for_each` sobre valores desconocidos hacía fallar el primer `plan`. `tests/unit/test_terraform_wiring.py` cubre ahora también Google.
 - **Identificadores con salto de línea final** (`domain/value_objects.py`): `TenantId("acme\n")` pasaba la validación porque `$` también coincide antes de un salto de línea final. Los patrones de inquilino, país, URI y hash usan ahora coincidencia completa.

@@ -399,6 +399,12 @@ class FlowSpecValidator:
                         f"$.steps[{index}].depends_on",
                     )
 
+        if Capability.BIOMETRICS_LIVENESS in capabilities and not any(
+            a.slot is ArtifactSlot.SELFIE for a in spec.required_artifacts
+        ):
+            # La prueba de vida se cierra con el envío de la selfie, que necesita su ranura.
+            fail("un flujo con prueba de vida exige 'SELFIE'", "$.required_artifacts")
+
         has_front = any(a.slot is ArtifactSlot.DOC_FRONT for a in spec.required_artifacts)
         has_document = has_front or any(c in DOCUMENT_CHAIN for c in capabilities)
         has_face_match = Capability.BIOMETRICS_FACEMATCH in capabilities

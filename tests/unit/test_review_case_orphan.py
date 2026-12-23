@@ -95,3 +95,14 @@ def test_the_case_is_kept_when_the_decision_was_saved(client: _Client) -> None:
 
     assert client.session().state is SessionState.PENDING_REVIEW
     assert _open_cases(client) == 1
+
+
+def test_only_the_case_of_the_failed_run_is_discarded(client: _Client) -> None:
+    """Otro escritor abrió su caso entretanto: ese no se toca."""
+
+    def another_writer(real: Any, session: Any, args: Any, kwargs: Any) -> None:
+        client.c.human_review.open_case(client.tenant, session.session_id, reasons=("AJENO",))
+
+    _fail_the_save(client, another_writer)
+
+    assert _open_cases(client) == 1

@@ -438,6 +438,8 @@ sequenceDiagram
     R->>API: GET /v1/sessions/{id}/decision (verificación pull)
 ```
 
+**Recaptura.** Las claves de carga son de una sola escritura. Para volver a capturar una ranura no aceptada, el requirente pide una dirección nueva con `POST /v1/sessions/{id}/uploads`. El contrato vigente de la API es [`api/openapi.yaml`](../api/openapi.yaml).
+
 ### 7.1 Puntos de control transaccional
 
 | Punto | Garantía | Mecanismo |

@@ -70,8 +70,8 @@ def issue_upload(
     policy = session.upload_slot(slot)
     if policy is None:
         raise ValidationError("el flujo de la sesión no declara esa ranura", field="slot")
-    counted = session.count_upload_request(slot)
     key = f"sessions/{session.session_id.value}/{slot}-{token_hex(8)}"
+    counted = session.record_upload_key(slot, key)
     ttl = container.settings.presign_ttl_seconds
     mime_types = tuple(str(m) for m in policy["mime_types"])
     max_bytes = int(policy["max_bytes"])

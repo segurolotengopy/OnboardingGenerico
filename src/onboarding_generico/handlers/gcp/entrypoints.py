@@ -20,6 +20,10 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
+from ...application.expire_stale_sessions import (
+    ExpireStaleSessions,
+    ExpireStaleSessionsCommand,
+)
 from ...application.purge_tenant_data import PurgeCommand, PurgeTenantData
 from ...application.request_upload import RequestUploadCommand, RequestUploadTarget
 from ...application.resolve_decision import ResolveDecision, ResolveDecisionCommand
@@ -27,10 +31,12 @@ from ...application.start_liveness import StartLiveness, StartLivenessCommand
 from ...application.start_session import StartSession, StartSessionCommand
 from ...application.submit_document import SubmitDocument, SubmitDocumentCommand
 from ...application.submit_selfie import SubmitSelfie, SubmitSelfieCommand
+from ...config import load_settings
 from ...container import Container, build_container
 from ...domain.value_objects import TenantId
 from ...errors import (
     AuthorizationError,
+    ConfigurationError,
     MissingDependencyError,
     OnboardingError,
     ValidationError,
@@ -261,4 +267,30 @@ def purge_job(payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
         return result.as_dict()
 
 
-__all__ = ["create_app", "get_container", "purge_job", "reset_container"]
+def expire_sessions_job(payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Cloud Run job que vence las sesiones sin decidir, disparado por Cloud Scheduler.
+
+    Con `tenant_id` barre ese inquilino; sin él, los de `OG_TENANT_IDS`.
+    """
+    data = dict(payload or {})
+    tenants = (str(data["tenant_id"]),) if data.get("tenant_id") else load_settings().tenant_ids
+    if not tenants:
+        raise ConfigurationError("OG_TENANT_IDS está vacía", variable="OG_TENANT_IDS")
+    container = get_container()
+    with correlation_scope(correlation_id=str(data.get("correlation_id") or new_correlation_id())):
+        results = []
+        for tenant in tenants:
+            outcome = ExpireStaleSessions(container).execute(
+                ExpireStaleSessionsCommand(tenant_id=tenant)
+            )
+            _logger.info(
+                "barrido de vencimiento",
+                tenant=tenant,
+                expired_count=len(outcome.sessions_expired),
+                skipped_count=len(outcome.skipped_changed),
+            )
+            results.append(outcome.as_dict())
+        return {"mode": "EXPIRY_SWEEP", "results": results}
+
+
+__all__ = ["create_app", "expire_sessions_job", "get_container", "purge_job", "reset_container"]

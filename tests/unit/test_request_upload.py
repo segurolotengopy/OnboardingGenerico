@@ -198,6 +198,99 @@ def test_the_back_mrz_is_contrasted_with_the_data_of_the_front(
     assert cross[0].verdict is Verdict.FAIL
 
 
+@pytest.mark.parametrize("variant", ["TrueTrueTrueTrueTrue", "TrueFalseTrueTrueTrue"])
+def test_the_front_of_one_person_and_the_back_of_another_is_never_approved(
+    container: Container, tenant: TenantId, flow_spec_document: dict[str, Any], variant: str
+) -> None:
+    """La identidad sale del anverso: la MRZ de otra persona en el dorso lleva a revisión."""
+    document = dict(_two_face_variants(flow_spec_document))[f"dos caras {variant}"]
+    document["metadata"]["version"] = "9.0.0"
+    container.spec_registry.publish(FlowSpec.parse(document))
+    client = _Client(container, tenant)
+    seen: list[tuple[str, tuple[str, ...]]] = []
+    real = container.llm
+
+    class _Recording:
+        def __getattr__(self, name: str) -> Any:
+            return getattr(real, name)
+
+        def extract_structured(self, *args: Any, **kwargs: Any) -> Any:
+            images = tuple(ref.key.rsplit("/", 1)[-1] for ref in kwargs["image_refs"])
+            seen.append((kwargs["prompt"], images))
+            # Los datos impresos en el anverso son de otra persona que la MRZ del dorso.
+            real.script("MX/INE_2019", {"first_name": "OTRA", "id_number": "Z99999999"})
+            return real.extract_structured(*args, **kwargs)
+
+    object.__setattr__(container, "llm", _Recording())
+    client.document("DOC_FRONT")
+    client.document("DOC_BACK")
+    client.selfie()
+    result = client.decide()
+
+    assert seen
+    assert all(images == ("DOC_FRONT",) for _, images in seen)
+    cross = [e for e in client.session().evidences if e.kind is EvidenceKind.CROSS_FIELD]
+    assert [e.verdict for e in cross] == [Verdict.FAIL]
+    assert result.review_case_id is not None
+
+
+def test_the_back_text_never_reaches_the_extraction(two_face: _Client) -> None:
+    prompts: list[str] = []
+    real = two_face.c.ocr
+    two_face.document("DOC_FRONT")
+
+    class _Texts:
+        def __getattr__(self, name: str) -> Any:
+            return getattr(real, name)
+
+        def detect_text(self, tenant_id: Any, ref: Any, **kwargs: Any) -> Any:
+            found = real.detect_text(tenant_id, ref, **kwargs)
+            line = replace(found.blocks[0], text=f"texto-{kwargs['page']}")
+            return replace(found, blocks=(line,))
+
+    llm = two_face.c.llm
+
+    class _Prompts:
+        def __getattr__(self, name: str) -> Any:
+            return getattr(llm, name)
+
+        def extract_structured(self, *args: Any, **kwargs: Any) -> Any:
+            prompts.append(kwargs["prompt"])
+            return llm.extract_structured(*args, **kwargs)
+
+    object.__setattr__(two_face.c, "ocr", _Texts())
+    object.__setattr__(two_face.c, "llm", _Prompts())
+    two_face.document("DOC_BACK")
+
+    assert prompts and all("texto-FRONT" in p and "texto-BACK" not in p for p in prompts)
+
+
+@pytest.mark.parametrize("key", ["sessions/{other}/DOC_FRONT", "sessions/{sid}/DOC_FRONT-cafe"])
+def test_a_key_that_was_not_issued_for_the_slot_is_rejected(client: _Client, key: str) -> None:
+    other = _Client(client.c, client.tenant).session_id
+    wanted = key.format(other=other, sid=client.session_id)
+    ref = client.c.storage.put(client.tenant, wanted, b"ajena", content_type="image/jpeg")
+    command = SubmitDocumentCommand(
+        tenant_id=client.tenant.value,
+        session_id=client.session_id,
+        slot="DOC_FRONT",
+        object_key=wanted,
+        sha256=ref.sha256,
+        principal=PRINCIPAL,
+    )
+    with pytest.raises(ValidationError, match="entregado"):
+        SubmitDocument(client.c).execute(command)
+
+
+def test_liveness_without_the_selfie_slot_is_rejected(flow_spec_document: dict[str, Any]) -> None:
+    flow_spec_document["required_artifacts"] = [
+        a for a in flow_spec_document["required_artifacts"] if a["slot"] != "SELFIE"
+    ]
+    report = FlowSpecValidator().validate(FlowSpec.parse(flow_spec_document))
+
+    assert not report.ok
+
+
 def test_two_readers_of_the_same_face_are_rejected(flow_spec_document: dict[str, Any]) -> None:
     document = dict(_two_face_variants(flow_spec_document))["dos caras TrueTrueTrueTrueTrue"]
     for step in document["steps"]:

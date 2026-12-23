@@ -262,7 +262,15 @@ class OnboardingSession:
         return policy if isinstance(policy, Mapping) else None
 
     def upload_requests(self, slot: ArtifactSlot) -> int:
-        return int(self.attributes.get("upload_requests", {}).get(str(slot), 0))
+        """Direcciones nuevas entregadas para la ranura."""
+        return len(self.attributes.get("upload_keys", {}).get(str(slot), ()))
+
+    def is_issued_upload(self, slot: ArtifactSlot, key: str) -> bool:
+        """`True` si el sistema entregó `key` (sin prefijo de inquilino) para la ranura."""
+        if self.upload_slot(slot) is None:
+            return False
+        first = f"sessions/{self.session_id.value}/{slot}"
+        return key == first or key in self.attributes.get("upload_keys", {}).get(str(slot), ())
 
     def uploads_exhausted(self, slot: ArtifactSlot) -> bool:
         return str(slot) in self.attributes.get("exhausted_slots", ())
@@ -499,16 +507,16 @@ class OnboardingSession:
             },
         )
 
-    def count_upload_request(self, slot: ArtifactSlot) -> OnboardingSession:
-        """Cuenta una dirección de subida nueva de la ranura, hasta `MAX_UPLOAD_REQUESTS`."""
+    def record_upload_key(self, slot: ArtifactSlot, key: str) -> OnboardingSession:
+        """Anota una clave nueva entregada para la ranura, hasta `MAX_UPLOAD_REQUESTS`."""
         self._assert_mutable("pedir otra dirección de subida")
-        used = self.upload_requests(slot)
-        if used >= MAX_UPLOAD_REQUESTS:
+        if self.upload_requests(slot) >= MAX_UPLOAD_REQUESTS:
             raise DomainError("se agotaron las direcciones de subida de la ranura", slot=str(slot))
-        requests = {**self.attributes.get("upload_requests", {}), str(slot): used + 1}
+        issued = self.attributes.get("upload_keys", {})
+        keys = {**issued, str(slot): [*issued.get(str(slot), ()), key]}
         return replace(
             self,
-            attributes={**self.attributes, "upload_requests": requests},
+            attributes={**self.attributes, "upload_keys": keys},
             version=self.version + 1,
         )
 

@@ -2777,13 +2777,15 @@ def test_a_recapture_before_acceptance_is_compared_against_the_accepted_image(
     command = _selfie_command(container, tenant, upload, session_id, started.provider_session_id)
     with pytest.raises(DomainError, match="el documento debe procesarse antes"):
         SubmitSelfie(container).execute(command)
-    _submit_side(container, tenant, upload, session_id, "DOC_FRONT", "DOC_FRONT-2", b"titular:doc")
+    assert first.upload_target is not None
+    name = first.upload_object_key.rsplit("/", 1)[-1]
+    _submit_side(container, tenant, upload, session_id, "DOC_FRONT", name, b"titular:doc")
     accepted = container.sessions.get(tenant, SessionId(session_id)).document_image
-    assert accepted is not None and accepted.key.endswith("/DOC_FRONT-2")
+    assert accepted is not None and accepted.key.endswith(f"/{name}")
     result, faces = _submit_faces(
         container, tenant, upload, session_id, live=b"titular:vivo", selfie=b"titular:s"
     )
-    assert result.matched is True and faces.compared == [("foto", "DOC_FRONT-2")]
+    assert result.matched is True and faces.compared == [("foto", name)]
     assert _resolve(container, tenant, session_id).state == str(SessionState.RETAINED)
 
 

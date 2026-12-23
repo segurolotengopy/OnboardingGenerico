@@ -171,9 +171,13 @@ curl -sS -X PUT "$(echo "$TARGET" | jq -r .url)" "${HEADERS[@]/#/-H}" \
   --upload-file tests/fixtures/passport_front.jpg
 
 # 3. Confirmar
-curl -sS -X POST "$OG_API/v1/sessions/$SESSION_ID/artifacts:commit" \
+curl -sS -X POST "$OG_API/v1/sessions/$SESSION_ID/artifacts" \
   -H "Authorization: Bearer $OG_TOKEN" -H "Content-Type: application/json" \
-  -d "{\"slot\":\"DOC_FRONT\",\"sha256\":\"$(sha256sum tests/fixtures/passport_front.jpg | cut -d' ' -f1)\"}"
+  -d "{\"slot\":\"DOC_FRONT\",\"object_key\":\"sessions/$SESSION_ID/DOC_FRONT\",\"sha256\":\"$(sha256sum tests/fixtures/passport_front.jpg | cut -d' ' -f1)\"}"
+# Para otra captura se pide una dirección nueva (responde con `object_key`, `url` y cabeceras)
+curl -sS -X POST "$OG_API/v1/sessions/$SESSION_ID/uploads" \
+  -H "Authorization: Bearer $OG_TOKEN" -H "Content-Type: application/json" \
+  -d '{"slot":"DOC_FRONT"}'
 
 # 4. Avanzar el reloj y ejecutar la saga en proceso, paso a paso
 python -m onboarding_generico.tools.dev_saga --session "$SESSION_ID" --step-through

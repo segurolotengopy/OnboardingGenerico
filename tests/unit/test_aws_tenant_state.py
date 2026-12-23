@@ -248,6 +248,17 @@ def test_discarding_a_session_removes_its_cases_only(review: HumanReviewPort) ->
     assert review.get_case(TENANT, kept.case_id) is not None
 
 
+def test_discarding_one_case_keeps_the_others_of_the_session(review: HumanReviewPort) -> None:
+    mine = review.open_case(TENANT, SESSION, reasons=["R1"])
+    kept = review.open_case(TENANT, SESSION, reasons=["R1"])
+    review.discard_case(OTHER, mine.case_id)
+    assert review.get_case(TENANT, mine.case_id) is not None
+    review.discard_case(TENANT, mine.case_id)
+    review.discard_case(TENANT, mine.case_id)
+    assert review.get_case(TENANT, mine.case_id) is None
+    assert review.get_case(TENANT, kept.case_id) is not None
+
+
 @pytest.mark.parametrize("tier", ["premiun", "dedicado ", "", 1, ["premium"]])
 def test_an_unknown_tier_is_a_configuration_error(table: _Table, tier: Any) -> None:
     config = DynamoDbConfigProvider(Settings())

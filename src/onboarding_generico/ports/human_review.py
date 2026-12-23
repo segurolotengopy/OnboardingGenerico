@@ -101,6 +101,10 @@ class HumanReviewPort(abc.ABC):
         """Recupera un caso por identificador dentro del alcance del tenant."""
 
     @abc.abstractmethod
+    def discard_case(self, tenant_id: TenantId, case_id: str) -> None:
+        """Borra un caso que no llegó a quedar ligado a una decisión guardada. Idempotente."""
+
+    @abc.abstractmethod
     def discard_session_cases(self, tenant_id: TenantId, session_id: SessionId) -> int:
         """Borra todos los casos de una sesión (purga). Idempotente; devuelve cuántos."""
 

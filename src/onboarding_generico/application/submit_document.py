@@ -192,8 +192,12 @@ class SubmitDocument:
             reads_back = slot is ArtifactSlot.DOC_BACK and any(
                 not session.step(i).is_terminal for i in session.back_steps
             )
-            if reads_back and session.document_image is None:
-                raise DomainError("primero se envía el anverso del documento")
+            if reads_back:
+                if session.document_image is None:
+                    raise DomainError("primero se envía el anverso del documento")
+                # I6: el anverso se vuelve a leer, así que debe seguir siendo el aceptado.
+                self._c.storage.get(tenant_id, session.document_image)
+            self._assert_issued_key(tenant_id, session, slot, command)
             self._assert_new_key(tenant_id, session, slot, command)
             ref = self._register_artifact(tenant_id, session, slot, command)
             session = self._c.sessions.get(tenant_id, session_id)
@@ -425,8 +429,11 @@ class SubmitDocument:
 
         provider = ProviderRef("claude_primary", "1.0.0")
         front = session.document_image if back else None
-        images = (front, ref) if front is not None else (ref,)
-        result = self._extract(tenant_id, session, text, images)
+        if front is not None:
+            # Los datos que identifican salen del anverso aceptado; del dorso, nada.
+            result = self._extract_front(tenant_id, session, front)
+        else:
+            result = self._extract(tenant_id, session, text, (ref,))
         claims = IdentityClaimSet.from_mapping(dict(result.data), source="llm")
         threshold = self._c.settings.ocr_min_field_confidence
         evidence = Evidence.create(
@@ -466,6 +473,13 @@ class SubmitDocument:
             template=f"{session.country}/{session.document_type}",
         )
 
+    def _extract_front(
+        self, tenant_id: TenantId, session: OnboardingSession, front: ObjectRef
+    ) -> ExtractionResult:
+        """Extracción con la imagen y el texto del anverso aceptado."""
+        text = self._c.ocr.detect_text(tenant_id, front, page="FRONT").text
+        return self._extract(tenant_id, session, text, (front,))
+
     def _claims_for_back(
         self,
         tenant_id: TenantId,
@@ -485,7 +499,7 @@ class SubmitDocument:
             back and front is not None and extracted and pending_cross and claims.source != "llm"
         ):
             return claims
-        result = self._extract(tenant_id, session, "", (front,))
+        result = self._extract_front(tenant_id, session, front)
         return IdentityClaimSet.from_mapping(dict(result.data), source="llm")
 
     def _earlier_mrz(
@@ -513,7 +527,7 @@ class SubmitDocument:
         if self._find_step(session, Capability.VALIDATION_CROSSFIELD) is None:
             return None
         if extracted and claims.source != "llm":
-            result = self._extract(tenant_id, session, "", (front,))
+            result = self._extract_front(tenant_id, session, front)
             claims = IdentityClaimSet.from_mapping(dict(result.data), source="llm")
         try:
             record = self._c.mrz.read(tenant_id, front)
@@ -564,7 +578,9 @@ class SubmitDocument:
         evidences.append(evidence)
         self._audit_step(audit, command, step_id, evidence, extra=record.audit_summary())
 
-        self._store_claims(audit, tenant_id, session.session_id, record.to_claims().as_dict())
+        # Lo leído del dorso solo se contrasta: nunca se guarda como identidad.
+        if not back:
+            self._store_claims(audit, tenant_id, session.session_id, record.to_claims().as_dict())
         return result, session
 
     def _run_cross_field(
@@ -613,6 +629,22 @@ class SubmitDocument:
         return session
 
     # -- Auxiliares --------------------------------------------------------
+
+    def _assert_issued_key(
+        self,
+        tenant_id: TenantId,
+        session: OnboardingSession,
+        slot: ArtifactSlot,
+        command: SubmitDocumentCommand,
+    ) -> None:
+        """Solo claves de esta sesión entregadas para la ranura: la purga borra por sesión."""
+        prefix = f"tenants/{tenant_id.value}/"
+        key = self._scoped_key(tenant_id, command.object_key).removeprefix(prefix)
+        if not session.is_issued_upload(slot, key):
+            raise ValidationError(
+                "la clave no es una que el sistema haya entregado para esa ranura",
+                field="object_key",
+            )
 
     def _assert_new_key(
         self,
