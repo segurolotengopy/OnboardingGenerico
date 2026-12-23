@@ -297,6 +297,12 @@ class ApplyProvisioningPlan:
         if not plan.accepted:
             raise DomainError("el plan está bloqueado y no se aplica")
         if not plan.changes:
+            if reason:
+                # Sin registro nuevo, el motivo no quedaría escrito en ninguna parte.
+                raise ValidationError(
+                    "el plan no tiene cambios: la ruptura no quedaría registrada",
+                    field="acknowledge_chain_break",
+                )
             return plan.revision
         return self._repository.apply(
             ProvisioningChangeSet(

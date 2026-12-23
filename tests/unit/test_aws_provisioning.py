@@ -654,3 +654,14 @@ def test_a_state_left_by_a_cut_is_not_consolidated_by_the_next_request(aws: Aws)
         overwrite=True,
     )
     assert not _delegates_in_bolivia()
+
+
+def test_an_acknowledgement_without_changes_is_rejected(aws: Aws) -> None:
+    _onboard()
+    repository = _repository()
+    plan = PlanTenantOnboarding(repository).execute(_command())
+    assert not plan.changes
+    with pytest.raises(ValidationError):
+        ApplyProvisioningPlan(repository).execute(
+            plan, confirmed_hash=plan.plan_hash, actor="op", acknowledge_chain_break="motivo"
+        )
