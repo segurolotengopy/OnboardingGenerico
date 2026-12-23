@@ -269,3 +269,21 @@ def test_purging_a_session_removes_its_assigned_case(
     assert review.next_case(tenant, "bea") is None
     with pytest.raises(DomainError):
         review.resolve(tenant, case_id, outcome=DecisionOutcome.APPROVED, reviewer="ana")
+
+
+@pytest.mark.parametrize("body_state", ["RESOLVED", "IN_REVIEW"])
+def test_a_case_whose_body_disagrees_with_the_root_is_never_reopened(
+    review: gcp_review.FirestoreHumanReview, db: ReviewFirestore, body_state: str
+) -> None:
+    stale = _open(review, priority=90)
+    good = _open(review, priority=10)
+    stored = db.docs[f"tenants/acme/reviews/{stale}"]
+    stored["case"] = stored["case"].replace("PENDING_REVIEW", body_state)
+    before = dict(stored)
+    taken = review.next_case(_ACME, "ana")
+    assert taken is not None and taken.case_id == good
+    with pytest.raises(DomainError):
+        review.release_case(_ACME, stale)
+    with pytest.raises(DomainError):
+        _resolve(review, stale, "ana")
+    assert db.docs[f"tenants/acme/reviews/{stale}"] == before

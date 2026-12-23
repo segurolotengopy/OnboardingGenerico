@@ -35,6 +35,9 @@ RESOLVED: Final[str] = "RESOLVED"
 #: El mismo tope que en AWS, para que ambas nubes rechacen las mismas prioridades.
 _MAX_PRIORITY: Final[int] = 999_999_999
 
+#: Candidatos que se leen al tomar un caso, para saltar los que no estén disponibles.
+_QUEUE_SCAN: Final[int] = 10
+
 _T = TypeVar("_T")
 
 
@@ -94,7 +97,7 @@ class FirestoreHumanReview(HumanReviewPort):
             .where("state", "==", PENDING)
             .order_by("priority", direction="DESCENDING")
             .order_by("created_at")
-            .limit(1)
+            .limit(_QUEUE_SCAN)
         )
 
         def _run(tx: Any) -> ReviewCase | None:
@@ -102,6 +105,8 @@ class FirestoreHumanReview(HumanReviewPort):
             # confirmar, el SDK reejecuta y se lee el siguiente.
             for snapshot in query.stream(transaction=tx):
                 case = _decode(tenant_id, snapshot)
+                if case.state != PENDING:
+                    continue  # la raíz y el cuerpo no coinciden: no está disponible
                 assigned = replace(case, state=IN_REVIEW, assigned_to=reviewer)
                 tx.set(self._reviews(db, tenant_id).document(case.case_id), _document(assigned))
                 return assigned
@@ -200,6 +205,8 @@ class FirestoreHumanReview(HumanReviewPort):
         if snapshot is None or not snapshot.exists:
             raise DomainError("caso de revisión inexistente", case_id=case_id)
         case = _decode(tenant_id, snapshot)
+        if (snapshot.to_dict() or {}).get("state") != case.state:
+            raise DomainError("el caso de revisión no está disponible", case_id=case_id)
         if case.state == RESOLVED:
             raise DomainError("el caso ya fue resuelto", case_id=case_id)
         return reference, case
