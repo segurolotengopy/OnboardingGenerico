@@ -13,6 +13,7 @@ tópico y flujo, orquestador apagado y quién puede invocar Cloud Run.
 
 from __future__ import annotations
 
+import ast
 import re
 from pathlib import Path
 
@@ -903,6 +904,127 @@ def test_aws_every_zip_function_is_code_signed() -> None:
         assert _attribute(_env_module(env, "aws_compute"), "code_signing_policy").startswith(
             '"Enforce"'
         )
+
+
+def _module_name(path: Path) -> str:
+    parts = path.relative_to(_SRC.parent).with_suffix("").parts
+    return ".".join(parts[:-1] if parts[-1] == "__init__" else parts)
+
+
+def _imports(tree: ast.Module, module: str, is_package: bool) -> dict[str, str]:
+    """Nombre local -> nombre completo, incluidas las importaciones dentro de funciones."""
+    package = module.split(".") if is_package else module.split(".")[:-1]
+    found: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            base = package[: len(package) - node.level + 1] if node.level else []
+            source = ".".join([*base, *([node.module] if node.module else [])])
+            for alias in node.names:
+                found[alias.asname or alias.name] = f"{source}.{alias.name}"
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                name = alias.asname or alias.name.split(".")[0]
+                found[name] = alias.name if alias.asname else name
+    return found
+
+
+def _handlers_that_align() -> set[str]:
+    """Manejadores que llegan a una llamada `.align`, derivados del código.
+
+    Grafo de referencias entre las definiciones de nivel de módulo de todo el paquete
+    (salvo `adapters`), resuelto por las importaciones: sigue funciones y clases de un
+    módulo a otro. Es una sobreaproximación: basta con nombrar la definición.
+    """
+    imports: dict[str, str] = {}
+    references: dict[str, set[str]] = {}
+    reaching: set[str] = set()
+    for path in sorted(_SRC.rglob("*.py")):
+        if "adapters" in path.relative_to(_SRC).parts:
+            continue
+        module = _module_name(path)
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        local = _imports(tree, module, path.name == "__init__.py")
+        imports.update({f"{module}.{name}": target for name, target in local.items()})
+        definitions: dict[str, ast.stmt] = {}
+        for node in tree.body:
+            if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+                definitions[node.name] = node
+            elif isinstance(node, ast.Assign | ast.AnnAssign):
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                definitions.update({t.id: node for t in targets if isinstance(t, ast.Name)})
+        names = {**{name: f"{module}.{name}" for name in definitions}, **local}
+        for name, node in definitions.items():
+            used = references.setdefault(f"{module}.{name}", set())
+            for child in ast.walk(node):
+                if isinstance(child, ast.Name) and child.id in names:
+                    used.add(names[child.id])
+                elif isinstance(child, ast.Attribute):
+                    if child.attr == "align":
+                        reaching.add(f"{module}.{name}")
+                    head, _, tail = ast.unparse(child).partition(".")
+                    if head in names:
+                        used.add(f"{names[head]}.{tail}")
+
+    def resolve(name: str) -> str:
+        """Sigue reexportaciones y alias de módulo hasta la definición."""
+        for _ in range(10):
+            if name in references:
+                break
+            parts = name.split(".")
+            for cut in range(len(parts), 0, -1):
+                prefix = ".".join(parts[:cut])
+                if prefix in imports:
+                    name = ".".join([imports[prefix], *parts[cut:]])
+                    break
+            else:
+                break
+        return name
+
+    assert reaching, "ninguna definición llama a .align"
+    resolved = {name: {resolve(u) for u in used} for name, used in references.items()}
+    while more := {name for name, used in resolved.items() if used & reaching} - reaching:
+        reaching |= more
+    prefix = f"{_module_name(_HANDLERS)}."
+    handlers = set(re.findall(r"(?m)^def (\w+)\(event", _read(_HANDLERS)))
+    return {name for name in handlers if prefix + name in reaching}
+
+
+def test_aws_the_functions_that_align_use_the_vision_artifact() -> None:
+    compute = _aws("compute")
+    declared = set(re.findall(r'"(\w+)"', _attribute(compute, "vision_handlers")))
+    assert declared == _handlers_that_align()
+    function = _block(compute, 'resource "aws_lambda_function" "zip"')
+    assert _attribute(function, "s3_key") == (
+        "contains(local.vision_functions, each.key) ? var.vision_zip_s3_key : each.value.s3_key"
+    )
+    for env in _ENVS:
+        passed = _attribute(_env_module(env, "aws_compute"), "vision_zip_s3_key")
+        assert passed == "var.aws_vision_zip_s3_key", env
+        example = _read(_TERRAFORM / "envs" / env / "terraform.tfvars.example")
+        assert _attribute(example, "aws_vision_zip_s3_key").endswith('.zip"'), env
+        functions = _block(example, "aws_zip_functions =")
+        for name, body in re.findall(r'"([a-z-]+)" = \{([^}]*)\}', functions):
+            handler = re.search(r'handler\s*=\s*"([^"]+)"', body)
+            assert handler, (env, name)
+            aligns = handler[1].removeprefix(_HANDLER_PREFIX) in declared
+            assert ("s3_key" in body) is not aligns, (env, name)
+
+
+def test_aws_artifact_keys_are_guarded_by_preconditions() -> None:
+    distinct = "each.value.s3_key!=var.vision_zip_s3_key"
+    expected = {
+        "zip": [
+            "(contains(local.vision_functions,each.key)"
+            "?var.vision_zip_s3_key!=null&&each.value.s3_key==null"
+            ":each.value.s3_key!=null)",
+            f"contains(local.vision_functions,each.key)||{distinct}",
+        ],
+        "identity_trigger": ["each.value.s3_key!=null", distinct],
+    }
+    for name, conditions in expected.items():
+        body = _block(_aws("compute"), f'resource "aws_lambda_function" "{name}"')
+        found = [_expression(p, "condition") for p in _blocks(body, "precondition")]
+        assert found == conditions, name
 
 
 def test_aws_client_uploads_are_write_once() -> None:

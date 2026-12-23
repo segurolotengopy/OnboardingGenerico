@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import importlib.util
 import re
+import tomllib
 import zipfile
 from pathlib import Path
 from types import ModuleType
@@ -97,6 +98,68 @@ def test_the_constraints_pin_and_hash_every_dependency() -> None:
     assert wanted <= pinned
 
 
+def _locked(variant: str) -> dict[str, str]:
+    """Nombre -> bloque (versión y hashes, sin las notas `# via`) de las restricciones."""
+    architecture = builder.terraform_target()[1]
+    text = builder.requirements_file(architecture, variant=variant).read_text(encoding="utf-8")
+    blocks = [b for b in re.split(r"\n(?=\S)", text) if b and not b.startswith("#")]
+    return {
+        b.split("==")[0].lower(): "\n".join(
+            line for line in b.splitlines() if not line.lstrip().startswith("#")
+        ).strip()
+        for b in blocks
+    }
+
+
+def test_the_vision_constraints_add_only_opencv_and_numpy() -> None:
+    base, vision = _locked("base"), _locked("vision")
+    assert set(vision) - set(base) == {"numpy", "opencv-python-headless"}
+    # Mismas versiones y hashes en lo compartido.
+    assert {name: vision[name] for name in base} == base
+    pattern = r"[\w.-]+==[\w.]+ \\\n\s+--hash=sha256:[0-9a-f]{64}"
+    assert all(re.match(pattern, block) for block in vision.values())
+
+
+def test_the_vision_extra_is_the_part_of_cv_that_alignment_uses() -> None:
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    extras = project["optional-dependencies"]
+    names = {re.match(r"[\w.-]+", r)[0] for r in extras["aws-vision"]}
+    assert names == {"numpy", "opencv-python-headless"}
+    assert set(extras["aws-vision"]) <= set(extras["cv"])
+    source = (ROOT / "src/onboarding_generico/adapters/providers/cv_providers.py").read_text(
+        "utf-8"
+    )
+    alignment = source[source.index("class OpenCvAlignment") : source.index("class InsightFace")]
+    assert set(re.findall(r'_require\("([\w.]+)"', alignment)) == {"cv2", "numpy"}
+
+
+def test_the_variant_chooses_constraints_and_output(tmp_path: Path, deps: Path) -> None:
+    version, architecture = builder.terraform_target()
+    for variant, lock in (
+        ("base", f"requirements-aws-{architecture}.txt"),
+        ("vision", f"requirements-aws-vision-{architecture}.txt"),
+    ):
+        command = builder.pip_command(tmp_path, version, architecture, variant)
+        assert Path(command[command.index("--requirement") + 1]).name == lock
+    # Sin `--variant` todo sigue como antes.
+    assert builder.pip_command(tmp_path, version, architecture) == builder.pip_command(
+        tmp_path, version, architecture, "base"
+    )
+    assert builder.VARIANTS["base"] == (("aws",), "requirements-aws", "onboarding-aws.zip")
+    assert builder.VARIANTS["vision"][2] != builder.VARIANTS["base"][2]
+
+
+def test_a_package_over_the_lambda_limit_is_refused(
+    deps: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # El tope es el de Lambda: subirlo en el script debe romper esta prueba.
+    assert builder.MAX_UNZIPPED_BYTES == 250 * 1024 * 1024
+    monkeypatch.setattr(builder, "MAX_UNZIPPED_BYTES", 10)
+    with pytest.raises(builder.BuildError, match="supera el límite"):
+        builder.build_zip(deps, tmp_path / "out.zip")
+    assert not (tmp_path / "out.zip").exists()
+
+
 def test_without_constraints_nothing_is_downloaded(tmp_path: Path) -> None:
     with pytest.raises(builder.BuildError, match="uv pip compile"):
         builder.requirements_file("x86_64", tmp_path)
@@ -130,10 +193,13 @@ def test_the_dockerfile_points_to_a_real_handler() -> None:
     assert 'CMD ["app.handler"]' in text
 
 
-def test_the_dockerfile_installs_only_the_aws_extra() -> None:
+def test_the_dockerfile_installs_only_the_aws_extra_by_default() -> None:
     text = DOCKERFILE.read_text(encoding="utf-8")
     runtime = builder.terraform_target()[0]
     assert set(re.findall(r"^FROM (\S+)", text, re.M)) == {
         f"public.ecr.aws/lambda/python:{runtime}"
     }
-    assert re.findall(r'"\.\[([^\]]*)\]"', text) == ["aws"]
+    # Un solo `pip install`; el extra de visión se suma solo si se pide.
+    assert re.findall(r'"\.\[([^\]]*)\]"', text) == ["${extras}"]
+    assert re.findall(r"^ARG WITH_VISION=(\w+)$", text, re.M) == ["false"]
+    assert re.findall(r"extras=([\w,-]+)", text) == ["aws", "aws,aws-vision"]
