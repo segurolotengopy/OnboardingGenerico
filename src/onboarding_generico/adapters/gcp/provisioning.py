@@ -60,9 +60,7 @@ from ...ports.provisioning import (
     TenantRecord,
     TenantRegistration,
 )
-
-# Mismo formato de registro y de huella que en AWS; no dependen de ningún SDK.
-from ..aws.provisioning import _digest, _materialized, _summary
+from ..provisioning_common import change_summary, materialized, record_digest
 from ._client import firestore_client, firestore_transactional
 from .persistence import (
     FirestoreCapabilityRegistry,
@@ -117,7 +115,7 @@ class FirestoreProvisioningRepository(ProvisioningRepository):
                 value = (document.to_dict() or {}).get("value")
                 if isinstance(value, str) and value:
                     clients[name[len(_CLIENT_PREFIX) : -len(_CLIENT_SUFFIX)]] = value
-        specs = tuple(_materialized(entry) for entry in self._specs.published())
+        specs = tuple(materialized(entry) for entry in self._specs.published())
         scopes = {entry.key.split(":", 1)[0] for entry in specs}
         tenants: dict[str, TenantRecord] = {}
         for name in sorted(registered | set(clients.values()) | scopes):
@@ -259,13 +257,13 @@ class FirestoreProvisioningRepository(ProvisioningRepository):
                 "plan_hash": changes.plan_hash,
                 "previous_hash": previous_hash,
                 "occurred_at": datetime.now(UTC).isoformat(),
-                "changes": json.dumps([_summary(c) for c in batch], sort_keys=True),
+                "changes": json.dumps([change_summary(c) for c in batch], sort_keys=True),
             }
             if broken is not None:
                 record["chain_break"] = json.dumps(
                     {"reason": acknowledged, **broken}, sort_keys=True
                 )
-            change_hash = _digest(record)
+            change_hash = record_digest(record)
             writes.append(
                 ("create", _record_reference(db, following), {**record, "change_hash": change_hash})
             )
@@ -386,7 +384,7 @@ def _record_reference(db: Any, number: int) -> Any:
 def _sound(record: Mapping[str, Any]) -> bool:
     """El registro coincide con su propio hash."""
     body = {name: value for name, value in record.items() if name != "change_hash"}
-    return record.get("change_hash") == _digest(body)
+    return record.get("change_hash") == record_digest(body)
 
 
 def _check_last_record(
