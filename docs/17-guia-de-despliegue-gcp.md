@@ -71,15 +71,15 @@ graph TB
 >
 > **Recomendación: proyecto por célula**, con proyectos dedicados reservados a tenants que exijan aislamiento demostrable a nivel de plataforma. Requiere una fábrica de proyectos y Terraform generado; presupúntelo si lo va a ofrecer comercialmente.
 
-> **Decisión requerida: región de cada célula.**
+> **Región: una sola, `us-central1`** (decisión del titular del 23/12/2026): llavero, Firestore y buckets.
 >
-> Recomendación: `europe-west1` para la célula UE y `us-central1` para la LATAM. **`us-central1` es la región con mejor disponibilidad de GPU** (tanto L4 como la generación superior), lo que importa para el adaptador de cotejo facial.
+> ⚠️ **Límite conocido.** En el código, Document AI usa la ubicación `us` y Claude en Vertex `us-east5`. «Una sola región» vale para los datos en reposo (base, depósitos y claves), no para el procesamiento de IA.
 
 ### 2.3 Habilitación de servicios
 
 ```bash
-export OG_PROJECT=og-prd-eu
-export OG_REGION=europe-west1
+export OG_PROJECT=og-prd
+export OG_REGION=us-central1
 gcloud config set project "$OG_PROJECT"
 
 gcloud services enable \
@@ -89,6 +89,9 @@ gcloud services enable \
   firestore.googleapis.com \
   storage.googleapis.com \
   cloudkms.googleapis.com \
+  iamcredentials.googleapis.com \
+  pubsub.googleapis.com \
+  cloudscheduler.googleapis.com \
   secretmanager.googleapis.com \
   artifactregistry.googleapis.com \
   documentai.googleapis.com \
@@ -150,6 +153,13 @@ Mismo orden que en AWS, con estas diferencias:
 | `gcp_api` | API Gateway con validación declarativa de JWT |
 | `gcp_observability` | 🔴 **Habilitación explícita de la auditoría del plano de datos** |
 | `gcp_gdpr` | Purga, barrido programado y alarmas de cumplimiento |
+
+**Estado del primer despliegue** (decisiones del titular del 23/12/2026):
+
+- Todo en una sola región, `us-central1`: llavero, Firestore y buckets.
+- Sin orquestador: `enable_saga = false`; no se crean el workflow, la suscripción push ni los disparadores.
+- La recuperación a un punto en el tiempo de Firestore está apagada en los tres entornos: lo purgado desaparece de inmediato.
+- El barrido programado y el trigger de la purga están apagados: el job todavía no tiene punto de entrada.
 
 ### 4.1 `gcp_kms` — claves
 

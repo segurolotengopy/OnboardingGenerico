@@ -4,7 +4,9 @@
 
 - **Keyring** regional `og-{env}-keyring`.
 - **Llave de plataforma** para la CMEK de los servicios gestionados, con rotacion anual.
-- **Una llave por tenant** mediante `for_each`, con `destroy_scheduled_duration` parametrizable.
+- **Permiso de cifrado sobre la llave de plataforma** para los agentes de Cloud Storage, Firestore,
+  Pub/Sub y Artifact Registry.
+- **Una llave por tenant** (`tenant-<id>`, el nombre que arma el codigo) mediante `for_each`, con `destroy_scheduled_duration` parametrizable.
 - **Bindings de IAM**: llave exclusiva para la cuenta de servicio de cada tenant premium, acceso del
   runtime compartido a todas las llaves, y una identidad de operacion separada con permiso para
   programar destrucciones.

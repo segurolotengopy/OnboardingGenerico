@@ -9,9 +9,9 @@ variable "env" {
 }
 
 variable "location" {
-  description = "Ubicacion de los buckets. Puede ser una region, una region dual o una multirregion. Fijela de forma explicita si hay requisitos de residencia de datos."
+  description = "Ubicacion de los buckets. Debe ser la misma region que la llave de Cloud KMS. Fijela de forma explicita si hay requisitos de residencia de datos."
   type        = string
-  default     = "US"
+  default     = "us-central1"
 }
 
 variable "bucket_name_suffix" {

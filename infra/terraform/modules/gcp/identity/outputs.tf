@@ -27,3 +27,8 @@ output "workload_identity_provider_name" {
   description = "Nombre completo del proveedor OIDC de federacion, o nulo si no se creo."
   value       = try(google_iam_workload_identity_pool_provider.oidc[0].name, null)
 }
+
+output "purge_service_account_email" {
+  description = "Correo de la cuenta de servicio del job de purga."
+  value       = google_service_account.purge.email
+}

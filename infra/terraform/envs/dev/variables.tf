@@ -143,13 +143,13 @@ variable "gcp_region" {
 variable "gcp_firestore_location" {
   description = "Ubicacion de las bases de datos de Firestore. Es inmutable una vez creada la base de datos."
   type        = string
-  default     = "nam5"
+  default     = "us-central1"
 }
 
 variable "gcp_storage_location" {
   description = "Ubicacion de los buckets de Cloud Storage. Fijela de forma explicita si hay requisitos de residencia de datos."
   type        = string
-  default     = "US"
+  default     = "us-central1"
 }
 
 variable "gcp_compute_subnet_cidr" {

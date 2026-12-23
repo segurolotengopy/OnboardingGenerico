@@ -19,7 +19,7 @@ variable "purge_image" {
 }
 
 variable "purge_service_account_email" {
-  description = "Cuenta de servicio del job de purga. Recibe los unicos permisos de borrado del sistema y debe ser distinta de la del runtime."
+  description = "Cuenta de servicio del job de purga. Es la unica que puede destruir llaves de tenant y debe ser distinta de la del runtime."
   type        = string
 }
 
@@ -55,9 +55,9 @@ variable "evidence_bucket_name" {
 }
 
 variable "tenant_key_ids" {
-  description = "Identificadores completos de las llaves de tenant sobre las que la purga puede programar destruccion. Es el mecanismo de crypto-shredding."
-  type        = list(string)
-  default     = []
+  description = "Mapa de tenant_id a identificador completo de su llave, sobre la que la purga puede programar destruccion. Es el mecanismo de crypto-shredding."
+  type        = map(string)
+  default     = {}
 }
 
 variable "purge_timeout_seconds" {
@@ -72,12 +72,6 @@ variable "purge_max_retries" {
   default     = 3
 }
 
-variable "enable_eventarc_trigger" {
-  description = "Crea el trigger de Eventarc sobre la coleccion de solicitudes de supresion."
-  type        = bool
-  default     = true
-}
-
 variable "dead_letter_topic_id" {
   description = "Identificador del topico de Pub/Sub usado como transporte y destino de mensajes fallidos del trigger."
   type        = string
@@ -88,12 +82,6 @@ variable "dead_letter_subscription_id" {
   description = "Identificador de la suscripcion de mensajes fallidos, para la alerta de acumulacion. Nulo desactiva esa alerta."
   type        = string
   default     = null
-}
-
-variable "enable_retention_sweep" {
-  description = "Crea el barrido programado. No es un extra: al no haber reproduccion del stream de Firestore, es lo que garantiza que ninguna solicitud se pierda."
-  type        = bool
-  default     = true
 }
 
 variable "retention_sweep_schedule" {
@@ -124,4 +112,21 @@ variable "labels" {
   description = "Etiquetas adicionales aplicadas a los recursos de este modulo."
   type        = map(string)
   default     = {}
+}
+
+variable "environment" {
+  description = "Variables de entorno del job: las mismas `OG_*` de Cloud Run (salida common_environment de gcp/compute)."
+  type        = map(string)
+}
+
+variable "enable_eventarc_trigger" {
+  description = "Crea el trigger de Eventarc sobre la coleccion de solicitudes de supresion. Apagado mientras la purga no tenga punto de entrada."
+  type        = bool
+  default     = false
+}
+
+variable "enable_retention_sweep" {
+  description = "Crea el barrido programado. Apagado mientras el job no tenga punto de entrada; despues debe activarse, porque Firestore no permite reproducir el stream."
+  type        = bool
+  default     = false
 }

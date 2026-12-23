@@ -12,8 +12,8 @@
 #      Archive. Es una ventaja real: la evidencia archivada sigue siendo
 #      consultable de inmediato ante un requerimiento.
 #
-# Convencion de objetos: <tenantId>/<caseId>/<tipo>/<objeto>. El primer segmento
-# debe ser el tenant porque las condiciones de IAM del modulo gcp/identity
+# Convencion de objetos: tenants/<tenantId>/... (la escribe GcsObjectStorage).
+# Ese es el prefijo que las condiciones de IAM del modulo gcp/identity
 # restringen con resource.name.startsWith(...).
 # ---------------------------------------------------------------------------
 

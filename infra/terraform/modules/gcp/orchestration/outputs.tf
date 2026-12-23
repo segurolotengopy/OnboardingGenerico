@@ -1,11 +1,11 @@
 output "workflow_id" {
   description = "Identificador completo del workflow de la saga de onboarding."
-  value       = google_workflows_workflow.onboarding.id
+  value       = try(google_workflows_workflow.onboarding[0].id, null)
 }
 
 output "workflow_name" {
   description = "Nombre del workflow, necesario para lanzar ejecuciones con executions.run."
-  value       = google_workflows_workflow.onboarding.name
+  value       = try(google_workflows_workflow.onboarding[0].name, null)
 }
 
 output "verification_queue_id" {

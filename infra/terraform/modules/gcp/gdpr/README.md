@@ -3,12 +3,16 @@
 ## Que crea
 
 - **Job de Cloud Run de purga**, con timeout largo y reintentos.
-- **Permisos de borrado** sobre los buckets suprimibles, Firestore y las llaves de tenant. Son los
-  unicos permisos de borrado de todo el sistema, y viven en una identidad **distinta** de la del
-  runtime.
+- **Permisos de borrado** sobre los buckets suprimibles, Firestore y las llaves de tenant. Viven en
+  una identidad **distinta** de la del runtime. Solo ella puede destruir llaves; el runtime tambien
+  puede borrar objetos y documentos (`storage.objectUser` y `datastore.user`).
 - **Trigger de Eventarc** sobre la coleccion de solicitudes de supresion, con topico de mensajes
   fallidos como transporte.
 - **Barrido programado** con Cloud Scheduler.
+
+El trigger y el barrido estan **apagados por defecto** (`enable_eventarc_trigger`,
+`enable_retention_sweep`): el job de purga todavia no tiene punto de entrada en el codigo. El job recibe
+las mismas variables `OG_*` que Cloud Run (`environment`) y usa la cuenta `og-{env}-purge`.
 - **Metrica y dos politicas de alerta** de cumplimiento.
 
 ## Advertencias

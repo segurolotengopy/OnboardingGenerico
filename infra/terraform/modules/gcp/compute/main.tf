@@ -26,15 +26,20 @@ locals {
 
   common_env = merge(
     {
-      ENV                     = var.env
-      LOG_LEVEL               = var.log_level
-      FIRESTORE_DATABASE      = var.firestore_database_name
-      DOCUMENTS_BUCKET        = var.documents_bucket_name
-      BIOMETRICS_BUCKET       = var.biometrics_bucket_name
-      STAGING_BUCKET          = var.staging_bucket_name
-      EVIDENCE_BUCKET         = var.evidence_bucket_name
-      PLATFORM_KMS_KEY        = var.platform_kms_key_id
-      CAPABILITIES_COLLECTION = var.capabilities_collection
+      OG_ENVIRONMENT    = var.env
+      OG_CLOUD_PROVIDER = "gcp"
+      OG_GCP_PROJECT    = var.project_id
+      OG_REGION         = var.region
+      OG_LOG_LEVEL      = var.log_level
+      OG_SERVICE_NAME   = "onboarding-generico"
+      # Deposito de documentos; OG_ARTIFACT_BUCKET es el nombre que lee el codigo.
+      OG_ARTIFACT_BUCKET   = var.documents_bucket_name
+      OG_BIOMETRICS_BUCKET = var.biometrics_bucket_name
+      # En GCP el "alias" es el llavero: el codigo le agrega `/cryptoKeys/tenant-<id>`.
+      OG_KMS_KEY_ALIAS      = var.kms_key_ring_id
+      OG_FIRESTORE_DATABASE = var.firestore_database_name
+      # Cuenta con la que se firman las URL (tiene tokenCreator sobre si misma).
+      OG_SIGNER_SERVICE_ACCOUNT = var.runtime_service_account_email
     },
     var.extra_environment,
   )
@@ -92,7 +97,9 @@ resource "google_cloud_run_v2_service" "this" {
   location = var.region
 
   description = each.value.description
-  ingress     = each.value.ingress
+  # API Gateway no llega por la red interna: el servicio que expone admite todo el
+  # trafico y lo protege IAM (solo la cuenta de la pasarela puede invocarlo).
+  ingress = each.key == var.gateway_service_key ? "INGRESS_TRAFFIC_ALL" : each.value.ingress
 
   deletion_protection = var.enable_deletion_protection
 
@@ -233,6 +240,16 @@ resource "google_cloud_run_v2_service_iam_member" "invokers" {
   name     = google_cloud_run_v2_service.this[each.value.service].name
   role     = "roles/run.invoker"
   member   = each.value.member
+}
+
+resource "google_cloud_run_v2_service_iam_member" "gateway_invoker" {
+  count = contains(keys(var.services), var.gateway_service_key) ? 1 : 0
+
+  project  = var.project_id
+  location = var.region
+  name     = google_cloud_run_v2_service.this[var.gateway_service_key].name
+  role     = "roles/run.invoker"
+  member   = "serviceAccount:${var.gateway_service_account_email}"
 }
 
 # ---------------------------------------------------------------------------
