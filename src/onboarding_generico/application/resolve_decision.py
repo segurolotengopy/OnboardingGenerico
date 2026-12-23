@@ -131,6 +131,9 @@ class ResolveDecision:
                 thresholds,
                 issuer=self._c.config.get_decision_issuer(tenant_id),
                 required_kinds=_required_kinds(session),
+                # El interruptor se consulta también al decidir: apagarlo alcanza a las altas
+                # abiertas que ya superaron el cotejo.
+                confirm_face_pass=not self._c.settings.document_face_auto_match,
             )
             trail = self._c.sessions.audit_trail(tenant_id, session_id)
             chain = AuditChain(tenant_id.value, session_id.value, trail)

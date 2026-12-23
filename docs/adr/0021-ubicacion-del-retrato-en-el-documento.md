@@ -54,7 +54,7 @@ Se adopta la opción A como **filtro**, con revisión humana.
 - Todos los rostros deben caer, al menos en un 95 % de su superficie, en la región ampliada en 0,6 veces su tamaño por cada lado, y el mayor debe ocupar entre el 1 % y el 25 % de esa región ampliada. Son constantes de plataforma **por calibrar con fotos reales**: ningún inquilino puede aflojarlas.
 - La regla la aplica el caso de uso, igual para todas las nubes.
 - Una coincidencia parcial, un documento sin rostro y una coincidencia sin ubicación confirmada quedan como inconclusas, con la razón `FACE_PORTRAIT_UNCONFIRMED`, y las decide una persona.
-- `OG_DOCUMENT_FACE_AUTO_MATCH` nace apagado (decisión del titular del 23/12/2026, opción «filtro y revisión humana»): con él apagado **toda** coincidencia va a revisión humana. Encenderlo aprueba las que superan el filtro y acepta los ataques que se listan abajo.
+- `OG_DOCUMENT_FACE_AUTO_MATCH` nace apagado (decisión del titular del 23/12/2026, opción «filtro y revisión humana»): con él apagado **toda** coincidencia va a revisión humana. Encenderlo aprueba las que superan el filtro y acepta los ataques que se listan abajo. El interruptor se consulta al comparar y otra vez al decidir: apagarlo envía a revisión también las altas abiertas que ya habían superado el cotejo.
 
 Este control **no** acredita que el documento sea auténtico.
 

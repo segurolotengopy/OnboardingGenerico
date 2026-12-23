@@ -3066,3 +3066,21 @@ def test_a_match_pending_review_is_not_a_rejection_if_saving_fails(
         _selfie_on_scripted_faces(container, tenant, upload, session_id, faces, partial=partial)
     stored = container.sessions.get(tenant, SessionId(session_id))
     assert (stored.attributes["liveness"].get("released") is True) is released
+
+
+@pytest.mark.parametrize("issuer", ["SIGNALS_ONLY", "MIDDLEWARE"])
+def test_turning_the_switch_off_reaches_a_match_that_had_already_passed(
+    container: Container, tenant: TenantId, upload: Any, issuer: str
+) -> None:
+    container.config.register_tenant(tenant, {"jurisdiction": "MX", "decision_issuer": issuer})
+    session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id)
+    selfie = _submit_selfie(container, tenant, upload, session_id)
+    assert selfie.matched is True
+    off = dataclasses.replace(container.settings, document_face_auto_match=False)
+    object.__setattr__(container, "settings", off)
+    decision = _resolve(container, tenant, session_id)
+    assert decision.issuer == issuer
+    assert decision.state == str(SessionState.PENDING_REVIEW)
+    assert decision.review_case_id is not None
+    assert "FACE_PORTRAIT_UNCONFIRMED" in {r["code"] for r in decision.reasons}

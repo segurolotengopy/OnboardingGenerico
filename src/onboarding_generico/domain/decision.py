@@ -162,7 +162,7 @@ _OUTCOME_SEVERITY: dict[DecisionOutcome, int] = {
 class DecisionEngine:
     """Agrega evidencias y emite un veredicto con razones auditables."""
 
-    __slots__ = ("issuer", "required_kinds", "thresholds")
+    __slots__ = ("confirm_face_pass", "issuer", "required_kinds", "thresholds")
 
     def __init__(
         self,
@@ -170,7 +170,11 @@ class DecisionEngine:
         *,
         issuer: DecisionIssuer = DecisionIssuer.SIGNALS_ONLY,
         required_kinds: Iterable[EvidenceKind] = (),
+        confirm_face_pass: bool = False,
     ) -> None:
+        #: Con `True`, un cotejo facial superado lo confirma una persona antes de aprobar: es
+        #: el interruptor apagado al decidir, aunque al comparar estuviera encendido (ADR-0021).
+        self.confirm_face_pass = confirm_face_pass
         self.thresholds = thresholds or DecisionThresholds()
         self.issuer = issuer
         self.required_kinds = tuple(required_kinds)
@@ -408,9 +412,13 @@ class DecisionEngine:
                     detail = "similitud en banda gris; se deriva a revisión humana"
             else:
                 partial = evidence.score("partial_match") >= 1.0
-                if not partial and similarity >= self.thresholds.face_match_min:
+                confirm = self.confirm_face_pass and evidence.verdict is Verdict.PASS
+                if not confirm and not partial and similarity >= self.thresholds.face_match_min:
                     continue
-                if partial or similarity >= grey_low:
+                if confirm and (partial or similarity >= grey_low):
+                    code, threshold = REASON_FACE_PORTRAIT_UNCONFIRMED, None
+                    detail = "la aprobación automática está apagada; se deriva a revisión humana"
+                elif partial or similarity >= grey_low:
                     code, threshold = REASON_FACE_GREY_BAND, self.thresholds.face_match_min
                     detail = (
                         "coincidencia parcial; se deriva a revisión humana"
