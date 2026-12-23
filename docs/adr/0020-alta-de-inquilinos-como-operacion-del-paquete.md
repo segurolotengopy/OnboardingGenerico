@@ -71,6 +71,8 @@ Se fija además:
 
 No cubre: la creación de clientes de identidad, claves de API, planes de uso ni claves de cifrado, que siguen en Terraform o en el primer uso; ni la implementación en Google Cloud.
 
+> **Nota (2026-12-23).** El adaptador de Google existe (`adapters/gcp/provisioning.py`) y cumple el mismo puerto. Los nombres de claves y la mención de `Scan`, `CloudTrail` y Terraform de este ADR describen AWS; el esquema de Google está en los docstrings de sus adaptadores y en [17 — Despliegue en Google](../17-guia-de-despliegue-gcp.md). La decisión no cambia.
+
 ## Consecuencias
 
 ### Positivas
