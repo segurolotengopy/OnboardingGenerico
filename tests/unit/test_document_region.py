@@ -13,7 +13,15 @@ from onboarding_generico.domain.document_region import (
     check_faces,
     locate_text_area,
 )
-from onboarding_generico.domain.value_objects import ObjectRef, TenantId
+from onboarding_generico.domain.enums import DocumentType
+from onboarding_generico.domain.session import OnboardingSession
+from onboarding_generico.domain.value_objects import (
+    FlowSpecRef,
+    ObjectRef,
+    SessionId,
+    SubjectRef,
+    TenantId,
+)
 from onboarding_generico.ports import ocr
 from onboarding_generico.ports.face_match import DocumentFace
 
@@ -129,3 +137,30 @@ def test_the_in_memory_face_match_reports_scripted_faces() -> None:
     matcher.script_faces(document, (), partial_match=True)
     scripted = matcher.compare(TenantId("acme"), reference, document)
     assert scripted.target_faces == () and scripted.partial_match is True
+
+
+def _bound(area: BoundingBox | None) -> OnboardingSession:
+    session = OnboardingSession(
+        session_id=SessionId("a" * 32),
+        tenant_id=TenantId("acme"),
+        subject=SubjectRef("subj-1"),
+        country="MX",
+        document_type=DocumentType.INE_2019,
+        tier="standard",
+        spec_ref=FlowSpecRef(key="GLOBAL:x", version="1.0.0", content_hash="sha256:x"),
+    )
+    ref = ObjectRef.build(scheme="mem", bucket="b", key="k/doc", sha256="0" * 64)
+    return session.bind_document_image(ref, area)
+
+
+def test_the_session_keeps_the_area_as_four_integers() -> None:
+    session = _bound(BoundingBox(0.05, 0.3, 0.9, 0.24))
+    assert session.attributes["document_text_area"] == [500, 3000, 9000, 2400]
+    assert session.document_text_area == BoundingBox(0.05, 0.3, 0.9, 0.24)
+    assert _bound(None).document_text_area is None
+
+
+@pytest.mark.parametrize("stored", [None, "1,2,3,4", [1, 2, 3], [1, 2, 3, "4"], [1, 2, 3, True]])
+def test_a_malformed_stored_area_is_ignored(stored: object) -> None:
+    session = replace(_bound(None), attributes={"document_text_area": stored})
+    assert session.document_text_area is None
