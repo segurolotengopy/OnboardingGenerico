@@ -216,6 +216,8 @@ La regla (`domain/retention.py`) lee tres datos de la configuración del inquili
 | `retention.kyc_file_retention_days` | Plazo propio del comercio, en días. Rige **el mayor** entre este y el del país: nunca menos que el del país. Una jurisdicción sin plazo en la tabla usa el propio |
 | `retention.regulated_entity` | Se presume obligado. Solo el booleano `false`, por instrucción escrita del responsable, exime del plazo **del país**; el plazo propio, si se declaró, sigue rigiendo. Lo fija quien opera el alta, nunca la API del comercio |
 
+El campo `kyc_file_retention_days` de una **especificación de flujo** no lo usa la purga: rigen el del comercio y el del país.
+
 El plazo tiene un solo nombre: `kyc_file_years`, o `min_years` distinto de su valor por defecto (5), invalidan la configuración. El alta rechaza una jurisdicción sin plazo de país ni propio.
 
 El plazo vence en `max(creación de la sesión, fin de la relación) + plazo` (un 29 de febrero sin equivalente pasa al 1 de marzo). **Sin fin de relación registrado no vence nunca**, y hoy ningún caso de uso lo registra.
@@ -242,6 +244,7 @@ Pendiente y límites conocidos:
 
 - Registro del fin de la relación (§5.1) y techo sin aviso (§5.2): PR posterior. Automatizar el cierre de la baja queda para ese segundo PR, con estas condiciones: solo con el comercio inactivo, y un alta nueva del comercio debe anular la baja pendiente.
 - **Bloqueo antes de datos reales:** el ciclo de vida del almacén cuenta desde la carga, no desde el fin de la relación, así que puede borrar un documento antes de su plazo, aunque el valor de producción ya no sea menor que el mayor plazo de la tabla (3653 días). Un plazo propio más largo tampoco se refleja en el ciclo de vida.
+- Los ciclos de vida de documentos de `dev` (30 días) y `stg` (180) solo valen **sin datos reales**.
 - El adaptador de Google todavía no borra por ranura: ante un expediente retenido informa `failed` y no registra el borrado.
 - El barrido y la baja leen todos los expedientes retenidos y bloqueados del inquilino: el puerto no tiene cursor.
 

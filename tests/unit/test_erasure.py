@@ -520,6 +520,31 @@ def test_a_limitation_without_an_erasure_request_is_left_alone(approved: _Client
     assert approved.session() == before
 
 
+def test_an_audit_conflict_on_a_skipped_file_does_not_stop_the_offboarding(
+    approved: _Client,
+) -> None:
+    session = approved.session()
+    approved.c.sessions.save(session.block(), expected_version=session.version)
+    other = SessionId("0" * 32)
+    approved.c.sessions.save(
+        replace(
+            session,
+            session_id=other,
+            state=SessionState.CREATED,
+            external_ref=None,
+        )
+    )
+    error = ConcurrencyError("auditoría en disputa")
+    object.__setattr__(
+        approved.c, "sessions", _Cut(approved.c.sessions, "append_audit_event", 1, error, False)
+    )
+
+    result = _offboard(approved)
+
+    assert result.failed == (approved.session_id,) and result.skipped_blocked == ()
+    assert result.sessions_purged == (other.value,) and result.key_shredded is False
+
+
 def test_an_expired_restricted_file_is_purged_by_the_sweep(
     approved: _Client, monkeypatch: pytest.MonkeyPatch
 ) -> None:

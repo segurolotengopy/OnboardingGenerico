@@ -209,9 +209,17 @@ class PurgeTenantData:
                 and "erasure_requested_at" not in session.attributes
             ):
                 # Limitación del tratamiento (art. 18 GDPR): no se borra.
-                blocked.append(session.session_id.value)
                 if requested and not command.dry_run:
-                    self._record_skipped_request(tenant_id, session.session_id, command.principal)
+                    try:
+                        self._record_skipped_request(
+                            tenant_id, session.session_id, command.principal
+                        )
+                    except ConcurrencyError:
+                        # Sin constancia va a `failed`; los demás expedientes siguen.
+                        _logger.warning("conflicto de auditoría al registrar el pedido omitido")
+                        failed.append(session.session_id.value)
+                        continue
+                blocked.append(session.session_id.value)
                 continue
             if session.state is SessionState.PURGED:
                 # Ya es la marca de purga: no hay nada que auditar. Se vuelven a borrar los
