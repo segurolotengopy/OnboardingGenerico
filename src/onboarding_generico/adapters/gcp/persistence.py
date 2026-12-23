@@ -723,7 +723,9 @@ class GcsObjectStorage(ObjectStorage):
         return deleted
 
     def seal_upload(self, tenant_id: TenantId, key: str) -> None:
-        """Escribe una marca vacía y borra todas las demás generaciones de la clave.
+        """Escribe una marca vacía y borra todas las generaciones con contenido de la clave.
+
+        Nunca borra otra marca: dos sellados a la vez no pueden dejar la clave abierta.
 
         Desde que la marca existe, `x-goog-if-generation-match: 0` rechaza cualquier carga del
         cliente (412). `custom_time` permite expirar las marcas con una regla de ciclo de vida.
@@ -734,7 +736,7 @@ class GcsObjectStorage(ObjectStorage):
         marker.custom_time = utc_now()
         marker.upload_from_string(b"", content_type="application/octet-stream")
         for blob in list(bucket.list_blobs(prefix=scoped, versions=True)):
-            if blob.name != scoped or blob.generation == marker.generation:
+            if blob.name != scoped or getattr(blob, "size", None) == 0:
                 continue
             try:
                 bucket.delete_blob(blob.name, generation=blob.generation)

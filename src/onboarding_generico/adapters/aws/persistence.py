@@ -1105,7 +1105,10 @@ class S3ObjectStorage(ObjectStorage):
         return done
 
     def seal_upload(self, tenant_id: TenantId, key: str) -> None:
-        """Escribe una marca vacía y borra todas las demás versiones de la clave.
+        """Escribe una marca vacía y borra todas las versiones con contenido de la clave.
+
+        Nunca borra otra marca: dos sellados a la vez no pueden dejar la clave abierta. Una
+        marca de más es inofensiva y la limpia una regla de ciclo de vida.
 
         La marca va primero: desde que existe, la condición `If-None-Match` firmada en la URL
         rechaza cualquier carga del cliente (412), y la que haya llegado antes es una versión
@@ -1114,20 +1117,15 @@ class S3ObjectStorage(ObjectStorage):
         scoped = self._scoped(tenant_id, key)
         bucket = self._bucket_for_key(scoped)
         s3 = client("s3", self._settings.region)
-        marker = s3.put_object(
+        s3.put_object(
             Bucket=bucket,
             Key=scoped,
             Body=b"",
             ServerSideEncryption="aws:kms",
             SSEKMSKeyId=self._kms_key_arn(),
         )
-        # Sin versionado, el `put` ya reemplazó el objeto y la única versión es "null".
         _, failed = self._purge_versions(
-            s3,
-            bucket,
-            scoped,
-            partial(operator.eq, scoped),
-            spare=str(marker.get("VersionId", "null")),
+            s3, bucket, scoped, partial(operator.eq, scoped), spare_marks=True
         )
         if failed:
             raise OnboardingError(
@@ -1136,7 +1134,7 @@ class S3ObjectStorage(ObjectStorage):
 
     @staticmethod
     def _purge_versions(
-        s3: Any, bucket: str, prefix: str, keep: Callable[[str], bool], spare: str | None = None
+        s3: Any, bucket: str, prefix: str, keep: Callable[[str], bool], spare_marks: bool = False
     ) -> tuple[int, int]:
         """Borra versiones y marcadores bajo `prefix` cuya clave cumpla `keep`.
 
@@ -1156,7 +1154,7 @@ class S3ObjectStorage(ObjectStorage):
             matched = [
                 e
                 for e in (*page.get("Versions", []), *page.get("DeleteMarkers", []))
-                if keep(str(e["Key"])) and e["VersionId"] != spare
+                if keep(str(e["Key"])) and not (spare_marks and e.get("Size") == 0)
             ]
             entries = [{"Key": e["Key"], "VersionId": e["VersionId"]} for e in matched]
             # Las marcas de sellado (versiones vacías) se borran pero no se cuentan.

@@ -605,3 +605,18 @@ def test_session_data_cannot_be_written_after_the_purge_marker(
     assert path not in db.docs
     repo.save_with_audit(advanced, events, session_data=data)  # sin versión: queda escrito
     assert db.docs[path] == {"result": data}
+
+
+def test_a_stale_save_cannot_revive_a_purge_marker(
+    repo: FirestoreSessionRepository, db: _FakeFirestore
+) -> None:
+    session = _session()
+    repo.save(session, expected_version=0)
+    cancelled = session.transition_to(SessionState.CANCELLED)
+    repo.save(cancelled, expected_version=session.version)
+    repo.save(cancelled.purge(), expected_version=cancelled.version)
+    before = copy.deepcopy(db.docs)
+    stale = session.start_step("liveness", persistence.ProviderRef("p", "1"))
+    with pytest.raises(ConcurrencyError):
+        repo.save_with_audit(stale, _session_chain(session, 1), expected_version=session.version)
+    assert db.docs == before
