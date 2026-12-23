@@ -248,6 +248,14 @@ def test_a_foreign_record_with_a_higher_number_is_reported_and_does_not_obstruct
     assert any("no encadena" in problem for problem in _repository().verify_history().problems)
 
 
+@pytest.mark.parametrize("stored", ["no es JSON", "[1]"])
+def test_an_unreadable_chain_break_is_reported_and_does_not_abort(aws: Aws, stored: str) -> None:
+    _onboard("acme")
+    aws.tables["og-dev-core"][_FIRST]["chain_break"] = stored
+    problems = _repository().verify_history().problems
+    assert any("no se puede leer" in problem for problem in problems)
+
+
 def test_an_old_tampered_record_is_found_only_by_the_full_verification(aws: Aws) -> None:
     _onboard("acme")
     _onboard("globex")

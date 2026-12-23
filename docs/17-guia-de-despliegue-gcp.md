@@ -637,13 +637,33 @@ La sonda es **`/healthz`**, en la raíz; responde solo `{"status": "ok"}`. `/v1/
 
 `deploy/docker/docker-compose.yml` arranca la imagen con los adaptadores en memoria y **solo sirve `/healthz`**: sin emisor configurado, el resto responde `401`. Los recorridos se prueban con `pytest`, que usa un verificador de prueba o firma tokens con claves generadas en la prueba (`tests/unit/test_gcp_wiring.py`). En la prueba de cableado, el OCR, la MRZ y el modelo de lenguaje son los adaptadores de Google sobre dobles de sus clientes; la alineación y la detección de falsificación van en memoria.
 
+### 14.5 Alta de inquilinos
+
+Es la misma operación que en AWS ([ADR-0020](adr/0020-alta-de-inquilinos-como-operacion-del-paquete.md)); los argumentos, los bloqueos y los códigos de salida están en [16 — Despliegue en AWS](16-guia-de-despliegue-aws.md). Variables: `OG_CLOUD_PROVIDER=gcp`, `OG_GCP_PROJECT`, `OG_FIRESTORE_DATABASE` (si no es la base por defecto) y, de forma opcional, `OG_DESTINATION_NAME`.
+
+```bash
+export OG_CLOUD_PROVIDER=gcp OG_GCP_PROJECT="<proyecto>"
+# Simula. --requester-client y --reviewer-client son el `sub` de cada cuenta de servicio.
+python scripts/provision.py onboard --request alta.json --spec flujo.json \
+  --requester-client "<sub>" --reviewer-client "<sub>"
+# Aplica con la huella mostrada.
+python scripts/provision.py onboard --request alta.json --spec flujo.json \
+  --requester-client "<sub>" --reviewer-client "<sub>" \
+  --apply --plan "<huella>" --actor "<quién aplica>"
+python scripts/provision.py verify-chain
+```
+
+- El mapa `sub`→inquilino lo escribe Terraform (`gcp_client_subjects`); el alta solo lo lee. La clave de KMS de cada inquilino también la crea Terraform.
+- Quien aplica necesita leer y escribir en la base de Firestore. Terraform todavía no crea un rol de operador.
+- Después de publicar una especificación hay que **renovar la API** (una revisión nueva de Cloud Run): el registro de flujos se carga una vez por proceso.
+
 ## 15. Pendiente
 
 Con lo que hay hoy, un despliegue en Google **no atiende altas reales**.
 
 - **Procesador y modelo:** hay que crear el procesador Enterprise Document OCR y declararlo en `gcp_documentai_processor_id` (Terraform no lo crea), y elegir y habilitar el modelo (§4.6).
 - **Geometría del OCR:** si Document AI endereza la imagen (`transforms`), las cajas no corresponden a la original y se descartan. Falta medir con fotos reales con qué frecuencia ocurre.
-- **Alta de inquilinos:** nadie escribe configuración, concesiones (incluida `tenant:purge` para `svc-gdpr`), catálogo ni flujos; `build_provisioning` no admite Google.
+- **🔴 Bloqueo antes de datos reales, base de plataforma:** la cuenta de ejecución de la API tiene `roles/datastore.user` sobre la base compartida, así que puede escribir las concesiones, el mapa de clientes, el catálogo y los flujos publicados, y el registro encadenado de cambios no lo detectaría. Por decisión del titular, la configuración de plataforma pasará a una segunda base de Firestore en la que la API y la purga solo leen.
 - **Prueba de vida y comparación de rostro:** la comparación (`InsightFaceMatch`) tampoco está configurada en Google. Por decisión del titular, Google queda «solo documento» hasta contratar un proveedor; un flujo con selfie no puede completarse. Un flujo solo documento puede terminar `APPROVED`, también con emisor `MIDDLEWARE`, sin comparar ningún rostro si el flujo publicado así lo define: es la consecuencia aceptada de «Google solo documento» y es política del núcleo, igual que en AWS.
 - **Barridos programados:** `enable_retention_sweep` y `enable_expiry_sweep` siguen apagados hasta que existan las concesiones de `svc-gdpr`. La alerta de fallos de purga no cubre el job `expire`.
 - **Solicitudes de supresión:** `/internal/erasure-requested` no existe, así que `enable_eventarc_trigger` debe seguir apagado; el barrido de retención no lee solicitudes. Una supresión se atiende ejecutando el job de la API con `purge --tenant-id T [--session-id S]`. La baja completa de un inquilino (destruir su clave) no tiene argumento en la línea de comandos; con expedientes bajo retención hay que repetirla al vencer el último plazo ([12 §5.3](12-retencion-y-borrado.md)).

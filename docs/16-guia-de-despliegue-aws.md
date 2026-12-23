@@ -579,7 +579,7 @@ python scripts/provision.py onboard --request alta.json --spec flujo.json \
   --apply --plan "<huella>" --actor "<quién aplica>"
 ```
 
-Códigos de salida: 0 correcto, 1 bloqueado, 2 entrada inválida, 3 error de AWS.
+Códigos de salida: 0 correcto, 1 bloqueado, 2 entrada inválida, 3 error del proveedor de nube.
 
 La salida y la huella incluyen el destino (nube, región, tabla y `OG_DESTINATION_NAME`), de modo que una huella de `dev` no sirve en `prd` ni en otra cuenta con el mismo entorno y otro nombre declarado. Sin `OG_CLOUD_PROVIDER`, `--apply` se niega a ejecutar. `--actor` es declarativo: la identidad real es la del rol que ejecuta, que queda en CloudTrail. Antes de escribir se verifica el registro de cambios de la revisión vigente. La cadena completa se comprueba con `python scripts/provision.py verify-chain` (código 1 si algo no verifica). Si la aplicación se rechaza por ese registro, siga el procedimiento del [ADR-0020](adr/0020-alta-de-inquilinos-como-operacion-del-paquete.md) antes de usar `--acknowledge-chain-break "<motivo>"`.
 

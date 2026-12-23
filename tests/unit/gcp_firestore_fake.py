@@ -33,6 +33,40 @@ class NotFound(Exception):  # noqa: N818
 # ----------------------------------------------------------------------------
 
 
+#: Límites del servicio que el doble aplica al escribir.
+_MAX_DOCUMENT_BYTES = 1_048_576
+_MAX_DEPTH = 20
+
+
+class InvalidArgument(Exception):  # noqa: N818 - imita el nombre de google.api_core
+    pass
+
+
+def _size(value: Any, depth: int) -> int:
+    """Tamaño aproximado de un valor; rechaza las formas que Firestore no admite."""
+    if depth > _MAX_DEPTH:
+        raise InvalidArgument("demasiados niveles de anidamiento")
+    if isinstance(value, dict):
+        total = 0
+        for name, inner in value.items():
+            if not name or (name.startswith("__") and name.endswith("__")):
+                raise InvalidArgument(f"nombre de campo no admitido: {name!r}")
+            total += len(name.encode()) + 1 + _size(inner, depth + 1)
+        return total
+    if isinstance(value, list):
+        if any(isinstance(inner, list) for inner in value):
+            raise InvalidArgument("arreglos anidados")
+        return sum(_size(inner, depth + 1) for inner in value)
+    if isinstance(value, str):
+        return len(value.encode()) + 1
+    return 8
+
+
+def check_document(data: dict[str, Any]) -> None:
+    if _size(data, 0) > _MAX_DOCUMENT_BYTES:
+        raise InvalidArgument("el documento supera el tamaño máximo")
+
+
 class Snapshot:
     def __init__(self, ref: Ref, data: dict[str, Any] | None) -> None:
         self.id = ref.id
@@ -59,12 +93,14 @@ class Ref:
         return Snapshot(self, self._db.docs.get(self.path))
 
     def create(self, data: dict[str, Any]) -> None:
+        check_document(data)
         if self.path in self._db.docs:
             raise AlreadyExists(self.path)
         self._db.docs[self.path] = copy.deepcopy(data)
 
     def set(self, data: dict[str, Any], merge: bool = False) -> None:
         previous = self._db.docs.get(self.path, {}) if merge else {}
+        check_document({**previous, **data})
         self._db.docs[self.path] = {**previous, **copy.deepcopy(data)}
 
     def delete(self) -> None:
@@ -115,6 +151,8 @@ class Query:
             rows = [
                 (p, d) for p, d in rows if (d[field] == value if op == "==" else d[field] < value)
             ]
+        # Firestore devuelve por identificador de documento, que además desempata el orden pedido.
+        rows.sort(key=lambda row: row[0])
         order = self._order
         if order is not None:
             rows.sort(key=lambda row: row[1][order])
@@ -199,6 +237,9 @@ class FakeFirestore:
                 continue
             if any(path in self.docs for path in tx.created):
                 raise AlreadyExists("create sobre un documento existente")  # al confirmar
+            for ref, data in tx.writes:
+                if ref.path not in tx.deletes:
+                    check_document(data)  # el servicio rechaza la transacción entera
             for ref, data in tx.writes:
                 if ref.path in tx.deletes:
                     self.docs.pop(ref.path, None)

@@ -159,8 +159,8 @@ def _worsening(before: Outcome, after: Outcome) -> str:
 
 
 def _registry(snapshot: ProvisioningSnapshot) -> FlowSpecRegistry:
-    # El orden importa (de dos specs ambiguas se omite la segunda): es el del almacén.
-    return load_published_specs(sorted(snapshot.specs, key=lambda e: f"{e.key}/{e.version}/"))
+    # La misma carga que en ejecución, con su mismo orden.
+    return load_published_specs(snapshot.specs)
 
 
 def _outcome(
