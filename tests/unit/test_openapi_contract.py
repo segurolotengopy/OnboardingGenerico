@@ -298,7 +298,7 @@ def test_liveness_documents_only_statuses_the_code_returns(spec: dict[str, Any])
 def test_aws_requires_the_api_key_together_with_the_token(spec: dict[str, Any]) -> None:
     assert spec["security"] == [
         {"cognitoBearer": [], "apiKey": []},
-        {"principalHeader": [], "tenantHeader": []},
+        {"googleIdentityToken": []},
     ]
     scheme = spec["components"]["securitySchemes"]["apiKey"]
     assert (scheme["type"], scheme["in"], scheme["name"]) == ("apiKey", "header", "x-api-key")

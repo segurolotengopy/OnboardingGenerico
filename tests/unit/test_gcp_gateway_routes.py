@@ -100,3 +100,33 @@ def test_the_session_id_parameter_is_declared() -> None:
     text = _terraform()
     assert re.search(r'name\s*=\s*"sessionId"', text)
     assert 'if strcontains(path, "{sessionId}")' in text
+
+
+def _contract_success_codes() -> dict[str, int]:
+    """El código 2xx más bajo de cada ruta POST del contrato."""
+    spec: dict[str, Any] = yaml.safe_load(_CONTRACT.read_text(encoding="utf-8"))
+    return {
+        f"/v1{path}": min(int(code) for code in item["post"]["responses"] if code.startswith("2"))
+        for path, item in spec["paths"].items()
+        if "post" in item
+    }
+
+
+def _gateway_success_codes() -> dict[str, int]:
+    routes = re.findall(r'"(/v1/[^"]+)"\s*=\s*\{[^}]*?success\s*=\s*"(\d{3})"', _terraform())
+    return {path: int(code) for path, code in routes}
+
+
+def test_the_gateway_declares_the_success_codes_of_the_contract() -> None:
+    assert _gateway_success_codes() == _contract_success_codes()
+
+
+def test_the_application_answers_the_success_codes_of_the_gateway(app: Any) -> None:
+    from fastapi.routing import APIRoute
+
+    registered = {
+        _template(route.path): route.status_code or 200
+        for route in app.routes
+        if isinstance(route, APIRoute) and "POST" in route.methods
+    }
+    assert registered == {_template(p): code for p, code in _gateway_success_codes().items()}

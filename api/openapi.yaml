@@ -21,7 +21,7 @@ info:
       acumulados por ejecución de Cloud Workflows y el de 256 KiB por payload de Step Functions
       hacen inviable cualquier otro diseño.
     - **La identidad nunca sale del cuerpo ni de la ruta.** El inquilino y el principal salen del
-      contexto del autorizador (AWS) o de las cabeceras `x-og-tenant` y `x-og-principal` (GCP).
+      contexto del autorizador (AWS) o del token de identidad de Google verificado (GCP).
       Un `tenant_id`, un `principal` o un `session_id` en el cuerpo se ignoran. Sin identidad, la
       respuesta es `401`. El identificador de sesión sale siempre de la ruta.
     - **La decisión puede no ser del middleware.** En jurisdicciones donde la debida diligencia no
@@ -41,10 +41,12 @@ info:
     - **AWS, clave de API:** toda ruta salvo `GET /healthz` exige además `x-api-key`. Identifica
       el plan de uso; no sustituye al token ni decide el inquilino, que sale solo del token. La
       valida el gateway (la aplicación no la comprueba) y en GCP no existe.
-    - **GCP:** un middleware de la aplicación lee las mismas cabeceras y responde `401` si faltan.
-      La aplicación **no verifica un token**: confía en que lo que está delante (API Gateway o un
-      proxy) las fije y las sobrescriba, y en que el servicio no sea accesible directamente.
-      Después comprueba en el núcleo que el principal esté autorizado para el inquilino (`403`).
+    - **GCP:** cada comercio envía en `Authorization: Bearer` el token de identidad (OIDC) de su
+      cuenta de servicio de Google. API Gateway lo valida y la aplicación lo verifica de nuevo
+      (RS256, emisor, audiencia y vigencia de una hora como máximo). El principal es el `sub` del
+      token y el inquilino sale de un mapa `sub`→inquilino que el comercio no controla; sin token
+      válido o sin mapa responde `401`. Después comprueba en el núcleo que el principal esté
+      autorizado para el inquilino (`403`). Las cabeceras `x-og-*` no tienen ningún efecto.
     - No hay `Idempotency-Key` ni `application/problem+json`.
 
     ## Errores
@@ -54,8 +56,7 @@ info:
 
     ## Diferencias entre nubes
 
-    - `POST /reviews:next` y `POST /reviews:resolve` solo existen en AWS.
-    - `GET /healthz` existe en las dos nubes; en AWS responde solo `status`.
+    - `GET /healthz` existe en las dos nubes y responde solo `status`.
     - Un campo obligatorio ausente responde `400` (`OG_VALIDATION`, con el nombre del campo) en
       las dos nubes; en GCP, un cuerpo que no es un objeto JSON responde `422` de FastAPI.
 
@@ -91,11 +92,10 @@ servers:
     description: Entorno local con adaptadores en memoria.
 
 security:
-  # AWS exige el token y la clave de API a la vez; GCP usa las dos cabeceras `x-og-*`.
+  # AWS exige el token y la clave de API a la vez; GCP, solo el token de identidad de Google.
   - cognitoBearer: []
     apiKey: []
-  - principalHeader: []
-    tenantHeader: []
+  - googleIdentityToken: []
 
 tags:
   - name: Sesiones
@@ -105,7 +105,7 @@ tags:
   - name: Decisión
     description: Emisión del veredicto y de las señales que lo sustentan.
   - name: Revisión humana
-    description: Operaciones del back office de cumplimiento (solo AWS).
+    description: Operaciones del back office de cumplimiento.
   - name: Operación
     description: Salud.
 
@@ -302,7 +302,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorEnvelope' }
         '401':
-          description: "Falta la identidad (`OG_UNAUTHORIZED`). En GCP faltan las cabeceras `x-og-principal` o `x-og-tenant`; en AWS, el contexto del autorizador."
+          description: "Falta la identidad (`OG_UNAUTHORIZED`). En GCP, el token falta o no es válido; en AWS, falta el contexto del autorizador."
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorEnvelope' }
@@ -375,7 +375,7 @@ paths:
     post:
       tags: [Revisión humana]
       operationId: assignNextReview
-      summary: Asigna al revisor el siguiente caso de la cola (solo AWS)
+      summary: Asigna al revisor el siguiente caso de la cola
       description: |
         Toma el siguiente caso por prioridad y SLA. Si la cola está vacía responde `204` sin
         cuerpo. Requiere la acción `review:read`. El revisor es el principal autenticado: no se
@@ -397,7 +397,7 @@ paths:
     post:
       tags: [Revisión humana]
       operationId: resolveReview
-      summary: Registra la resolución de un analista de cumplimiento (solo AWS)
+      summary: Registra la resolución de un analista de cumplimiento
       description: |
         Cierra el caso y reanuda el flujo. El revisor es el principal autenticado, no un campo
         del cuerpo: un caso asignado a otro revisor responde `409`. El veredicto del revisor solo puede ser `APPROVED`,
@@ -441,10 +441,6 @@ paths:
                 required: [status]
                 properties:
                   status: { type: string, enum: [ok] }
-                  adapters:
-                    type: object
-                    additionalProperties: true
-                    description: Descripción de los adaptadores activos del contenedor (solo GCP).
 
 components:
 
@@ -461,18 +457,13 @@ components:
       description: |
         Clave del plan de uso del inquilino, entregada por el operador (solo AWS; en GCP no hay
         clave de API). Se envía además del token. La valida el gateway, no la aplicación.
-    principalHeader:
-      type: apiKey
-      in: header
-      name: x-og-principal
+    googleIdentityToken:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
       description: |
-        Principal que invoca (solo GCP). Lo fija el gateway o proxy que está delante de la
-        aplicación, que no verifica un token por sí misma.
-    tenantHeader:
-      type: apiKey
-      in: header
-      name: x-og-tenant
-      description: Inquilino. Se usa junto con `x-og-principal`; ambos son obligatorios.
+        Token de identidad (OIDC) de la cuenta de servicio de Google del comercio, con la
+        audiencia del despliegue (solo GCP). El inquilino no viaja en el token.
 
   parameters:
     SessionId:

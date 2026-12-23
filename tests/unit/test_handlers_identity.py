@@ -479,3 +479,11 @@ def test_gcp_does_not_start_without_identity_configuration(
 def test_gcp_in_memory_development_starts_without_identity_configuration() -> None:
     gcp.reset_token_verifier(None)
     assert gcp.create_app() is not None
+
+
+def test_gcp_a_new_upload_target_is_a_201(container: Container, tenant: TenantId) -> None:
+    session = _new_session(container, tenant, "subj-upload")
+    status, payload = _gcp(f"/v1/sessions/{session}/uploads", {"slot": "DOC_FRONT"}, _auth(tenant))
+    assert status == 201, payload
+    assert payload["slot"] == "DOC_FRONT"
+    assert payload["object_key"].startswith(f"sessions/{session}/DOC_FRONT-")
