@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from ..domain.enums import DecisionOutcome, EventType, SessionState
+from ..domain.session import TERMINAL_STATES
 from ..domain.value_objects import SessionId, TenantId
 from ..errors import ConcurrencyError, DomainError, ValidationError
 from ..observability import correlation_scope, get_logger
@@ -108,6 +109,12 @@ class ResolveCaseResult:
         }
 
 
+#: Estados en los que una sesión admite que un revisor la resuelva.
+_REVIEWABLE_STATES: frozenset[SessionState] = frozenset(
+    {SessionState.PENDING_REVIEW, SessionState.IN_REVIEW}
+)
+
+
 class HandleManualReview:
     """Asignación y resolución de casos de revisión humana."""
 
@@ -121,16 +128,19 @@ class HandleManualReview:
         tenant_id = TenantId(command.tenant_id)
         with correlation_scope(correlation_id=command.correlation_id, tenant_id=tenant_id.value):
             self._c.authorization.assert_authorized(command.principal, tenant_id, "review:read")
-            case = self._c.human_review.next_case(tenant_id, command.reviewer)
-            if case is None:
-                return None
+            while True:
+                case = self._c.human_review.next_case(tenant_id, command.reviewer)
+                if case is None:
+                    return None
+                session_id = SessionId(case.session_id)
+                session = self._c.sessions.find(tenant_id, session_id)
+                if session is not None and session.state not in TERMINAL_STATES:
+                    break
+                # Un caso de una sesión cerrada no se entrega a nadie: se descarta.
+                self._c.human_review.discard_case(tenant_id, case.case_id)
+                _logger.warning("caso de una sesión cerrada descartado", case_id=case.case_id)
 
-            session_id = SessionId(case.session_id)
-            session = self._c.sessions.find(tenant_id, session_id)
-            if session is not None and session.state in {
-                SessionState.PENDING_REVIEW,
-                SessionState.IN_REVIEW,
-            }:
+            if session.state in _REVIEWABLE_STATES:
                 audit = PendingAudit(self._c.sessions, tenant_id, session_id)
                 audit.append(
                     EventType.SESSION_STATE_CHANGED,
@@ -145,9 +155,14 @@ class HandleManualReview:
                 try:
                     audit.commit(session.claim_for_review(), expected_version=session.version)
                 except ConcurrencyError:
-                    # La sesión cambió (por ejemplo, se purgó): no se entrega el caso.
-                    with contextlib.suppress(DomainError):
-                        self._c.human_review.release_case(tenant_id, case.case_id)
+                    # La sesión cambió: no se entrega el caso. Vuelve a la cola solo si aún
+                    # admite revisión; si no, se descarta para que nadie más lo reciba.
+                    current = self._c.sessions.find(tenant_id, session_id)
+                    with contextlib.suppress(DomainError, ConcurrencyError):
+                        if current is not None and current.state in _REVIEWABLE_STATES:
+                            self._c.human_review.release_case(tenant_id, case.case_id)
+                        else:
+                            self._c.human_review.discard_case(tenant_id, case.case_id)
                     raise
 
             # URLs prefirmadas de corta vida: el revisor mira, no descarga
@@ -196,7 +211,7 @@ class HandleManualReview:
                 raise DomainError(
                     "el caso no está asignado a este revisor", case_id=command.case_id
                 )
-            if session.state not in {SessionState.PENDING_REVIEW, SessionState.IN_REVIEW}:
+            if session.state not in _REVIEWABLE_STATES:
                 raise DomainError(
                     "la sesión ya no admite una resolución de revisión",
                     state=str(session.state),
@@ -226,8 +241,13 @@ class HandleManualReview:
                     reviewer=command.reviewer,
                     notes_digest=command.notes_digest,
                 )
-            except (ConcurrencyError, DomainError):
-                raise  # Un rechazo del puerto no se oculta.
+            except (ConcurrencyError, DomainError) as exc:
+                # La asignación cambió después de guardar. La decisión ya es la única válida:
+                # el caso se cierra por su identificador para que nadie más lo reciba.
+                _logger.warning(
+                    "caso descartado tras la decisión", case_id=command.case_id, code=exc.code
+                )
+                self._c.human_review.discard_case(tenant_id, command.case_id)
             except Exception as exc:
                 # Fallo técnico. La decisión ya consta: el caso queda abierto y no admite otra.
                 _logger.warning(

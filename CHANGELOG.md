@@ -15,6 +15,7 @@ Este proyecto sigue [Versionado Semántico](https://semver.org/lang/es/).
 - **Vencimiento de sesiones:** las altas sin decidir pasan a `EXPIRED` y toda operación sobre ellas responde 409. Manejadores `expire_sessions` (AWS) y `expire_sessions_job` (Google). Falta programarlos en la infraestructura. El evento directo solo admite inquilinos de `OG_TENANT_IDS`.
 - **Supresión de un alta en curso:** pedirla para una sesión sin decisión la cancela y la purga en el mismo acto (fotos, datos cifrados y casos de revisión; queda la marca). La baja de un inquilino (`shred_tenant_key`) alcanza así todas sus sesiones sin decidir; el barrido programado de retención no toca las sesiones en curso. Los expedientes decididos no cambian.
 - **Clave de API declarada en el contrato:** en AWS toda ruta salvo `GET /healthz` exige `x-api-key` además del token; identifica el plan de uso y la valida el gateway.
+- **Ningún caso queda en cola para una sesión cerrada:** si la asignación pierde la carrera solo libera el caso cuando la sesión sigue en revisión; si la asignación cambia tras guardar la decisión, el caso se descarta; y uno de una sesión cerrada no se entrega.
 - **Cada asignación avanza la versión de la sesión:** quien perdió un caso por reasignación ya no puede guardar su resolución.
 - **Cola de revisión en memoria con las reglas de DynamoDB** y una batería de conformidad común para ambos adaptadores.
 - **Resolver exige el caso asignado:** un caso sin asignar, ajeno o cerrado se rechaza sin escribir nada; un rechazo de la cola de revisión ya no se oculta.
