@@ -10,9 +10,14 @@ from typing import Any
 import pytest
 
 from onboarding_generico.adapters.gcp import ai
-from onboarding_generico.adapters.gcp.ai import ClaudeOnVertexLlm
+from onboarding_generico.adapters.gcp.ai import ClaudeOnVertexLlm, DocumentAiOcr
 from onboarding_generico.application.submit_document import IDENTITY_SCHEMA
 from onboarding_generico.config import Settings
+from onboarding_generico.domain.document_region import (
+    DocumentFaceCheck,
+    check_faces,
+    locate_text_area,
+)
 from onboarding_generico.domain.value_objects import ObjectRef, TenantId
 from onboarding_generico.errors import (
     ConfigurationError,
@@ -25,6 +30,7 @@ from onboarding_generico.errors import (
     TenantIsolationError,
     ValidationError,
 )
+from onboarding_generico.ports.ocr import BoundingBox
 
 TENANT = TenantId("acme")
 SETTINGS = Settings(
@@ -250,3 +256,163 @@ def test_a_missing_sdk_names_the_gcp_extra(monkeypatch: pytest.MonkeyPatch) -> N
     with pytest.raises(MissingDependencyError) as caught:
         _extract(llm, FRONT)
     assert caught.value.details["extra"] == "gcp"
+
+
+# ------------------------------------------------------------------------------- Document AI
+
+
+def _vertices(left: float, top: float, right: float, bottom: float) -> list[Any]:
+    return [
+        SimpleNamespace(x=x, y=y)
+        for x, y in ((left, top), (right, top), (right, bottom), (left, bottom))
+    ]
+
+
+def _document(
+    lines: list[tuple[str, list[Any]]], *, transforms: tuple[Any, ...] = (), confidence: float = 0.9
+) -> Any:
+    text, page_lines = "", []
+    for content, vertices in lines:
+        start = len(text)
+        text += content + "\n"
+        page_lines.append(
+            SimpleNamespace(
+                layout=SimpleNamespace(
+                    text_anchor=SimpleNamespace(
+                        text_segments=[SimpleNamespace(start_index=start, end_index=len(text))]
+                    ),
+                    bounding_poly=SimpleNamespace(normalized_vertices=vertices),
+                    confidence=confidence,
+                )
+            )
+        )
+    return SimpleNamespace(
+        text=text, pages=[SimpleNamespace(lines=page_lines, transforms=list(transforms))]
+    )
+
+
+class _FakeDocumentAi:
+    def __init__(self, document: Any = None, error: Exception | None = None) -> None:
+        self.document, self.error = document, error
+        self.requests: list[dict[str, Any]] = []
+
+    def process_document(self, *, request: dict[str, Any]) -> Any:
+        self.requests.append(request)
+        if self.error:
+            raise self.error
+        return SimpleNamespace(document=self.document)
+
+
+def _ocr(
+    monkeypatch: pytest.MonkeyPatch, fake: _FakeDocumentAi, data: bytes = JPEG
+) -> DocumentAiOcr:
+    monkeypatch.setattr(ai, "documentai_client", lambda location: fake)
+    return DocumentAiOcr(SETTINGS, storage=_Storage(data))  # type: ignore[arg-type]
+
+
+def test_the_ocr_uses_the_configured_processor(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = _FakeDocumentAi(_document([("HOLA", _vertices(0.1, 0.2, 0.5, 0.25))]))
+    lying = _ref("tenants/acme/sessions/s/DOC_FRONT.jpg", PNG, "image/jpeg")
+    result = _ocr(monkeypatch, fake, PNG).detect_text(TENANT, lying)
+    assert fake.requests == [
+        {
+            "name": "projects/proyecto-de-prueba/locations/us/processors/proc-1",
+            "raw_document": {"content": PNG, "mime_type": "image/png"},
+        }
+    ]
+    block = result.blocks[0]
+    assert (block.text, block.block_type, float(block.confidence)) == ("HOLA", "LINE", 0.9)
+    assert block.box is not None
+    assert (block.box.left, block.box.top) == (0.1, 0.2)
+    assert (block.box.width, block.box.height) == pytest.approx((0.4, 0.05))
+
+
+def test_without_processor_the_error_is_explicit() -> None:
+    ocr = DocumentAiOcr(Settings(), storage=_Storage())  # type: ignore[arg-type]
+    with pytest.raises(ConfigurationError):
+        ocr.detect_text(TENANT, FRONT)
+
+
+def test_the_ocr_rejects_other_tenants_and_other_files(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = _FakeDocumentAi()
+    with pytest.raises(TenantIsolationError):
+        _ocr(monkeypatch, fake).detect_text(TENANT, _ref("tenants/otro/sessions/s/DOC_FRONT"))
+    with pytest.raises(ValidationError):
+        _ocr(monkeypatch, fake, b"%PDF-").detect_text(TENANT, _ref(FRONT.key, b"%PDF-"))
+    assert fake.requests == []
+
+
+LINES = [
+    ("N 1234567", (0.10, 0.20, 0.40, 0.25)),
+    ("MARIA PEREZ", (0.10, 0.30, 0.50, 0.35)),
+    ("05/03/1990", (0.10, 0.40, 0.40, 0.45)),
+]
+FIELDS = {
+    "id_number": "1234567",
+    "first_name": "Maria",
+    "last_name": "Perez",
+    "birth_date": "1990-03-05",
+}
+
+
+def _face_check(result: Any) -> DocumentFaceCheck:
+    area = locate_text_area([(block.text, block.box) for block in result.blocks], FIELDS)
+    return check_faces(area, (BoundingBox(left=0.55, top=0.22, width=0.15, height=0.2),))
+
+
+def test_good_geometry_reaches_the_portrait_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    lines = [(text, _vertices(*box)) for text, box in LINES]
+    result = _ocr(monkeypatch, _FakeDocumentAi(_document(lines))).detect_text(TENANT, FRONT)
+    assert _face_check(result) is DocumentFaceCheck.INSIDE
+
+
+@pytest.mark.parametrize(
+    "vertices",
+    [
+        [],
+        _vertices(0.1, 0.2, 1.2, 0.25),
+        _vertices(-0.1, 0.2, 0.4, 0.25),
+        _vertices(float("nan"), 0.2, 0.4, 0.25),
+        _vertices(0.1, 0.2, 0.1, 0.25),
+    ],
+)
+def test_bad_or_missing_geometry_ends_in_review(
+    monkeypatch: pytest.MonkeyPatch, vertices: list[Any]
+) -> None:
+    lines = [(LINES[0][0], vertices)] + [(t, _vertices(*box)) for t, box in LINES[1:]]
+    result = _ocr(monkeypatch, _FakeDocumentAi(_document(lines))).detect_text(TENANT, FRONT)
+    assert result.blocks[0].box is None
+    assert _face_check(result) is DocumentFaceCheck.NO_GEOMETRY
+
+
+def test_a_straightened_page_has_no_geometry(monkeypatch: pytest.MonkeyPatch) -> None:
+    lines = [(text, _vertices(*box)) for text, box in LINES]
+    fake = _FakeDocumentAi(_document(lines, transforms=(SimpleNamespace(rows=2),)))
+    result = _ocr(monkeypatch, fake).detect_text(TENANT, FRONT)
+    assert [block.box for block in result.blocks] == [None, None, None]
+    assert _face_check(result) is DocumentFaceCheck.NO_GEOMETRY
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        SimpleNamespace(),
+        _document([("X", [])], confidence=7.0),
+        _document([("X", [])], confidence=float("nan")),
+    ],
+)
+def test_a_malformed_ocr_answer_breaks_the_contract(
+    monkeypatch: pytest.MonkeyPatch, document: Any
+) -> None:
+    with pytest.raises(ProviderContractViolationError):
+        _ocr(monkeypatch, _FakeDocumentAi(document)).detect_text(TENANT, FRONT)
+
+
+@pytest.mark.parametrize(("status", "error", "retryable"), ERRORS)
+def test_document_ai_errors(
+    monkeypatch: pytest.MonkeyPatch, status: int, error: type[ProviderError], retryable: bool
+) -> None:
+    fake = _FakeDocumentAi(error=_ServiceError("code", status))
+    with pytest.raises(error) as caught:
+        _ocr(monkeypatch, fake).detect_text(TENANT, FRONT)
+    assert type(caught.value) is error and caught.value.retryable is retryable

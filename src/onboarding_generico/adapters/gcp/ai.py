@@ -17,6 +17,7 @@ dentro de la petición: por el estado del orquestador solo viaja el `ObjectRef`.
 from __future__ import annotations
 
 import base64
+import math
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -44,16 +45,28 @@ MAX_IMAGE_BASE64_CHARS = 10_000_000
 
 
 class DocumentAiOcr(OcrPort):
-    """OCR genérico con el procesador Enterprise Document OCR."""
+    """OCR genérico con el procesador Enterprise Document OCR.
 
-    __slots__ = ("_location", "_processor_id", "_settings")
+    Las cajas se entregan como en Textract: proporciones de 0 a 1 de la imagen original, con el
+    origen arriba a la izquierda. Una línea sin una caja confiable se entrega con `box=None`, y
+    el control del retrato la deriva a revisión.
+    """
+
+    __slots__ = ("_location", "_processor_id", "_settings", "_storage")
 
     PROVIDER_ID = "documentai_ocr"
 
-    def __init__(self, settings: Settings, processor_id: str = "", location: str = "us") -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        processor_id: str = "",
+        location: str = "",
+        storage: ObjectStorage | None = None,
+    ) -> None:
         self._settings = settings
-        self._processor_id = processor_id
-        self._location = location
+        self._processor_id = processor_id or settings.documentai_processor_id
+        self._location = location or settings.documentai_location
+        self._storage = storage or GcsObjectStorage(settings)
 
     def detect_text(
         self,
@@ -64,52 +77,35 @@ class DocumentAiOcr(OcrPort):
         languages: Sequence[str] = (),
     ) -> OcrResult:
         if not self._processor_id:
-            raise ProviderUnavailableError(
-                "no hay procesador de Document AI configurado", provider_id=self.PROVIDER_ID
+            raise ConfigurationError(
+                "no hay procesador de Document AI configurado",
+                variable="OG_DOCUMENTAI_PROCESSOR_ID",
             )
-        client = documentai_client(self._location)
+        _require_scope(tenant_id, (ref,))
+        data = self._storage.get(tenant_id, ref)
+        mime_type = _image_type(data)
         name = (
             f"projects/{self._settings.gcp_project}/locations/{self._location}"
             f"/processors/{self._processor_id}"
         )
+        client = documentai_client(self._location)
         try:
             response = client.process_document(
-                request={
-                    "name": name,
-                    "gcs_document": {"gcs_uri": ref.uri, "mime_type": ref.content_type},
-                }
+                request={"name": name, "raw_document": {"content": data, "mime_type": mime_type}}
             )
         except Exception as exc:
-            raise ProviderUnavailableError(
-                "Document AI no respondió", provider_id=self.PROVIDER_ID
-            ) from exc
+            raise _service_error(exc, "Document AI", self.PROVIDER_ID) from exc
 
-        document = response.document
-        blocks: list[TextBlock] = []
-        for document_page in document.pages:
-            for line in document_page.lines:
-                segments = line.layout.text_anchor.text_segments
-                text = "".join(
-                    document.text[int(s.start_index) : int(s.end_index)] for s in segments
-                )
-                vertices = list(line.layout.bounding_poly.normalized_vertices)
-                box = None
-                if vertices:
-                    xs = [v.x for v in vertices]
-                    ys = [v.y for v in vertices]
-                    box = BoundingBox(
-                        left=min(xs), top=min(ys), width=max(xs) - min(xs), height=max(ys) - min(ys)
-                    )
-                blocks.append(
-                    TextBlock(
-                        text=text.strip(),
-                        confidence=Confidence(float(line.layout.confidence)),
-                        box=box,
-                        block_type="LINE",
-                    )
-                )
+        try:
+            blocks = _line_blocks(response.document)
+        except (AttributeError, TypeError, ValueError, ValidationError) as exc:
+            # Sin encadenar la causa: su mensaje puede repetir texto del documento.
+            raise ProviderContractViolationError(
+                f"Document AI devolvió una respuesta inválida ({type(exc).__name__})",
+                provider_id=self.PROVIDER_ID,
+            ) from None
         return OcrResult(
-            blocks=tuple(blocks),
+            blocks=blocks,
             provider_id=self.PROVIDER_ID,
             page=page,
             language=languages[0] if languages else "und",
@@ -269,6 +265,43 @@ def _service_error(exc: Exception, service: str, provider_id: str) -> ProviderEr
     if isinstance(status, int) and 400 <= status < 500 and status not in (408, 409):
         return ProviderError(f"{service} rechazó la petición", provider_id=provider_id)
     return ProviderUnavailableError(f"{service} no respondió", provider_id=provider_id)
+
+
+def _line_blocks(document: Any) -> tuple[TextBlock, ...]:
+    """Líneas del documento, en el orden de lectura de Document AI."""
+    pages = list(document.pages)
+    blocks: list[TextBlock] = []
+    for page in pages:
+        # Con `transforms`, las cajas son de la imagen enderezada por el servicio y no de la
+        # original. Con varias páginas, tampoco se sabe a cuál corresponde cada caja.
+        same_image = len(pages) == 1 and not list(page.transforms)
+        for line in page.lines:
+            text = "".join(
+                document.text[int(segment.start_index) : int(segment.end_index)]
+                for segment in line.layout.text_anchor.text_segments
+            )
+            blocks.append(
+                TextBlock(
+                    text=text.replace("\n", " ").strip(),
+                    confidence=Confidence(float(line.layout.confidence)),
+                    box=_box(line.layout.bounding_poly) if same_image else None,
+                    block_type="LINE",
+                )
+            )
+    return tuple(blocks)
+
+
+def _box(polygon: Any) -> BoundingBox | None:
+    """Caja envolvente de los vértices normalizados; `None` si no es confiable."""
+    vertices = list(polygon.normalized_vertices)
+    xs = [float(vertex.x) for vertex in vertices]
+    ys = [float(vertex.y) for vertex in vertices]
+    if not vertices or not all(math.isfinite(v) and 0.0 <= v <= 1.0 for v in (*xs, *ys)):
+        return None
+    width, height = max(xs) - min(xs), max(ys) - min(ys)
+    if width <= 0.0 or height <= 0.0:
+        return None
+    return BoundingBox(left=min(xs), top=min(ys), width=width, height=height)
 
 
 def _tokens(usage: Any, name: str) -> int:
