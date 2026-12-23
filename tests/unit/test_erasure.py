@@ -498,3 +498,15 @@ def test_offboarding_after_the_period_purges_and_shreds(
 
     assert result.sessions_purged == (approved.session_id,)
     assert result.key_withheld is False and result.key_shredded is True
+
+
+def test_a_restricted_file_admits_no_second_decision(approved: _Client) -> None:
+    _purge(approved)
+    before = approved.session()
+    trail = approved.c.sessions.audit_trail(approved.tenant, SessionId(approved.session_id))
+
+    with pytest.raises(DomainError):
+        approved.decide()
+
+    assert approved.session() == before
+    assert approved.c.sessions.audit_trail(approved.tenant, SessionId(approved.session_id)) == trail

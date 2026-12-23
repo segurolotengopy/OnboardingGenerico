@@ -185,7 +185,12 @@ class ResolveDecision:
 
     @staticmethod
     def _assert_single_decision(session: OnboardingSession) -> None:
-        if session.state in {SessionState.DECIDED, SessionState.RETAINED, SessionState.PURGED}:
+        if session.state in {
+            SessionState.DECIDED,
+            SessionState.RETAINED,
+            SessionState.BLOCKED,
+            SessionState.PURGED,
+        }:
             raise DomainError(
                 "la sesión ya tiene decisión; una segunda exige una sesión de re-verificación "
                 "(invariante I5)",
