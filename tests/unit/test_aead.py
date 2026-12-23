@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import copy
 from decimal import Decimal
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -195,6 +196,15 @@ def test_reading_after_rotation_and_stable_index(cipher: AesGcmFieldCipher, keys
     assert cipher.decrypt_item(TENANT, before, record_id="s-1") == ITEM
     assert cipher.beacon(TENANT, "id_number", "D23145890") == index
     assert index.startswith("acme#")
+
+
+def test_cryptography_is_only_imported_lazily_inside_adapters() -> None:
+    root = Path(__file__).resolve().parents[2] / "src" / "onboarding_generico"
+    for source in root.rglob("*.py"):
+        for line in source.read_text(encoding="utf-8").splitlines():
+            if line.lstrip().startswith(("from cryptography", "import cryptography")):
+                assert "adapters" in source.parts, source
+                assert line.startswith(" "), f"importación a nivel de módulo en {source}"
 
 
 def test_key_material_is_not_in_repr() -> None:

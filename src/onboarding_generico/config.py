@@ -133,8 +133,8 @@ class Settings:
     # Criptografía
     key_cache_ttl_seconds: int = 300
     key_cache_max_entries: int = 512
-    #: Alias de la clave de la plataforma. Vacío: en AWS se usa `alias/og-{env}-platform`
-    #: (ver `platform_kms_key_alias`).
+    #: Alias o llavero de claves que usa el adaptador de Google. AWS no lo usa: cifra con
+    #: `storage_kms_key_arn` o con la CMK del inquilino dedicado.
     kms_key_alias: str = ""
     #: ARN de la clave que la política del bucket exige en cada escritura (`SSEKMSKeyId`) y
     #: con la que Rekognition cifra lo que genera. Un alias no sirve: la política compara el ARN.
@@ -202,11 +202,6 @@ class Settings:
     def biometrics_bucket_name(self) -> str:
         """Depósito efectivo de biometría: el propio, o el de artefactos si no se definió."""
         return self.biometrics_bucket or self.artifact_bucket
-
-    @property
-    def platform_kms_key_alias(self) -> str:
-        """Alias efectivo de la clave de la plataforma en AWS."""
-        return self.kms_key_alias or f"alias/{self.resource_name('platform')}"
 
     def resource_name(self, component: str) -> str:
         """Nomenclatura obligatoria del proyecto: ``og-{env}-{componente}``."""

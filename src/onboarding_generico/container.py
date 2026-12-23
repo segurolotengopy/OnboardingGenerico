@@ -226,17 +226,17 @@ def build_aws_container(settings: Settings) -> Container:
     `MissingDependencyError` explicando qué extra instalar, no con un
     `ModuleNotFoundError` al importar el paquete.
     """
+    from .adapters.aead import AesGcmFieldCipher
     from .adapters.aws.ai import BedrockLlm, RekognitionLiveness, TextractOcr
+    from .adapters.aws.field_crypto import KmsBranchKeyProvider
     from .adapters.aws.human_review import DynamoDbHumanReview
     from .adapters.aws.orchestration import EventBridgeBus, StepFunctionsSaga
     from .adapters.aws.persistence import (
-        DbEsdkFieldCipher,
         DynamoDbCapabilityRegistry,
         DynamoDbFlowSpecRepository,
         DynamoDbIdempotencyStore,
         DynamoDbMutexLock,
         DynamoDbSessionRepository,
-        HierarchicalKeyProvider,
         S3ObjectStorage,
         SecretsManagerProvider,
     )
@@ -251,7 +251,9 @@ def build_aws_container(settings: Settings) -> Container:
         max_entries=settings.key_cache_max_entries,
     )
     config = DynamoDbConfigProvider(settings)
-    keys: Any = CachedKeyProvider(HierarchicalKeyProvider(settings, config), key_cache)
+    # Sin `CachedKeyProvider`: el proveedor usa esta misma caché, la que la purga invalida.
+    keys: Any = KmsBranchKeyProvider(settings, key_cache)
+    field_policy = default_policy()
 
     # Una sola instancia de almacenamiento, compartida con el adaptador de liveness.
     storage = S3ObjectStorage(settings)
@@ -277,8 +279,8 @@ def build_aws_container(settings: Settings) -> Container:
         idempotency=DynamoDbIdempotencyStore(settings),
         storage=storage,
         keys=keys,
-        cipher=DbEsdkFieldCipher(settings, keys),
-        field_policy=default_policy(),
+        cipher=AesGcmFieldCipher(keys, field_policy),
+        field_policy=field_policy,
         key_cache=key_cache,
         # La autorización vive en el núcleo, no en el gateway: así es portable.
         config=config,

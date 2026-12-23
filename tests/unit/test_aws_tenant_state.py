@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import pytest
@@ -192,6 +193,8 @@ def test_the_aws_container_uses_the_persisted_adapters() -> None:
     assert described["config"] == "DynamoDbConfigProvider"
     assert described["authorization"] == "DynamoDbAuthorizationProvider"
     assert described["human_review"] == "DynamoDbHumanReview"
+    assert described["keys"] == "KmsBranchKeyProvider"
+    assert described["cipher"] == "AesGcmFieldCipher"
 
 
 @pytest.mark.parametrize(
@@ -243,3 +246,14 @@ def test_discarding_a_session_removes_its_cases_only(review: HumanReviewPort) ->
     assert review.discard_session_cases(TENANT, SESSION) == 0
     assert review.get_case(TENANT, mine.case_id) is None
     assert review.get_case(TENANT, kept.case_id) is not None
+
+
+@pytest.mark.parametrize("tier", ["premiun", "dedicado ", "", 1, ["premium"]])
+def test_an_unknown_tier_is_a_configuration_error(table: _Table, tier: Any) -> None:
+    config = DynamoDbConfigProvider(Settings())
+    with pytest.raises(ConfigurationError):
+        config.put_tenant_config(TENANT, {"tier": tier})
+    config.put_tenant_config(TENANT, {"tier": "DEDICADO"})
+    table.items[("TENANT#acme", "META")]["config"] = json.dumps({"tier": tier})
+    with pytest.raises(ConfigurationError):
+        config.get_tenant_config(TENANT)

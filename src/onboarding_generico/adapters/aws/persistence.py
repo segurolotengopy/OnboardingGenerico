@@ -1,4 +1,4 @@
-"""Adaptadores de AWS: DynamoDB, S3, DB-ESDK y Secrets Manager.
+"""Adaptadores de AWS: DynamoDB, S3 y Secrets Manager.
 
 Esqueletos honestos: la firma es completa, el docstring explica el mapeo al
 servicio real y el cuerpo lleva la llamada al SDK escrita. Se deja
@@ -13,7 +13,7 @@ Tabla                         Propósito
 ``og-{env}-core``             Single-table del dominio, con GSI, TTL, stream
 ``og-{env}-capability-registry``  Catálogo de plataforma, sin prefijo de tenant
 ``og-{env}-locks``            Mutex distribuido con TTL y token de vallado
-``og-{env}-keystore``         Branch keys del hierarchical keyring
+``og-{env}-keystore``         Claves por inquilino (ver `field_crypto`)
 ============================  =============================================
 
 Toda PK del dominio empieza por ``TENANT#<tid>``, porque
@@ -41,15 +41,12 @@ from ...errors import (
     AuditSequenceConflictError,
     ConcurrencyError,
     ConfigurationError,
-    DecryptionError,
     IntegrityError,
     OnboardingError,
     SessionNotFoundError,
     TenantIsolationError,
     ValidationError,
 )
-from ...ports.config_port import ConfigProvider
-from ...ports.crypto import FieldCipher, KeyProvider
 from ...ports.object_storage import ObjectStorage
 from ...ports.repository import (
     CapabilityRegistryRepository,
@@ -74,13 +71,6 @@ MAX_AGGREGATE_BYTES: Final[int] = 350_000
 
 #: `TransactWriteItems` admite 100 operaciones: una es la cabecera de la sesión.
 MAX_AUDIT_EVENTS_PER_TRANSACTION: Final[int] = 99
-
-#: Valores de `tier` que identifican el plan dedicado (clave KMS propia). Terraform usa
-#: `premium`; `docs/05` lo llama `DEDICADO`.
-DEDICATED_TIERS: Final[frozenset[str]] = frozenset({"premium", "dedicated", "dedicado"})
-
-#: Valores de `tier` que usan la clave de la plataforma. Cualquier otro texto es un error.
-SHARED_TIERS: Final[frozenset[str]] = frozenset({"standard", "regulado", "regulated"})
 
 
 def _version_condition(expected_version: int | None) -> dict[str, Any]:
@@ -1150,140 +1140,6 @@ class S3ObjectStorage(ObjectStorage):
         return deleted
 
 
-class HierarchicalKeyProvider(KeyProvider):
-    """Hierarchical keyring del AWS Database Encryption SDK.
-
-    Es la recomendación de AWS y **no** `CachingCryptoMaterialsManager`: el
-    caso público del 77 % de ahorro de KMS describe al CCMM como *la causa*
-    del *cache stampede*, no como su solución. Las branch keys viven en
-    `og-{env}-keystore` y reducen las llamadas a KMS a una por rotación.
-    """
-
-    __slots__ = ("_config", "_settings")
-
-    def __init__(self, settings: Settings, config: ConfigProvider | None = None) -> None:
-        self._settings = settings
-        self._config = config
-
-    def _key_alias(self, tenant_id: TenantId) -> str:
-        """Clave de la plataforma, salvo para los inquilinos del plan dedicado.
-
-        El plan se lee del atributo `tier` de la configuración del inquilino; un inquilino sin
-        configurar hace fallar la llamada en vez de cifrar con la clave equivocada.
-        """
-        if self._config is not None:
-            tier = self._config.get_tenant_config(tenant_id).get("tier")
-            if tier is not None:
-                name = tier.lower() if isinstance(tier, str) else ""
-                if name in DEDICATED_TIERS:
-                    return f"alias/{self._settings.resource_name('tenant')}-{tenant_id.value}"
-                if name not in SHARED_TIERS:
-                    raise ConfigurationError(
-                        "plan del inquilino desconocido: no se elige una clave por omisión",
-                        tenant_id=tenant_id.value,
-                    )
-        return self._settings.platform_kms_key_alias
-
-    def data_key_for(self, tenant_id: TenantId, *, purpose: str = "field") -> tuple[bytes, bytes]:
-        response = client("kms", self._settings.region).generate_data_key(
-            KeyId=self._key_alias(tenant_id),
-            KeySpec="AES_256",
-            EncryptionContext={"tenant": tenant_id.value, "purpose": purpose},
-        )
-        return response["Plaintext"], response["CiphertextBlob"]
-
-    def unwrap(self, tenant_id: TenantId, wrapped_key: bytes, *, purpose: str = "field") -> bytes:
-        try:
-            response = client("kms", self._settings.region).decrypt(
-                CiphertextBlob=wrapped_key,
-                EncryptionContext={"tenant": tenant_id.value, "purpose": purpose},
-            )
-        except Exception as exc:
-            # El contexto de cifrado es el AAD: si el tenant no cuadra, KMS
-            # falla. Es el comportamiento buscado.
-            raise DecryptionError(
-                "no se pudo desenvolver la clave para este tenant", tenant_id=tenant_id.value
-            ) from exc
-        return bytes(response["Plaintext"])
-
-    def derive_key(self, tenant_id: TenantId, *, purpose: str, length: int = 32) -> bytes:
-        """Clave determinista derivada de la branch key del tenant.
-
-        Se usa para firmar el registro y para los beacons; ambos exigen que
-        procesos distintos obtengan el mismo valor.
-        """
-        raise NotImplementedError(
-            "Falta decidir de qué versión de branch key se deriva la clave determinista. Si se "
-            "deriva de la versión vigente, rotar la branch key invalida todos los beacons "
-            "existentes y obliga a reindexar; si se fija la versión, la rotación no alcanza al "
-            "material de beacon. Es una decisión de compromiso entre rotación y disponibilidad "
-            "del índice."
-        )
-
-    def rotate(self, tenant_id: TenantId) -> str:
-        raise NotImplementedError(
-            "Falta decidir la cadencia de rotación de branch key por tenant y si la rotación es "
-            "perezosa (al primer uso tras el vencimiento) o programada. Afecta al coste de KMS y "
-            "al tamaño del keystore."
-        )
-
-    def shred_tenant_key(self, tenant_id: TenantId) -> bool:
-        """Crypto-shredding: borra las branch keys del tenant del keystore."""
-        resource("dynamodb", self._settings.region).Table(
-            self._settings.resource_name("keystore")
-        ).delete_item(Key={"branch-key-id": f"tenant-{tenant_id.value}", "version": "ACTIVE"})
-        return True
-
-    def is_shredded(self, tenant_id: TenantId) -> bool:
-        response = (
-            resource("dynamodb", self._settings.region)
-            .Table(self._settings.resource_name("keystore"))
-            .get_item(Key={"branch-key-id": f"tenant-{tenant_id.value}", "version": "ACTIVE"})
-        )
-        return "Item" not in response
-
-
-class DbEsdkFieldCipher(FieldCipher):
-    """Cifrado a nivel de atributo con AWS Database Encryption SDK.
-
-    Aporta lo que Tink no tiene: firma del registro completo, atributos
-    firmados-pero-no-cifrados y *searchable encryption beacons*. Ese último
-    punto es el que **no se porta** a GCP: allí hay que reimplementar los
-    beacons como HMAC determinista con clave por tenant.
-    """
-
-    __slots__ = ("_keys", "_settings")
-
-    def __init__(self, settings: Settings, key_provider: KeyProvider) -> None:
-        self._settings = settings
-        self._keys = key_provider
-
-    def encrypt_item(
-        self, tenant_id: TenantId, item: Mapping[str, Any], *, record_id: str | None = None
-    ) -> dict[str, Any]:
-        raise NotImplementedError(
-            "Falta fijar la configuración de acciones por atributo (`AttributeActions`) definitiva "
-            "y la lista de atributos firmados-pero-no-cifrados. Es una decisión de negocio: cada "
-            "atributo que pase a SIGN_ONLY se vuelve consultable pero deja de estar cifrado, y esa "
-            "compensación la decide el responsable del tratamiento, no el middleware."
-        )
-
-    def decrypt_item(
-        self, tenant_id: TenantId, item: Mapping[str, Any], *, record_id: str | None = None
-    ) -> dict[str, Any]:
-        raise NotImplementedError(
-            "Simétrico a encrypt_item: depende de la misma configuración de acciones por atributo."
-        )
-
-    def beacon(self, tenant_id: TenantId, field_name: str, value: str) -> str:
-        raise NotImplementedError(
-            "Falta decidir la longitud del beacon por campo. Es un compromiso de privacidad "
-            "cuantificable: un beacon corto genera colisiones que ocultan la frecuencia pero "
-            "degradan la selectividad de la consulta; uno largo hace lo contrario. La longitud "
-            "correcta depende de la cardinalidad real del campo en cada tenant."
-        )
-
-
 class SecretsManagerProvider(SecretsProvider):
     """Secretos en AWS Secrets Manager, con caché en proceso en el llamador."""
 
@@ -1318,13 +1174,11 @@ class SecretsManagerProvider(SecretsProvider):
 
 
 __all__ = [
-    "DbEsdkFieldCipher",
     "DynamoDbCapabilityRegistry",
     "DynamoDbFlowSpecRepository",
     "DynamoDbIdempotencyStore",
     "DynamoDbMutexLock",
     "DynamoDbSessionRepository",
-    "HierarchicalKeyProvider",
     "S3ObjectStorage",
     "SecretsManagerProvider",
 ]
