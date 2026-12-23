@@ -457,8 +457,9 @@ class DynamoDbSessionRepository(SessionRepository):
 class DynamoDbCapabilityRegistry(CapabilityRegistryRepository):
     """Catálogo en `og-{env}-capability-registry`.
 
-    `PK = CAPABILITY#<id>`, `SK = COUNTRY#…#DOCTYPE#…#V<n>` (PA-17). Esta tabla
-    **no lleva prefijo de tenant** y por eso queda fuera de la política de
+    `PK = CAPABILITY#<id>`, `SK = COUNTRY#…#DOCTYPE#…#V<n>#P<proveedor>` (PA-17). El
+    proveedor va en la clave para que dos proveedores con la misma versión no se pisen.
+    Esta tabla **no lleva prefijo de tenant** y por eso queda fuera de la política de
     `LeadingKeys`: es catálogo de plataforma, no dato de tenant. Los vínculos
     tenant→proveedor sí viven en `og-{env}-core` con `SK = CAP#<id>#<version>`.
     """
@@ -473,6 +474,24 @@ class DynamoDbCapabilityRegistry(CapabilityRegistryRepository):
             self._settings.resource_name("capability-registry")
         )
 
+    def _catalog_items(self, capability: Capability) -> list[Mapping[str, Any]]:
+        """Todas las filas de una capacidad, paginadas. El catálogo es pequeño."""
+        items: list[Mapping[str, Any]] = []
+        start_key: dict[str, Any] | None = None
+        while True:
+            kwargs: dict[str, Any] = {
+                "KeyConditionExpression": "PK = :pk",
+                "ExpressionAttributeValues": {":pk": f"CAPABILITY#{capability}"},
+                "ConsistentRead": True,
+            }
+            if start_key is not None:
+                kwargs["ExclusiveStartKey"] = start_key
+            response = self._catalog_table().query(**kwargs)
+            items.extend(response.get("Items", []))
+            start_key = response.get("LastEvaluatedKey")
+            if not start_key:
+                return items
+
     def register_provider(
         self,
         capability: Capability,
@@ -483,18 +502,32 @@ class DynamoDbCapabilityRegistry(CapabilityRegistryRepository):
         active: bool = True,
         metadata: Mapping[str, Any] | None = None,
     ) -> None:
+        """Alta o actualización: el último registro de un proveedor reemplaza al anterior."""
         table = self._catalog_table()
+        written: set[str] = set()
         for country in countries:
             for document_type in document_types:
+                sort_key = (
+                    f"COUNTRY#{country}#DOCTYPE#{document_type}"
+                    f"#V{provider.version}#P{provider.provider_id}"
+                )
                 table.put_item(
                     Item={
                         "PK": f"CAPABILITY#{capability}",
-                        "SK": f"COUNTRY#{country}#DOCTYPE#{document_type}#V{provider.version}",
+                        "SK": sort_key,
                         "provider_id": provider.provider_id,
+                        "version": provider.version,
+                        "country": country,
+                        "document_type": document_type,
                         "active": active,
                         "metadata": dict(metadata or {}),
                     }
                 )
+                written.add(sort_key)
+        # Se borra después de escribir: un fallo a mitad no deja al proveedor sin cobertura.
+        for item in self._catalog_items(capability):
+            if item["provider_id"] == provider.provider_id and item["SK"] not in written:
+                table.delete_item(Key={"PK": item["PK"], "SK": item["SK"]})
 
     def list_providers(
         self,
@@ -504,20 +537,18 @@ class DynamoDbCapabilityRegistry(CapabilityRegistryRepository):
         document_type: str | None = None,
         only_active: bool = True,
     ) -> tuple[ProviderRef, ...]:
-        from boto3.dynamodb.conditions import Key
-
-        prefix = f"COUNTRY#{country or ''}"
-        if country and document_type:
-            prefix = f"COUNTRY#{country}#DOCTYPE#{document_type}#"
-        response = self._catalog_table().query(
-            KeyConditionExpression=Key("PK").eq(f"CAPABILITY#{capability}")
-            & Key("SK").begins_with(prefix)
-        )
-        return tuple(
-            ProviderRef(str(item["provider_id"]), str(item["SK"]).rsplit("#V", 1)[-1])
-            for item in response.get("Items", [])
-            if item.get("active", True) or not only_active
-        )
+        """Proveedores que cubren país y documento (`*` cubre todo), sin repetir."""
+        found: dict[str, ProviderRef] = {}
+        for item in self._catalog_items(capability):
+            if only_active and not item.get("active", True):
+                continue
+            if country is not None and item["country"] not in {country, "*"}:
+                continue
+            if document_type is not None and item["document_type"] not in {document_type, "*"}:
+                continue
+            provider_id = str(item["provider_id"])
+            found[provider_id] = ProviderRef(provider_id, str(item["version"]))
+        return tuple(found.values())
 
     def is_registered(self, capability: Capability, provider_id: str) -> bool:
         return any(
@@ -549,13 +580,25 @@ class DynamoDbCapabilityRegistry(CapabilityRegistryRepository):
     def resolve_provider(
         self, tenant_id: TenantId, capability: Capability, *, country: str, document_type: str
     ) -> tuple[ProviderRef, ...]:
-        """PA-02 + PA-17: vínculo del tenant filtrado por el catálogo."""
-        raise NotImplementedError(
-            "Falta decidir la política de resolución cuando el proveedor primario del tenant no "
-            "cubre el país solicitado: ¿se degrada al fallback silenciosamente o se responde "
-            "CapabilityNotProvisioned? La primera opción cambia el proveedor sin que el requirente "
-            "lo sepa, lo que afecta a la trazabilidad regulatoria."
+        """PA-02 + PA-17: cadena del tenant filtrada por la cobertura del catálogo.
+
+        Mismo criterio que el adaptador en memoria (`docs/04` §9): un proveedor de la cadena
+        que esté inactivo o no cubra el país o el documento no es un candidato.
+        """
+        response = (
+            resource("dynamodb", self._settings.region)
+            .Table(self._settings.resource_name("core"))
+            .get_item(Key={"PK": _pk(tenant_id), "SK": f"CAP#{capability}#1"}, ConsistentRead=True)
         )
+        binding = response.get("Item")
+        if not binding:
+            return ()
+        covering = {
+            p.provider_id: p
+            for p in self.list_providers(capability, country=country, document_type=document_type)
+        }
+        chain = (str(binding["primary_provider"]), *(str(f) for f in binding["fallbacks"]))
+        return tuple(covering[provider_id] for provider_id in chain if provider_id in covering)
 
     def tenant_capabilities(self, tenant_id: TenantId) -> tuple[Capability, ...]:
         from boto3.dynamodb.conditions import Key
@@ -748,11 +791,28 @@ class DynamoDbFlowSpecRepository(FlowSpecRepository):
         return parsed
 
     def list_all(self) -> tuple[Mapping[str, Any], ...]:
-        raise NotImplementedError(
-            "Falta decidir si el registro se carga completo en memoria al arrancar (rápido, pero "
-            "obliga a invalidar en cada publicación) o se resuelve por consulta (PA-15) con caché "
-            "por clave. Depende del número de tenants y de la frecuencia de publicación."
-        )
+        """Todas las specs del depósito, paginadas.
+
+        Se enumera S3 y no la tabla: las cabeceras están repartidas en una partición por
+        inquilino y `Scan` está denegado.
+        """
+        bucket = self._specs_bucket()
+        s3 = client("s3", self._settings.region)
+        documents: list[Mapping[str, Any]] = []
+        token: str | None = None
+        while True:
+            kwargs: dict[str, Any] = {"Bucket": bucket}
+            if token is not None:
+                kwargs["ContinuationToken"] = token
+            page = s3.list_objects_v2(**kwargs)
+            for entry in page.get("Contents", []):
+                key = str(entry["Key"])
+                if key.endswith(".json"):
+                    body = s3.get_object(Bucket=bucket, Key=key)["Body"]
+                    documents.append(json.loads(body.read()))
+            if not page.get("IsTruncated"):
+                return tuple(documents)
+            token = str(page["NextContinuationToken"])
 
     def list_versions(self, key: str) -> tuple[str, ...]:
         from boto3.dynamodb.conditions import Key
