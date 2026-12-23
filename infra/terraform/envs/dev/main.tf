@@ -457,6 +457,8 @@ module "gcp_compute" {
 
   documentai_processor_id = var.gcp_documentai_processor_id
   documentai_location     = var.gcp_documentai_location
+  vertex_model_id         = var.gcp_vertex_model_id
+  vertex_location         = var.gcp_vertex_location
   tenant_ids              = keys(var.tenants)
   dedicated_tenant_ids    = module.gcp_kms[0].dedicated_tenant_ids
 

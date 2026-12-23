@@ -47,6 +47,9 @@ locals {
       # Procesador de Document AI para el OCR.
       OG_DOCUMENTAI_PROCESSOR_ID = var.documentai_processor_id
       OG_DOCUMENTAI_LOCATION     = var.documentai_location
+      # Claude en Vertex AI: lee la imagen del documento. Sin modelo la aplicacion no arranca.
+      OG_VERTEX_MODEL_ID = var.vertex_model_id
+      OG_VERTEX_LOCATION = var.vertex_location
       # Inquilinos que recorren los trabajos por lotes (purga y vencimiento).
       OG_TENANT_IDS = join(",", sort(var.tenant_ids))
       # Inquilinos del plan dedicado: sin esto su cifrado falla.

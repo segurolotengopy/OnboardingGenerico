@@ -142,6 +142,18 @@ variable "documentai_location" {
   default     = "us"
 }
 
+variable "vertex_model_id" {
+  description = "Identificador del modelo de Claude en Vertex AI. Obligatorio para arrancar la aplicacion."
+  type        = string
+  default     = ""
+}
+
+variable "vertex_location" {
+  description = "Punto de acceso de Claude en Vertex AI: us o eu (multirregion), global o una region. Con global la imagen del documento puede procesarse fuera de Estados Unidos."
+  type        = string
+  default     = "us"
+}
+
 variable "tenant_ids" {
   description = "Inquilinos que recorren los trabajos por lotes."
   type        = list(string)

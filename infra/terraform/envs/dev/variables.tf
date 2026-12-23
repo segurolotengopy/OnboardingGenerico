@@ -206,6 +206,18 @@ variable "gcp_documentai_location" {
   default     = "us"
 }
 
+variable "gcp_vertex_model_id" {
+  description = "Identificador del modelo de Claude en Vertex AI. Obligatorio para arrancar la aplicacion."
+  type        = string
+  default     = ""
+}
+
+variable "gcp_vertex_location" {
+  description = "Punto de acceso de Claude en Vertex AI. Decision vigente: us (multirregion de EE. UU.)."
+  type        = string
+  default     = "us"
+}
+
 variable "gcp_client_subjects" {
   description = "Mapa del `sub` (identificador unico) de la cuenta de servicio de cada comercio a su tenant_id."
   type        = map(string)

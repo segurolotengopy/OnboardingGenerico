@@ -182,6 +182,8 @@ def test_gcp_passes_exactly_the_environment_the_code_needs() -> None:
             "OIDC_AUDIENCE",
             "DOCUMENTAI_PROCESSOR_ID",
             "DOCUMENTAI_LOCATION",
+            "VERTEX_MODEL_ID",
+            "VERTEX_LOCATION",
             "TENANT_IDS",
             "DEDICATED_KEY_TENANTS",
         )
@@ -204,6 +206,13 @@ def test_gcp_compute_receives_the_identity_values_of_the_gateway() -> None:
         assert _attribute(body, "tenant_ids") == "keys(var.tenants)", env
         assert _attribute(body, "documentai_processor_id") == "var.gcp_documentai_processor_id"
         assert _attribute(body, "documentai_location") == "var.gcp_documentai_location"
+        assert _attribute(body, "vertex_model_id") == "var.gcp_vertex_model_id"
+        assert _attribute(body, "vertex_location") == "var.gcp_vertex_location"
+    compute = _gcp("compute")
+    assert _attribute(compute, "OG_VERTEX_MODEL_ID") == "var.vertex_model_id"
+    assert _attribute(compute, "OG_VERTEX_LOCATION") == "var.vertex_location"
+    location = _block(_gcp("compute", "variables.tf"), 'variable "vertex_location"')
+    assert _attribute(location, "default") == '"us"'
 
 
 def test_gcp_compute_receives_the_dedicated_tenants_as_aws_does() -> None:
