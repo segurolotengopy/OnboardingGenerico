@@ -615,7 +615,7 @@ Con esos tres valores vacíos la aplicación **no arranca**. API Gateway usa su 
 | `OG_SIGNER_SERVICE_ACCOUNT` | Cuenta que firma las URL de subida |
 | `OG_OIDC_ISSUER`, `OG_OIDC_JWKS_URI`, `OG_OIDC_AUDIENCE` | Verificación de los tokens |
 | `OG_KMS_KEY_ALIAS` | Llavero de Cloud KMS (no es un alias) |
-| `OG_DEDICATED_KEY_TENANTS` | Inquilinos del plan dedicado; solo acorta la caché de su clave |
+| `OG_DEDICATED_KEY_TENANTS` | Inquilinos del plan dedicado; acorta la caché de su clave. Si un inquilino de plan dedicado falta en la lista, su cifrado falla |
 | `OG_TENANT_IDS` | Inquilinos que recorren los trabajos por lotes |
 | `OG_DOCUMENTAI_PROCESSOR_ID`, `OG_DOCUMENTAI_LOCATION` | Procesador de OCR (§15) |
 
@@ -625,7 +625,7 @@ La sonda es **`/healthz`**, en la raíz; responde solo `{"status": "ok"}`. `/v1/
 
 ### 14.4 Prueba local
 
-`deploy/docker/docker-compose.yml` arranca la imagen con los adaptadores en memoria y **solo sirve `/healthz`**: sin emisor configurado, el resto responde `401`. Los recorridos se prueban con `pytest`, que usa un verificador de prueba o firma tokens con claves generadas en la prueba (`tests/unit/test_gcp_wiring.py`).
+`deploy/docker/docker-compose.yml` arranca la imagen con los adaptadores en memoria y **solo sirve `/healthz`**: sin emisor configurado, el resto responde `401`. Los recorridos se prueban con `pytest`, que usa un verificador de prueba o firma tokens con claves generadas en la prueba (`tests/unit/test_gcp_wiring.py`). En la prueba de cableado, el OCR, el modelo de lenguaje, la MRZ, la alineación y la detección de falsificación van en memoria.
 
 ## 15. Pendiente
 
@@ -634,7 +634,7 @@ Con lo que hay hoy, un despliegue en Google **no atiende altas reales**.
 - **IA de Google:** `DocumentAiOcr` no recibe `OG_DOCUMENTAI_PROCESSOR_ID` y el modelo de Vertex rechaza imágenes.
 - **Alta de inquilinos:** nadie escribe configuración, concesiones (incluida `tenant:purge` para `svc-gdpr`), catálogo ni flujos; `build_provisioning` no admite Google.
 - **Visión en la imagen:** `Dockerfile.api` no instala el extra `cv` (OpenCV), que la medida de calidad del documento necesita.
-- **Prueba de vida:** Google opera «solo documento» hasta contratar el proveedor; un flujo con selfie no puede completarse.
+- **Prueba de vida y comparación de rostro:** la comparación (`InsightFaceMatch`) tampoco está configurada en Google. Por decisión del titular, Google queda «solo documento» hasta contratar un proveedor; un flujo con selfie no puede completarse. Un flujo solo documento puede terminar aprobado sin comparar ningún rostro si el flujo publicado así lo define: es política del núcleo, igual que en AWS.
 - **Barridos programados:** `enable_retention_sweep` y `enable_expiry_sweep` siguen apagados hasta que existan las concesiones de `svc-gdpr`. La alerta de fallos de purga no cubre el job `expire`.
 - **Solicitudes de supresión:** `/internal/erasure-requested` no existe, así que `enable_eventarc_trigger` debe seguir apagado; el barrido de retención no lee solicitudes. Una supresión se atiende ejecutando el job de la API con `purge --tenant-id T [--session-id S]`. La baja completa de un inquilino (destruir su clave) no tiene argumento en la línea de comandos.
 - **Publicación de imágenes:** ningún flujo publica en Artifact Registry (`imagenes.yml` publica en GHCR); hay que construir y subir la imagen de la API a mano. Los jobs usan la misma imagen que el servicio.
