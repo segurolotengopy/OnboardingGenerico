@@ -11,6 +11,7 @@ import pytest
 
 from onboarding_generico.adapters.gcp import ai
 from onboarding_generico.adapters.gcp.ai import ClaudeOnVertexLlm, DocumentAiOcr
+from onboarding_generico.adapters.providers.local_mrz import LocalMrzReader
 from onboarding_generico.application.submit_document import IDENTITY_SCHEMA
 from onboarding_generico.config import Settings
 from onboarding_generico.domain.document_region import (
@@ -416,3 +417,15 @@ def test_document_ai_errors(
     with pytest.raises(error) as caught:
         _ocr(monkeypatch, fake).detect_text(TENANT, FRONT)
     assert type(caught.value) is error and caught.value.retryable is retryable
+
+
+def test_the_local_mrz_reader_reads_the_ocr_lines(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Ejemplo TD3 de ICAO Doc 9303.
+    mrz = [
+        "PASAPORTE",
+        "P<UTOERIKSSON<<ANNA<MARIA<<<<<<<<<<<<<<<<<<<",
+        "L898902C36UTO7408122F1204159ZE184226B<<<<<10",
+    ]
+    fake = _FakeDocumentAi(_document([(line, []) for line in mrz]))
+    record = LocalMrzReader(_ocr(monkeypatch, fake)).read(TENANT, FRONT)
+    assert record.document_number == "L898902C3"
