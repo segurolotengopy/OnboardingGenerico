@@ -140,6 +140,7 @@ class _VersionedS3(_FakeS3):
     def __init__(self) -> None:
         super().__init__()
         self.next = 100
+        self.marks: set[str] = set()
         self.on_list: Any = None
 
     def put_object(self, **kw: Any) -> dict[str, Any]:
@@ -147,6 +148,8 @@ class _VersionedS3(_FakeS3):
         self.next += 1
         self.entries[kw["Bucket"]].append((kw["Key"], f"v{self.next}", False))
         self.entries[kw["Bucket"]].sort()
+        if kw.get("Body") == b"":
+            self.marks.add(f"v{self.next}")
         return {"VersionId": f"v{self.next}"}
 
     def client_upload(self, bucket: str, key: str) -> bool:
@@ -159,7 +162,10 @@ class _VersionedS3(_FakeS3):
         if self.on_list is not None:
             hook, self.on_list = self.on_list, None
             hook()
-        return super().list_object_versions(**kw)
+        page = super().list_object_versions(**kw)
+        for version in page["Versions"]:
+            version["Size"] = 0 if version["VersionId"] in self.marks else 4
+        return page
 
 
 def _s3(monkeypatch: pytest.MonkeyPatch) -> tuple[_VersionedS3, persistence.S3ObjectStorage]:
@@ -180,7 +186,7 @@ def test_s3_keeps_only_the_empty_marker(monkeypatch: pytest.MonkeyPatch) -> None
     storage.seal_upload(TenantId("acme"), KEY)
 
     assert accepted == [False]
-    assert [v for k, v, _ in fake.entries[BIO] if k == SCOPED] == ["v102"]
+    assert [v for k, v, _ in fake.entries[BIO] if k == SCOPED] == ["v101", "v102"]
     assert any(k == OTHER_KEY for k, _, _ in fake.entries[BIO])
     assert fake.puts[0]["Body"] == b"" and "Metadata" not in fake.puts[0]
     assert fake.puts[0]["SSEKMSKeyId"] == KMS_ARN
@@ -206,7 +212,9 @@ def test_gcp_keeps_only_the_marker_generation(monkeypatch: pytest.MonkeyPatch) -
     bucket = SimpleNamespace(
         blob=lambda key: marker,
         list_blobs=lambda prefix, versions: [
-            SimpleNamespace(name=n, generation=g) for n, g in generations if n.startswith(prefix)
+            SimpleNamespace(name=n, generation=g, size=len(data))
+            for (n, g), data in generations.items()
+            if n.startswith(prefix)
         ],
         delete_blob=lambda name, generation: generations.pop((name, generation)),
     )
@@ -271,3 +279,55 @@ def test_cloud_adapters_delete_markers_without_counting_them(
     monkeypatch.setattr(type(store), "_bucket", lambda self: bucket)
     assert store.delete_prefix(TenantId("acme"), f"sessions/{SID}/") == 1
     assert removed == [SCOPED, OTHER_KEY]
+
+
+def test_two_interleaved_s3_seals_leave_the_key_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake, storage = _s3(monkeypatch)
+    fake.add(BIO, SCOPED)
+    # El segundo sellado corre entero entre la marca y el borrado del primero.
+    fake.on_list = lambda: storage.seal_upload(TenantId("acme"), KEY)
+
+    storage.seal_upload(TenantId("acme"), KEY)
+
+    remaining = [v for k, v, _ in fake.entries[BIO] if k == SCOPED]
+    assert remaining and set(remaining) <= fake.marks
+    assert fake.client_upload(BIO, SCOPED) is False
+
+
+def test_two_interleaved_gcp_seals_leave_the_key_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    generations: dict[int, bytes] = {1: b"foto"}
+    hooks: list[Any] = []
+
+    def upload(data: bytes, **_: Any) -> None:
+        generations[max(generations, default=1) + 1] = data
+
+    def list_blobs(prefix: str, versions: bool) -> list[Any]:
+        if hooks:
+            hooks.pop()()
+        return [
+            SimpleNamespace(name=SCOPED, generation=g, size=len(data))
+            for g, data in generations.items()
+        ]
+
+    bucket = SimpleNamespace(
+        blob=lambda key: SimpleNamespace(upload_from_string=upload, custom_time=None),
+        list_blobs=list_blobs,
+        delete_blob=lambda name, generation: generations.pop(generation),
+    )
+    storage = gcp.GcsObjectStorage(Settings())
+    monkeypatch.setattr(type(storage), "_bucket", lambda self: bucket)
+    hooks.append(lambda: storage.seal_upload(TenantId("acme"), KEY))
+
+    storage.seal_upload(TenantId("acme"), KEY)
+
+    assert generations and set(generations.values()) == {b""}
+
+
+def test_two_interleaved_memory_seals_leave_the_key_closed(container: Container) -> None:
+    storage = container.storage
+    url = storage.presign_put(TenantId("acme"), KEY).url
+    for _ in range(2):
+        storage.seal_upload(TenantId("acme"), KEY)
+    with pytest.raises(ConcurrencyError):
+        storage.upload_presigned(url, b"foto")  # type: ignore[attr-defined]
+    assert storage.object_count(TenantId("acme")) == 0  # type: ignore[attr-defined]

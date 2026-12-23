@@ -7,11 +7,17 @@
 | `og-{env}-documents-{sufijo}` | restricted | Versionado, SSE-KMS, transiciones a IA / Glacier IR / Deep Archive |
 | `og-{env}-biometrics-{sufijo}` | restricted | Versionado, SSE-KMS, retencion mas corta que documentos |
 | `og-{env}-staging-{sufijo}` | internal | Sin versionado, expiracion a 7 dias |
+| `og-{env}-specs-{sufijo}` | internal | Versionado, especificaciones de flujo publicadas |
 | `og-{env}-evidence-{sufijo}` | restricted | **Object Lock WORM**, versionado obligatorio, sin regla de expiracion |
 
 Todos llevan bloqueo total de acceso publico, `BucketOwnerEnforced` (ACL desactivadas),
 `bucket_key_enabled` y una politica que deniega transporte inseguro, subidas sin SSE-KMS y subidas con
-una llave KMS distinta a la configurada.
+una llave KMS distinta a la configurada. En `specs` solo se niega una cabecera distinta de la esperada
+(la publicacion no la envia y rige el cifrado por defecto). En `documents` y `biometrics`, ademas, una
+subida sin firma en la cabecera (URL prefirmada o formulario POST) y sin `If-None-Match` se rechaza: cada objeto del cliente se escribe una sola vez.
+
+En `documents` y `biometrics`, los objetos vacios (marcas de sellado de la purga) expiran pasado un
+dia, con sus versiones anteriores y los marcadores de borrado que queden solos.
 
 ## Como se usa
 

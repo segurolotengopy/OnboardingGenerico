@@ -33,3 +33,8 @@ output "tenant_grant_ids" {
   value       = { for k, v in aws_kms_grant.tenant_data_access : k => v.grant_id }
   sensitive   = true
 }
+
+output "dedicated_tenant_ids" {
+  description = "Inquilinos con CMK propia."
+  value       = sort(keys(local.dedicated_tenants))
+}

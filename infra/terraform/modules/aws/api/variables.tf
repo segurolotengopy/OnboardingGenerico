@@ -23,26 +23,16 @@ variable "authorizer_function_arn" {
 variable "authorizer_cache_ttl_seconds" {
   description = "Segundos de cache del resultado del autorizador. Un valor alto ahorra invocaciones pero retrasa la revocacion de un token. Cero desactiva la cache."
   type        = number
-  default     = 300
+  default     = 0
 }
 
 variable "api_function_arn" {
-  description = "ARN de la funcion que atiende las rutas de consulta y administracion bajo /v1/{proxy+}."
+  description = "ARN de la funcion que atiende las rutas de la API."
   type        = string
 }
 
 variable "api_function_invoke_arn" {
   description = "Invoke ARN de la misma funcion, en el formato que espera la integracion AWS_PROXY."
-  type        = string
-}
-
-variable "start_execution_role_arn" {
-  description = "ARN del rol que asume API Gateway para llamar a StartExecution. Lo produce el modulo de orquestacion."
-  type        = string
-}
-
-variable "start_execution_request_template" {
-  description = "Plantilla VTL de la integracion directa con Step Functions. La produce el modulo de orquestacion para que el ARN de la maquina de estado no se duplique."
   type        = string
 }
 

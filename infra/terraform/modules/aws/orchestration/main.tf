@@ -1,6 +1,10 @@
 # ---------------------------------------------------------------------------
 # Orquestacion hibrida: Standard padre + Express hijos anidados.
 #
+# APAGADA por defecto: el primer despliegue va sin orquestador (`aws_enable_saga = false`
+# en los entornos). Antes de encenderla faltan los manejadores de sus pasos en
+# `handlers/aws/lambda_handlers.py`.
+#
 # POR QUE HIBRIDA
 # ---------------
 # El flujo de onboarding necesita esperas largas (revision manual, respuesta de
@@ -514,20 +518,6 @@ locals {
       }
     }
   }
-
-  # Plantilla VTL de la integracion directa API Gateway -> StartExecution.
-  # Evita una Lambda intermedia: el gateway habla con Step Functions
-  # directamente. El contexto del autorizador aporta el tenant, que NUNCA se
-  # toma del cuerpo de la peticion.
-  start_execution_request_template = <<-VTL
-    #set($tenantId = $context.authorizer.tenantId)
-    #set($caseId = $context.requestId)
-    {
-      "stateMachineArn": "${aws_sfn_state_machine.parent.arn}",
-      "name": "$caseId",
-      "input": "{\"tenantId\":\"$tenantId\",\"caseId\":\"$caseId\",\"requestBody\":$util.escapeJavaScript($input.json('$')).replaceAll("\\\\'","'")}"
-    }
-  VTL
 }
 
 # ---------------------------------------------------------------------------
@@ -738,43 +728,4 @@ resource "aws_sfn_state_machine" "parent" {
   }
 
   tags = var.tags
-}
-
-# ---------------------------------------------------------------------------
-# Rol que asume API Gateway para arrancar la saga sin Lambda intermedia
-# ---------------------------------------------------------------------------
-
-data "aws_iam_policy_document" "apigw_assume" {
-  statement {
-    effect  = "Allow"
-    actions = ["sts:AssumeRole"]
-
-    principals {
-      type        = "Service"
-      identifiers = ["apigateway.amazonaws.com"]
-    }
-  }
-}
-
-resource "aws_iam_role" "apigw_start_execution" {
-  name               = "${local.name}-apigw-start-execution"
-  description        = "Rol que usa API Gateway para llamar a StartExecution sin Lambda intermedia."
-  assume_role_policy = data.aws_iam_policy_document.apigw_assume.json
-  tags               = var.tags
-}
-
-resource "aws_iam_role_policy" "apigw_start_execution" {
-  name = "${local.name}-apigw-start-execution-policy"
-  role = aws_iam_role.apigw_start_execution.id
-
-  policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [
-      {
-        Effect   = "Allow"
-        Action   = ["states:StartExecution"]
-        Resource = [aws_sfn_state_machine.parent.arn]
-      }
-    ]
-  })
 }

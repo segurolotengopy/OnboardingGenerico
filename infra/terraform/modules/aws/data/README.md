@@ -7,7 +7,7 @@
 | `og-{env}-core` | `PK = TENANT#<t>`, `SK = CASE#<c>...` | Single-table del dominio, con 3 GSI, TTL, Streams y PITR |
 | `og-{env}-capability-registry` | `PK = CAPABILITY#<id>`, `SK = COUNTRY#..#DOCTYPE#..#V<n>` | Registro de Capacidades: que proveedor cubre que paso, pais y tipo de documento |
 | `og-{env}-locks` | `PK = LOCK#<tenant>#<recurso>` | Mutex distribuido con TTL y fencing token |
-| `og-{env}-keystore` | `PK = branch-key-id`, `SK = version` | Branch keys del hierarchical keyring (AWS Database Encryption SDK) |
+| `og-{env}-keystore` | `PK = branch-key-id`, `SK = version` | Claves por inquilino (ADR-0019). **Sin** recuperacion a un punto en el tiempo |
 
 ## Como se usa
 
@@ -25,6 +25,8 @@ module "data" {
 
 ## Advertencias
 
+- **La tabla `keystore` no tiene recuperacion a un punto en el tiempo**, en ningun entorno: una clave
+  destruida no debe poder restaurarse (ADR-0019). `enable_point_in_time_recovery` no la afecta.
 - **`PK = TENANT#<tenantId>` se fija el dia uno.** `dynamodb:LeadingKeys` no es retrofitable sin
   migracion completa de datos.
 - **`LeadingKeys` no cubre los GSI.** Los indices globales de este modulo llevan el tenant en su propia

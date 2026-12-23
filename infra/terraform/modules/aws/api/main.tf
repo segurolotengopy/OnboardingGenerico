@@ -1,15 +1,8 @@
 # ---------------------------------------------------------------------------
 # API Gateway REST: fachada del middleware.
 #
-# Dos rutas de entrada distintas y deliberadas:
-#
-#   POST /v1/onboarding/cases  -> integracion DIRECTA con Step Functions
-#                                 (StartExecution) mediante plantilla VTL.
-#                                 Sin Lambda intermedia: menos latencia, menos
-#                                 coste y una superficie menos que mantener.
-#
-#   ANY  /v1/{proxy+}          -> integracion AWS_PROXY con la Lambda de la
-#                                 API de consulta y administracion.
+# Todas las rutas van por integracion AWS_PROXY a la funcion de la API. La saga, cuando se
+# encienda, no tiene ruta propia: la arranca la aplicacion.
 #
 # El tenant NUNCA se toma del cuerpo de la peticion. Sale del contexto del
 # autorizador, que lo deriva del token validado.
@@ -98,143 +91,99 @@ resource "aws_api_gateway_authorizer" "tenant" {
 }
 
 # ---------------------------------------------------------------------------
-# Recurso: POST /v1/onboarding/cases -> StartExecution
+# Rutas que atiende `api_sessions` (`api/openapi.yaml`)
+#
+# La etapa ya se llama `v1`: los recursos cuelgan de la raiz y la ruta publica queda en
+# `/v1/sessions`, sin repetir el prefijo.
 # ---------------------------------------------------------------------------
 
-resource "aws_api_gateway_resource" "v1" {
+locals {
+  session_actions = toset(["artifacts", "liveness", "selfie", "decision", "uploads"])
+
+  # Rutas POST protegidas, con el identificador de su recurso.
+  post_routes = merge(
+    {
+      "sessions"        = aws_api_gateway_resource.root["sessions"].id
+      "reviews:next"    = aws_api_gateway_resource.root["reviews:next"].id
+      "reviews:resolve" = aws_api_gateway_resource.root["reviews:resolve"].id
+    },
+    { for k, v in aws_api_gateway_resource.session_action : k => v.id },
+  )
+}
+
+resource "aws_api_gateway_resource" "root" {
+  for_each = toset(["sessions", "reviews:next", "reviews:resolve", "healthz"])
+
   rest_api_id = aws_api_gateway_rest_api.this.id
   parent_id   = aws_api_gateway_rest_api.this.root_resource_id
-  path_part   = "v1"
+  path_part   = each.key
 }
 
-resource "aws_api_gateway_resource" "onboarding" {
+resource "aws_api_gateway_resource" "session" {
   rest_api_id = aws_api_gateway_rest_api.this.id
-  parent_id   = aws_api_gateway_resource.v1.id
-  path_part   = "onboarding"
+  parent_id   = aws_api_gateway_resource.root["sessions"].id
+  path_part   = "{sessionId}"
 }
 
-resource "aws_api_gateway_resource" "cases" {
+resource "aws_api_gateway_resource" "session_action" {
+  for_each = local.session_actions
+
   rest_api_id = aws_api_gateway_rest_api.this.id
-  parent_id   = aws_api_gateway_resource.onboarding.id
-  path_part   = "cases"
+  parent_id   = aws_api_gateway_resource.session.id
+  path_part   = each.key
 }
 
-resource "aws_api_gateway_model" "start_case" {
-  rest_api_id  = aws_api_gateway_rest_api.this.id
-  name         = "StartCaseRequest"
-  content_type = "application/json"
-
-  schema = jsonencode({
-    "$schema" = "http://json-schema.org/draft-04/schema#"
-    title     = "StartCaseRequest"
-    type      = "object"
-    required  = ["countryCode", "documentType", "documentUri"]
-    properties = {
-      countryCode  = { type = "string", pattern = "^[A-Z]{2}$" }
-      documentType = { type = "string" }
-      documentUri  = { type = "string" }
-      selfieUri    = { type = "string" }
-      callbackUrl  = { type = "string" }
-    }
-    # El tenant no se acepta en el cuerpo: se toma del autorizador.
-    additionalProperties = false
-  })
-}
-
-resource "aws_api_gateway_request_validator" "body" {
-  name                        = "${local.name}-validate-body"
+resource "aws_api_gateway_request_validator" "parameters" {
+  name                        = "${local.name}-validate-parameters"
   rest_api_id                 = aws_api_gateway_rest_api.this.id
-  validate_request_body       = true
+  validate_request_body       = false
   validate_request_parameters = true
 }
 
-resource "aws_api_gateway_method" "start_case" {
+resource "aws_api_gateway_method" "post" {
+  for_each = local.post_routes
+
   rest_api_id   = aws_api_gateway_rest_api.this.id
-  resource_id   = aws_api_gateway_resource.cases.id
+  resource_id   = each.value
   http_method   = "POST"
   authorization = "CUSTOM"
   authorizer_id = aws_api_gateway_authorizer.tenant.id
 
   api_key_required     = true # habilita el throttling por usage plan de tenant
-  request_validator_id = aws_api_gateway_request_validator.body.id
+  request_validator_id = aws_api_gateway_request_validator.parameters.id
 
-  request_models = {
-    "application/json" = aws_api_gateway_model.start_case.name
-  }
+  request_parameters = contains(local.session_actions, each.key) ? {
+    "method.request.path.sessionId" = true
+  } : {}
 }
 
-resource "aws_api_gateway_integration" "start_case" {
-  rest_api_id = aws_api_gateway_rest_api.this.id
-  resource_id = aws_api_gateway_resource.cases.id
-  http_method = aws_api_gateway_method.start_case.http_method
+resource "aws_api_gateway_integration" "post" {
+  for_each = local.post_routes
 
-  type                    = "AWS"
+  rest_api_id = aws_api_gateway_rest_api.this.id
+  resource_id = each.value
+  http_method = aws_api_gateway_method.post[each.key].http_method
+
+  type                    = "AWS_PROXY"
   integration_http_method = "POST"
-  uri                     = "arn:${local.partition}:apigateway:${local.region}:states:action/StartExecution"
-  credentials             = var.start_execution_role_arn
-  passthrough_behavior    = "NEVER"
-
-  request_templates = {
-    "application/json" = var.start_execution_request_template
-  }
+  uri                     = var.api_function_invoke_arn
 }
 
-resource "aws_api_gateway_method_response" "start_case_202" {
+# Sonda de salud: sin autorizador ni clave. El manejador responde sin tocar dependencias.
+resource "aws_api_gateway_method" "health" {
+  # checkov:skip=CKV_AWS_59:Sonda de salud publica a proposito; no lee ni escribe datos.
+  # checkov:skip=CKV2_AWS_70:La misma razon: no lleva autorizador ni clave de API.
+  rest_api_id          = aws_api_gateway_rest_api.this.id
+  resource_id          = aws_api_gateway_resource.root["healthz"].id
+  http_method          = "GET"
+  authorization        = "NONE"
+  request_validator_id = aws_api_gateway_request_validator.parameters.id
+}
+
+resource "aws_api_gateway_integration" "health" {
   rest_api_id = aws_api_gateway_rest_api.this.id
-  resource_id = aws_api_gateway_resource.cases.id
-  http_method = aws_api_gateway_method.start_case.http_method
-  status_code = "202"
-}
-
-resource "aws_api_gateway_integration_response" "start_case_202" {
-  rest_api_id = aws_api_gateway_rest_api.this.id
-  resource_id = aws_api_gateway_resource.cases.id
-  http_method = aws_api_gateway_method.start_case.http_method
-  status_code = aws_api_gateway_method_response.start_case_202.status_code
-
-  # Se devuelve el identificador de ejecucion, no el estado interno.
-  response_templates = {
-    "application/json" = <<-VTL
-      #set($body = $input.path('$'))
-      {
-        "caseId": "$context.requestId",
-        "status": "ACCEPTED",
-        "startedAt": "$body.startDate"
-      }
-    VTL
-  }
-
-  depends_on = [aws_api_gateway_integration.start_case]
-}
-
-# ---------------------------------------------------------------------------
-# Recurso: ANY /v1/{proxy+} -> Lambda de consulta y administracion
-# ---------------------------------------------------------------------------
-
-resource "aws_api_gateway_resource" "proxy" {
-  rest_api_id = aws_api_gateway_rest_api.this.id
-  parent_id   = aws_api_gateway_resource.v1.id
-  path_part   = "{proxy+}"
-}
-
-resource "aws_api_gateway_method" "proxy" {
-  rest_api_id   = aws_api_gateway_rest_api.this.id
-  resource_id   = aws_api_gateway_resource.proxy.id
-  http_method   = "ANY"
-  authorization = "CUSTOM"
-  authorizer_id = aws_api_gateway_authorizer.tenant.id
-
-  api_key_required = true
-
-  request_parameters = {
-    "method.request.path.proxy" = true
-  }
-}
-
-resource "aws_api_gateway_integration" "proxy" {
-  rest_api_id = aws_api_gateway_rest_api.this.id
-  resource_id = aws_api_gateway_resource.proxy.id
-  http_method = aws_api_gateway_method.proxy.http_method
+  resource_id = aws_api_gateway_resource.root["healthz"].id
+  http_method = aws_api_gateway_method.health.http_method
 
   type                    = "AWS_PROXY"
   integration_http_method = "POST"
@@ -267,10 +216,11 @@ resource "aws_api_gateway_deployment" "this" {
   # Fuerza un despliegue nuevo cuando cambia cualquier pieza de la definicion.
   triggers = {
     redeployment = sha1(jsonencode([
-      aws_api_gateway_method.start_case,
-      aws_api_gateway_integration.start_case,
-      aws_api_gateway_method.proxy,
-      aws_api_gateway_integration.proxy,
+      local.post_routes,
+      aws_api_gateway_method.post,
+      aws_api_gateway_integration.post,
+      aws_api_gateway_method.health,
+      aws_api_gateway_integration.health,
       aws_api_gateway_authorizer.tenant,
     ]))
   }
@@ -294,7 +244,7 @@ resource "aws_api_gateway_stage" "this" {
     # todo log, metrica y traza de auditoria.
     format = jsonencode({
       requestId          = "$context.requestId"
-      tenantId           = "$context.authorizer.tenantId"
+      tenantId           = "$context.authorizer.tenant_id"
       ip                 = "$context.identity.sourceIp"
       requestTime        = "$context.requestTime"
       httpMethod         = "$context.httpMethod"

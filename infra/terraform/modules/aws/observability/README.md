@@ -3,9 +3,9 @@
 ## Que crea
 
 - **Bus de EventBridge** `og-{env}-domain-events` con archivo para reproduccion, y una regla que copia
-  todo evento `onboarding.*` a un log group de retencion larga.
+  todo evento de origen `onboarding-generico` (y `onboarding.saga` con saga) a un log group de retencion larga.
 - **Topico SNS de alarmas** con suscripciones de correo opcionales.
-- **Alarmas**: ejecuciones fallidas y expiradas de la saga, errores y estrangulamientos por funcion,
+- **Alarmas**: ejecuciones fallidas y expiradas de la saga (solo con `enable_saga`), errores y estrangulamientos por funcion,
   5XX de la API, peticiones estranguladas en la tabla core, y proporcion de data keys unicas.
 - **Regla de muestreo de X-Ray** acotada a `/v1/*`.
 - **Panel de CloudWatch** con saga, API, tabla core y volumen por tenant.
@@ -17,7 +17,7 @@ module "observability" {
   source = "../../modules/aws/observability"
   env    = var.env
 
-  parent_state_machine_arn = module.orchestration.parent_state_machine_arn
+  enable_saga              = false # con saga, pase tambien parent_state_machine_arn
   core_table_name          = module.data.core_table_name
   api_name                 = "og-${var.env}-api"
   api_stage_name           = "v1"

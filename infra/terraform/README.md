@@ -76,12 +76,14 @@ nuevo por fases.
 | 1 | `kms` | `identity` (cuentas de servicio) |
 | 2 | `networking` | `kms` |
 | 3 | `data`, `storage` | `networking` |
-| 4 | `identity` | `data`, `storage` |
-| 5 | `compute` | `compute` |
-| 6 | `observability` (crea el bus de eventos) | `orchestration` |
-| 7 | `orchestration` | `api` |
-| 8 | `api` | `observability` |
-| 9 | `gdpr` | `gdpr` |
+| 4 | `compute` e `identity` (se aplican juntos) | `data`, `storage` |
+| 5 | `observability` (crea el bus de eventos) | `compute` |
+| 6 | `orchestration` (solo con `aws_enable_saga`) | `orchestration` |
+| 7 | `api` | `api` |
+| 8 | `gdpr` | `observability` |
+| 9 | | `gdpr` |
+
+El primer despliegue de AWS va **sin orquestador** (`aws_enable_saga = false`).
 
 Dos dependencias circulares aparentes se rompen en el modulo raiz construyendo el identificador a mano:
 
@@ -122,7 +124,7 @@ produccion, en una cuenta o proyecto **distinto** del entorno.
 | Aspecto | dev | stg | prd |
 |---|---|---|---|
 | Retencion de logs | 7 dias | 90 dias | 400 dias |
-| PITR / recuperacion a un punto en el tiempo (AWS; en Firestore esta apagada en todos) | no | si | si |
+| PITR / recuperacion a un punto en el tiempo (AWS, salvo la tabla de claves; en Firestore esta apagada en todos) | no | si | si |
 | Proteccion de borrado (servicio) | no | si | si |
 | `prevent_destroy` en datos y llaves | no | no | **si** |
 | Modo de Object Lock | GOVERNANCE | GOVERNANCE | **COMPLIANCE** |
@@ -182,7 +184,7 @@ defecto y retiene los objetos 7 dias**, lo que hace que un `Delete` no sea un bo
 | `tenant-abac-dynamodb.json` | `dynamodb:LeadingKeys` con `${aws:PrincipalTag/TenantID}`, `Deny` de `Scan` y lectura del Registro de Capacidades |
 | `tenant-abac-s3.json` | Scoping por prefijo de objeto, `s3:prefix` en `ListBucket`, uso de KMS por encryption context |
 | `kms-key-policy-tenant.json` | Politica de llave por tenant con `Deny` de destruccion fuera del rol de operaciones |
-| `cognito-pre-token-generation.md` | El trigger V2.0 que inyecta `principal_tags`, la trust policy con `sts:TagSession`, y las pruebas que demuestran que la frontera funciona |
+| `cognito-pre-token-generation.md` | Desactualizado: describe el trigger V2.0 con `principal_tags`. El vigente es V3_0 y solo agrega `tenant_id` |
 
 Estos archivos son **documentacion canonica**. Las politicas que se aplican de verdad se generan en
 `modules/aws/identity` con `data "aws_iam_policy_document"`, para que los ARN salgan de los recursos y

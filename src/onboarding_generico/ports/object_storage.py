@@ -90,8 +90,8 @@ class ObjectStorage(abc.ABC):
 
         Vale aunque la dirección entregada para la clave siga vigente, y alcanza a una subida
         que haya llegado antes de la llamada. Queda una marca vacía, sin datos personales.
-        Repetible. Si no puede garantizarlo, lanza un error. La marca no es un artefacto:
-        `exists` responde `False` para ella.
+        Repetible, también con dos sellados a la vez. Si no puede garantizarlo, lanza un error.
+        La marca no es un artefacto: `exists` responde `False` para ella.
         """
 
 

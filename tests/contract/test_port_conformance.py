@@ -25,12 +25,20 @@ import pytest
 _SRC = Path(__file__).resolve().parents[2] / "src"
 if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
+# La tabla de DynamoDB hecha a mano vive con las pruebas unitarias.
+_UNIT = Path(__file__).resolve().parents[1] / "unit"
+if str(_UNIT) not in sys.path:
+    sys.path.insert(0, str(_UNIT))
+
+from test_aws_tenant_state import _Resource  # noqa: E402
 
 import onboarding_generico  # noqa: E402
 from onboarding_generico.adapters import inmemory  # noqa: E402
+from onboarding_generico.adapters.aws import human_review as dynamo_review  # noqa: E402
 from onboarding_generico.adapters.inmemory.provisioning import (  # noqa: E402
     InMemoryProvisioningRepository,
 )
+from onboarding_generico.config import Settings  # noqa: E402
 from onboarding_generico.crypto.envelope import (  # noqa: E402
     EnvelopeCipher,
     EnvelopeFieldCipher,
@@ -38,8 +46,11 @@ from onboarding_generico.crypto.envelope import (  # noqa: E402
     SystemRandom,
 )
 from onboarding_generico.crypto.material_cache import AtomicMaterialCache  # noqa: E402
+from onboarding_generico.domain.enums import DecisionOutcome  # noqa: E402
 from onboarding_generico.domain.value_objects import ObjectRef, SessionId, TenantId  # noqa: E402
+from onboarding_generico.errors import DomainError, ValidationError  # noqa: E402
 from onboarding_generico.ports import ALL_PORTS  # noqa: E402
+from onboarding_generico.ports.human_review import HumanReviewPort  # noqa: E402
 
 _KEYS = LocalKeyProvider(b"clave-raiz-de-prueba-32-bytes-xx")
 
@@ -461,3 +472,123 @@ def test_field_policy_forbids_pii_in_index_keys() -> None:
     policy.assert_keys_are_safe(["tenant_id", "session_id", "state", "created_at"])
     with pytest.raises(ValidationError):
         policy.assert_keys_are_safe(["id_number"])
+
+
+# --------------------------------------------------------------------------
+# Revisión humana: las mismas reglas en todos los adaptadores
+# --------------------------------------------------------------------------
+
+_ACME, _OTHER = TenantId("acme"), TenantId("otro")
+_SESSION, _SESSION_2 = SessionId("a" * 32), SessionId("b" * 32)
+
+
+@pytest.fixture(params=["memoria", "dynamodb"])
+def review(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> HumanReviewPort:
+    """Google usa el adaptador de memoria; AWS, el de DynamoDB sobre la tabla de prueba."""
+    if request.param == "memoria":
+        return inmemory.InMemoryHumanReview()
+    fake = _Resource()
+    monkeypatch.setattr(dynamo_review, "resource", lambda service, region: fake)
+    return dynamo_review.DynamoDbHumanReview(Settings())
+
+
+def _open(review: HumanReviewPort, priority: int = 50) -> str:
+    return review.open_case(_ACME, _SESSION, reasons=["R1"], priority=priority).case_id
+
+
+def _close(review: HumanReviewPort, case_id: str, reviewer: str, tenant: TenantId = _ACME) -> None:
+    review.resolve(tenant, case_id, outcome=DecisionOutcome.APPROVED, reviewer=reviewer)
+
+
+def _state(review: HumanReviewPort, case_id: str) -> tuple[str, str | None]:
+    case = review.get_case(_ACME, case_id)
+    assert case is not None
+    return case.state, case.assigned_to
+
+
+def test_review_an_unassigned_case_cannot_be_resolved(review: HumanReviewPort) -> None:
+    case_id = _open(review)
+    with pytest.raises(DomainError):
+        _close(review, case_id, "ana")
+    assert _state(review, case_id) == ("PENDING_REVIEW", None)
+
+
+def test_review_only_the_assignee_resolves(review: HumanReviewPort) -> None:
+    case_id = _open(review)
+    review.next_case(_ACME, "ana")
+    with pytest.raises(DomainError):
+        _close(review, case_id, "bea")
+    assert _state(review, case_id) == ("IN_REVIEW", "ana")
+
+
+def test_review_a_case_is_resolved_once(review: HumanReviewPort) -> None:
+    case_id = _open(review)
+    review.next_case(_ACME, "ana")
+    _close(review, case_id, "ana")
+    with pytest.raises(DomainError):
+        _close(review, case_id, "ana")
+    with pytest.raises(DomainError):
+        review.release_case(_ACME, case_id)
+    assert _state(review, case_id) == ("RESOLVED", "ana")
+
+
+def test_review_an_assigned_case_is_not_handed_out_again(review: HumanReviewPort) -> None:
+    case_id = _open(review)
+    taken = review.next_case(_ACME, "ana")
+    assert taken is not None and taken.case_id == case_id
+    assert review.next_case(_ACME, "bea") is None
+
+
+def test_review_a_released_case_changes_hands(review: HumanReviewPort) -> None:
+    case_id = _open(review)
+    review.next_case(_ACME, "ana")
+    assert review.release_case(_ACME, case_id).assigned_to is None
+    with pytest.raises(DomainError):
+        _close(review, case_id, "ana")
+    review.next_case(_ACME, "bea")
+    with pytest.raises(DomainError):
+        _close(review, case_id, "ana")
+    _close(review, case_id, "bea")
+
+
+def test_review_an_unknown_case_is_rejected(review: HumanReviewPort) -> None:
+    with pytest.raises(DomainError):
+        _close(review, "rev-acme-nada", "ana")
+    with pytest.raises(DomainError):
+        review.release_case(_ACME, "rev-acme-nada")
+
+
+def test_review_discarding_is_by_identifier_and_repeatable(review: HumanReviewPort) -> None:
+    mine, kept = _open(review), _open(review)
+    other = review.open_case(_ACME, _SESSION_2, reasons=["R1"]).case_id
+    review.discard_case(_ACME, mine)
+    review.discard_case(_ACME, mine)
+    assert review.get_case(_ACME, mine) is None and review.get_case(_ACME, kept) is not None
+    assert review.discard_session_cases(_ACME, _SESSION) == 1
+    assert review.discard_session_cases(_ACME, _SESSION) == 0
+    assert review.get_case(_ACME, other) is not None
+
+
+def test_review_another_tenant_cannot_see_or_touch_a_case(review: HumanReviewPort) -> None:
+    case_id = _open(review)
+    assert review.get_case(_OTHER, case_id) is None
+    assert review.next_case(_OTHER, "ana") is None
+    with pytest.raises(DomainError):
+        review.release_case(_OTHER, case_id)
+    review.next_case(_ACME, "ana")
+    with pytest.raises(DomainError):
+        _close(review, case_id, "ana", tenant=_OTHER)
+    review.discard_case(_OTHER, case_id)
+    assert review.discard_session_cases(_OTHER, _SESSION) == 0
+    assert dict(review.pending_count(_OTHER)) == {}
+    assert _state(review, case_id) == ("IN_REVIEW", "ana")
+
+
+def test_review_the_queue_goes_by_priority_and_counts_by_state(review: HumanReviewPort) -> None:
+    _open(review, priority=10)
+    high = _open(review, priority=90)
+    taken = review.next_case(_ACME, "ana")
+    assert taken is not None and taken.case_id == high
+    assert dict(review.pending_count(_ACME)) == {"PENDING_REVIEW": 1, "IN_REVIEW": 1}
+    with pytest.raises(ValidationError):
+        _open(review, priority=-1)

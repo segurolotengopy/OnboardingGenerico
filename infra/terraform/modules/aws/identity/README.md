@@ -3,9 +3,14 @@
 ## Que crea
 
 - **Cognito User Pool** con atributo inmutable `custom:tenant_id`, politica de contrasena estricta y
-  trigger de **pre token generation V2_0** (unico evento que admite `claimsAndScopeOverrideDetails` y
-  por tanto `principal_tags`).
-- **Cliente de aplicacion** con secreto, solo flujos SRP y refresh.
+  trigger de **pre token generation V3_0**, necesario para agregar `tenant_id` al token de acceso de
+  `client_credentials`. Exige el plan `ESSENTIALS` o `PLUS` (con proteccion avanzada), con costo por uso.
+- **Dominio, servidor de recursos y dos clientes `client_credentials` por inquilino** (solicitante y
+  revisor). El inquilino de cada
+  cliente queda escrito en la tabla core (`PLATFORM#CONFIG` / `KEY#cognito/clients/<id>/tenant_id`);
+  sin ese item no se emite token. El identificador sale en `aws_tenant_client_ids`.
+- **Cliente de aplicacion** con secreto, solo flujos SRP y refresh. Hoy el trigger no emite token a
+  este flujo, asi que no se usa; lo mismo ocurre con el rol tenant-scoped.
 - **Proveedor OIDC de IAM** apuntando al emisor del user pool, requisito de `AssumeRoleWithWebIdentity`.
 - **Rol tenant-scoped** cuya trust policy permite `sts:AssumeRoleWithWebIdentity` **y** `sts:TagSession`,
   con `aud` fijado al cliente y `sts:TransitiveTagKeys` limitado a `TenantID`.
@@ -22,7 +27,9 @@ module "identity" {
   env        = var.env
   aws_region = var.aws_region
 
-  pre_token_generation_lambda_arn = module.compute.function_arns["pre-token-generation"]
+  pre_token_generation_lambda_arn = module.compute.identity_trigger_function_arns["pre-token-generation"]
+  tenant_ids                      = toset(keys(var.tenants))
+  core_table_name                 = module.data.core_table_name
 
   tenant_table_arns   = [module.data.core_table_arn]
   tenant_bucket_arns  = [module.storage.documents_bucket_arn, module.storage.biometrics_bucket_arn]
@@ -39,7 +46,7 @@ module "identity" {
   los principal tags se descartan sin error visible y todas las politicas de datos empiezan a denegar.
   Es el fallo mas comun de este patron.
 - **El trigger debe fallar cerrado.** Un usuario sin tenant asignado no debe recibir token. Terraform no
-  puede garantizarlo: es logica del codigo de la Lambda. Ver `policies/cognito-pre-token-generation.md`.
+  puede garantizarlo: es logica del codigo de la Lambda (`pre_token_generation`).
 - **`dynamodb:LeadingKeys` protege la partition key de la tabla base.** Un **LSI** hereda la proteccion;
   un **GSI no**. Todo GSI debe llevar `TENANT#<tenantId>` como partition key propia, o queda fuera del
   perimetro IAM. Esto colisiona con los beacons del AWS Database Encryption SDK, cuyos GSI usan el

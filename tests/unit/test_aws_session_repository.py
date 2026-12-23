@@ -567,3 +567,20 @@ def test_session_data_cannot_be_written_after_the_purge_marker(
     assert key not in table.items
     repo.save_with_audit(advanced, [], session_data=data)  # sin versión: queda escrito
     assert table.items[key]["result"] == data
+
+
+def test_a_stale_save_cannot_revive_a_purge_marker(
+    repo: DynamoDbSessionRepository, table: _FakeTable, low_level: _FakeLowLevelClient
+) -> None:
+    session = _session()
+    repo.save(session, expected_version=0)
+    cancelled = session.transition_to(SessionState.CANCELLED)
+    repo.save(cancelled, expected_version=session.version)
+    repo.save(cancelled.purge(), expected_version=cancelled.version)
+    before = dict(table.items)
+    stale = session.start_step("liveness", persistence.ProviderRef("p", "1"))
+    with pytest.raises(ConcurrencyError):
+        repo.save_with_audit(
+            stale, _chain(session.session_id.value, n=1), expected_version=session.version
+        )
+    assert table.items == before
