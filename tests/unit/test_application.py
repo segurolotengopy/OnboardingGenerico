@@ -615,7 +615,9 @@ def _selfie_command(
 
 
 def _delete_upload(container: Container, tenant: TenantId, key: str) -> None:
-    assert container.storage.delete_prefix(tenant, key) == 1
+    """Borra la carpeta de la sesión, con la subida `key` dentro."""
+    folder = key.rsplit("/", 1)[0]
+    assert container.storage.delete_prefix(tenant, f"{folder}/") >= 1
 
 
 @pytest.mark.parametrize(

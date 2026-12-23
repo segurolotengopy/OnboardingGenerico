@@ -11,16 +11,9 @@
 #   - `tenant_id` viaja como Associated Data (AAD) junto con `record_id`.
 #   - Un error de alcance produce un FALLO DE DESCIFRADO, no una fuga de datos.
 #
-# En GCP la biblioteca es Tink (KmsEnvelopeAead). NO existe equivalente al AWS
-# Database Encryption SDK: Tink no aporta firma del registro completo, ni
-# atributos firmados-pero-no-cifrados, ni beacons de busqueda sobre campos
-# cifrados. Si el diseno de AWS usa beacons, ese patron NO se porta y hay que
-# reimplementarlo con un indice HMAC determinista por tenant, asumiendo el
-# analisis de fuga de frecuencia.
-#
-# CACHE OBLIGATORIA: Tink no trae cache de material criptografico. Sin una cache
-# del objeto Aead por tenant, la latencia de la llamada a KMS por operacion hace
-# el sistema inviable. No es una optimizacion, es un requisito.
+# El cifrado de campos es el propio del nucleo, el mismo de AWS (ADR-0022): la
+# clave de cada tenant se guarda en Firestore envuelta por su llave de KMS y se
+# cachea en proceso con un plazo maximo.
 #
 # CRYPTO-SHREDDING: Cloud KMS no permite destruccion inmediata. Una version se
 # PROGRAMA para destruccion y permanece en ese estado durante
@@ -30,6 +23,13 @@
 
 locals {
   name = "og-${var.env}"
+
+  # Inquilinos del plan dedicado: el codigo exige que figuren en OG_DEDICATED_KEY_TENANTS.
+  # Son los mismos planes que `DEDICATED_TIERS` en `domain/tenancy.py`.
+  dedicated_tenants = {
+    for k, v in var.tenants : k => v
+    if contains(["premium", "dedicated", "dedicado"], lower(v.tier))
+  }
 }
 
 resource "google_kms_key_ring" "this" {
@@ -131,7 +131,7 @@ resource "google_kms_crypto_key_iam_member" "platform_required_agents" {
 resource "google_kms_crypto_key" "tenant" {
   for_each = var.tenants
 
-  # El nombre lo arma el codigo (TinkKeyProvider): `<llavero>/cryptoKeys/tenant-<id>`.
+  # El nombre lo arma el codigo (FirestoreKeyProvider): `<llavero>/cryptoKeys/tenant-<id>`.
   # El entorno ya va en el nombre del llavero.
   name     = "tenant-${each.key}"
   key_ring = google_kms_key_ring.this.id

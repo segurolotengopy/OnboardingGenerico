@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import copy
 import json
-from collections.abc import Callable, Iterator
 from dataclasses import replace
 from datetime import timedelta
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from gcp_firestore_fake import AlreadyExists, NotFound
+from gcp_firestore_fake import FakeFirestore as _FakeFirestore
 
-from onboarding_generico.adapters.gcp import persistence
+from onboarding_generico.adapters.gcp import _client, persistence
 from onboarding_generico.adapters.gcp.persistence import (
     FirestoreSessionRepository,
     GcsObjectStorage,
@@ -35,173 +37,16 @@ from onboarding_generico.domain.value_objects import (
 from onboarding_generico.errors import (
     AuditSequenceConflictError,
     ConcurrencyError,
+    ConfigurationError,
+    ObjectNotFoundError,
+    OnboardingError,
     TenantIsolationError,
 )
 
 ACME = TenantId("acme")
 OTRO = TenantId("otro")
 SID = "0123456789abcdef0123456789abcdef"
-
-
-class AlreadyExists(Exception):  # noqa: N818 - imita el nombre de google.api_core
-    pass
-
-
-class Aborted(Exception):  # noqa: N818
-    pass
-
-
-class NotFound(Exception):  # noqa: N818
-    pass
-
-
-# ----------------------------------------------------------------------------
-# Firestore falso
-# ----------------------------------------------------------------------------
-
-
-class _Snapshot:
-    def __init__(self, ref: _Ref, data: dict[str, Any] | None) -> None:
-        self.id = ref.id
-        self.exists = data is not None
-        self._data = data
-
-    def to_dict(self) -> dict[str, Any] | None:
-        return copy.deepcopy(self._data)
-
-
-class _Ref:
-    def __init__(self, db: _FakeFirestore, path: str) -> None:
-        self._db = db
-        self.path = path
-        self.id = path.rsplit("/", 1)[-1]
-
-    def collection(self, name: str) -> _Collection:
-        return _Collection(self._db, f"{self.path}/{name}")
-
-    def get(self, transaction: _FakeTransaction | None = None) -> _Snapshot:
-        if transaction is not None:
-            transaction.note_read()
-        return _Snapshot(self, self._db.docs.get(self.path))
-
-    def create(self, data: dict[str, Any]) -> None:
-        if self.path in self._db.docs:
-            raise AlreadyExists(self.path)
-        self._db.docs[self.path] = copy.deepcopy(data)
-
-    def delete(self) -> None:
-        self._db.docs.pop(self.path, None)
-
-
-class _Query:
-    def __init__(self, db: _FakeFirestore, collection: str) -> None:
-        self._db = db
-        self._collection = collection
-        self._filters: list[tuple[str, str, Any]] = []
-        self._order: str | None = None
-        self._limit: int | None = None
-
-    def where(self, field: str, op: str, value: Any) -> _Query:
-        self._filters.append((field, op, value))
-        return self
-
-    def order_by(self, field: str) -> _Query:
-        self._order = field
-        return self
-
-    def select(self, fields: list[str]) -> _Query:
-        return self
-
-    def limit(self, n: int) -> _Query:
-        self._limit = n
-        return self
-
-    def stream(self) -> Iterator[_Snapshot]:
-        prefix = self._collection + "/"
-        rows = [
-            (path, data)
-            for path, data in self._db.docs.items()
-            if path.startswith(prefix) and "/" not in path[len(prefix) :]
-        ]
-        for field, op, value in self._filters:
-            rows = [
-                (p, d) for p, d in rows if (d[field] == value if op == "==" else d[field] < value)
-            ]
-        order = self._order
-        if order is not None:
-            rows.sort(key=lambda row: row[1][order])
-        if self._limit is not None:
-            rows = rows[: self._limit]
-        for path, data in rows:
-            yield _Snapshot(_Ref(self._db, path), data)
-
-
-class _Collection(_Query):
-    def __init__(self, db: _FakeFirestore, path: str) -> None:
-        super().__init__(db, path)
-        self._path = path
-
-    def document(self, doc_id: str) -> _Ref:
-        return _Ref(self._db, f"{self._path}/{doc_id}")
-
-
-class _FakeTransaction:
-    def __init__(self, db: _FakeFirestore) -> None:
-        self._db = db
-        self.writes: list[tuple[_Ref, dict[str, Any]]] = []
-        self.created: set[str] = set()
-
-    def note_read(self) -> None:
-        # Regla de Firestore: todas las lecturas van antes de cualquier escritura.
-        assert not self.writes, "lectura después de una escritura en la transacción"
-
-    def set(self, ref: _Ref, data: dict[str, Any], **kwargs: Any) -> None:
-        assert not kwargs, "no se admite merge"
-        self.writes.append((ref, data))
-
-    def create(self, ref: _Ref, data: dict[str, Any]) -> None:
-        self.created.add(ref.path)
-        self.writes.append((ref, data))
-
-
-class _FakeFirestore:
-    def __init__(self) -> None:
-        self.docs: dict[str, dict[str, Any]] = {}
-        self.runs = 0
-        self.abort_times = 0
-        self.always_abort = False
-        self.before_commit: Callable[[], None] | None = None
-
-    def collection(self, name: str) -> _Collection:
-        return _Collection(self, name)
-
-    def transaction(self) -> _FakeTransaction:
-        return _FakeTransaction(self)
-
-    def run(self, fn: Callable[[Any], None], tx: _FakeTransaction) -> None:
-        """Imita `firestore.transactional`: reejecuta ante Aborted y aplica al final."""
-        attempts = 0
-        while True:
-            attempts += 1
-            self.runs += 1
-            tx.writes = []
-            tx.created = set()
-            fn(tx)
-            if self.always_abort and attempts >= 3:
-                error = ValueError("exceeded 3 attempts")
-                error.__cause__ = Aborted()
-                raise error
-            if self.abort_times > 0 or self.always_abort:
-                self.abort_times = max(0, self.abort_times - 1)
-                continue
-            if self.before_commit is not None:
-                hook, self.before_commit = self.before_commit, None
-                hook()  # otro escritor confirma justo antes que esta transacción
-            if any(path in self.docs for path in tx.created):
-                raise AlreadyExists("create sobre un documento existente")  # al confirmar
-            for ref, data in tx.writes:
-                self.docs[ref.path] = copy.deepcopy(data)
-            return
+SIGNER = "firma@example.invalid"
 
 
 @pytest.fixture()
@@ -346,6 +191,24 @@ def test_list_by_state_orders_filters_and_limits(repo: FirestoreSessionRepositor
     assert repo.find_by_external_ref(ACME, "inexistente") is None
 
 
+def test_every_store_uses_the_configured_database(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, str]] = []
+    fake = _FakeFirestore()
+
+    def client(project: str, database: str = "(default)") -> _FakeFirestore:
+        calls.append((project, database))
+        return fake
+
+    monkeypatch.setattr(persistence, "firestore_client", client)
+    settings = Settings(gcp_project="proj", firestore_database="og-db")
+    FirestoreSessionRepository(settings).find(ACME, SessionId(SID))
+    persistence.FirestoreCapabilityRegistry(settings).tenant_capabilities(ACME)
+    persistence.FirestoreMutexLock(settings).is_held(ACME, "r")
+    persistence.FirestoreIdempotencyStore(settings).result_for(ACME, "s", "k")
+    persistence.FirestoreFlowSpecRepository(settings).get_version("acme:flujo", "1.0.0")
+    assert calls == [("proj", "og-db")] * 5
+
+
 # ----------------------------------------------------------------------------
 # Auditoría
 # ----------------------------------------------------------------------------
@@ -468,7 +331,9 @@ def storage(monkeypatch: pytest.MonkeyPatch) -> tuple[GcsObjectStorage, _FakeBuc
             return bucket
 
     monkeypatch.setattr(persistence, "storage_client", lambda project: _Client())
-    return GcsObjectStorage(Settings(artifact_bucket="b")), bucket
+    monkeypatch.setattr(persistence, "signing_access_token", lambda: "token-de-prueba")
+    settings = Settings(artifact_bucket="b", signer_service_account=SIGNER)
+    return GcsObjectStorage(settings), bucket
 
 
 def test_delete_prefix_deletes_every_generation_inside_the_tenant(
@@ -486,7 +351,9 @@ def test_delete_prefix_cannot_leave_the_tenant(
 ) -> None:
     store, bucket = storage
     assert store.delete_prefix(ACME, "tenants/otro/s1/") == 0
-    assert store.delete_prefix(ACME, "../otro/") == 0
+    for prefix in ("../otro/", "s1/../../otro/", "s1/./", "s1\\..\\otro"):
+        with pytest.raises(TenantIsolationError):
+            store.delete_prefix(ACME, prefix)
     assert ("tenants/otro/s1/selfie", 4) in bucket.objects
     assert bucket.list_calls[0]["prefix"].startswith("tenants/acme/")
 
@@ -620,3 +487,305 @@ def test_a_stale_save_cannot_revive_a_purge_marker(
     with pytest.raises(ConcurrencyError):
         repo.save_with_audit(stale, _session_chain(session, 1), expected_version=session.version)
     assert db.docs == before
+
+
+# ----------------------------------------------------------------------------
+# Dos depósitos
+# ----------------------------------------------------------------------------
+
+
+class _ObjectBlob:
+    def __init__(self, bucket: _ObjectBucket, name: str) -> None:
+        self.bucket = bucket
+        self.name = name
+        self.metadata: dict[str, str] = {}
+        self.custom_time: Any = None
+        self.generation = 0
+        self.size = 0
+
+    def upload_from_string(self, data: bytes, *, content_type: str) -> None:
+        self.bucket.gcs.generation += 1
+        self.bucket.objects[(self.name, self.bucket.gcs.generation)] = data
+
+    def _live(self) -> bytes | None:
+        generations = [g for n, g in self.bucket.objects if n == self.name]
+        return self.bucket.objects[(self.name, max(generations))] if generations else None
+
+    def download_as_bytes(self) -> bytes:
+        data = self._live()
+        if data is None:
+            raise NotFound(self.name)
+        return data
+
+    def generate_signed_url(self, **kwargs: Any) -> str:
+        self.bucket.gcs.signed.append((self.bucket.name, self.name, kwargs))
+        return "https://example.invalid/u"
+
+
+class _ObjectBucket:
+    def __init__(self, gcs: _Gcs, name: str) -> None:
+        self.gcs = gcs
+        self.name = name
+        self.objects: dict[tuple[str, int], bytes] = {}
+        #: Generaciones cuyo borrado falla (p. ej. permiso denegado).
+        self.denied: set[tuple[str, int]] = set()
+
+    def blob(self, name: str) -> _ObjectBlob:
+        return _ObjectBlob(self, name)
+
+    def get_blob(self, name: str) -> _ObjectBlob | None:
+        blob = self.blob(name)
+        data = blob._live()
+        if data is None:
+            return None
+        blob.size = len(data)
+        return blob
+
+    def list_blobs(self, prefix: str, versions: bool) -> list[_ObjectBlob]:
+        assert versions, "el borrado debe ver todas las generaciones"
+        found = []
+        for (name, generation), data in sorted(self.objects.items()):
+            if name.startswith(prefix):
+                blob = self.blob(name)
+                blob.generation, blob.size = generation, len(data)
+                found.append(blob)
+        return found
+
+    def delete_blob(self, name: str, generation: int) -> None:
+        if (name, generation) in self.denied:
+            raise PermissionError(name)
+        if self.objects.pop((name, generation), None) is None:
+            raise NotFound(name)
+
+
+class _Gcs:
+    def __init__(self) -> None:
+        self.generation = 0
+        self.buckets: dict[str, _ObjectBucket] = {}
+        self.signed: list[tuple[str, str, dict[str, Any]]] = []
+
+    def bucket(self, name: str) -> _ObjectBucket:
+        return self.buckets.setdefault(name, _ObjectBucket(self, name))
+
+    def names(self, bucket: str) -> list[str]:
+        return sorted(name for name, _ in self.bucket(bucket).objects)
+
+
+@pytest.fixture()
+def gcs(monkeypatch: pytest.MonkeyPatch) -> _Gcs:
+    fake = _Gcs()
+    monkeypatch.setattr(persistence, "storage_client", lambda project: fake)
+    monkeypatch.setattr(persistence, "signing_access_token", lambda: "token-de-prueba")
+    return fake
+
+
+def _store(**settings: Any) -> GcsObjectStorage:
+    values = {"signer_service_account": SIGNER, **settings}
+    return GcsObjectStorage(Settings(artifact_bucket="docs", biometrics_bucket="bio", **values))
+
+
+@pytest.mark.parametrize(
+    ("slot", "bucket"),
+    [
+        ("SELFIE", "bio"),
+        ("SELFIE-0123456789abcdef", "bio"),
+        ("LIVENESS_VIDEO", "bio"),
+        ("LIVENESS_REFERENCE-2", "bio"),
+        ("DOC_FRONT", "docs"),
+        ("DOC_BACK-0123456789abcdef", "docs"),
+    ],
+)
+def test_every_operation_uses_the_bucket_of_the_slot(gcs: _Gcs, slot: str, bucket: str) -> None:
+    store = _store()
+    key = f"sessions/s1/{slot}"
+    ref = store.put(ACME, key, b"foto")
+    assert ref.bucket == bucket and gcs.names(bucket) == [f"tenants/acme/{key}"]
+    assert store.get(ACME, ref) == b"foto" and store.exists(ACME, ref)
+    store.seal_upload(ACME, key)
+    assert list(gcs.bucket(bucket).objects.values()) == [b""]
+    assert not store.exists(ACME, ref)
+    other = "docs" if bucket == "bio" else "bio"
+    assert gcs.names(other) == []
+
+
+def test_delete_prefix_walks_both_buckets(gcs: _Gcs) -> None:
+    store = _store()
+    for key in ("sessions/s1/SELFIE", "sessions/s1/DOC_FRONT", "sessions/s2/SELFIE"):
+        store.put(ACME, key, b"x")
+    store.put(OTRO, "sessions/s1/SELFIE", b"x")
+    assert store.delete_prefix(ACME, "sessions/s1/") == 2
+    assert gcs.names("docs") == []
+    assert gcs.names("bio") == [
+        "tenants/acme/sessions/s2/SELFIE",
+        "tenants/otro/sessions/s1/SELFIE",
+    ]
+
+
+def test_delete_prefix_treats_the_prefix_as_a_directory(gcs: _Gcs) -> None:
+    store = _store()
+    for key in ("a/b/SELFIE", "a/b/DOC_FRONT", "a/bc/SELFIE", "a/bc/DOC_FRONT"):
+        store.put(ACME, key, b"x")
+    assert store.delete_prefix(ACME, "a/b") == 2
+    assert gcs.names("docs") == ["tenants/acme/a/bc/DOC_FRONT"]
+    assert gcs.names("bio") == ["tenants/acme/a/bc/SELFIE"]
+
+
+def test_delete_prefix_raises_instead_of_returning_a_partial_count(gcs: _Gcs) -> None:
+    store = _store()
+    store.put(ACME, "sessions/s1/SELFIE", b"x")
+    store.put(ACME, "sessions/s1/DOC_FRONT", b"x")
+    gcs.bucket("docs").denied.update(gcs.bucket("docs").objects)
+    with pytest.raises(OnboardingError):
+        store.delete_prefix(ACME, "sessions/s1/")
+    assert gcs.names("bio") == []  # lo demás se intenta igual
+
+
+def test_get_of_a_missing_object(gcs: _Gcs) -> None:
+    store = _store()
+    ref = ObjectRef.build(
+        scheme="gs", bucket="docs", key="tenants/acme/s1/doc", sha256="c" * 64, size_bytes=1
+    )
+    with pytest.raises(ObjectNotFoundError):
+        store.get(ACME, ref)
+    assert not store.exists(ACME, ref)
+
+
+@pytest.mark.parametrize("key", ["tenants/otro/s1/doc", "tenants/acme/../otro/doc"])
+def test_references_outside_the_tenant_are_refused(gcs: _Gcs, key: str) -> None:
+    store = _store()
+    ref = ObjectRef.build(scheme="gs", bucket="docs", key=key, sha256="c" * 64, size_bytes=1)
+    gcs.bucket("docs").objects[(key, 1)] = b"x"
+    with pytest.raises(TenantIsolationError):
+        store.get(ACME, ref)
+    with pytest.raises(TenantIsolationError):
+        store.presign_get(ACME, ref)
+    assert not store.exists(ACME, ref)
+    assert store.delete_many(ACME, [ref]) == 0
+    assert gcs.names("docs") == [key] and gcs.signed == []
+
+
+def test_writes_refuse_dot_segments(gcs: _Gcs) -> None:
+    store = _store()
+    with pytest.raises(TenantIsolationError):
+        store.put(ACME, "../../otro/1", b"x")
+    with pytest.raises(TenantIsolationError):
+        store.presign_put(ACME, "s1/../../otro/1")
+    with pytest.raises(TenantIsolationError):
+        store.seal_upload(ACME, "../otro/1")
+    assert gcs.buckets == {}
+
+
+def test_delete_many_removes_every_generation_of_exactly_the_requested_keys(gcs: _Gcs) -> None:
+    store = _store()
+    first = store.put(ACME, "sessions/s1/SELFIE", b"uno")
+    store.put(ACME, "sessions/s1/SELFIE", b"dos")
+    store.put(ACME, "sessions/s1/SELFIE-0123456789abcdef", b"vecino")
+    doc = store.put(ACME, "sessions/s1/DOC_FRONT", b"a")
+    store.put(ACME, "sessions/s1/DOC_FRONT", b"b")
+
+    assert store.delete_many(ACME, [first, first, doc]) == 2
+
+    assert gcs.names("bio") == ["tenants/acme/sessions/s1/SELFIE-0123456789abcdef"]
+    assert gcs.names("docs") == []
+
+
+def test_delete_many_does_not_take_a_longer_name_with_the_same_prefix(gcs: _Gcs) -> None:
+    store = _store()
+    short = store.put(ACME, "a/b", b"x")
+    store.put(ACME, "a/bc", b"y")
+    assert store.delete_many(ACME, [short]) == 1
+    assert gcs.names("docs") == ["tenants/acme/a/bc"]
+
+
+def test_delete_many_counts_only_keys_without_errors(gcs: _Gcs) -> None:
+    store = _store()
+    broken = store.put(ACME, "a/uno", b"x")
+    fine = store.put(ACME, "a/dos", b"y")
+    bucket = gcs.bucket("docs")
+    bucket.denied.update(k for k in bucket.objects if k[0] == broken.key)
+    assert store.delete_many(ACME, [broken, fine]) == 1
+    assert gcs.names("docs") == [broken.key]
+
+
+def test_a_denied_delete_while_handling_a_not_found_is_not_counted_as_deleted(gcs: _Gcs) -> None:
+    store = _store()
+    ref = store.put(ACME, "a/uno", b"x")
+    gcs.bucket("docs").denied.update(gcs.bucket("docs").objects)
+    try:
+        raise NotFound("otro objeto")
+    except NotFound:
+        assert store.delete_many(ACME, [ref]) == 0
+    assert gcs.names("docs") == [ref.key]
+
+
+def test_a_timeout_while_handling_already_exists_is_not_a_reservation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _Reference:
+        def create(self, data: dict[str, Any]) -> None:
+            raise TimeoutError("sin respuesta")
+
+    store = persistence.FirestoreIdempotencyStore(Settings())
+    monkeypatch.setattr(type(store), "_document", lambda *a: _Reference())
+    try:
+        raise AlreadyExists("otra clave")
+    except AlreadyExists:
+        with pytest.raises(TimeoutError):
+            store.reserve(ACME, "session", "k1")
+
+
+def test_seal_reports_a_generation_it_could_not_delete(gcs: _Gcs) -> None:
+    store = _store()
+    store.put(ACME, "a/uno", b"x")
+    gcs.bucket("docs").denied.update(gcs.bucket("docs").objects)
+    with pytest.raises(OnboardingError):
+        store.seal_upload(ACME, "a/uno")
+
+
+def test_signed_urls_use_the_configured_signer_without_a_local_key(gcs: _Gcs) -> None:
+    store = _store()
+    upload = store.presign_put(ACME, "sessions/s1/SELFIE", content_type="image/jpeg")
+    ref = store.put(ACME, "sessions/s1/DOC_FRONT", b"x")
+    store.presign_get(ACME, ref)
+    assert upload.required_headers["x-goog-if-generation-match"] == "0"
+    assert [(bucket, kw["method"]) for bucket, _, kw in gcs.signed] == [
+        ("bio", "PUT"),
+        ("docs", "GET"),
+    ]
+    for _, _, kwargs in gcs.signed:
+        assert kwargs["service_account_email"] == SIGNER
+        assert kwargs["access_token"] == "token-de-prueba"
+        assert kwargs["version"] == "v4"
+
+
+def test_the_upload_url_signs_the_size_limit(gcs: _Gcs) -> None:
+    store = _store()
+    upload = store.presign_put(ACME, "sessions/s1/SELFIE", max_bytes=1024)
+    assert upload.required_headers["x-goog-content-length-range"] == "0,1024"
+    signed = gcs.signed[-1][2]["headers"]
+    assert signed == {"x-goog-if-generation-match": "0", "x-goog-content-length-range": "0,1024"}
+    unlimited = store.presign_put(ACME, "sessions/s1/DOC_FRONT")
+    assert "x-goog-content-length-range" not in unlimited.required_headers
+
+
+def test_signing_without_a_signer_fails(gcs: _Gcs) -> None:
+    store = _store()
+    ref = store.put(ACME, "sessions/s1/DOC_FRONT", b"x")
+    unsigned = _store(signer_service_account="")
+    with pytest.raises(ConfigurationError):
+        unsigned.presign_put(ACME, "sessions/s1/DOC_BACK")
+    with pytest.raises(ConfigurationError):
+        unsigned.presign_get(ACME, ref)
+    assert gcs.signed == []
+
+
+@pytest.mark.parametrize(("valid", "refreshes"), [(False, 1), (True, 0)])
+def test_the_access_token_is_refreshed_only_when_needed(
+    monkeypatch: pytest.MonkeyPatch, valid: bool, refreshes: int
+) -> None:
+    calls: list[Any] = []
+    credentials = SimpleNamespace(valid=valid, token="vigente", refresh=calls.append)
+    monkeypatch.setattr(_client, "_default_credentials", lambda: credentials)
+    monkeypatch.setattr(_client, "require", lambda *a: SimpleNamespace(Request=object))
+    assert _client.signing_access_token() == "vigente"
+    assert len(calls) == refreshes

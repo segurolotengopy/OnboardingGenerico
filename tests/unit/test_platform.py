@@ -294,3 +294,35 @@ def test_production_is_recognized_by_the_name_terraform_uses(
     """Terraform pasa `OG_ENVIRONMENT=prd`; debe contar como producción."""
     settings = load_settings({"OG_ENVIRONMENT": environment})
     assert settings.is_production is expected
+
+
+def test_google_settings_have_empty_defaults() -> None:
+    settings = load_settings({})
+    assert settings.firestore_database == "(default)"
+    assert settings.documentai_location == "us"
+    assert settings.signer_service_account == ""
+    assert settings.oidc_issuer == ""
+    assert settings.oidc_jwks_uri == ""
+    assert settings.oidc_audience == ""
+    assert settings.documentai_processor_id == ""
+
+
+def test_google_settings_are_read_from_the_environment() -> None:
+    settings = load_settings(
+        {
+            "OG_FIRESTORE_DATABASE": "og-dev-shared",
+            "OG_SIGNER_SERVICE_ACCOUNT": "og-dev-runtime@example.invalid",
+            "OG_OIDC_ISSUER": "https://accounts.google.com",
+            "OG_OIDC_JWKS_URI": "https://www.googleapis.com/oauth2/v3/certs",
+            "OG_OIDC_AUDIENCE": "onboarding-generico",
+            "OG_DOCUMENTAI_PROCESSOR_ID": "abc123",
+            "OG_DOCUMENTAI_LOCATION": "eu",
+        }
+    )
+    assert settings.firestore_database == "og-dev-shared"
+    assert settings.signer_service_account == "og-dev-runtime@example.invalid"
+    assert settings.oidc_issuer == "https://accounts.google.com"
+    assert settings.oidc_jwks_uri == "https://www.googleapis.com/oauth2/v3/certs"
+    assert settings.oidc_audience == "onboarding-generico"
+    assert settings.documentai_processor_id == "abc123"
+    assert settings.documentai_location == "eu"

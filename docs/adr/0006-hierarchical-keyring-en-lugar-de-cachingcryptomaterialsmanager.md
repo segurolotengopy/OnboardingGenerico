@@ -8,6 +8,8 @@
 | Documentos relacionados | [06 — Criptografía y gestión de claves](../06-criptografia-y-gestion-de-claves.md) · [ADR-0005](0005-aislamiento-multitenant-en-capas.md) · [20 — Fe de erratas](../20-fe-de-erratas-del-spec-original.md) · [10 — Multinube](../10-multicloud-aws-gcp.md) |
 
 > **Aviso (2026-12-23):** [ADR-0019](0019-cifrado-de-campos-propio-en-aws.md) sustituye la elección del llavero en AWS (hierarchical keyring y DB-ESDK). Siguen vigentes el veto al `CachingCryptoMaterialsManager` y la carga atómica de la caché.
+>
+> **Aviso (2026-12-23):** para Google, [ADR-0022](0022-cifrado-de-campos-propio-en-google.md) reemplaza lo que aquí se dice sobre Tink: se cifra con el mismo cifrador propio que en AWS.
 
 ## Contexto
 

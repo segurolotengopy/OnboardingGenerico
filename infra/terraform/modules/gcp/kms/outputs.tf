@@ -23,3 +23,8 @@ output "tenant_key_names" {
   description = "Mapa de tenant_id a nombre corto de su llave."
   value       = { for k, v in google_kms_crypto_key.tenant : k => v.name }
 }
+
+output "dedicated_tenant_ids" {
+  description = "Inquilinos del plan dedicado."
+  value       = sort(keys(local.dedicated_tenants))
+}

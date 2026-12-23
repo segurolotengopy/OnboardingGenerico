@@ -35,7 +35,7 @@
 | Documento | Propósito |
 |---|---|
 | [05 — Multitenancy y aislamiento](05-multitenancy-y-aislamiento.md) | Modelos silo/pool/bridge por tier, cadena Cognito → pre-token-generation → `AssumeRoleWithWebIdentity` → `LeadingKeys`, políticas transcritas, brecha de GCP y tabla de controles por nivel de garantía |
-| [06 — Criptografía y gestión de claves](06-criptografia-y-gestion-de-claves.md) | Cifrado de sobre por tenant, directivas por atributo, *hierarchical keyring* (y por qué no `CachingCryptoMaterialsManager`), beacons de búsqueda, `tenant_id` como AAD, crypto-shredding y la alternativa de Tink en GCP |
+| [06 — Criptografía y gestión de claves](06-criptografia-y-gestion-de-claves.md) | Cifrado de sobre por tenant, directivas por atributo, *hierarchical keyring* (y por qué no `CachingCryptoMaterialsManager`), beacons de búsqueda, `tenant_id` como AAD, crypto-shredding y el cifrado en GCP ([ADR-0022](adr/0022-cifrado-de-campos-propio-en-google.md)) |
 | [12 — Retención y borrado](12-retencion-y-borrado.md) | Colisión entre derecho de supresión y obligación AML, matriz de retención por jurisdicción, flujo de purga con mutex distribuido y regla de quién fija el plazo |
 | [14 — Modelo de amenazas](14-modelo-de-amenazas.md) | STRIDE por componente, amenazas específicas de eKYC (inyección de medios, *deepfakes*, *replay*, ataque de tenant a tenant, envenenamiento del registro, *prompt injection*), controles y plan de pruebas |
 

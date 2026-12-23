@@ -16,6 +16,7 @@ from collections.abc import Iterator
 from typing import Any
 
 import pytest
+from gcp_identity_support import StubVerifier
 
 from onboarding_generico.application import StartSession, StartSessionCommand
 from onboarding_generico.config import Settings
@@ -26,6 +27,7 @@ from onboarding_generico.handlers.aws import lambda_handlers as aws
 from onboarding_generico.handlers.gcp import entrypoints as gcp
 
 PRINCIPAL = "svc-requester"
+VERIFIER = StubVerifier()
 
 
 @pytest.fixture()
@@ -38,6 +40,7 @@ def settings(settings: Settings) -> Settings:
 def _inject_container(container: Container) -> Iterator[None]:
     aws.reset_container(container)
     gcp.reset_container(container)
+    gcp.reset_token_verifier(VERIFIER)  # type: ignore[arg-type]
     yield
     aws.reset_container(None)
     gcp.reset_container(None)
@@ -79,8 +82,7 @@ def _gcp_call(
     payload = json.dumps(body or {}).encode()
     headers = [
         (b"content-type", b"application/json"),
-        (b"x-og-principal", principal.encode()),
-        (b"x-og-tenant", tenant.encode()),
+        (b"authorization", f"Bearer {VERIFIER.issue(tenant, principal)}".encode()),
     ]
     scope = {
         "type": "http",

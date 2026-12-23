@@ -32,3 +32,8 @@ output "purge_service_account_email" {
   description = "Correo de la cuenta de servicio del job de purga."
   value       = google_service_account.purge.email
 }
+
+output "gateway_service_account_email" {
+  description = "Correo de la cuenta de servicio de API Gateway."
+  value       = google_service_account.gateway.email
+}

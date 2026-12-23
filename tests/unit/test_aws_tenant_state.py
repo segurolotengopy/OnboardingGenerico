@@ -268,3 +268,13 @@ def test_an_unknown_tier_is_a_configuration_error(table: _Table, tier: Any) -> N
     table.items[("TENANT#acme", "META")]["config"] = json.dumps({"tier": tier})
     with pytest.raises(ConfigurationError):
         config.get_tenant_config(TENANT)
+
+
+@pytest.mark.parametrize("jurisdiction", ["bo", " BO ", "Bo\t"])
+def test_bolivia_rule_ignores_case_and_spaces(table: _Table, jurisdiction: str) -> None:
+    config = DynamoDbConfigProvider(Settings())
+    config.put_tenant_config(
+        TENANT, {"jurisdiction": jurisdiction, "decision_issuer": "MIDDLEWARE"}
+    )
+    with pytest.raises(ConfigurationError):
+        config.get_decision_issuer(TENANT)

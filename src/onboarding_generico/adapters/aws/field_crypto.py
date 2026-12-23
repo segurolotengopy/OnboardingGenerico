@@ -24,6 +24,7 @@ from typing import Any, Final
 from ...config import KEY_CACHE_MAX_TTL_SECONDS, Settings
 from ...crypto.envelope import build_aad, hkdf_sha256
 from ...crypto.material_cache import AtomicMaterialCache, tenant_cache_key, tenant_cache_prefix
+from ...domain.tenancy import DEDICATED_TIERS, require_known_tier
 from ...domain.value_objects import TenantId
 from ...errors import ConcurrencyError, ConfigurationError, DecryptionError, KeyDestroyedError
 from ...ports.config_port import ConfigProvider
@@ -31,7 +32,6 @@ from ...ports.crypto import KeyProvider
 from ..aead import FORMAT, KEY_BYTES, NONCE_BYTES, TenantKey, key_info, require_aesgcm
 from ._client import client, resource
 from .persistence import _error_code
-from .tenant_config import DEDICATED_TIERS, require_known_tier
 
 TOMBSTONE: Final[str] = "DESTROYED"
 #: Vigencia máxima en caché para inquilinos con CMK propia.

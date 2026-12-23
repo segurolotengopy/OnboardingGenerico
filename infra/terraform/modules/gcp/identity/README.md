@@ -3,7 +3,8 @@
 ## Que crea
 
 - **Identity Platform** con multi-tenancy habilitada y un tenant por entrada de `var.tenants`.
-- **Cuenta de servicio del runtime**, **cuenta propia de la purga** y **una cuenta de servicio
+- **Cuenta de servicio del runtime**, **cuenta propia de API Gateway** (solo invoca el servicio
+  expuesto), **cuenta propia de la purga** y **una cuenta de servicio
   dedicada por tenant premium**.
 - Para el runtime: `roles/documentai.apiUser`, `roles/aiplatform.user` y
   `roles/iam.serviceAccountTokenCreator` sobre si mismo (firma de URL).

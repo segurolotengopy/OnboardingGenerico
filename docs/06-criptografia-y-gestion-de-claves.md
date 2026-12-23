@@ -9,7 +9,7 @@
 | **Audiencia** | Arquitectura, seguridad, desarrollo |
 | **Documentos relacionados** | [00 — Índice](00-indice.md) · [03 — Modelo de dominio](03-modelo-de-dominio.md) · [05 — Multitenancy](05-multitenancy-y-aislamiento.md) · [12 — Retención y borrado](12-retencion-y-borrado.md) · [14 — Modelo de amenazas](14-modelo-de-amenazas.md) |
 
-**Resumen ejecutivo.** Cubre el cifrado de sobre por tenant con `tenant_id` como Associated Data, la tabla de directivas por atributo (`SIGN_ONLY` / `ENCRYPT_AND_SIGN` / `DO_NOTHING`), y el uso del AWS Database Encryption SDK con **hierarchical keyring** —explicando por qué el `CachingCryptoMaterialsManager` es la causa del problema de estampida de caché y no su solución—. Trata los beacons de búsqueda con la advertencia de que su longitud es irreversible y su conflicto con `LeadingKeys`, el crypto-shredding con sus plazos reales en ambos KMS, y la ausencia de DB-ESDK en GCP con la estrategia equivalente basada en Tink.
+**Resumen ejecutivo.** Cubre el cifrado de sobre por tenant con `tenant_id` como Associated Data, la tabla de directivas por atributo (`SIGN_ONLY` / `ENCRYPT_AND_SIGN` / `DO_NOTHING`), y el uso del AWS Database Encryption SDK con **hierarchical keyring** —explicando por qué el `CachingCryptoMaterialsManager` es la causa del problema de estampida de caché y no su solución—. Trata los beacons de búsqueda con la advertencia de que su longitud es irreversible y su conflicto con `LeadingKeys`, el crypto-shredding con sus plazos reales en ambos KMS, y la ausencia de DB-ESDK en GCP, donde rige el cifrador propio del [ADR-0022](adr/0022-cifrado-de-campos-propio-en-google.md).
 
 ---
 
@@ -241,7 +241,7 @@ El cálculo cambia según el modelo de ejecución, y conviene no aplicar mecáni
 | **Cloud Run** (hasta 1.000 peticiones concurrentes por instancia) | Stampede intraproceso clásico, en su forma más aguda | Caché en proceso con **carga atómica** obligatoria; sin ella, la latencia de la llamada a KMS por operación hace inviable el sistema |
 | **Contenedor de larga vida** | Idéntico al anterior | Idéntico |
 
-En GCP la caché **no es opcional**: existe un problema de rendimiento conocido y documentado del Envelope AEAD de Tink sobre Cloud KMS, precisamente por la latencia de la llamada a KMS por operación.
+En GCP la caché **no es opcional**: una llamada a Cloud KMS por operación hace inviable la latencia. La clave del tenant se cachea en proceso ([ADR-0022](adr/0022-cifrado-de-campos-propio-en-google.md)).
 
 ### 5.4 Caché: parámetros y trade-off de seguridad
 
@@ -359,42 +359,23 @@ Para campos de **baja cardinalidad y alta sensibilidad**, el beacon revela más 
 
 ## 7. Ausencia de DB-ESDK en GCP y la alternativa
 
+> **Reemplazado para Google por el [ADR-0022](adr/0022-cifrado-de-campos-propio-en-google.md).** Google cifra con el mismo `AesGcmFieldCipher` que AWS y solo cambia el origen de las claves. Las §7.3 y §7.4 conservan el análisis previo y no describen el código.
+
 ### 7.1 El hecho
 
 **Google Cloud no publica nada equivalente al AWS Database Encryption SDK.** El DB-ESDK aporta tres cosas que hay que reconstruir:
 
 | Capacidad del DB-ESDK | ¿Existe en GCP? | Alternativa |
 |---|---|---|
-| Cifrado de sobre a nivel de campo con AAD | ✅ Sí, con **Tink `KmsEnvelopeAead`** | Directo |
+| Cifrado de sobre a nivel de campo con AAD | ❌ No como servicio de la base | Cifrador propio ([ADR-0022](adr/0022-cifrado-de-campos-propio-en-google.md)) |
 | **Firma criptográfica del registro completo** | ❌ No | Firma de aplicación (§7.3) |
 | **Atributos firmados pero no cifrados** (para poder indexarlos) | ❌ No | Se derivan de la firma de aplicación |
 | **Searchable encryption beacons** | ❌ No | HMAC determinista con clave por tenant (§7.4) |
 | Caché de material criptográfico integrada | ❌ No | Implementación propia con carga atómica (§5.2, opción B) |
 
-### 7.2 Cifrado de sobre con Tink
+### 7.2 Cifrado de sobre en Google
 
-```python
-from tink import aead
-from tink.integration import gcpkms
-
-def construir_aead(tenant_id: str, kek_uri: str) -> aead.Aead:
-    """Envelope AEAD: DEK local + KEK en Cloud KMS. Cacheado por tenant."""
-    kms_client = gcpkms.GcpKmsClient(kek_uri, credentials_path=None)
-    remote_aead = kms_client.get_aead(kek_uri)
-    return aead.KmsEnvelopeAead(
-        aead.aead_key_templates.AES256_GCM, remote_aead
-    )
-
-def cifrar_registro(a: aead.Aead, datos: bytes, ctx: TenantContext, record_id: str) -> bytes:
-    aad = f"{ctx.tenant_id}|{record_id}|ekyc-record".encode()
-    return a.encrypt(datos, aad)
-```
-
-`KmsEnvelopeAead` genera una DEK, la cifra con la KEK de Cloud KMS y devuelve `[DEK cifrada || texto cifrado]`. Es el análogo directo del cifrado de sobre de AWS. El `associated_data` cumple exactamente el papel del contexto de cifrado.
-
-**La caché no es opcional.** Tink no trae caché de material criptográfico; el objeto `Aead` derivado se cachea por tenant en memoria del proceso, con TTL, límite de mensajes y de bytes, y **carga atómica**. Sin ella, la latencia de la llamada a Cloud KMS por operación hace inviable el sistema.
-
-> **Advertencia de plataforma:** Tink existe en Java, Go, Python, C++ y Objective-C. **La versión JavaScript/TypeScript fue descontinuada.** Para este producto es irrelevante porque el núcleo es Python 3.14, pero es un bloqueante real para cualquier componente auxiliar en Node.js, que necesitaría un *sidecar* en Go o Java, o implementar el sobre directamente contra la API de Cloud KMS.
+Lo define el [ADR-0022](adr/0022-cifrado-de-campos-propio-en-google.md): `AesGcmFieldCipher` cifra campo a campo y firma el registro; `FirestoreKeyProvider` guarda la clave versionada de cada tenant en Firestore, envuelta por su llave de Cloud KMS, y la cachea en proceso con carga atómica.
 
 ### 7.3 Firma de registro en el adaptador GCP
 
