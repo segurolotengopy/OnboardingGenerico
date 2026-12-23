@@ -143,3 +143,21 @@ def test_an_incomplete_command_does_nothing(argv: list[str]) -> None:
     with pytest.raises(SystemExit) as caught:
         jobs.main(argv)
     assert caught.value.code != 0
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["expire", "valor-secreto"],
+        ["purge", "--tenant-id", "acme", "--otro=valor-secreto"],
+        ["valor-secreto"],
+    ],
+)
+def test_the_arguments_of_a_bad_command_are_not_printed(
+    argv: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit) as caught:
+        jobs.main(argv)
+    assert caught.value.code == 2
+    captured = capsys.readouterr()
+    assert "valor-secreto" not in captured.out + captured.err

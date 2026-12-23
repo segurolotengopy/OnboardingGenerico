@@ -278,3 +278,27 @@ def test_a_weak_rsa_key_is_rejected_even_if_the_jwks_publishes_it() -> None:
     config = _config()
     _rejected(_verifier(jwks, config), _token(weak))
     assert config.asked == []
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [{"iat": None}, {"exp": int(time.time()) + 3_600 + 120}],
+)
+def test_a_token_without_iat_or_that_lives_too_long_is_rejected(
+    overrides: dict[str, Any],
+) -> None:
+    config = _config()
+    _rejected(_verifier(config=config), _token(**overrides))
+    assert config.asked == []
+
+
+def test_a_token_of_the_documented_lifetime_is_accepted() -> None:
+    now = int(time.time())
+    assert _verifier().verify(_token(iat=now, exp=now + 3_600))
+
+
+@pytest.mark.parametrize("value", [None, 7, ["acme"], {"tenant": "acme"}, ""])
+def test_a_tenant_map_value_that_is_not_text_denies(value: Any) -> None:
+    config = _config()
+    config.mapping = {f"google/clients/{SUBJECT}/tenant_id": value}
+    _rejected(_verifier(config=config), _token())

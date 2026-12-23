@@ -34,6 +34,10 @@ _logger = get_logger("adapters.gcp.identity")
 
 #: El `sub` forma parte de una clave de configuración: sin `/`, `:` ni otros separadores.
 _SUBJECT_RE: Final[re.Pattern[str]] = re.compile(r"[0-9A-Za-z_-]{1,255}")
+#: Vida máxima admitida de un token (`exp - iat`). Google documenta que los tokens de identidad de
+#: una cuenta de servicio valen una hora
+#: (https://docs.cloud.google.com/docs/authentication/token-types, consultado el 23/12/2026).
+MAX_TOKEN_LIFETIME_SECONDS: Final[int] = 3_600
 
 
 class GoogleTokenVerifier(OidcTokenVerifier):
@@ -63,7 +67,7 @@ class GoogleTokenVerifier(OidcTokenVerifier):
             issuer=issuer,
             audience=audience,
             jwks_url=jwks_uri,
-            required_claims=("exp", "iss", "aud", "sub"),
+            required_claims=("exp", "iss", "aud", "sub", "iat"),
             fetch_jwks=fetch_jwks,
             clock=clock,
             logger=_logger,
@@ -75,6 +79,8 @@ class GoogleTokenVerifier(OidcTokenVerifier):
         # Audiencia exacta: PyJWT admitiría una lista que además nombre a otros destinos.
         if claims.get("aud") != self._audience:
             raise RejectedTokenError("audience")
+        if claims["exp"] - claims["iat"] > MAX_TOKEN_LIFETIME_SECONDS:
+            raise RejectedTokenError("lifetime")
         subject = claims.get("sub")
         if not isinstance(subject, str) or not _SUBJECT_RE.fullmatch(subject):
             raise RejectedTokenError("subject")
@@ -82,7 +88,7 @@ class GoogleTokenVerifier(OidcTokenVerifier):
             tenant = self._config.get(f"google/clients/{subject}/tenant_id")
         except Exception:
             raise RejectedTokenError("tenant_lookup") from None
-        if tenant is None:
+        if not isinstance(tenant, str) or not tenant:
             raise RejectedTokenError("unmapped_subject")
         try:
             tenant_id = TenantId(tenant)

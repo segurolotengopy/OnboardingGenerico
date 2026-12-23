@@ -15,7 +15,9 @@ quedó sin completar.
 from __future__ import annotations
 
 import argparse
+import sys
 from collections.abc import Sequence
+from typing import NoReturn
 
 from ...observability import get_logger
 from .entrypoints import expire_sessions_job, purge_job, retention_sweep_job
@@ -23,8 +25,16 @@ from .entrypoints import expire_sessions_job, purge_job, retention_sweep_job
 _logger = get_logger("handlers.gcp.jobs")
 
 
+class _QuietParser(argparse.ArgumentParser):
+    """No repite en el error lo que recibió: un argumento puede traer un dato sensible."""
+
+    def error(self, message: str) -> NoReturn:
+        self.print_usage(sys.stderr)
+        self.exit(2, f"{self.prog}: argumentos no válidos\n")
+
+
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="onboarding_generico.handlers.gcp.jobs")
+    parser = _QuietParser(prog="onboarding_generico.handlers.gcp.jobs")
     commands = parser.add_subparsers(dest="job", required=True)
     purge = commands.add_parser("purge", help="purga de un inquilino o de una sesión")
     purge.add_argument("--tenant-id", required=True)

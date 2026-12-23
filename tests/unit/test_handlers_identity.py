@@ -455,6 +455,10 @@ def test_gcp_the_host_header_does_not_change_the_permission(
     status, payload = _gcp("/v1/sessions", _CREATE_BODY, headers)
     assert status == 201, payload
 
+def test_gcp_healthz_does_not_reveal_the_adapters() -> None:
+    _, payload = _gcp("/healthz", {}, {}, method="GET")
+    assert payload == {"status": "ok"}
+
 
 @pytest.mark.parametrize("missing", ["oidc_issuer", "oidc_audience", "oidc_jwks_uri"])
 def test_gcp_does_not_start_without_identity_configuration(

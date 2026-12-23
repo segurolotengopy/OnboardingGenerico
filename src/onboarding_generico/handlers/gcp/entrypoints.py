@@ -193,7 +193,8 @@ def create_app() -> Any:
 
     @app.get("/healthz")
     async def healthz() -> dict[str, Any]:
-        return {"status": "ok", "adapters": container.describe()}
+        # Sin identidad: no dice qué hay detrás.
+        return {"status": "ok"}
 
     @app.post("/v1/sessions", status_code=201)
     async def create_session(payload: dict[str, Any], request: Request) -> dict[str, Any]:
