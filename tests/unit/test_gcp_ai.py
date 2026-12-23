@@ -111,7 +111,7 @@ ERRORS = [
 class _FakeAnthropic:
     def __init__(self, content: Any, error: Exception | None = None) -> None:
         self.content, self.error = content, error
-        self.stop_reason = "tool_use"
+        self.stop_reason: str | None = "tool_use"
         self.clients: list[dict[str, Any]] = []
         self.calls: list[dict[str, Any]] = []
         self.messages = self
@@ -252,9 +252,15 @@ def test_a_malformed_answer_breaks_the_contract(
         _extract(_llm(monkeypatch, _FakeAnthropic(content)), FRONT)
 
 
-def test_a_truncated_answer_breaks_the_contract(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    "stop_reason",
+    ["max_tokens", "refusal", "model_context_window_exceeded", "end_turn", "desconocido", None],
+)
+def test_only_a_tool_use_stop_reason_is_accepted(
+    monkeypatch: pytest.MonkeyPatch, stop_reason: str | None
+) -> None:
     fake = _FakeAnthropic(_tool(CLAIMS))
-    fake.stop_reason = "max_tokens"
+    fake.stop_reason = stop_reason
     with pytest.raises(ProviderContractViolationError):
         _extract(_llm(monkeypatch, fake), FRONT)
 

@@ -247,7 +247,7 @@ class ClaudeOnVertexLlm(LlmPort):
         if (
             len(calls) != 1
             or getattr(calls[0], "name", "") != _TOOL_NAME
-            or getattr(response, "stop_reason", "") == "max_tokens"
+            or getattr(response, "stop_reason", "") != "tool_use"
             or not _conforms(getattr(calls[0], "input", None), schema)
         ):
             raise ProviderContractViolationError(
