@@ -165,6 +165,15 @@ def _set_attributes(client: _Client, **attributes: Any) -> None:
     )
 
 
+def _age(client: _Client, *, years: int) -> None:
+    session = client.session()
+    created = session.created_at.replace(year=session.created_at.year - years)
+    client.c.sessions.save(
+        replace(session, created_at=created, version=session.version + 1),
+        expected_version=session.version,
+    )
+
+
 def _configure(client: _Client, **config: Any) -> None:
     client.c.config.register_tenant(client.tenant, config)  # type: ignore[attr-defined]
 
@@ -510,3 +519,20 @@ def test_a_restricted_file_admits_no_second_decision(approved: _Client) -> None:
 
     assert approved.session() == before
     assert approved.c.sessions.audit_trail(approved.tenant, SessionId(approved.session_id)) == trail
+
+
+def test_an_impossible_end_date_fails_that_file_and_the_sweep_goes_on(client: _Client) -> None:
+    _approved(client)
+    _set_attributes(client, relationship_ended_at="9999-12-31T00:00:00+00:00")
+    _age(client, years=20)
+    second = _Client(client.c, client.tenant)
+    second.document("DOC_FRONT")
+    other = _approved(second)
+    _age(other, years=20)
+    _set_attributes(other, relationship_ended_at=other.session().created_at.isoformat())
+
+    result = _purge(client, sweep=True)
+
+    assert result.failed == (client.session_id,)
+    assert client.session().state is SessionState.RETAINED
+    assert result.sessions_purged == (other.session_id,)

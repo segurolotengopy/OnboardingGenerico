@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 
 from onboarding_generico.domain.retention import RetentionPolicy
-from onboarding_generico.errors import ConfigurationError
+from onboarding_generico.errors import ConfigurationError, ValidationError
 
 CREATED = datetime(2026, 1, 10, 12, 0, tzinfo=UTC)
 ENDED = datetime(2027, 5, 1, 8, 30, tzinfo=UTC)
@@ -105,3 +105,10 @@ def test_the_listing_bound_never_leaves_out_an_expired_file(now: datetime) -> No
         assert deadline is not None
         if deadline <= now:
             assert created < policy.created_before(now)
+
+
+def test_an_end_date_beyond_the_calendar_is_a_validation_error() -> None:
+    far = datetime(9999, 12, 31, tzinfo=UTC)
+
+    with pytest.raises(ValidationError):
+        RetentionPolicy(regulated=True, years=5).purgeable_from(CREATED, far)

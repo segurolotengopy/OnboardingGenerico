@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Final
 
-from ..errors import ConfigurationError
+from ..errors import ConfigurationError, ValidationError
 
 #: Años por jurisdicción. Sin verificar con asesoría legal (ver la advertencia del módulo).
 #: El comercio solo puede alargarlos.
@@ -71,10 +71,18 @@ class RetentionPolicy:
         return cls(regulated=True, years=years)
 
     def purgeable_from(self, created_at: datetime, ended_at: datetime | None) -> datetime | None:
-        """Desde cuándo se puede purgar el expediente; `None` si no hay fin de relación."""
+        """Desde cuándo se puede purgar el expediente; `None` si no hay fin de relación.
+
+        Una fecha tan lejana que el plazo sale del calendario es un dato inválido.
+        """
         if ended_at is None:
             return None
-        return _add_years(max(created_at, ended_at), self.years)
+        try:
+            return _add_years(max(created_at, ended_at), self.years)
+        except (ValueError, OverflowError) as exc:
+            raise ValidationError(
+                "fecha de fin de relación fuera de rango", field="relationship_ended_at"
+            ) from exc
 
     def created_before(self, now: datetime) -> datetime:
         """Cota exclusiva de creación: un expediente creado después no puede haber vencido."""
