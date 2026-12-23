@@ -3180,3 +3180,46 @@ def test_with_the_switch_off_a_person_settles_the_match(
     )
     assert resolution.outcome == outcome
     assert resolution.session_state == str(SessionState.RETAINED)
+
+
+@pytest.mark.parametrize("assigned", [False, True], ids=["pendiente", "asignado"])
+def test_a_session_in_review_is_only_settled_by_the_reviewer(
+    container: Container, tenant: TenantId, upload: Any, assigned: bool
+) -> None:
+    off = dataclasses.replace(container.settings, document_face_auto_match=False)
+    object.__setattr__(container, "settings", off)
+    session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id)
+    _submit_selfie(container, tenant, upload, session_id)
+    opened = _resolve(container, tenant, session_id)
+    container.authorization.grant(TEST_PRINCIPAL, tenant, ["review:read", "review:resolve"])
+    review = HandleManualReview(container)
+    assign = AssignCaseCommand(tenant_id=tenant.value, reviewer="ana", principal=TEST_PRINCIPAL)
+    case = review.assign_next(assign) if assigned else None
+    before = container.sessions.get(tenant, SessionId(session_id))
+    trail = container.sessions.audit_trail(tenant, SessionId(session_id))
+    again = ResolveDecisionCommand(
+        tenant_id=tenant.value, session_id=session_id, principal=TEST_PRINCIPAL
+    )
+
+    for switch_on in (False, True):
+        settings = dataclasses.replace(off, document_face_auto_match=switch_on)
+        object.__setattr__(container, "settings", settings)
+        with pytest.raises(DomainError, match="revisión humana") as error:
+            ResolveDecision(container).execute(again)
+        assert error.value.http_status == 409
+    assert container.sessions.get(tenant, SessionId(session_id)) == before
+    assert container.sessions.audit_trail(tenant, SessionId(session_id)) == trail
+
+    case = case or review.assign_next(assign)
+    assert case is not None and case.case_id == opened.review_case_id
+    resolution = review.resolve(
+        ResolveCaseCommand(
+            tenant_id=tenant.value,
+            case_id=case.case_id,
+            reviewer="ana",
+            outcome="APPROVED",
+            principal=TEST_PRINCIPAL,
+        )
+    )
+    assert resolution.session_state == str(SessionState.RETAINED)

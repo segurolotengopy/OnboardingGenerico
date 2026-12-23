@@ -105,6 +105,7 @@ class ResolveDecision:
             self._c.authorization.assert_authorized(command.principal, tenant_id, "session:decide")
             session = self._c.sessions.get(tenant_id, session_id)
             self._assert_single_decision(session)
+            self._assert_not_in_review(session)
             self._assert_alive(session)
             self._assert_no_open_steps(session)
             self._assert_not_evaluating(session)
@@ -205,6 +206,15 @@ class ResolveDecision:
                 state=str(session.state),
             )
         session.assert_not_expired()
+
+    @staticmethod
+    def _assert_not_in_review(session: OnboardingSession) -> None:
+        """Con un caso de revisión, solo la resolución del revisor decide la sesión."""
+        if session.state in {SessionState.PENDING_REVIEW, SessionState.IN_REVIEW}:
+            raise DomainError(
+                "la sesión espera la revisión humana: la decide el revisor",
+                state=str(session.state),
+            )
 
     @staticmethod
     def _assert_no_open_steps(session: OnboardingSession) -> None:
