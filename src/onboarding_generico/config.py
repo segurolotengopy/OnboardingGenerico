@@ -84,6 +84,15 @@ def _get_float(
     return value
 
 
+def _client_ids(env: Mapping[str, str], value: str) -> tuple[str, ...]:
+    """Lista separada por comas. Definida pero sin elementos es un error, no «cualquiera»."""
+    name = ENV_PREFIX + "COGNITO_ALLOWED_CLIENT_IDS"
+    items = tuple(item.strip() for item in value.split(",") if item.strip())
+    if env.get(name, "") and not items:
+        raise ConfigurationError(f"{name} está definida pero no contiene clientes", variable=name)
+    return items
+
+
 @dataclass(frozen=True, slots=True)
 class Settings:
     """Configuración inmutable del proceso."""
@@ -94,6 +103,12 @@ class Settings:
     service_name: str = "onboarding-generico"
     #: Proyecto de GCP. Vacío con `cloud_provider` distinto de `gcp`.
     gcp_project: str = ""
+
+    # Identidad (AWS)
+    #: Grupo de usuarios de Cognito que emite los tokens. Vacío: el autorizador deniega todo.
+    cognito_user_pool_id: str = ""
+    #: Clientes de aplicación admitidos. Vacío: cualquier cliente del grupo.
+    cognito_allowed_client_ids: tuple[str, ...] = ()
 
     # Observabilidad
     log_level: str = "INFO"
@@ -195,6 +210,10 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         region=_get(source, "REGION", "us-east-1"),
         service_name=_get(source, "SERVICE_NAME", "onboarding-generico"),
         gcp_project=_get(source, "GCP_PROJECT", ""),
+        cognito_user_pool_id=_get(source, "COGNITO_USER_POOL_ID", ""),
+        cognito_allowed_client_ids=_client_ids(
+            source, _get(source, "COGNITO_ALLOWED_CLIENT_IDS", "")
+        ),
         log_level=_get(source, "LOG_LEVEL", "INFO").upper(),
         redact_pii=_get_bool(source, "REDACT_PII", True),
         telemetry_enabled=_get_bool(source, "TELEMETRY_ENABLED", True),
