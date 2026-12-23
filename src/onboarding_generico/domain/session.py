@@ -709,6 +709,16 @@ class OnboardingSession:
         """Limitación del tratamiento (art. 18 GDPR). **No es un borrado.**"""
         return self.transition_to(SessionState.BLOCKED)
 
+    def claim_for_purge(self) -> OnboardingSession:
+        """Reserva la sesión antes de borrar nada: se guarda con la versión leída.
+
+        Sin decisión, la cancela; si ya estaba cerrada, solo avanza la versión. Quien tenga
+        una copia anterior ya no puede guardarla.
+        """
+        if self.state in UNDECIDED_STATES:
+            return self.transition_to(SessionState.CANCELLED)
+        return replace(self, version=self.version + 1)
+
     def purge(self, *, now: datetime | None = None) -> OnboardingSession:
         """Marca de purga: el registro mínimo del alta, sin datos personales.
 

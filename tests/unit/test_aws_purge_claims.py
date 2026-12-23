@@ -169,6 +169,11 @@ def test_an_exhausted_audit_conflict_is_reported_and_the_sweep_continues(
                 raise AuditSequenceConflictError("ocupada", sequence=event.sequence)
             return real.append_audit_event(event)
 
+        def save_with_audit(self, session: Any, events: Any, **kwargs: Any) -> Any:
+            if session.session_id.value == first:
+                raise AuditSequenceConflictError("ocupada", sequence=events[0].sequence)
+            return real.save_with_audit(session, events, **kwargs)
+
         def __getattr__(self, name: str) -> Any:
             return getattr(real, name)
 

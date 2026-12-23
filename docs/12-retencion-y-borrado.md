@@ -290,7 +290,7 @@ El orden no es arbitrario:
 
 | Paso | Por qué en ese orden |
 |---|---|
-| 1. Registrar `INICIO_PURGA` con el inventario | Si el proceso muere a mitad, el inventario permite reconciliar qué faltó |
+| 1. **Reservar la sesión** y registrar `INICIO_PURGA` en el mismo guardado con versión | Una sesión sin decisión pasa a `CANCELLED`; una ya cerrada solo avanza de versión. Si otro escritor ganó (por ejemplo, una decisión), no se borra nada. Si el proceso muere a mitad, la sesión sigue purgable por reintento y por el barrido |
 | 2. Borrar objetos | Es la operación más lenta y la más propensa a fallo parcial. Hacerla primero deja la tabla como registro de qué debía borrarse. En AWS, `delete_prefix` recorre los dos depósitos (documentos y biometría), borra **todas las versiones y los marcadores de borrado** de cada objeto, en lotes de hasta 1000, y no sale de `tenants/<t>/`; si queda algún error lanza una excepción en vez de devolver un conteo parcial |
 | 3. **Verificar** ausencia | Un borrado no verificado no es un borrado. Se comprueba con `HEAD` y se confirma que el soft-delete está desactivado en el bucket |
 | 4. Destruir la DEK del titular | Tras este paso, cualquier objeto residual es irrecuperable. Es la garantía real |
@@ -298,7 +298,7 @@ El orden no es arbitrario:
 | 5. Guardar la **marca de purga** y registrar `FIN_PURGA` en el mismo acto | El expediente se reemplaza, con el guardado normal y bloqueo optimista, por un registro mínimo del alta: identificador, inquilino, estado `PURGED`, fechas, versión y la clasificación del flujo (país, tipo de documento, nivel, especificación). El sujeto pasa a la constante `purged`; no quedan referencia externa, pasos, artefactos, evidencias ni atributos salvo `purged_at`. Al guardarse sin referencia externa, se limpia el índice por referencia. La marca no lleva vencimiento |
 | 6. Idempotencia | Una sesión que ya es marca se omite y se informa en `skipped_purged`; si dos purgas coinciden, la que pierde por versión relee, ve `PURGED` y la omite. El registro de que la sesión existió y fue purgada **sobrevive**, sin PII |
 
-La operación `delete_session_data` ya no existe en el puerto: purgar es guardar la marca, no borrar la fila. `INICIO_PURGA` (`PURGE_REQUESTED`) se registra antes de borrar los objetos y `FIN_PURGA` (`PURGE_COMPLETED`) va junto con la marca, de modo que sin la constancia la marca no se guarda y la purga se puede repetir.
+La operación `delete_session_data` ya no existe en el puerto: purgar es guardar la marca, no borrar la fila. `INICIO_PURGA` (`PURGE_REQUESTED`) se registra, en el guardado que reserva la sesión, antes de borrar los objetos y `FIN_PURGA` (`PURGE_COMPLETED`) va junto con la marca, de modo que sin la constancia la marca no se guarda y la purga se puede repetir.
 
 ### 6.5 Crypto-shredding y sus plazos
 

@@ -151,30 +151,41 @@ class PurgeTenantData:
                     self._erase_derived_data(tenant_id, session.session_id)
                 continue
             # Las transiciones se validan antes de borrar nada: un expediente decidido y sin
-            # sellar no se purga. Sin decisión, primero se cancela, en el mismo guardado.
+            # sellar no se purga. Sin decisión, primero se cancela.
             cancelled = session.state in UNDECIDED_STATES
-            closing = session.transition_to(SessionState.CANCELLED) if cancelled else session
-            marker = closing.purge()
+            claimed = session.claim_for_purge()
+            marker = claimed.purge()
             if command.dry_run:
                 purged.append(session.session_id.value)
                 continue
 
             audit = PendingAudit(self._c.sessions, tenant_id, session.session_id)
-            # La intención queda constando antes de borrar los objetos.
             audit.append(
                 EventType.PURGE_REQUESTED,
                 actor=command.principal,
                 attributes={"previous_state": str(session.state)},
             )
+            if cancelled:
+                audit.append(
+                    EventType.SESSION_STATE_CHANGED,
+                    actor=command.principal,
+                    attributes={
+                        "previous_state": str(session.state),
+                        "state": str(SessionState.CANCELLED),
+                        "reason": "erasure_requested",
+                    },
+                )
             try:
-                audit.flush()
+                # Nada se borra sin haber ganado antes un guardado con versión: desde aquí
+                # ninguna decisión ni envío con una copia anterior puede guardar.
+                audit.commit(claimed, expected_version=session.version)
                 deleted = self._c.storage.delete_prefix(
                     tenant_id, f"sessions/{session.session_id.value}/"
                 )
                 objects_deleted += deleted
                 # Después del borrado: una dirección de subida aún vigente no debe poder dejar
                 # contenido. La marca de purga ya no tiene las claves, así que se sellan antes.
-                sealed = self._seal_uploads(tenant_id, session)
+                sealed = self._seal_uploads(tenant_id, claimed)
                 # Va antes de la marca: un fallo deja la sesión sin marcar y se repite.
                 self._erase_derived_data(tenant_id, session.session_id)
                 if not sealed:
@@ -183,27 +194,19 @@ class PurgeTenantData:
                     continue
                 # La marca reemplaza al expediente con el guardado normal, junto con el último
                 # evento: sin la constancia la marca no se guarda y la purga se puede repetir.
-                if cancelled:
-                    audit.append(
-                        EventType.SESSION_STATE_CHANGED,
-                        actor=command.principal,
-                        attributes={
-                            "previous_state": str(session.state),
-                            "state": str(SessionState.CANCELLED),
-                            "reason": "erasure_requested",
-                        },
-                    )
                 audit.append(
                     EventType.PURGE_COMPLETED,
                     actor=command.principal,
                     attributes={"objects_deleted": deleted},
                 )
-                audit.commit(marker, expected_version=session.version)
+                audit.commit(marker, expected_version=claimed.version)
             except ConcurrencyError:
                 current = self._c.sessions.find(tenant_id, session.session_id)
                 if current is not None and current.state is SessionState.PURGED:
                     # Otra purga cerró la misma sesión mientras esta borraba los objetos.
                     already_purged.append(session.session_id.value)
+                elif current is not None and current.state is SessionState.BLOCKED:
+                    blocked.append(session.session_id.value)
                 else:
                     # Se sigue con las demás y se informa: no se pierde el resultado parcial.
                     _logger.warning("conflicto de escritura durante la purga: queda sin purgar")
