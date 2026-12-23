@@ -24,6 +24,8 @@ from .identity import normalize_id_number, normalize_text
 _ROUNDING: Final[float] = 0.00011
 #: Cuánto puede salirse de la imagen la caja de un rostro cortado por el borde.
 _FACE_OVERFLOW: Final[float] = 0.05
+#: Error de coma flotante admitido en los bordes de la proporción del rostro.
+_FLOAT_ERROR: Final[float] = 1e-9
 
 _DMY = re.compile(r"(?<!\d)(?=(\d{1,2})[ ./-]{1,3}(\d{1,2})[ ./-]{1,3}(\d{4})(?!\d))")
 _YMD = re.compile(r"(?<!\d)(?=(\d{4})[ ./-]{1,3}(\d{1,2})[ ./-]{1,3}(\d{1,2})(?!\d))")
@@ -148,7 +150,11 @@ def check_faces(area: BoundingBox | None, faces: Sequence[BoundingBox] | None) -
     # La proporción se mide contra la región ampliada sin recortar a la imagen.
     expanded = (area.width + 2 * margin_x) * (area.height + 2 * margin_y)
     ratio = max(face.width * face.height for face in faces) / expanded
-    if not PORTRAIT_POLICY.min_face_ratio <= ratio <= PORTRAIT_POLICY.max_face_ratio:
+    if not (
+        PORTRAIT_POLICY.min_face_ratio - _FLOAT_ERROR
+        <= ratio
+        <= PORTRAIT_POLICY.max_face_ratio + _FLOAT_ERROR
+    ):
         return DocumentFaceCheck.IMPLAUSIBLE_SIZE
     return DocumentFaceCheck.INSIDE
 

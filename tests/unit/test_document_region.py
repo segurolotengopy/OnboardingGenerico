@@ -253,3 +253,10 @@ def test_a_diagonal_line_across_the_image_locates_nothing() -> None:
         ),
     )
     assert check is DocumentFaceCheck.NO_GEOMETRY
+
+
+@pytest.mark.parametrize("ratio", [0.01, 0.25])
+def test_the_exact_edges_of_the_face_ratio_are_inside(ratio: float) -> None:
+    expanded = (AREA.width * 2.2) * (AREA.height * 2.2)
+    face = BoundingBox(0.40, 0.30, 0.20, ratio * expanded / 0.20)
+    assert check_faces(AREA, [face]) is DocumentFaceCheck.INSIDE
