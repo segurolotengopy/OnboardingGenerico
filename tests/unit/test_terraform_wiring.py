@@ -1061,6 +1061,8 @@ def test_aws_only_empty_seal_markers_expire_after_a_day() -> None:
         if re.search(r"(?m)^\s*id\s*=", rule)
     }
     seal = rules["expire-empty-seal-markers"]
+    for rule in (seal, rules["expired-delete-markers"]):
+        assert _attribute(rule, "status") == '"Enabled"'
     assert re.sub(r"\s+", "", _block(seal, "filter")) == "object_size_less_than=1"
     assert _attribute(_block(seal, "expiration"), "days") == "1"
     assert _attribute(_block(seal, "noncurrent_version_expiration"), "noncurrent_days") == "1"
@@ -1081,3 +1083,12 @@ def test_aws_a_single_failed_expiry_sweep_raises_the_alarm() -> None:
     variables = _aws("observability", "variables.tf")
     threshold = _block(variables, 'variable "lambda_error_threshold"')
     assert _attribute(threshold, "default") == "0"
+
+
+@pytest.mark.parametrize("env", _ENVS)
+def test_aws_every_tenant_reaches_the_modules(env: str) -> None:
+    for module, expected in (
+        ("aws_compute", "keys(var.tenants)"),
+        ("aws_identity", "toset(keys(var.tenants))"),
+    ):
+        assert _attribute(_env_module(env, module), "tenant_ids") == expected, module
