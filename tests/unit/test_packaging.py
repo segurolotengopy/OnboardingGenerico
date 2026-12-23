@@ -82,7 +82,24 @@ def test_the_target_comes_from_terraform(tmp_path: Path) -> None:
     command = builder.pip_command(tmp_path, version, architecture)
     assert command[command.index("--python-version") + 1] == version
     assert f"manylinux2014_{builder.PLATFORMS[architecture]}" in command
-    assert set(builder.aws_requirements()) <= set(command)
+    assert "--require-hashes" in command
+    lock = builder.requirements_file(architecture)
+    assert command[command.index("--requirement") + 1] == str(lock)
+    assert not set(builder.aws_requirements()) & set(command)
+
+
+def test_the_constraints_pin_and_hash_every_dependency() -> None:
+    text = builder.requirements_file(builder.terraform_target()[1]).read_text(encoding="utf-8")
+    blocks = [b for b in re.split(r"\n(?=\S)", text) if b and not b.startswith("#")]
+    assert all(re.match(r"[\w.-]+==[\w.]+ \\\n\s+--hash=sha256:[0-9a-f]{64}", b) for b in blocks)
+    pinned = {b.split("==")[0].lower() for b in blocks}
+    wanted = {re.match(r"[\w.-]+", r)[0].lower() for r in builder.aws_requirements()}
+    assert wanted <= pinned
+
+
+def test_without_constraints_nothing_is_downloaded(tmp_path: Path) -> None:
+    with pytest.raises(builder.BuildError, match="uv pip compile"):
+        builder.requirements_file("x86_64", tmp_path)
 
 
 def test_an_environment_override_stops_the_build(tmp_path: Path) -> None:

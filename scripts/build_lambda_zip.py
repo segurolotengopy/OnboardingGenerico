@@ -8,13 +8,21 @@ extra `aws`; cada función elige su manejador con `handler`
 La versión de Python y la arquitectura se leen de los valores por defecto del módulo
 `infra/terraform/modules/aws/compute`. Si un entorno los sobrescribe, el script se detiene.
 
-El zip es reproducible: con las mismas entradas da los mismos bytes. Las versiones de las
-dependencias no están fijadas, así que dos descargas en fechas distintas pueden diferir.
-El artefacto se firma después con AWS Signer (guía 16, sección 4.5.1).
+Las dependencias salen solo de `deploy/lambda/requirements-aws-<arquitectura>.txt`, con
+versiones fijas y hashes (`--require-hashes`): lo que se firma es lo que se revisó. El zip es
+reproducible: con las mismas entradas da los mismos bytes. El artefacto se firma después con
+AWS Signer (guía 16, sección 4.5.1).
+
+Para actualizar las restricciones (por ejemplo, al cambiar el extra `aws`), desde
+`deploy/lambda/`:
+
+    uv pip compile ../../pyproject.toml --extra aws --generate-hashes --python-version 3.14 \
+        --python-platform aarch64-manylinux_2_34 --only-binary :all: --no-header \
+        --output-file requirements-aws-arm64.txt
 
 Uso:
     python scripts/build_lambda_zip.py --output dist/lambda/onboarding-aws.zip
-    python scripts/build_lambda_zip.py --deps-dir DIR   # dependencias ya instaladas, sin red
+    python scripts/build_lambda_zip.py --deps-dir DIR   # solo pruebas: sin red ni hashes
 """
 
 from __future__ import annotations
@@ -76,6 +84,17 @@ def aws_requirements(root: Path = ROOT) -> list[str]:
     return [*project.get("dependencies", []), *project["optional-dependencies"]["aws"]]
 
 
+def requirements_file(architecture: str, root: Path = ROOT) -> Path:
+    """Restricciones con hashes de la arquitectura. Sin ellas no se descarga nada."""
+    path = root / "deploy" / "lambda" / f"requirements-aws-{architecture}.txt"
+    if not path.is_file():
+        raise BuildError(
+            f"falta {path.relative_to(root)}: genérelo con `uv pip compile --generate-hashes` "
+            "(ver la ayuda de este script)"
+        )
+    return path
+
+
 def pip_command(target: Path, python_version: str, architecture: str) -> list[str]:
     """Instalación de ruedas binarias para el runtime de destino, no para este equipo."""
     command = [sys.executable, "-m", "pip", "install", "--target", str(target)]
@@ -83,7 +102,7 @@ def pip_command(target: Path, python_version: str, architecture: str) -> list[st
         command += ["--platform", f"{tag}_{PLATFORMS[architecture]}"]
     command += ["--implementation", "cp", "--python-version", python_version]
     command += ["--only-binary=:all:", "--disable-pip-version-check"]
-    return [*command, *aws_requirements()]
+    return [*command, "--require-hashes", "--requirement", str(requirements_file(architecture))]
 
 
 def _included(relative: Path) -> bool:
@@ -138,7 +157,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--deps-dir",
         type=Path,
-        help="Dependencias ya instaladas para el runtime de destino (no usa la red).",
+        help="Solo pruebas: dependencias ya instaladas, sin comprobar hashes.",
     )
     args = parser.parse_args(argv)
 
@@ -146,6 +165,10 @@ def main(argv: list[str] | None = None) -> int:
         python_version, architecture = terraform_target()
         print(f"Destino según Terraform: Python {python_version}, {architecture}")
         if args.deps_dir is not None:
+            print(
+                "AVISO: --deps-dir no comprueba hashes: no firme ni publique este zip.",
+                file=sys.stderr,
+            )
             names = build_zip(args.deps_dir, args.output)
         else:
             with tempfile.TemporaryDirectory() as temporary:

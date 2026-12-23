@@ -20,11 +20,22 @@ python scripts/seed_tenant.py --env dev --region REGION --specs-bucket DEPOSITO 
     --spec flujo.json            # agregar --apply para escribir
 ```
 
-- Escribe el catálogo de capacidades y los vínculos del inquilino (según los pasos de la especificación), los permisos de los clientes y de `svc-gdpr` (`tenant:purge`), la especificación validada y la configuración, en ese orden.
-- Sin `--apply` no escribe. Repetirlo con los mismos datos no cambia nada.
-- Si algo ya existe y es distinto (`difiere`), no escribe ningún ítem; `--overwrite` lo reemplaza. Lo marcado como `bloqueado` (una versión ya publicada, o la cobertura del catálogo de plataforma) no se reemplaza nunca.
+- Escribe el catálogo de capacidades y los vínculos del inquilino (según los pasos de la especificación), los permisos de los clientes y de `svc-gdpr` (`tenant:purge`), la especificación validada y la configuración, en ese orden. Si se corta, repetirlo completa lo que falta.
+- Sin `--apply` no escribe. Repetirlo con los mismos datos no cambia nada. Muestra las acciones que se agregan (`+`) y se quitan (`-`) en cada concesión.
+- **La especificación se publica en el alcance del inquilino**, aunque el archivo diga `GLOBAL`.
+- Si algo ya existe y es distinto (`difiere`), no escribe ningún ítem; `--overwrite` lo reemplaza. Lo marcado como `bloqueado` (una versión ya publicada, un proveedor inactivo o una resolución que quedaría ambigua o sin proveedor) no se reemplaza con `--overwrite`, y el script termina con código 1.
+- El catálogo es de toda la plataforma y solo crece: a un proveedor existente se le agregan países o documentos (`ampliar`) sin borrar ni cambiar filas.
 - No crea claves ni llama a KMS.
-- **No escribe el vínculo cliente → inquilino** (`PLATFORM#CONFIG` / `KEY#cognito/clients/<cliente>/tenant_id`): el paquete todavía no tiene un adaptador para eso. Sin ese ítem, Cognito no emite token. El script lo lista como pendiente, junto con `OG_TENANT_IDS` y, en los planes dedicados, `OG_DEDICATED_KEY_TENANTS`.
+- El vínculo de cada cliente de Cognito con su inquilino lo escribe Terraform, que crea los clientes; este script no lo escribe.
+
+| Opción | Para qué |
+|---|---|
+| `--global-spec` | Publica la especificación en `GLOBAL`. **Afecta a todos los inquilinos.** Antes comprueba a cada uno de `OG_TENANT_IDS` y de `--existing-tenant`, además de los que tienen especificación propia; sin esa lista no publica |
+| `--existing-tenant <id>` | Agrega un inquilino dado de alta a esa comprobación (repetible). Un inquilino que no figure en ninguna parte no se comprueba |
+| `--overwrite` | Reemplaza lo que difiere. No cambia `active` |
+| `--reactivate` | Reactiva un inquilino suspendido |
+| `--reactivate-provider <id>` | Reactiva un proveedor inactivo del catálogo (repetible) |
+| `--allow-dual-role` | Admite un mismo cliente como solicitante y revisor (rompe la separación de funciones) |
 
 ## Empaquetado de las funciones Lambda
 
@@ -34,7 +45,9 @@ python scripts/seed_tenant.py --env dev --region REGION --specs-bucket DEPOSITO 
 python scripts/build_lambda_zip.py --output dist/lambda/onboarding-aws.zip
 ```
 
-El mismo zip sirve a todas; el `handler` de cada función es `onboarding_generico.handlers.aws.lambda_handlers.<nombre>`. El zip se firma antes de publicarlo (guía de despliegue en AWS, sección 4.5.1). Las versiones de las dependencias no están fijadas: con las mismas dependencias el zip es idéntico byte a byte, pero dos descargas en fechas distintas pueden diferir.
+El mismo zip sirve a todas; el `handler` de cada función es `onboarding_generico.handlers.aws.lambda_handlers.<nombre>`. El zip se firma antes de publicarlo (guía de despliegue en AWS, sección 4.5.1).
+
+Las dependencias salen solo de `deploy/lambda/requirements-aws-arm64.txt`, con versiones fijas y hashes (`--require-hashes`). El comando para regenerarlo está en la ayuda del script. `--deps-dir` es solo para pruebas: no comprueba hashes.
 
 **Funciones de imagen** (`deploy/docker/Dockerfile.lambda`). `HANDLER` es el nombre de la función en `lambda_handlers`:
 
@@ -44,3 +57,11 @@ docker build --platform linux/amd64 -f deploy/docker/Dockerfile.lambda \
 ```
 
 La imagen instala solo el extra `aws`: no incluye las bibliotecas de visión artificial.
+
+### Qué sirve cada artefacto
+
+| Manejador | Zip firmado | Imagen |
+|---|---|---|
+| `lambda_authorizer`, `pre_token_generation`, `api_sessions`, `gdpr_purge`, `composer` | sí | sí, con `HANDLER` |
+| `step_dispatch` | incluido, pero todavía no está implementado | igual |
+| Inferencia (`preprocess`, `ocr`, `field-extraction`, `face-match`) | no | no: no tienen manejador en `lambda_handlers` y ningún artefacto incluye el extra `cv` |
