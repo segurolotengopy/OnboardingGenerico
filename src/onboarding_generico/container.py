@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .composer.compiler import FlowCompiler
-from .composer.registry import FlowSpecRegistry
+from .composer.registry import FlowSpecRegistry, build_registry_from_documents
 from .composer.validator import CapabilityCatalog, FlowSpecValidator
 from .config import Settings, load_settings
 from .crypto.envelope import EnvelopeCipher, EnvelopeFieldCipher, LocalKeyProvider, SystemRandom
@@ -227,6 +227,7 @@ def build_aws_container(settings: Settings) -> Container:
     `ModuleNotFoundError` al importar el paquete.
     """
     from .adapters.aws.ai import BedrockLlm, RekognitionLiveness, TextractOcr
+    from .adapters.aws.human_review import DynamoDbHumanReview
     from .adapters.aws.orchestration import EventBridgeBus, StepFunctionsSaga
     from .adapters.aws.persistence import (
         DbEsdkFieldCipher,
@@ -239,12 +240,8 @@ def build_aws_container(settings: Settings) -> Container:
         S3ObjectStorage,
         SecretsManagerProvider,
     )
-    from .adapters.inmemory import (
-        InMemoryAuthorizationProvider,
-        InMemoryConfigProvider,
-        InMemoryHumanReview,
-        InMemoryTelemetry,
-    )
+    from .adapters.aws.tenant_config import DynamoDbAuthorizationProvider, DynamoDbConfigProvider
+    from .adapters.inmemory import InMemoryTelemetry
     from .adapters.providers.cv_providers import InsightFaceMatch, OpenCvAlignment, TruForForgery
     from .adapters.providers.local_mrz import LocalMrzReader
 
@@ -252,17 +249,26 @@ def build_aws_container(settings: Settings) -> Container:
         ttl_seconds=float(settings.key_cache_ttl_seconds),
         max_entries=settings.key_cache_max_entries,
     )
-    keys: Any = CachedKeyProvider(HierarchicalKeyProvider(settings), key_cache)
+    config = DynamoDbConfigProvider(settings)
+    keys: Any = CachedKeyProvider(HierarchicalKeyProvider(settings, config), key_cache)
 
     # Una sola instancia de almacenamiento, compartida con el adaptador de liveness.
     storage = S3ObjectStorage(settings)
+
+    # Sin `OG_SPECS_BUCKET` no hay specs publicadas que cargar y el registro queda vacío.
+    flow_specs = DynamoDbFlowSpecRepository(settings)
+    spec_registry = (
+        build_registry_from_documents(flow_specs.list_all())
+        if settings.specs_bucket
+        else FlowSpecRegistry()
+    )
 
     return Container(
         settings=settings,
         logger=get_logger("container", redact_pii=settings.redact_pii),
         sessions=DynamoDbSessionRepository(settings),
         capabilities=DynamoDbCapabilityRegistry(settings),
-        flow_specs=DynamoDbFlowSpecRepository(settings),
+        flow_specs=flow_specs,
         locks=DynamoDbMutexLock(settings),
         idempotency=DynamoDbIdempotencyStore(settings),
         storage=storage,
@@ -271,9 +277,9 @@ def build_aws_container(settings: Settings) -> Container:
         field_policy=default_policy(),
         key_cache=key_cache,
         # La autorización vive en el núcleo, no en el gateway: así es portable.
-        config=InMemoryConfigProvider(),
+        config=config,
         secrets=SecretsManagerProvider(settings),
-        authorization=InMemoryAuthorizationProvider(),
+        authorization=DynamoDbAuthorizationProvider(settings),
         ocr=TextractOcr(settings),
         mrz=LocalMrzReader(),
         alignment=OpenCvAlignment(),
@@ -283,10 +289,10 @@ def build_aws_container(settings: Settings) -> Container:
         llm=BedrockLlm(settings),
         saga=StepFunctionsSaga(settings),
         # HITL propio: A2I no admite clientes nuevos.
-        human_review=InMemoryHumanReview(),
+        human_review=DynamoDbHumanReview(settings),
         events=EventBridgeBus(settings),
         telemetry=InMemoryTelemetry(),
-        spec_registry=FlowSpecRegistry(),
+        spec_registry=spec_registry,
         validator=FlowSpecValidator(CapabilityCatalog()),
         compiler=FlowCompiler(),
     )
