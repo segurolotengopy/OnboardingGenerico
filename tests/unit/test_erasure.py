@@ -437,3 +437,23 @@ def test_an_expired_restricted_file_is_purged_by_the_sweep(
     assert result.sessions_purged == (approved.session_id,) and result.retained == ()
     assert approved.session().state is SessionState.PURGED
     assert approved.c.storage.object_count(approved.tenant) == 0
+
+
+def test_the_sweep_only_takes_retained_files_that_could_have_expired(
+    approved: _Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    created = approved.session().created_at
+    later = created.replace(year=created.year + 50)
+
+    # Sin fin de relación registrado, el plazo no vence nunca para el barrido.
+    _clock(monkeypatch, later)
+    result = _purge(approved, sweep=True)
+    assert result.sessions_purged == () and result.retained == ()
+
+    _set_attributes(approved, relationship_ended_at=created.isoformat())
+    _clock(monkeypatch, created.replace(year=created.year + 9))
+    assert _purge(approved, sweep=True).retained == ()
+
+    # En el límite exacto el barrido ya lo toma y lo purga.
+    _clock(monkeypatch, created.replace(year=created.year + 10))
+    assert _purge(approved, sweep=True).sessions_purged == (approved.session_id,)

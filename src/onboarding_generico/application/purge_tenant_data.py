@@ -79,6 +79,9 @@ _SEALED_BIOMETRIC_SLOTS: tuple[ArtifactSlot, ...] = (
     ArtifactSlot.LIVENESS_VIDEO,
 )
 
+#: Máximo de expedientes retenidos que revisa un barrido.
+_RETAINED_LIMIT: int = 500
+
 #: Recurso del mutex distribuido de la purga.
 PURGE_LOCK_RESOURCE: str = "gdpr-purge"
 
@@ -433,15 +436,33 @@ class PurgeTenantData:
             candidates.extend(
                 self._c.sessions.list_by_state(tenant_id, state, limit=500, older_than=cutoff)
             )
-        # `RETAINED` solo entra si el requirente ya notificó el fin de la
-        # relación comercial; ese evento externo se refleja como atributo.
-        for session in self._c.sessions.list_by_state(tenant_id, SessionState.RETAINED, limit=500):
-            if session.attributes.get("relationship_ended_at"):
-                candidates.append(session)
+        candidates.extend(self._retained_candidates(tenant_id, now))
         candidates.extend(
             self._c.sessions.list_by_state(tenant_id, SessionState.BLOCKED, limit=500)
         )
         return candidates
+
+    def _retained_candidates(self, tenant_id: TenantId, now: datetime) -> list[OnboardingSession]:
+        """Expedientes `RETAINED` con fin de relación registrado que podrían haber vencido.
+
+        Los creados hace menos que el plazo no se listan. Con una configuración inservible se
+        listan todos, para que la evaluación los informe como fallidos sin borrar nada.
+        """
+        try:
+            older_than = RetentionPolicy.from_config(
+                self._c.config.get_tenant_config(tenant_id)
+            ).created_before(now)
+        except ConfigurationError:
+            older_than = None
+        listed = self._c.sessions.list_by_state(
+            tenant_id, SessionState.RETAINED, limit=_RETAINED_LIMIT, older_than=older_than
+        )
+        if len(listed) >= _RETAINED_LIMIT:
+            # El puerto no pagina: pueden quedar expedientes vencidos sin revisar.
+            _logger.warning(
+                "el barrido alcanzó el tope de expedientes retenidos", limit=len(listed)
+            )
+        return [s for s in listed if s.attributes.get("relationship_ended_at") is not None]
 
 
 __all__ = [
