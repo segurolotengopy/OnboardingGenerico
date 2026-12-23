@@ -49,10 +49,19 @@
 ### Opción D — AES-256-GCM propio con clave versionada por inquilino protegida por KMS
 
 **A favor**
-- Usa primitivas de una biblioteca mantenida (`cryptography`); una sola llamada a KMS por clave y plazo de caché.
+- Usa primitivas de una biblioteca mantenida (`cryptography`); sin una llamada a KMS por operación: la versión vigente y cada versión leída se cachean por separado, así que hay una llamada por cada entrada y plazo de caché.
 
 **En contra**
 - El formato y la firma de registro son propios.
+
+### Opción E — `aws-cryptographic-material-providers` (hierarchical keyring)
+
+**A favor**
+- Paquete del proveedor con el keyring jerárquico que preveía ADR-0006.
+
+**En contra**
+- Arrastra `DafnyRuntimePython` y `cryptography`: peso muerto en el paquete de Lambda.
+- Da el llavero, no el cifrado y la firma de registro del DB-ESDK, que habría que escribir igual.
 
 ## Decisión
 
@@ -73,6 +82,7 @@ La recuperación a un punto en el tiempo de la tabla `keystore` se **apaga**: co
 
 - Código criptográfico propio. Se mitiga con primitivas de biblioteca, vectores de prueba y revisión independiente.
 - La clave del inquilino está en memoria durante el plazo de caché.
+- Reponer una versión anterior completa del mismo registro (firma incluida) no se detecta.
 - La tabla `keystore` es crítica: sin recuperación a un punto en el tiempo, un borrado accidental es irreversible.
 - El rol de ejecución es compartido, así que cualquier función con ese rol podría borrar claves.
 

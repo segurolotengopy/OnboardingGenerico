@@ -543,6 +543,24 @@ def test_hkdf_matches_rfc_5869_case_1_and_rejects_too_long_outputs() -> None:
         hkdf_sha256(b"k", info=b"", length=8161)
 
 
+def test_hkdf_matches_rfc_5869_cases_2_and_3() -> None:
+    long_input = hkdf_sha256(
+        bytes(range(0x50)),
+        salt=bytes(range(0x60, 0xB0)),
+        info=bytes(range(0xB0, 0x100)),
+        length=82,
+    )
+    assert long_input.hex() == (
+        "b11e398dc80327a1c8e7f78c596a49344f012eda2d4efad8a050cc4c19afa97c"
+        "59045a99cac7827271cb41c65e590e09da3275600c2f09b8367793a9aca3db71"
+        "cc30c58179ec3e87c14c01d5c1f3434f1d87"
+    )
+    empty = hkdf_sha256(bytes.fromhex("0b" * 22), salt=b"", info=b"", length=42)
+    assert empty.hex() == (
+        "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8"
+    )
+
+
 def test_aad_version_is_optional_and_defaults_to_the_envelope_one() -> None:
     tenant = TenantId("acme")
     assert build_aad(tenant) == b"og-env-v1|tenant=acme"

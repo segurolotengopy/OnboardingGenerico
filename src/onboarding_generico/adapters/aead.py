@@ -35,6 +35,8 @@ RESERVED: Final[str] = "__og_"
 KEY_BYTES: Final[int] = 32
 NONCE_BYTES: Final[int] = 12
 SALT_BYTES: Final[int] = 32
+#: Una versión de clave más larga que esto no la emite ningún proveedor.
+_MAX_VERSION_DIGITS: Final[int] = 10
 MAX_FIELDS: Final[int] = 256
 _PURPOSE: Final[str] = "ekyc-record"
 
@@ -106,6 +108,25 @@ def _plain(value: Any) -> Any:
     )
 
 
+def _require_stable(value: Any, *, top: bool = True) -> None:
+    """Rechaza, antes de cifrar, lo que al descifrar volvería con otro tipo."""
+    if (
+        value is None
+        or isinstance(value, (bool, int, float, str))
+        or (top and type(value) is bytes)
+    ):
+        return
+    if isinstance(value, list):
+        for element in value:
+            _require_stable(element, top=False)
+        return
+    if isinstance(value, dict) and all(isinstance(k, str) for k in value):
+        for element in value.values():
+            _require_stable(element, top=False)
+        return
+    raise ValidationError("tipo no admitido en un atributo cifrado", type=type(value).__name__)
+
+
 class AesGcmFieldCipher(FieldCipher):
     """Cifra por atributo según la política y firma el registro completo."""
 
@@ -130,6 +151,7 @@ class AesGcmFieldCipher(FieldCipher):
         body: dict[str, Any] = {}
         for name, value in item.items():
             if self._policy.action_for(name) is CryptoAction.ENCRYPT_AND_SIGN and value is not None:
+                _require_stable(value)
                 nonce = secrets.token_bytes(NONCE_BYTES)
                 aad = _aad(tenant_id, key.version, record, name)
                 sealed = cipher.encrypt(nonce, _to_bytes(value), aad)
@@ -149,13 +171,18 @@ class AesGcmFieldCipher(FieldCipher):
 
         signature = item.get(SIGNATURE_FIELD)
         meta = item.get(META_FIELD)
-        if not isinstance(signature, str) or not isinstance(meta, Mapping):
+        if (
+            not isinstance(signature, str)
+            or not isinstance(meta, Mapping)
+            or not all(isinstance(name, str) for name in item)
+        ):
             raise DecryptionError("el registro no lleva firma y metadatos")
         version_text = meta.get("key_version")
         if (
             meta.get("format") != FORMAT
             or not isinstance(version_text, str)
             or not (version_text.isascii() and version_text.isdigit())
+            or len(version_text) > _MAX_VERSION_DIGITS
         ):
             raise DecryptionError("formato de registro no soportado")
         salt = _unb64(meta.get("salt"))
@@ -166,9 +193,10 @@ class AesGcmFieldCipher(FieldCipher):
         # La firma se verifica antes de descifrar nada.
         try:
             expected = self._sign(tenant_id, key, salt, record, body)
-        except ValidationError as exc:
+        except (ValidationError, TypeError, ValueError) as exc:
+            # `ValueError` incluye los sustitutos Unicode sueltos al codificar.
             raise DecryptionError("el registro tiene un valor que no pudo firmarse") from exc
-        if not hmac.compare_digest(signature.encode("utf-8"), expected.encode("utf-8")):
+        if not signature.isascii() or not hmac.compare_digest(signature, expected):
             raise DecryptionError("la firma del registro no verifica")
 
         cipher = aesgcm(_record_key(tenant_id, key, salt, "record-enc"))

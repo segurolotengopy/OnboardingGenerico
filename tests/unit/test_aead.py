@@ -210,3 +210,42 @@ def test_cryptography_is_only_imported_lazily_inside_adapters() -> None:
 def test_key_material_is_not_in_repr() -> None:
     assert "material" not in repr(TenantKey(1, b"\x07" * 32))
     assert "x07" not in repr(TenantKey(1, b"\x07" * 32))
+
+
+@pytest.mark.parametrize(
+    "value",
+    [Decimal("1"), ("a",), {1: "a"}, [b"x"], {"k": b"x"}, {"k": [Decimal("2")]}, {"a", "b"}],
+)
+def test_values_that_would_change_type_are_not_encrypted(
+    cipher: AesGcmFieldCipher, value: Any
+) -> None:
+    with pytest.raises(ValidationError):
+        cipher.encrypt_item(TENANT, {"id_number": value}, record_id="s-1")
+
+
+@pytest.mark.parametrize(
+    ("where", "value"),
+    [
+        ("key_version", "9" * 5000),
+        ("key_version", "99999999999999999999"),
+        ("key_version", 1),
+        ("salt", "\ud800"),
+        ("salt", 5),
+        ("extra", "\ud800"),
+        ("extra", b"x"),
+        ("extra", object()),
+        ("__og_signature", "\ud800"),
+        ("state", "\ud800"),
+        (7, "x"),
+    ],
+)
+def test_hostile_metadata_is_a_decryption_error(
+    cipher: AesGcmFieldCipher, where: Any, value: Any
+) -> None:
+    stored = cipher.encrypt_item(TENANT, {"id_number": "1", "state": "x"}, record_id="s-1")
+    if where in ("key_version", "salt", "extra"):
+        stored["__og_meta"] = {**stored["__og_meta"], where: value}
+    else:
+        stored[where] = value
+    with pytest.raises(DecryptionError):
+        cipher.decrypt_item(TENANT, stored, record_id="s-1")
