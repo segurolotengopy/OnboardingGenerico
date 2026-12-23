@@ -15,6 +15,7 @@ Propiedades exigidas:
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -426,25 +427,29 @@ class DecisionEngine:
     ) -> DecisionOutcome:
         worst = DecisionOutcome.APPROVED
         for evidence in by_kind.get(EvidenceKind.FACE_MATCH, ()):
-            similarity = evidence.score("similarity")
+            similarity = _number(evidence, "similarity")
+            partial = _raised(evidence, "partial_match")
             grey_low = self.thresholds.face_match_grey_band_low
             # Un `FAIL` nunca aprueba, sea cual sea la similitud frente a estos umbrales.
             if evidence.verdict is Verdict.FAIL:
                 code, threshold, detail = REASON_FACE_NO_MATCH, grey_low, ""
+            elif similarity is None:
+                code, threshold = REASON_FACE_PORTRAIT_UNCONFIRMED, None
+                detail = "la similitud no es un número; se deriva a revisión humana"
             elif evidence.verdict is Verdict.INCONCLUSIVE and (
-                evidence.score("portrait_review") >= 1.0
+                _raised(evidence, "portrait_review")
                 # Una evidencia anterior al control no trae `portrait_review`.
-                or evidence.score("partial_match") >= 1.0
+                or partial
             ):
                 # Coincidencia parcial, sin retrato o sin ubicación confirmada (ADR-0021):
                 # decide una persona, sin mirar la similitud.
                 threshold = None
-                control = _PORTRAIT_REASONS.get(evidence.score("document_face_check"))
+                control = _portrait_control(evidence)
                 if control is None:
                     # Evidencia anterior, sin el resultado del control.
                     code = REASON_FACE_PORTRAIT_UNCONFIRMED
                     detail = "el retrato del documento no se confirmó; se deriva a revisión humana"
-                elif evidence.score("partial_match") >= 1.0:
+                elif partial:
                     if control[0] != REASON_FACE_PORTRAIT_UNCONFIRMED:
                         reasons.append(
                             DecisionReason(
@@ -465,22 +470,28 @@ class DecisionEngine:
                     code, threshold = REASON_FACE_GREY_BAND, self.thresholds.face_match_min
                     detail = "similitud en banda gris; se deriva a revisión humana"
             else:
-                partial = evidence.score("partial_match") >= 1.0
-                confirm = self.confirm_face_pass and evidence.verdict is Verdict.PASS
-                if not confirm and not partial and similarity >= self.thresholds.face_match_min:
+                # Sin persona solo se aprueba un `PASS` sin coincidencia parcial, con el control
+                # exactamente `INSIDE` y el interruptor encendido (ADR-0021).
+                passed = evidence.verdict is Verdict.PASS
+                control = _portrait_control(evidence)
+                clear = (
+                    passed
+                    and not partial
+                    and not _raised(evidence, "portrait_review")
+                    and not self.confirm_face_pass
+                    and control is not None
+                    and control[0] == REASON_FACE_PORTRAIT_UNCONFIRMED
+                )
+                if clear and similarity >= self.thresholds.face_match_min:
                     continue
-                if confirm and (partial or similarity >= grey_low):
-                    code, threshold = REASON_FACE_PORTRAIT_UNCONFIRMED, None
-                    detail = "la aprobación automática está apagada; se deriva a revisión humana"
-                elif partial or similarity >= grey_low:
-                    code, threshold = REASON_FACE_GREY_BAND, self.thresholds.face_match_min
-                    detail = (
-                        "coincidencia parcial; se deriva a revisión humana"
-                        if partial
-                        else "similitud en banda gris; se deriva a revisión humana"
-                    )
-                else:
+                if passed and not partial and similarity < grey_low:
                     code, threshold, detail = REASON_FACE_NO_MATCH, grey_low, ""
+                elif clear:
+                    code, threshold = REASON_FACE_GREY_BAND, self.thresholds.face_match_min
+                    detail = "similitud en banda gris; se deriva a revisión humana"
+                else:
+                    code, threshold = REASON_FACE_PORTRAIT_UNCONFIRMED, None
+                    detail = "la aprobación automática no corresponde; se deriva a revisión humana"
             reasons.append(
                 DecisionReason(
                     code=code,
@@ -576,6 +587,28 @@ class DecisionEngine:
         if outcome is DecisionOutcome.MANUAL_REVIEW:
             return RiskLevel.MEDIUM
         return RiskLevel.LOW
+
+
+def _number(evidence: Evidence, name: str) -> float | None:
+    """El puntaje si es un número finito; `None` si falta o no lo es."""
+    value: object = evidence.scores.get(name)
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    return float(value) if -math.inf < value < math.inf else None
+
+
+def _raised(evidence: Evidence, name: str) -> bool:
+    """Señal de revisión: levantada si vale 1 o más, o si no se puede leer como número."""
+    if name not in evidence.scores:
+        return False
+    value = _number(evidence, name)
+    return value is None or value >= 1.0
+
+
+def _portrait_control(evidence: Evidence) -> tuple[str, str] | None:
+    """Razón y detalle del control del retrato; `None` si la señal falta o es desconocida."""
+    value = _number(evidence, "document_face_check")
+    return None if value is None else _PORTRAIT_REASONS.get(value)
 
 
 def _index_by_kind(evidences: Sequence[Evidence]) -> dict[EvidenceKind, tuple[Evidence, ...]]:
