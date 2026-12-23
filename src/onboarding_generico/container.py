@@ -255,6 +255,11 @@ def build_aws_container(settings: Settings) -> Container:
     # Una sola instancia de almacenamiento, compartida con el adaptador de liveness.
     storage = S3ObjectStorage(settings)
 
+    # Proveedores de rostro y de alineación de AWS: es el único punto donde se eligen.
+    face_match: FaceMatchPort = InsightFaceMatch()
+    alignment: DocumentAlignmentPort = OpenCvAlignment()
+    ocr = TextractOcr(settings)
+
     # Sin `OG_SPECS_BUCKET` no hay specs publicadas que cargar y el registro queda vacío.
     flow_specs = DynamoDbFlowSpecRepository(settings)
     spec_registry = (
@@ -280,11 +285,11 @@ def build_aws_container(settings: Settings) -> Container:
         config=config,
         secrets=SecretsManagerProvider(settings),
         authorization=DynamoDbAuthorizationProvider(settings),
-        ocr=TextractOcr(settings),
-        mrz=LocalMrzReader(),
-        alignment=OpenCvAlignment(),
+        ocr=ocr,
+        mrz=LocalMrzReader(ocr),
+        alignment=alignment,
         forgery=TruForForgery(),
-        face_match=InsightFaceMatch(),
+        face_match=face_match,
         liveness=RekognitionLiveness(settings, storage),
         llm=BedrockLlm(settings),
         saga=StepFunctionsSaga(settings),

@@ -169,7 +169,9 @@ def test_a_stale_write_does_not_overwrite_the_case(table: _Table) -> None:
 def test_the_aws_container_uses_the_persisted_adapters() -> None:
     arn = "arn:aws:kms:us-east-1:111122223333:key/11111111-2222-3333-4444-555555555555"
     settings = Settings(cloud_provider="aws", storage_kms_key_arn=arn)
-    described = build_aws_container(settings).describe()
+    container = build_aws_container(settings)
+    described = container.describe()
+    assert container.mrz._ocr is container.ocr  # type: ignore[attr-defined]
     assert described["config"] == "DynamoDbConfigProvider"
     assert described["authorization"] == "DynamoDbAuthorizationProvider"
     assert described["human_review"] == "DynamoDbHumanReview"
