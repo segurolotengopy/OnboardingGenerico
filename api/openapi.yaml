@@ -38,6 +38,9 @@ info:
       `tenant_id` y `principal` (el `client_id`) al manejador por el contexto. Sin la cabecera
       `Authorization` el gateway responde `401`; con un token no válido o sin permiso, `403`.
       Las cabeceras `x-og-*` no tienen ningún efecto.
+    - **AWS, clave de API:** toda ruta salvo `GET /healthz` exige además `x-api-key`. Identifica
+      el plan de uso; no sustituye al token ni decide el inquilino, que sale solo del token. La
+      valida el gateway (la aplicación no la comprueba) y en GCP no existe.
     - **GCP:** un middleware de la aplicación lee las mismas cabeceras y responde `401` si faltan.
       La aplicación **no verifica un token**: confía en que lo que está delante (API Gateway o un
       proxy) las fije y las sobrescriba, y en que el servicio no sea accesible directamente.
@@ -88,7 +91,9 @@ servers:
     description: Entorno local con adaptadores en memoria.
 
 security:
+  # AWS exige el token y la clave de API a la vez; GCP usa las dos cabeceras `x-og-*`.
   - cognitoBearer: []
+    apiKey: []
   - principalHeader: []
     tenantHeader: []
 
@@ -449,6 +454,13 @@ components:
       scheme: bearer
       bearerFormat: JWT
       description: Token de acceso de Cognito con el claim `tenant_id` (solo AWS).
+    apiKey:
+      type: apiKey
+      in: header
+      name: x-api-key
+      description: |
+        Clave del plan de uso del inquilino, entregada por el operador (solo AWS; en GCP no hay
+        clave de API). Se envía además del token. La valida el gateway, no la aplicación.
     principalHeader:
       type: apiKey
       in: header

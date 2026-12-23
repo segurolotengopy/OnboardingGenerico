@@ -61,14 +61,24 @@ ALLOWED_TRANSITIONS: dict[SessionState, frozenset[SessionState]] = {
             SessionState.PENDING_REVIEW,
             SessionState.DECIDED,
             SessionState.FAILED,
+            SessionState.CANCELLED,
         }
     ),
-    SessionState.AWAITING_SUBJECT: frozenset({SessionState.PROCESSING, SessionState.EXPIRED}),
-    SessionState.PENDING_REVIEW: frozenset({SessionState.IN_REVIEW}),
-    SessionState.IN_REVIEW: frozenset(
-        {SessionState.PENDING_REVIEW, SessionState.PROCESSING, SessionState.DECIDED}
+    SessionState.AWAITING_SUBJECT: frozenset(
+        {SessionState.PROCESSING, SessionState.EXPIRED, SessionState.CANCELLED}
     ),
-    SessionState.FAILED: frozenset({SessionState.PROCESSING, SessionState.DECIDED}),
+    SessionState.PENDING_REVIEW: frozenset({SessionState.IN_REVIEW, SessionState.CANCELLED}),
+    SessionState.IN_REVIEW: frozenset(
+        {
+            SessionState.PENDING_REVIEW,
+            SessionState.PROCESSING,
+            SessionState.DECIDED,
+            SessionState.CANCELLED,
+        }
+    ),
+    SessionState.FAILED: frozenset(
+        {SessionState.PROCESSING, SessionState.DECIDED, SessionState.CANCELLED}
+    ),
     SessionState.DECIDED: frozenset({SessionState.RETAINED}),
     SessionState.RETAINED: frozenset({SessionState.BLOCKED, SessionState.PURGED}),
     SessionState.BLOCKED: frozenset({SessionState.RETAINED, SessionState.PURGED}),
@@ -89,6 +99,17 @@ TERMINAL_STATES: frozenset[SessionState] = frozenset(
         SessionState.CANCELLED,
         SessionState.PURGED,
     }
+)
+
+#: Estados sin decisión: una solicitud de supresión los cancela y los purga.
+UNDECIDED_STATES: tuple[SessionState, ...] = (
+    SessionState.CREATED,
+    SessionState.COLLECTING,
+    SessionState.PROCESSING,
+    SessionState.AWAITING_SUBJECT,
+    SessionState.PENDING_REVIEW,
+    SessionState.IN_REVIEW,
+    SessionState.FAILED,
 )
 
 #: Estados desde los que una sesión vence (doc 03 §3): captura sin terminar ni decidir.
@@ -271,6 +292,22 @@ class OnboardingSession:
             return False
         first = f"sessions/{self.session_id.value}/{slot}"
         return key == first or key in self.attributes.get("upload_keys", {}).get(str(slot), ())
+
+    def upload_keys_to_seal(self) -> tuple[str, ...]:
+        """Todas las claves de subida entregadas para la sesión, usadas o no.
+
+        Una sesión sin registro de ranuras (anterior a él) sella las claves iniciales de las
+        ranuras que un cliente puede cargar.
+        """
+        slots = self.attributes.get("upload_slots") or (
+            ArtifactSlot.DOC_FRONT,
+            ArtifactSlot.DOC_BACK,
+            ArtifactSlot.SELFIE,
+        )
+        keys = [f"sessions/{self.session_id.value}/{slot}" for slot in slots]
+        for issued in self.attributes.get("upload_keys", {}).values():
+            keys.extend(issued)
+        return tuple(keys)
 
     def uploads_exhausted(self, slot: ArtifactSlot) -> bool:
         return str(slot) in self.attributes.get("exhausted_slots", ())

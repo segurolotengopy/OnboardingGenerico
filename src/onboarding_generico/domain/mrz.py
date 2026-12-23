@@ -503,6 +503,8 @@ class MrzCrossCheckResult:
     failed_check_digits: tuple[str, ...]
     discrepancies: tuple[str, ...]
     minor_discrepancies: tuple[str, ...]
+    #: `False` si ningún dato identificativo estaba en las dos fuentes.
+    compared: bool = True
 
     @property
     def is_consistent(self) -> bool:
@@ -528,7 +530,12 @@ def cross_check(record: MrzRecord, claims: IdentityClaimSet) -> MrzCrossCheckRes
     también puede significar documento alterado. El motor de decisión decide
     qué hacer; aquí solo se reportan los hechos.
     """
-    discrepancies = compare_claims(record.to_claims(), claims)
+    read = record.to_claims()
+    discrepancies = compare_claims(read, claims)
+    compared = any(
+        getattr(read, name) and getattr(claims, name)
+        for name in ("id_number", "birth_date", "first_name", "last_name")
+    )
     major = tuple(d.field_name for d in discrepancies if not d.is_minor)
     minor = tuple(d.field_name for d in discrepancies if d.is_minor)
     return MrzCrossCheckResult(
@@ -536,6 +543,7 @@ def cross_check(record: MrzRecord, claims: IdentityClaimSet) -> MrzCrossCheckRes
         failed_check_digits=record.failed_checks,
         discrepancies=major,
         minor_discrepancies=minor,
+        compared=compared,
     )
 
 

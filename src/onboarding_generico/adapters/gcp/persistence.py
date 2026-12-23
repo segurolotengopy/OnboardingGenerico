@@ -38,7 +38,7 @@ from ...crypto.envelope import escape_component
 from ...domain.enums import Capability, SessionState
 from ...domain.events import AuditEvent
 from ...domain.session import OnboardingSession
-from ...domain.value_objects import ObjectRef, ProviderRef, SessionId, TenantId
+from ...domain.value_objects import ObjectRef, ProviderRef, SessionId, TenantId, utc_now
 from ...errors import (
     AuditSequenceConflictError,
     ConcurrencyError,
@@ -643,7 +643,9 @@ class GcsObjectStorage(ObjectStorage):
     def exists(self, tenant_id: TenantId, ref: ObjectRef) -> bool:
         if not ref.key.startswith(f"tenants/{tenant_id.value}/"):
             return False
-        return bool(self._bucket().blob(ref.key).exists())
+        blob = self._bucket().get_blob(ref.key)
+        # Una marca de sellado (vacía) no es un artefacto.
+        return blob is not None and blob.size != 0
 
     def presign_put(
         self,
@@ -716,8 +718,29 @@ class GcsObjectStorage(ObjectStorage):
                 if _has_class_name(exc, "NotFound"):
                     continue
                 raise
-            deleted += 1
+            # Una marca de sellado (vacía) se borra pero no se cuenta.
+            deleted += 0 if getattr(blob, "size", None) == 0 else 1
         return deleted
+
+    def seal_upload(self, tenant_id: TenantId, key: str) -> None:
+        """Escribe una marca vacía y borra todas las demás generaciones de la clave.
+
+        Desde que la marca existe, `x-goog-if-generation-match: 0` rechaza cualquier carga del
+        cliente (412). `custom_time` permite expirar las marcas con una regla de ciclo de vida.
+        """
+        bucket = self._bucket()
+        scoped = self._scoped(tenant_id, key)
+        marker = bucket.blob(scoped)
+        marker.custom_time = utc_now()
+        marker.upload_from_string(b"", content_type="application/octet-stream")
+        for blob in list(bucket.list_blobs(prefix=scoped, versions=True)):
+            if blob.name != scoped or blob.generation == marker.generation:
+                continue
+            try:
+                bucket.delete_blob(blob.name, generation=blob.generation)
+            except Exception as exc:
+                if not _has_class_name(exc, "NotFound"):
+                    raise
 
 
 def _kms_aad(tenant_id: TenantId, purpose: str) -> bytes:

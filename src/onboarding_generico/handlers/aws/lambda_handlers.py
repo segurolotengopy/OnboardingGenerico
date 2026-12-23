@@ -36,8 +36,8 @@ from typing import Any
 
 from ...adapters.aws.identity import AuthenticationError, CognitoTokenVerifier
 from ...application.expire_stale_sessions import (
-    ExpireStaleSessions,
-    ExpireStaleSessionsCommand,
+    expire_tenants,
+    sweep_tenants,
 )
 from ...application.handle_manual_review import (
     AssignCaseCommand,
@@ -389,50 +389,19 @@ def expire_sessions(event: Mapping[str, Any], context: Any) -> dict[str, Any]:
     """Trabajo programado que vence las sesiones sin decidir.
 
     - ``{"mode": "EXPIRY_SWEEP"}``: barrido de los inquilinos de `OG_TENANT_IDS`.
-    - ``{"tenant_id": ...}``: un solo inquilino.
+    - ``{"tenant_id": ...}``: uno de esos inquilinos; otro se rechaza.
 
     Devuelve un resultado por inquilino. Si alguno falla, lanza tras recorrerlos todos.
     """
     with correlation_scope(correlation_id=_correlation_id(event)):
-        if event.get("mode") == "EXPIRY_SWEEP":
-            tenants = load_settings().tenant_ids
-            if not tenants:
-                raise ConfigurationError("OG_TENANT_IDS está vacía", variable="OG_TENANT_IDS")
-        elif event.get("tenant_id"):
-            tenants = (str(event["tenant_id"]),)
-        else:
-            raise ValidationError("evento de vencimiento no reconocido", field="tenant_id")
-
-        results: list[dict[str, Any]] = []
-        failed: list[dict[str, str]] = []
-        for tenant in tenants:
-            try:
-                outcome = ExpireStaleSessions(get_container()).execute(
-                    ExpireStaleSessionsCommand(tenant_id=tenant)
-                )
-            except Exception as exc:
-                code = str(getattr(exc, "code", type(exc).__name__))
-                _logger.error("barrido de vencimiento sin completar", code=code, tenant=tenant)
-                failed.append({"tenant_id": tenant, "code": code})
-                continue
-            results.append(outcome.as_dict())
-            _logger.info(
-                "barrido de vencimiento",
-                tenant=tenant,
-                expired_count=len(outcome.sessions_expired),
-                skipped_count=len(outcome.skipped_changed),
-            )
-        if failed:
-            raise ExpiryIncompleteError(
-                f"barrido de vencimiento incompleto: {len(failed)} de {len(tenants)} inquilinos"
-            )
-        return _ok({"mode": "EXPIRY_SWEEP", "results": results, "failed": failed})
-
-
-class ExpiryIncompleteError(OnboardingError):
-    """Quedó algún inquilino sin barrer. Lambda debe contarlo como error."""
-
-    code = "OG_EXPIRY_INCOMPLETE"
+        requested: str | None = None
+        if event.get("mode") != "EXPIRY_SWEEP":
+            if not event.get("tenant_id"):
+                raise ValidationError("evento de vencimiento no reconocido", field="tenant_id")
+            requested = str(event["tenant_id"])
+        tenants = sweep_tenants(requested, load_settings().tenant_ids)
+        results = expire_tenants(get_container(), tenants)
+        return _ok({"mode": "EXPIRY_SWEEP", "results": results, "failed": []})
 
 
 # --------------------------------------------------------------------------

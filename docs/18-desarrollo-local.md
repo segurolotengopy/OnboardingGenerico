@@ -153,11 +153,13 @@ INFO  escuchando en http://127.0.0.1:8080
 
 ```bash
 export OG_API=http://127.0.0.1:8080
+# La clave de API solo la exige el gateway de AWS; en local se ignora.
+export OG_API_KEY=local
 export OG_TOKEN=$(python -m onboarding_generico.tools.dev_token --tenant devtenant)
 
 # 1. Crear sesión
 SESSION=$(curl -sS -X POST "$OG_API/v1/sessions" \
-  -H "Authorization: Bearer $OG_TOKEN" \
+  -H "Authorization: Bearer $OG_TOKEN" -H "x-api-key: ${OG_API_KEY}" \
   -H "Content-Type: application/json" \
   -H "Idempotency-Key: $(uuidgen)" \
   -d '{"country":"ES","document_type":"PASAPORTE","tier":"IAL2","external_ref":"local-001"}')
@@ -172,18 +174,18 @@ curl -sS -X PUT "$(echo "$TARGET" | jq -r .url)" "${HEADERS[@]/#/-H}" \
 
 # 3. Confirmar
 curl -sS -X POST "$OG_API/v1/sessions/$SESSION_ID/artifacts" \
-  -H "Authorization: Bearer $OG_TOKEN" -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $OG_TOKEN" -H "x-api-key: ${OG_API_KEY}" -H "Content-Type: application/json" \
   -d "{\"slot\":\"DOC_FRONT\",\"object_key\":\"sessions/$SESSION_ID/DOC_FRONT\",\"sha256\":\"$(sha256sum tests/fixtures/passport_front.jpg | cut -d' ' -f1)\"}"
 # Para otra captura se pide una dirección nueva (responde con `object_key`, `url` y cabeceras)
 curl -sS -X POST "$OG_API/v1/sessions/$SESSION_ID/uploads" \
-  -H "Authorization: Bearer $OG_TOKEN" -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $OG_TOKEN" -H "x-api-key: ${OG_API_KEY}" -H "Content-Type: application/json" \
   -d '{"slot":"DOC_FRONT"}'
 
 # 4. Avanzar el reloj y ejecutar la saga en proceso, paso a paso
 python -m onboarding_generico.tools.dev_saga --session "$SESSION_ID" --step-through
 
 # 5. Ver el estado y la evidencia
-curl -sS "$OG_API/v1/sessions/$SESSION_ID" -H "Authorization: Bearer $OG_TOKEN" | jq .
+curl -sS "$OG_API/v1/sessions/$SESSION_ID" -H "Authorization: Bearer $OG_TOKEN" -H "x-api-key: ${OG_API_KEY}" | jq .
 ```
 
 `--step-through` ejecuta la saga paso a paso mostrando entradas y salidas, lo que hace depurable un flujo que en la nube es asíncrono y difícil de seguir.
@@ -471,7 +473,7 @@ El adaptador está en el código; **activarlo para un tenant es configuración**
 
 ```bash
 curl -X PATCH "$OG_API/v1/tenants/acme/capabilities/ocr.document.v1" \
-  -H "Authorization: Bearer $OG_ADMIN_TOKEN" \
+  -H "Authorization: Bearer $OG_ADMIN_TOKEN" -H "x-api-key: ${OG_API_KEY}" \
   -d '{"primary":"acmeocr","fallback":["textract"]}'
 ```
 

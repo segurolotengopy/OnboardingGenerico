@@ -160,11 +160,14 @@ Ver §5.
 
 Esto tiene una consecuencia arquitectónica fuerte: **el middleware no puede gestionar la retención de forma autónoma**, porque solo el requirente sabe cuándo termina la relación con su cliente final.
 
+> ⚠️ **Límite conocido (anotado el 23/12/2026; responsable: sesión principal de OnboardingGenerico).** Hoy una purga pedida por identificador de sesión borra un expediente `RETAINED` sin comprobar que terminó el plazo de retención legal, contra lo que establece el §4. Se resolverá en un PR propio con su diseño (cómo sabe el sistema que la retención terminó y si el comercio es sujeto obligado). **No debe usarse con expedientes reales hasta cerrarlo.**
+
 ### 5.1 El contrato de API
 
 ```http
 POST /v1/subjects/{subject_ref}/relationship-ended
 Authorization: Bearer <token con scope subjects:lifecycle>
+x-api-key: <clave de API del inquilino, solo AWS>
 Idempotency-Key: <uuid>
 
 {
@@ -291,6 +294,7 @@ El orden no es arbitrario:
 | 2. Borrar objetos | Es la operación más lenta y la más propensa a fallo parcial. Hacerla primero deja la tabla como registro de qué debía borrarse. En AWS, `delete_prefix` recorre los dos depósitos (documentos y biometría), borra **todas las versiones y los marcadores de borrado** de cada objeto, en lotes de hasta 1000, y no sale de `tenants/<t>/`; si queda algún error lanza una excepción en vez de devolver un conteo parcial |
 | 3. **Verificar** ausencia | Un borrado no verificado no es un borrado. Se comprueba con `HEAD` y se confirma que el soft-delete está desactivado en el bucket |
 | 4. Destruir la DEK del titular | Tras este paso, cualquier objeto residual es irrecuperable. Es la garantía real |
+| 4 bis. **Sellar las claves de subida** | Cada clave entregada, usada o no, recibe una marca vacía y pierde sus demás versiones. Así una dirección de subida todavía vigente no puede dejar contenido después de la purga. Si falla, no se guarda la marca de purga y la sesión se informa en `failed` |
 | 5. Guardar la **marca de purga** y registrar `FIN_PURGA` en el mismo acto | El expediente se reemplaza, con el guardado normal y bloqueo optimista, por un registro mínimo del alta: identificador, inquilino, estado `PURGED`, fechas, versión y la clasificación del flujo (país, tipo de documento, nivel, especificación). El sujeto pasa a la constante `purged`; no quedan referencia externa, pasos, artefactos, evidencias ni atributos salvo `purged_at`. Al guardarse sin referencia externa, se limpia el índice por referencia. La marca no lleva vencimiento |
 | 6. Idempotencia | Una sesión que ya es marca se omite y se informa en `skipped_purged`; si dos purgas coinciden, la que pierde por versión relee, ve `PURGED` y la omite. El registro de que la sesión existió y fue purgada **sobrevive**, sin PII |
 

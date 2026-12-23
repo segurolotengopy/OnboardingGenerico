@@ -40,6 +40,8 @@ class _StoredObject:
     content_type: str
     metadata: dict[str, str]
     sha256: str
+    #: Marca vacía de una clave de subida sellada: no es un artefacto.
+    sealed: bool = False
 
 
 class InMemoryObjectStorage(ObjectStorage):
@@ -116,7 +118,7 @@ class InMemoryObjectStorage(ObjectStorage):
         scoped = self._assert_in_scope(tenant_id, ref)
         with self._lock:
             stored = self._objects.get(scoped)
-        if stored is None:
+        if stored is None or stored.sealed:
             raise ObjectNotFoundError("el objeto no existe", key=scoped)
         if stored.sha256 != ref.sha256:
             raise IntegrityError(
@@ -133,7 +135,8 @@ class InMemoryObjectStorage(ObjectStorage):
         except TenantIsolationError:
             return False
         with self._lock:
-            return scoped in self._objects
+            stored = self._objects.get(scoped)
+        return stored is not None and not stored.sealed
 
     def presign_put(
         self,
@@ -179,9 +182,20 @@ class InMemoryObjectStorage(ObjectStorage):
         scoped_prefix = self._scoped_key(tenant_id, prefix)
         with self._lock:
             targets = [k for k in self._objects if k.startswith(scoped_prefix)]
-            for key in targets:
-                self._objects.pop(key, None)
-        return len(targets)
+            # Las marcas de sellado se borran pero no se cuentan.
+            removed = [self._objects.pop(key) for key in targets]
+        return sum(1 for stored in removed if not stored.sealed)
+
+    def seal_upload(self, tenant_id: TenantId, key: str) -> None:
+        scoped = self._scoped_key(tenant_id, key)
+        with self._lock:
+            self._objects[scoped] = _StoredObject(
+                data=b"",
+                content_type="application/octet-stream",
+                metadata={},
+                sha256=hashlib.sha256(b"").hexdigest(),
+                sealed=True,
+            )
 
     # -- Utilidades de prueba ---------------------------------------------
 
@@ -212,11 +226,10 @@ class InMemoryObjectStorage(ObjectStorage):
         return entry[0]
 
     def object_count(self, tenant_id: TenantId | None = None) -> int:
+        """Objetos con contenido; las marcas de sellado no cuentan."""
+        prefix = "" if tenant_id is None else f"tenants/{tenant_id.value}/"
         with self._lock:
-            if tenant_id is None:
-                return len(self._objects)
-            prefix = f"tenants/{tenant_id.value}/"
-            return sum(1 for k in self._objects if k.startswith(prefix))
+            return sum(1 for k, v in self._objects.items() if k.startswith(prefix) and not v.sealed)
 
 
 __all__ = ["InMemoryObjectStorage"]

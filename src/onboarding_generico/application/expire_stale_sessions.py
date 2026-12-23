@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any, Final
 from ..domain.enums import EventType, SessionState
 from ..domain.session import EXPIRABLE_STATES, OnboardingSession
 from ..domain.value_objects import TenantId, utc_now
-from ..errors import ConcurrencyError, ValidationError
+from ..errors import ConcurrencyError, ConfigurationError, OnboardingError, ValidationError
 from ..observability import correlation_scope, get_logger
 from .pending_audit import PendingAudit
 
@@ -63,6 +63,53 @@ class ExpireStaleSessionsResult:
             "skipped_changed": list(self.skipped_changed),
             "skipped_count": len(self.skipped_changed),
         }
+
+
+class ExpiryIncompleteError(OnboardingError):
+    """Quedó algún inquilino sin barrer: el trabajo debe contar como fallido."""
+
+    code = "OG_EXPIRY_INCOMPLETE"
+
+
+def sweep_tenants(requested: str | None, configured: tuple[str, ...]) -> tuple[str, ...]:
+    """Inquilinos que barre un evento: uno configurado, o todos los configurados."""
+    if not configured:
+        raise ConfigurationError("OG_TENANT_IDS está vacía", variable="OG_TENANT_IDS")
+    if requested is None:
+        return configured
+    if requested not in configured:
+        # No se registra el valor recibido: viene de fuera y puede contener cualquier cosa.
+        _logger.warning("barrido de vencimiento rechazado: inquilino no configurado")
+        raise ValidationError("el inquilino no está configurado", field="tenant_id")
+    return (requested,)
+
+
+def expire_tenants(container: Container, tenants: tuple[str, ...]) -> list[dict[str, Any]]:
+    """Barre cada inquilino; un fallo no detiene a los demás y se informa al final."""
+    results: list[dict[str, Any]] = []
+    failed = 0
+    for tenant in tenants:
+        try:
+            outcome = ExpireStaleSessions(container).execute(
+                ExpireStaleSessionsCommand(tenant_id=tenant)
+            )
+        except Exception as exc:
+            code = str(getattr(exc, "code", type(exc).__name__))
+            _logger.error("barrido de vencimiento sin completar", code=code, tenant=tenant)
+            failed += 1
+            continue
+        results.append(outcome.as_dict())
+        _logger.info(
+            "barrido de vencimiento",
+            tenant=tenant,
+            expired_count=len(outcome.sessions_expired),
+            skipped_count=len(outcome.skipped_changed),
+        )
+    if failed:
+        raise ExpiryIncompleteError(
+            f"barrido de vencimiento incompleto: {failed} de {len(tenants)} inquilinos"
+        )
+    return results
 
 
 class ExpireStaleSessions:
@@ -132,4 +179,7 @@ __all__ = [
     "ExpireStaleSessions",
     "ExpireStaleSessionsCommand",
     "ExpireStaleSessionsResult",
+    "ExpiryIncompleteError",
+    "expire_tenants",
+    "sweep_tenants",
 ]

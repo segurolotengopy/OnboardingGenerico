@@ -12,16 +12,11 @@ Este proyecto sigue [Versionado Semántico](https://semver.org/lang/es/).
 - **Cargas de una sola escritura** en los tres almacenes: cada clave admite una sola subida y cada destino trae `required_headers`, que el cliente debe enviar tal cual. **Integradores:** sin esas cabeceras la carga falla.
 - **`POST /v1/sessions/{id}/uploads`** (AWS y Google): entrega una dirección nueva para una ranura no aceptada, con el tipo y el tamaño máximo del flujo. Hay un tope de 5 por ranura y sesión; la petición siguiente cierra como inconclusos los pasos que dependían de la ranura y la sesión va a revisión humana. Documento y selfie solo aceptan claves de la sesión entregadas por el sistema para esa ranura.
 - **Documentos de dos caras:** un paso de OCR por cara y MRZ leída del dorso. El anverso se envía primero; los datos que identifican a la persona salen solo del anverso, que es la imagen contra la que se compara el rostro, y la MRZ del dorso se contrasta con ellos.
-- **Vencimiento de sesiones:** las altas sin decidir pasan a `EXPIRED` y toda operación sobre ellas responde 409. Manejadores `expire_sessions` (AWS) y `expire_sessions_job` (Google). Falta programarlos en la infraestructura.
-
-### Sin probar contra una nube real
-
-- Nada de lo anterior se ejecutó contra AWS ni Google: las pruebas usan dobles en memoria.
-
-### Pendiente
-
-- La purga solo alcanza sesiones cerradas (`RETAINED`, `EXPIRED`, `ABANDONED`, `CANCELLED`); pedirla para una sesión en curso falla sin borrar nada. Hasta que venza, sus datos no se pueden suprimir a pedido.
-
+- **Vencimiento de sesiones:** las altas sin decidir pasan a `EXPIRED` y toda operación sobre ellas responde 409. Manejadores `expire_sessions` (AWS) y `expire_sessions_job` (Google). Falta programarlos en la infraestructura. El evento directo solo admite inquilinos de `OG_TENANT_IDS`.
+- **Supresión de un alta en curso:** pedirla para una sesión sin decisión la cancela y la purga en el mismo acto (fotos, datos cifrados y casos de revisión; queda la marca). La baja de un inquilino (`shred_tenant_key`) alcanza así todas sus sesiones sin decidir; el barrido programado de retención no toca las sesiones en curso. Los expedientes decididos no cambian.
+- **Clave de API declarada en el contrato:** en AWS toda ruta salvo `GET /healthz` exige `x-api-key` además del token; identifica el plan de uso y la valida el gateway.
+- **Direcciones de subida selladas al purgar** (`seal_upload` en el puerto de almacenamiento): cada clave entregada, usada o no, queda con una marca vacía y sin otras versiones, de modo que una dirección todavía vigente ya no deja contenido (responde 412). Si una clave no se puede sellar, la sesión se informa en `failed` y repetir la purga la completa.
+- **Proveedores de IA de AWS** (`adapters/aws/ai.py`): `RekognitionFaceMatch` compara la foto verificada de la prueba de vida con el anverso del documento usando Rekognition `CompareFaces`, en una sola llamada. Todas las caras del documento deben coincidir con la persona viva, cada una en su umbral; si alguna no coincide el resultado es coincidencia parcial y nunca aprobación. La imagen comparada queda fijada por versión del objeto y por su `sha256`, y las dos imágenes deben ser de la misma sesión. El adaptador todavía no está conectado en `container.py`: lo conecta un cambio posterior, junto con el control de ubicación del retrato. `BedrockLlm` deja de estar sin implementar: envía las imágenes en base64 y la confianza de cada campo se cruza con el texto del OCR (un campo sin respaldo textual vale 0). La alineación con OpenCV solo mide la calidad de la foto, no la endereza. Probado con dobles; sin llamadas reales a AWS.
 - **Identidad verificada en AWS** (`adapters/aws/identity.py`, `handlers/aws/lambda_handlers.py`): el autorizador de Lambda ya no confía en cabeceras `x-og-*`. Verifica el token de acceso de Cognito (`Authorization: Bearer`): firma RS256 con las claves públicas del grupo de usuarios, emisor exacto, vigencia, `token_use=access`, cliente permitido y claim `tenant_id`. Cualquier fallo niega el acceso sin detallar el motivo. Variables nuevas: `OG_COGNITO_USER_POOL_ID` y `OG_COGNITO_ALLOWED_CLIENT_IDS`. Dependencia nueva en el extra `aws`: `PyJWT[crypto]`.
 - **Manejadores de AWS:** `pre_token_generation` (disparador V3 de Cognito que agrega `tenant_id` al token de los clientes máquina a máquina, a partir de un mapa cliente→inquilino que el cliente no controla), `GET /healthz` sin identidad, y `gdpr_purge` acepta las tres formas de evento que emite la infraestructura (directa, lote del stream con fallos parciales y barrido programado).
 - **Sesión y auditoría en un solo guardado** (`save_with_audit` en el puerto de repositorio, `PendingAudit.commit`): el guardado final de documento, selfie y decisión escribe la sesión y sus eventos de auditoría todo o nada. Si la auditoría no se puede escribir, la sesión no queda guardada; antes quedaba la evidencia sin sus eventos. En DynamoDB es una transacción; en Firestore, una transacción con lecturas antes de escrituras. Ante una secuencia de auditoría tomada por otro escritor se reencadena y se reintenta hasta tres veces. En DynamoDB un conflicto entre transacciones se informa como conflicto de versión, y los eventos de otra sesión o de otro inquilino se rechazan antes de llamar a AWS.
@@ -45,6 +40,8 @@ Este proyecto sigue [Versionado Semántico](https://semver.org/lang/es/).
 - **Umbrales:** los globales de prueba de vida y comparación facial son el piso; el inquilino solo puede exigir más.
 - **Flujos sin salida:** el validador rechaza un flujo con prueba de vida sin la ranura `SELFIE`, y un flujo con documento o comparación facial sin `DOC_FRONT`.
 - **Caso de revisión huérfano:** si la decisión no llega a guardarse, se descarta el caso que abrió esa ejecución.
+- **Validación cruzada sin datos:** si no hay datos del anverso que contrastar con la MRZ, la evidencia es inconclusa y la sesión va a revisión humana; antes contaba como coherente.
+- **Dorso leído:** no se admite otro.
 
 - **Terraform de Google alineado con el código** (`infra/terraform/modules/gcp/**`, `envs/*`): un primer despliegue en Google habría fallado. Ahora Cloud Run y el job de purga reciben las variables `OG_*` que el código lee; la condición de IAM de los objetos usa el prefijo `tenants/<inquilino>/`; los índices de Firestore son los que el adaptador consulta (`sessions` por estado y fecha, `audit` por sesión y secuencia), el campo `aggregate` queda exento de indexación y el TTL va sobre `idempotency`; las claves por inquilino se llaman como el código las busca y los agentes de servicio pueden usar la clave de la plataforma; los nombres de tópico y de flujo coinciden con el código. Base de datos, depósitos y claves van en `us-central1`. La recuperación a un punto en el tiempo de Firestore queda apagada para que lo purgado desaparezca de inmediato. El flujo de Workflows, sus suscripciones y el disparador de purga quedan apagados por defecto (`enable_saga = false`). La purga usa una cuenta de servicio propia. Dos defectos anteriores corregidos de paso: la condición de la base por inquilino usaba un prefijo sin límite (la cuenta de `acme` alcanzaba la base de `acme-2`), y un `for_each` sobre valores desconocidos hacía fallar el primer `plan`. `tests/unit/test_terraform_wiring.py` cubre ahora también Google.
 - **Identificadores con salto de línea final** (`domain/value_objects.py`): `TenantId("acme\n")` pasaba la validación porque `$` también coincide antes de un salto de línea final. Los patrones de inquilino, país, URI y hash usan ahora coincidencia completa.
@@ -86,6 +83,12 @@ Este proyecto sigue [Versionado Semántico](https://semver.org/lang/es/).
 - `LivenessSessionTicket` figura en el contrato en `snake_case`, como ya respondía la API.
 - **`LivenessPort.get_result`** exige `session_id` (palabra clave).
 - **Integradores:** hay que crear la prueba de vida con `POST /v1/sessions/{id}/liveness` antes de enviar la selfie.
+
+### Límites conocidos
+
+- Las sesiones creadas antes del registro de ranuras no aceptan envíos y salen solo por vencimiento.
+- Nada de este cambio se ejecutó contra AWS ni Google: las pruebas usan dobles en memoria.
+- **Retención legal sin comprobar** (anotado el 23/12/2026; responsable: sesión principal de OnboardingGenerico): una purga por identificador borra un expediente `RETAINED` sin comprobar que terminó el plazo de retención, contra [`docs/12`](docs/12-retencion-y-borrado.md) §4. Se resolverá en un PR propio con su diseño (cómo sabe el sistema que la retención terminó y si el comercio es sujeto obligado). No debe usarse con expedientes reales hasta cerrarlo.
 
 ## [0.1.0] — 2026-08-21
 
