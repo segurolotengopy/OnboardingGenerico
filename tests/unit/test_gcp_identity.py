@@ -271,7 +271,7 @@ def test_a_rejection_logs_neither_the_token_nor_its_claims(logs: _Capture) -> No
 
 
 def test_a_weak_rsa_key_is_rejected_even_if_the_jwks_publishes_it() -> None:
-    weak = rsa.generate_private_key(public_exponent=65537, key_size=1024)
+    weak = rsa.generate_private_key(public_exponent=65537, key_size=1024)  # noqa: S505 - clave débil a propósito
     jwks = _Jwks()
     jwk = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(weak.public_key()))
     jwks.keys = [{**jwk, "kid": KID, "alg": "RS256", "use": "sig"}]

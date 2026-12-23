@@ -430,11 +430,10 @@ def _url_built_from_the_host_header(monkeypatch: pytest.MonkeyPatch) -> None:
     requests = pytest.importorskip("starlette.requests")
     from starlette.datastructures import URL
 
-    monkeypatch.setattr(
-        requests.HTTPConnection,
-        "url",
-        property(lambda self: URL(f"http://{self.headers.get('host', 'test')}{self.scope['path']}")),
-    )
+    def url(self: Any) -> Any:
+        return URL(f"http://{self.headers.get('host', 'test')}{self.scope['path']}")
+
+    monkeypatch.setattr(requests.HTTPConnection, "url", property(url))
 
 
 @pytest.mark.parametrize("host", ["x/healthz?", "x/healthz#"])
@@ -454,6 +453,7 @@ def test_gcp_the_host_header_does_not_change_the_permission(
     headers = {**_auth(tenant, "solo-alta"), "host": "x/artifacts?"}
     status, payload = _gcp("/v1/sessions", _CREATE_BODY, headers)
     assert status == 201, payload
+
 
 def test_gcp_healthz_does_not_reveal_the_adapters() -> None:
     _, payload = _gcp("/healthz", {}, {}, method="GET")

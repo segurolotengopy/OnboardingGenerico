@@ -365,6 +365,6 @@ def test_settings_read_the_pool_and_the_client_list() -> None:
 
 
 def test_a_weak_rsa_key_is_rejected_even_if_the_jwks_publishes_it() -> None:
-    weak = rsa.generate_private_key(public_exponent=65537, key_size=1024)
+    weak = rsa.generate_private_key(public_exponent=65537, key_size=1024)  # noqa: S505 - clave débil a propósito
     with pytest.raises(AuthenticationError):
         _verifier(_Jwks(_jwk(weak))).verify(_token(weak))
