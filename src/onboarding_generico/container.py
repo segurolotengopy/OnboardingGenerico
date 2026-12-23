@@ -355,9 +355,9 @@ def build_gcp_container(settings: Settings) -> Container:
     # Sin `CachedKeyProvider`: el proveedor usa esta misma caché, la que la purga invalida.
     keys: Any = FirestoreKeyProvider(settings, key_cache, config)
     field_policy = default_policy()
-    ocr = DocumentAiOcr(settings)
-    flow_specs = FirestoreFlowSpecRepository(settings)
     storage = GcsObjectStorage(settings)
+    ocr = DocumentAiOcr(settings, storage=storage)
+    flow_specs = FirestoreFlowSpecRepository(settings)
 
     return Container(
         settings=settings,
@@ -382,7 +382,7 @@ def build_gcp_container(settings: Settings) -> Container:
         forgery=TruForForgery(),
         face_match=InsightFaceMatch(),
         liveness=SaasLivenessClient(settings),
-        llm=ClaudeOnVertexLlm(settings),
+        llm=ClaudeOnVertexLlm(settings, storage=storage),
         saga=CloudWorkflowsSaga(settings),
         human_review=FirestoreHumanReview(settings),
         events=PubSubBus(settings),

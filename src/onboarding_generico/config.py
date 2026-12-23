@@ -38,6 +38,9 @@ SUPPORTED_DECISION_ISSUERS: Final[frozenset[str]] = frozenset(
 )
 
 
+#: Formas admitidas de `OG_VERTEX_LOCATION`. El valor forma parte del nombre del servidor al que
+#: se envía la imagen: no se admite texto libre.
+_VERTEX_LOCATION_RE: Final = re.compile(r"us|eu|global|[a-z]+-[a-z]+[1-9][0-9]?")
 _DESTINATION_RE = re.compile(r"[a-z][a-z0-9-]{1,62}")
 
 
@@ -134,6 +137,13 @@ class Settings:
     #: Procesador de Document AI y su ubicación.
     documentai_processor_id: str = ""
     documentai_location: str = "us"
+    #: Identificador del modelo de Claude en Vertex AI. Sin valor por defecto: se elige uno
+    #: disponible en `vertex_location`.
+    vertex_model_id: str = ""
+    #: Punto de acceso de Claude en Vertex: `us` o `eu` (multirregión), `global` o una región.
+    #: La decisión vigente es `us`. Con `global`, la imagen del documento puede procesarse
+    #: fuera de Estados Unidos.
+    vertex_location: str = "us"
 
     # Identidad (AWS)
     #: Grupo de usuarios de Cognito que emite los tokens. Vacío: el autorizador deniega todo.
@@ -227,6 +237,11 @@ class Settings:
                 "OG_GCP_PROJECT es obligatorio con OG_CLOUD_PROVIDER=gcp",
                 variable=ENV_PREFIX + "GCP_PROJECT",
             )
+        if not _VERTEX_LOCATION_RE.fullmatch(self.vertex_location):
+            raise ConfigurationError(
+                "OG_VERTEX_LOCATION admite `us`, `eu`, `global` o el nombre de una región",
+                variable=ENV_PREFIX + "VERTEX_LOCATION",
+            )
         if self.face_match_grey_band_low > self.face_match_min_similarity:
             raise ConfigurationError(
                 "El piso de la banda gris no puede superar el umbral de similitud",
@@ -277,6 +292,8 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         oidc_audience=_get(source, "OIDC_AUDIENCE", ""),
         documentai_processor_id=_get(source, "DOCUMENTAI_PROCESSOR_ID", ""),
         documentai_location=_get(source, "DOCUMENTAI_LOCATION", "us"),
+        vertex_model_id=_get(source, "VERTEX_MODEL_ID", ""),
+        vertex_location=_get(source, "VERTEX_LOCATION", "us"),
         cognito_user_pool_id=_get(source, "COGNITO_USER_POOL_ID", ""),
         cognito_allowed_client_ids=_client_ids(
             source, _get(source, "COGNITO_ALLOWED_CLIENT_IDS", "")

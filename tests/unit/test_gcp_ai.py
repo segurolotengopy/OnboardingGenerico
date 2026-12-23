@@ -13,7 +13,7 @@ from onboarding_generico.adapters.gcp import ai
 from onboarding_generico.adapters.gcp.ai import ClaudeOnVertexLlm, DocumentAiOcr
 from onboarding_generico.adapters.providers.local_mrz import LocalMrzReader
 from onboarding_generico.application.submit_document import IDENTITY_SCHEMA
-from onboarding_generico.config import Settings
+from onboarding_generico.config import Settings, load_settings
 from onboarding_generico.domain.document_region import (
     DocumentFaceCheck,
     check_faces,
@@ -39,6 +39,7 @@ SETTINGS = Settings(
     region="us-central1",
     documentai_processor_id="proc-1",
     documentai_location="us",
+    vertex_model_id="modelo-de-prueba",
 )
 JPEG = b"\xff\xd8\xff" + b"imagen sintetica"
 PNG = b"\x89PNG\r\n\x1a\n" + b"imagen sintetica"
@@ -127,7 +128,7 @@ def _llm(
     monkeypatch: pytest.MonkeyPatch, fake: _FakeAnthropic, data: bytes = JPEG
 ) -> ClaudeOnVertexLlm:
     monkeypatch.setattr(ai, "require", lambda module, package: fake)
-    return ClaudeOnVertexLlm(SETTINGS, model_id="modelo-de-prueba", storage=_Storage(data))  # type: ignore[arg-type]
+    return ClaudeOnVertexLlm(SETTINGS, storage=_Storage(data))  # type: ignore[arg-type]
 
 
 def _extract(llm: ClaudeOnVertexLlm, *refs: ObjectRef, text: str = OCR_TEXT) -> Any:
@@ -152,12 +153,12 @@ def test_the_image_type_comes_from_the_content(
         },
     }
     assert "gs://" not in str(fake.calls[0])
-    assert fake.clients == [{"region": "us-central1", "project_id": "proyecto-de-prueba"}]
+    assert fake.clients == [{"region": "us", "project_id": "proyecto-de-prueba"}]
     assert fake.calls[0]["model"] == result.model_id == "modelo-de-prueba"
     assert result.usage.input_tokens == 10
 
 
-@pytest.mark.parametrize("data", [b"%PDF-", b"GIF89a", JPEG + bytes(8_000_000)])
+@pytest.mark.parametrize("data", [b"%PDF-", b"GIF89a", JPEG + bytes(5_000_000)])
 def test_an_unsupported_or_oversized_image_is_not_sent(
     monkeypatch: pytest.MonkeyPatch, data: bytes
 ) -> None:
@@ -242,10 +243,20 @@ def test_a_network_error_is_retryable(monkeypatch: pytest.MonkeyPatch) -> None:
         _extract(_llm(monkeypatch, fake), FRONT)
 
 
-def test_without_model_nothing_is_called() -> None:
-    llm = ClaudeOnVertexLlm(SETTINGS, storage=_Storage())  # type: ignore[arg-type]
-    with pytest.raises(ConfigurationError):
-        _extract(llm, FRONT)
+def test_without_model_the_provider_is_not_built() -> None:
+    with pytest.raises(ConfigurationError) as caught:
+        ClaudeOnVertexLlm(Settings(), storage=_Storage())  # type: ignore[arg-type]
+    assert caught.value.details["variable"] == "OG_VERTEX_MODEL_ID"
+
+
+def test_the_location_is_us_by_default_and_has_a_closed_form() -> None:
+    env = {"OG_VERTEX_MODEL_ID": "m"}
+    assert load_settings(env).vertex_location == "us"
+    for value in ("eu", "global", "us-east5", "europe-west1", "asia-southeast1"):
+        assert load_settings({**env, "OG_VERTEX_LOCATION": value}).vertex_location == value
+    for value in ("US", "uk", "us-east5.example.com", "us/x", "evil.test/", "us-east"):
+        with pytest.raises(ConfigurationError):
+            load_settings({**env, "OG_VERTEX_LOCATION": value})
 
 
 def test_a_missing_sdk_names_the_gcp_extra(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -253,7 +264,7 @@ def test_a_missing_sdk_names_the_gcp_extra(monkeypatch: pytest.MonkeyPatch) -> N
         raise MissingDependencyError(package, "gcp")
 
     monkeypatch.setattr(ai, "require", _missing)
-    llm = ClaudeOnVertexLlm(SETTINGS, model_id="m", storage=_Storage())  # type: ignore[arg-type]
+    llm = ClaudeOnVertexLlm(SETTINGS, storage=_Storage())  # type: ignore[arg-type]
     with pytest.raises(MissingDependencyError) as caught:
         _extract(llm, FRONT)
     assert caught.value.details["extra"] == "gcp"

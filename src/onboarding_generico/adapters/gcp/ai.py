@@ -39,9 +39,11 @@ from ..document_fields import field_confidence, session_of, sniff_image_type
 from ._client import documentai_client, require
 from .persistence import GcsObjectStorage
 
-#: Tamaño máximo de una imagen codificada en base64 para Claude en Google Cloud.
-#: https://platform.claude.com/docs/en/build-with-claude/vision (consultada el 23/12/2026).
-MAX_IMAGE_BASE64_CHARS = 10_000_000
+#: Tamaño máximo del archivo de imagen para Claude en Google Cloud. Google documenta 5 MB
+#: (https://docs.cloud.google.com/vertex-ai/generative-ai/docs/partner-models/claude/use-claude)
+#: y Anthropic 10 MB en base64 (https://platform.claude.com/docs/en/build-with-claude/vision);
+#: se usa el menor. Consultadas el 23/12/2026.
+MAX_IMAGE_BYTES = 5_000_000
 
 
 class DocumentAiOcr(OcrPort):
@@ -118,6 +120,15 @@ class ClaudeOnVertexLlm(LlmPort):
     La confianza por campo es la misma que en Bedrock: el valor que da el modelo se cruza con el
     texto del OCR (`document_fields.field_confidence`) y, sin respaldo, vale 0.
 
+    El modelo y el punto de acceso salen de `Settings` (`OG_VERTEX_MODEL_ID`,
+    `OG_VERTEX_LOCATION`); sin modelo no se construye. La decisión vigente es `us`
+    (multirregión de Estados Unidos); con `global` la imagen del documento puede procesarse
+    fuera de Estados Unidos.
+
+    **Diferencia con `BedrockLlm`:** allí todo error del servicio es reintentable. Aquí un
+    rechazo definitivo (4xx) da `ProviderError`: repetir la misma petición a un modelo que no
+    existe, no está habilitado o no admite la imagen no cambia el resultado.
+
     Sobre el *context caching* de Vertex: como en Bedrock, la reducción
     anunciada es de **coste**, no de tokens, y tiene mínimos por checkpoint.
     En tenants de bajo volumen puede salir neto negativo, así que se activa
@@ -128,16 +139,15 @@ class ClaudeOnVertexLlm(LlmPort):
 
     PROVIDER_ID = "vertex_claude"
 
-    def __init__(
-        self,
-        settings: Settings,
-        model_id: str = "",
-        location: str = "",
-        storage: ObjectStorage | None = None,
-    ) -> None:
+    def __init__(self, settings: Settings, storage: ObjectStorage | None = None) -> None:
+        if not settings.vertex_model_id:
+            raise ConfigurationError(
+                "no hay modelo de Claude en Vertex AI configurado",
+                variable="OG_VERTEX_MODEL_ID",
+            )
         self._settings = settings
-        self._model_id = model_id
-        self._location = location or settings.region
+        self._model_id = settings.vertex_model_id
+        self._location = settings.vertex_location
         self._storage = storage or GcsObjectStorage(settings)
 
     def extract_structured(
@@ -150,10 +160,6 @@ class ClaudeOnVertexLlm(LlmPort):
         template: str = "",
         enable_prompt_cache: bool = False,
     ) -> ExtractionResult:
-        if not self._model_id:
-            raise ConfigurationError(
-                "no hay modelo de Claude en Vertex AI configurado", variable="model_id"
-            )
         _require_scope(tenant_id, image_refs)
         content: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
         for ref in image_refs:
@@ -216,9 +222,9 @@ class ClaudeOnVertexLlm(LlmPort):
     def _image_block(self, tenant_id: TenantId, ref: ObjectRef) -> dict[str, Any]:
         data = self._storage.get(tenant_id, ref)
         media_type = _image_type(data)
-        encoded = base64.b64encode(data).decode("ascii")
-        if len(encoded) > MAX_IMAGE_BASE64_CHARS:
+        if len(data) > MAX_IMAGE_BYTES:
             raise ValidationError("la imagen del documento es demasiado grande", field="image")
+        encoded = base64.b64encode(data).decode("ascii")
         return {
             "type": "image",
             "source": {"type": "base64", "media_type": media_type, "data": encoded},
