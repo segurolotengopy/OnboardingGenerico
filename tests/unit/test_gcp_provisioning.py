@@ -781,6 +781,28 @@ def test_a_damaged_document_only_affects_the_keys_its_resolution_declares(
     _onboard(providers=_providers(("BO",)), spec_document=spec_document(countries=("BO",)))
 
 
+@pytest.mark.parametrize("how", ["resolution", "hash", "missing", "other-spec"])
+def test_an_altered_resolution_is_not_used(db: ProvisioningFirestore, how: str) -> None:
+    """Sin criterios fiables, la spec dañada bloquea todo su ámbito y no solo lo que declaren."""
+    _publish(spec_document(countries=("*",), priority=1))
+    _publish(spec_document(name="Rota", countries=("PY",)))
+    stored = db.docs["flow_specs/GLOBAL:Rota--1.0.0"]
+    if how == "resolution":
+        stored["resolution"] = stored["resolution"].replace("PY", "AR")
+    elif how == "hash":
+        stored["resolution_hash"] = "sha256:" + "0" * 64
+    elif how == "missing":
+        del stored["resolution_hash"]
+    else:
+        stored["content_hash"] = "sha256:" + "0" * 64
+    stored["document"] = "{"
+    specs = persistence.FirestoreFlowSpecRepository(SETTINGS)
+    (broken,) = [e for e in specs.published() if e.key == "GLOBAL:Rota"]
+    assert broken.resolution is None
+    with pytest.raises(IntegrityError):
+        _runtime_registry().resolve(tenant_id="acme", country="BO", document_type="PASSPORT")
+
+
 # -- Paridad con las pruebas de AWS ------------------------------------------------
 
 

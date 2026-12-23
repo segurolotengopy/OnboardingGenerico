@@ -29,6 +29,7 @@ Spanner (el único con change streams reales: orden garantizado y replay de
 
 from __future__ import annotations
 
+import hashlib
 import json
 import operator
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -604,12 +605,33 @@ def _decoded(text: object) -> Any:
         return None
 
 
+def _resolution_hash(content_hash: str, text: str) -> str:
+    """Huella de los criterios guardados, atada a la spec a la que pertenecen."""
+    digest = hashlib.sha256(f"{content_hash}\n{text}".encode()).hexdigest()
+    return f"sha256:{digest}"
+
+
+def _verified_resolution(data: Mapping[str, Any]) -> Any:
+    """Los criterios guardados, solo si coinciden con su huella; si no, `None`.
+
+    Con `None`, una spec cuyo documento está dañado bloquea todo su ámbito en vez de fiarse de
+    criterios alterados. No resiste a quien recalcule las dos huellas: ahí protege IAM.
+    """
+    text = data.get("resolution")
+    if not isinstance(text, str):
+        return None
+    if data.get("resolution_hash") != _resolution_hash(str(data.get("content_hash", "")), text):
+        return None
+    return _decoded(text)
+
+
 class FirestoreFlowSpecRepository(FlowSpecRepository):
     """Specs publicadas en `flow_specs/{clave}--{versión}`.
 
     `document` y `resolution` se guardan como texto JSON compacto: Firestore no admite arreglos
     anidados, ciertos nombres de campo ni más de 20 niveles, y una spec sí puede tenerlos.
-    `resolution` va aparte para saber a qué claves afecta una spec cuyo documento está dañado.
+    `resolution` va aparte para saber a qué claves afecta una spec cuyo documento está dañado, con
+    su huella en `resolution_hash`. La colección vive en la base de plataforma (ADR-0023).
     """
 
     __slots__ = ("_settings",)
@@ -638,12 +660,14 @@ class FirestoreFlowSpecRepository(FlowSpecRepository):
             "document_types": list(spec.resolution.document_types),
             "tiers": list(spec.resolution.tiers),
         }
+        text = json.dumps(resolution, separators=(",", ":"))
         return {
             "key": spec.key,
             "version": spec.version,
             "content_hash": spec.content_hash,
             "document": compact_spec_json(document),
-            "resolution": json.dumps(resolution, separators=(",", ":")),
+            "resolution": text,
+            "resolution_hash": _resolution_hash(spec.content_hash, text),
             "state": "PUBLISHED",
         }
 
@@ -674,7 +698,7 @@ class FirestoreFlowSpecRepository(FlowSpecRepository):
             yield PublishedSpec(
                 key=key,
                 version=version,
-                resolution=_decoded(data.get("resolution")),
+                resolution=_verified_resolution(data),
                 load=partial(self._load, key, version, str(data.get("content_hash", ""))),
             )
 
