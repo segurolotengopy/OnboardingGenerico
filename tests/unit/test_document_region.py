@@ -1,0 +1,115 @@
+"""Región del documento y ubicación de los rostros (ADR-0021)."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+
+import pytest
+
+from onboarding_generico.domain.document_region import (
+    BoundingBox,
+    DocumentFaceCheck,
+    check_faces,
+    locate_text_area,
+)
+from onboarding_generico.ports import ocr
+
+CLAIMS = {
+    "id_number": "D23145890",
+    "first_name": "ANNA MARIA",
+    "last_name": "ERIKSSON",
+    "birth_date": "1974-08-12",
+    "expiry_date": "2012-04-15",
+}
+TEXTS = ("D23145890", "Anna María", "Eriksson", "12/08/1974", "2012-04-15")
+AREA = BoundingBox(0.40, 0.30, 0.40, 0.30)
+FACE = BoundingBox(0.20, 0.30, 0.15, 0.20)
+
+
+def _box(index: int) -> BoundingBox:
+    return BoundingBox(0.40, 0.30 + index * 0.05, 0.30, 0.04)
+
+
+def _lines(*texts: str) -> list[tuple[str, BoundingBox | None]]:
+    return [(text, _box(index)) for index, text in enumerate(texts)]
+
+
+def test_the_port_reexports_the_bounding_box() -> None:
+    assert ocr.BoundingBox is BoundingBox
+
+
+def test_the_area_is_the_envelope_of_the_recognised_fields_only() -> None:
+    lines = [*_lines(*TEXTS), ("texto cualquiera", BoundingBox(0.0, 0.9, 1.0, 0.05))]
+    area = locate_text_area(lines, CLAIMS)
+    assert area is not None
+    assert (area.left, area.top) == pytest.approx((0.40, 0.30))
+    assert (area.width, area.height) == pytest.approx((0.30, 0.24))
+
+
+@pytest.mark.parametrize(
+    "texts",
+    [
+        ("D23145890", "Anna María", "nada"),  # solo dos campos
+        ("XD23145890X", "Anna María", "Eriksson"),  # el número exige el token completo
+        ("D23145890", "ERIKSSON", "ERIKSSON", "12/08/1974"),  # repetido: se descarta
+        ("D23145890", "ANNA", "MARIA", "Eriksson"),  # nombre repartido en dos bloques
+        ("D23145890", "12 AGO 1974", "Eriksson"),  # mes en letras
+    ],
+)
+def test_without_three_anchored_fields_there_is_no_area(texts: tuple[str, ...]) -> None:
+    assert locate_text_area(_lines(*texts), CLAIMS) is None
+
+
+@pytest.mark.parametrize("text", ["12-08-1974", "12.08.1974", "1974/8/12", "12 08 1974"])
+def test_the_accepted_date_formats(text: str) -> None:
+    assert locate_text_area(_lines("D23145890", "Eriksson", text), CLAIMS) is not None
+
+
+def test_name_words_out_of_order_in_one_block_anchor_it() -> None:
+    assert locate_text_area(_lines("D23145890", "MARIA, ANNA", "Eriksson"), CLAIMS) is not None
+
+
+def test_blocks_without_a_usable_box_do_not_anchor() -> None:
+    lines = _lines("D23145890", "Anna María", "Eriksson")
+    assert locate_text_area([(lines[0][0], None), *lines[1:]], CLAIMS) is None
+    broken = BoundingBox(float("nan"), 0.1, 0.1, 0.1)
+    assert locate_text_area([(lines[0][0], broken), *lines[1:]], CLAIMS) is None
+    outside = BoundingBox(0.9, 0.1, 0.5, 0.1)
+    assert locate_text_area([(lines[0][0], outside), *lines[1:]], CLAIMS) is None
+
+
+def test_the_checks_and_their_order() -> None:
+    assert check_faces(None, None) is DocumentFaceCheck.NO_GEOMETRY
+    assert check_faces(None, ()) is DocumentFaceCheck.NO_PORTRAIT
+    assert check_faces(None, [FACE]) is DocumentFaceCheck.NO_GEOMETRY
+    assert check_faces(AREA, [FACE]) is DocumentFaceCheck.INSIDE
+    far = BoundingBox(0.0, 0.75, 0.10, 0.20)
+    assert check_faces(AREA, [FACE, far]) is DocumentFaceCheck.OUTSIDE
+    tiny = BoundingBox(0.40, 0.30, 0.02, 0.02)
+    assert check_faces(AREA, [tiny]) is DocumentFaceCheck.IMPLAUSIBLE_SIZE
+    huge = BoundingBox(0.30, 0.20, 0.50, 0.50)
+    assert check_faces(AREA, [huge]) is DocumentFaceCheck.IMPLAUSIBLE_SIZE
+
+
+def test_a_portrait_and_its_ghost_are_inside() -> None:
+    ghost = BoundingBox(0.75, 0.50, 0.06, 0.08)
+    assert check_faces(AREA, [FACE, ghost]) is DocumentFaceCheck.INSIDE
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"left": float("nan")},
+        {"top": float("inf")},
+        {"width": float("-inf")},
+        {"width": 0.0},
+        {"height": -0.1},
+        {"width": -0.1},
+        {"left": -0.2},
+        {"left": 0.95},
+        {"top": 0.90},
+    ],
+)
+def test_an_invalid_box_is_never_inside(change: dict[str, float]) -> None:
+    assert check_faces(AREA, [replace(FACE, **change)]) is not DocumentFaceCheck.INSIDE
+    assert check_faces(replace(AREA, **change), [FACE]) is not DocumentFaceCheck.INSIDE
