@@ -394,11 +394,14 @@ class DynamoDbSessionRepository(SessionRepository):
         try:
             self._table().put_item(Item=item, ConditionExpression="attribute_not_exists(SK)")
         except Exception as exc:
-            if _error_code(exc) == "ConditionalCheckFailedException":
+            code = _error_code(exc)
+            if code == "ConditionalCheckFailedException":
                 raise AuditSequenceConflictError(
                     "otro escritor ya ocupó esa secuencia de auditoría",
                     sequence=event.sequence,
                 ) from exc
+            if code == "TransactionConflictException":
+                raise ConcurrencyError("otro escritor modificó la sesión a la vez") from exc
             raise
         return event
 

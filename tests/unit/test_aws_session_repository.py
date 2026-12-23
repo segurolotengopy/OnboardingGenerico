@@ -513,3 +513,16 @@ def test_save_with_audit_rejects_events_of_another_session_or_tenant_before_call
     with pytest.raises(TenantIsolationError):
         repo.save_with_audit(session, _chain(session.session_id.value, tenant="otro", n=1))
     assert low_level.calls == []
+
+
+def test_append_audit_event_translates_a_transaction_conflict(
+    repo: DynamoDbSessionRepository, table: _FakeTable, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def conflict(**kw: Any) -> None:
+        raise _ClientError("TransactionConflictException")
+
+    monkeypatch.setattr(table, "put_item", conflict)
+    chain = AuditChain(TENANT.value, S1, ())
+    event = chain.append(EventType.PURGE_REQUESTED, actor="svc", attributes={})
+    with pytest.raises(ConcurrencyError):
+        repo.append_audit_event(event)
