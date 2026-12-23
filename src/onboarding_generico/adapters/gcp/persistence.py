@@ -592,12 +592,21 @@ class FirestoreFlowSpecRepository(FlowSpecRepository):
         return spec.content_hash
 
     def get_version(self, key: str, version: str) -> Mapping[str, Any] | None:
+        """El documento publicado; `IntegrityError` si no coincide con su hash."""
+        from ...composer.spec import FlowSpec
+        from ...errors import IntegrityError
+
         db = _firestore(self._settings)
         snapshot = db.collection("flow_specs").document(f"{key}--{version}").get()
         if not snapshot.exists:
             return None
-        document = (snapshot.to_dict() or {}).get("document")
-        return dict(document) if isinstance(document, dict) else None
+        data = snapshot.to_dict() or {}
+        document = data.get("document")
+        if not isinstance(document, dict):
+            return None
+        if FlowSpec.parse(document).content_hash != data.get("content_hash"):
+            raise IntegrityError("el contenido de la spec no coincide con el publicado", key=key)
+        return dict(document)
 
     def published(self) -> Iterator[PublishedSpec]:
         """Specs publicadas; `load` lee cada documento y comprueba su hash."""

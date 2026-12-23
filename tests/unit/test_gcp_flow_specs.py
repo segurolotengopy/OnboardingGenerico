@@ -60,3 +60,17 @@ def test_a_tampered_document_is_not_served(
     (entry,) = tuple(repo.published())
     with pytest.raises(IntegrityError):
         entry.load()
+
+
+def test_get_version_does_not_serve_a_tampered_document(
+    repo: persistence.FirestoreFlowSpecRepository,
+    db: FakeFirestore,
+    flow_spec_document: dict[str, Any],
+) -> None:
+    repo.publish(flow_spec_document)
+    spec = FlowSpec.parse(flow_spec_document)
+    assert repo.get_version(spec.key, spec.version) == flow_spec_document
+    (stored,) = db.docs.values()
+    stored["document"]["resolution"]["priority"] += 1
+    with pytest.raises(IntegrityError):
+        repo.get_version(spec.key, spec.version)
