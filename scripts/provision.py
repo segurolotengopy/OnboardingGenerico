@@ -68,6 +68,8 @@ from onboarding_generico.ports.provisioning import (
 )
 
 OK, BLOCKED, INVALID, AWS_ERROR = 0, 1, 2, 3
+#: Tope de cada archivo de entrada, holgado para una especificación.
+MAX_INPUT_BYTES = 1_000_000
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -113,8 +115,12 @@ def _parser() -> argparse.ArgumentParser:
 
 def _load(path: Path) -> Mapping[str, Any]:
     try:
-        document = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
+        with path.open("rb") as handle:
+            content = handle.read(MAX_INPUT_BYTES + 1)
+        if len(content) > MAX_INPUT_BYTES:
+            raise ValidationError(f"{path} supera {MAX_INPUT_BYTES} bytes", field="file")
+        document = json.loads(content.decode("utf-8"))
+    except (OSError, ValueError, RecursionError) as exc:
         raise ValidationError(f"no se pudo leer un JSON válido en {path}", field="file") from exc
     if not isinstance(document, Mapping):
         raise ValidationError(f"{path} debe contener un objeto JSON", field="file")

@@ -116,6 +116,14 @@ def test_exit_codes(
     assert "arn:" not in error
 
 
+def test_an_oversized_input_file_is_invalid_input(
+    script: ModuleType, repository: InMemoryProvisioningRepository, tmp_path: Path
+) -> None:
+    huge = tmp_path / "enorme.json"
+    huge.write_text(" " * (script.MAX_INPUT_BYTES + 1), "utf-8")
+    assert script.main(["publish-global", "--spec", str(huge)]) == 2
+
+
 def test_unknown_stored_fields_are_named_but_never_printed(
     script: ModuleType,
     repository: InMemoryProvisioningRepository,
