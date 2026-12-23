@@ -20,12 +20,16 @@ class ProvisioningFirestore(FakeFirestore):
         #: Corta después de confirmar: se pierde la respuesta.
         self.cut_after_commit = False
         self.commits: list[int] = []
+        #: Corta antes de la confirmación que haga este número de orden (desde 0).
+        self.cut_at_commit: int | None = None
 
     def run(self, fn: Callable[[Any], Any], tx: FakeTransaction) -> Any:
         def checked(transaction: FakeTransaction) -> Any:
             result = fn(transaction)
             assert len(transaction.writes) <= 500
-            if self.cut_before_commit:
+            if self.cut_before_commit or (
+                transaction.writes and self.cut_at_commit == len(self.commits)
+            ):
                 raise CutError
             return result
 

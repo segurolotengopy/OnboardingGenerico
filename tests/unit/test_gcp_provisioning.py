@@ -13,6 +13,7 @@ from types import ModuleType
 from typing import Any
 
 import pytest
+from gcp_firestore_fake import AlreadyExists
 from gcp_provisioning_fake import CutError, ProvisioningFirestore
 from provisioning_aws_fake import install as install_aws
 from provisioning_support import PROVIDERS, spec_document
@@ -33,8 +34,8 @@ from onboarding_generico.application.provisioning_impact import OutcomeKind, com
 from onboarding_generico.composer.spec import FlowSpec
 from onboarding_generico.composer.spec_loading import load_published_specs
 from onboarding_generico.config import Settings
-from onboarding_generico.domain.enums import Capability
-from onboarding_generico.domain.value_objects import TenantId
+from onboarding_generico.domain.enums import Capability, DecisionIssuer
+from onboarding_generico.domain.value_objects import ProviderRef, TenantId
 from onboarding_generico.errors import (
     AmbiguousFlowSpecError,
     ConcurrencyError,
@@ -47,8 +48,10 @@ from onboarding_generico.errors import (
     ValidationError,
 )
 from onboarding_generico.ports.provisioning import (
+    BindingChange,
     CoverageChange,
     GrantChange,
+    ProviderBinding,
     ProvisioningChangeSet,
     TenantConfigChange,
 )
@@ -747,6 +750,373 @@ def test_a_damaged_document_only_affects_the_keys_its_resolution_declares(
     with pytest.raises(IntegrityError):
         registry.resolve(tenant_id="acme", country="PY", document_type="PASSPORT")
     _onboard(providers=_providers(("BO",)), spec_document=spec_document(countries=("BO",)))
+
+
+# -- Paridad con las pruebas de AWS ------------------------------------------------
+
+
+def test_the_evaluator_agrees_with_the_real_resolution(db: ProvisioningFirestore) -> None:
+    _publish(spec_document(countries=("*",)))
+    _onboard("acme")
+    partial = {c: p for c, p in PROVIDERS.items() if c is not Capability.OCR_DOCUMENT}
+    _onboard("globex", providers=_providers(("BO",), providers=partial), spec_document=None)
+    # Dos specs globales empatadas y una dañada, publicadas por fuera de la operación.
+    specs = persistence.FirestoreFlowSpecRepository(SETTINGS)
+    specs.publish(spec_document(name="Tied", countries=("PY",)))
+    specs.publish(spec_document(name="Zeta", countries=("PY",)))
+    specs.publish(spec_document(name="Zzz", countries=("MX",), priority=500))
+    db.docs["flow_specs/GLOBAL:Zzz--1.0.0"]["document"] = "{}"
+
+    assert _assert_runtime_matches_simulation() == set(OutcomeKind)
+    capabilities = persistence.FirestoreCapabilityRegistry(SETTINGS)
+    registry = _runtime_registry()
+    for (tenant, key), outcome in evaluate(_repository().snapshot()).items():
+        if outcome.kind not in {OutcomeKind.EXECUTABLE, OutcomeKind.NOT_PROVISIONED}:
+            continue
+        spec = registry.resolve(
+            tenant_id=tenant,
+            country=key.country,
+            document_type=key.document_type,
+            tier=key.tier,
+        ).spec
+        chains = {
+            str(step.capability.capability): capabilities.resolve_provider(
+                TenantId(tenant),
+                step.capability.capability,
+                country=key.country,
+                document_type=key.document_type,
+            )
+            for step in spec.steps
+        }
+        assert outcome.missing == tuple(sorted(n for n, chain in chains.items() if not chain))
+        if outcome.kind is OutcomeKind.EXECUTABLE:
+            assert dict(outcome.chains) == {
+                name: tuple(f"{p.provider_id}@{p.version}" for p in chain)
+                for name, chain in chains.items()
+            }
+
+
+@pytest.mark.parametrize(
+    "name", ["ab", "A-1", "flujo_estandar", "Flujo estandar v2.1:MX", "__x__", "x" * 128]
+)
+def test_limit_names_are_published_and_resolved_by_the_runtime(
+    db: ProvisioningFirestore, name: str
+) -> None:
+    document = spec_document(name=name)
+    try:
+        FlowSpec.parse(document)
+    except SpecValidationError:
+        pytest.skip("el núcleo no admite el nombre")
+    _onboard(spec_document=document)
+    resolved = _runtime_registry().resolve(tenant_id="acme", country="BO", document_type="PASSPORT")
+    assert resolved.spec.name == name
+    assert not _onboard(spec_document=document).changes
+
+
+def test_a_previously_broken_global_spec_for_another_country_does_not_block(
+    db: ProvisioningFirestore,
+) -> None:
+    _publish(spec_document(countries=("PY",)))
+    persistence.FirestoreFlowSpecRepository(SETTINGS).publish(
+        spec_document(name="Corrupta", countries=("PY",), priority=1)
+    )
+    db.docs["flow_specs/GLOBAL:Corrupta--1.0.0"]["document"] = "{}"
+    _onboard(providers=_providers(("BO",)), spec_document=spec_document(countries=("BO",)))
+
+
+def test_changing_the_issuer_first_allows_bolivia(db: ProvisioningFirestore) -> None:
+    _delegating_acme()
+    _onboard(
+        config={"decision_issuer": "SIGNALS_ONLY"},
+        providers=(),
+        spec_document=None,
+        overwrite=True,
+    )
+    plan = PlanTenantOnboarding(_repository()).execute(_bolivia_command())
+    assert plan.accepted, plan.blockers
+    _apply(plan)
+    assert tenant_config.FirestoreConfigProvider(SETTINGS).get_decision_issuer(ACME) == (
+        DecisionIssuer.SIGNALS_ONLY
+    )
+
+
+def _random_plan(rng: random.Random) -> ProvisioningPlan:
+    repository = _repository()
+    countries = tuple(rng.sample(("BO", "MX", "PY", "*"), rng.choice((1, 2))))
+    document = spec_document(
+        name=rng.choice(("Alfa", "Alfa-b", "Gama")),
+        version=f"1.{rng.randrange(3)}.0",
+        countries=countries,
+        priority=rng.choice((10, 100)),
+    )
+    if rng.random() < 0.4:
+        return PlanGlobalPublication(repository).execute(document)
+    tenant = rng.choice(TENANTS)
+    document["metadata"]["tenant"] = tenant
+    pool = {c: p for c, p in PROVIDERS.items() if rng.random() < 0.9}
+    return PlanTenantOnboarding(repository).execute(
+        _command(
+            tenant,
+            providers=_providers(countries, ("PASSPORT", "NATIONAL_ID"), providers=pool),
+            spec_document=document if rng.random() < 0.5 else None,
+            overwrite=True,
+        )
+    )
+
+
+def test_no_accepted_plan_worsens_another_tenant_even_after_a_cut(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Un tope bajo obliga a escribir el catálogo en varios lotes.
+    monkeypatch.setattr(provisioning, "TRANSACTION_LIMIT", 16)
+    accepted = cuts = 0
+    for seed in range(15):
+        rng = random.Random(seed)  # noqa: S311 - semilla fija, no es criptografía
+        db = _install(monkeypatch)
+        for _ in range(8):
+            plan = _random_plan(rng)
+            if not plan.accepted:
+                continue
+            accepted += 1
+            owners = {
+                c.tenant_id for c in plan.changes if isinstance(c, TenantConfigChange | GrantChange)
+            }
+            owner = next(iter(owners), None)
+            before = _repository().snapshot()
+            saved = copy.deepcopy(db.docs)
+            # Un corte en cada confirmación y, al final, la operación completa.
+            offset = 0
+            while True:
+                db.docs = copy.deepcopy(saved)
+                db.cut_at_commit = len(db.commits) + offset
+                try:
+                    _apply(plan)
+                    finished = True
+                except CutError:
+                    finished = False
+                    cuts += 1
+                db.cut_at_commit = None
+                current = _repository().snapshot()
+                assert not [
+                    i for i in compare(before, current) if i.blocking and i.tenant_id != owner
+                ], seed
+                if finished:
+                    break
+                offset += 1
+            assert _repository().verify_history().problems == ()
+    assert accepted > 20 and cuts > 40, (accepted, cuts)
+
+
+# -- Garantías una por una ---------------------------------------------------------
+
+
+def _apply_raw(*changes: Any, revision: int | None = None) -> int:
+    repository = _repository()
+    expected = repository.snapshot().revision if revision is None else revision
+    return repository.apply(
+        ProvisioningChangeSet("op", "h", tuple(changes)), expected_revision=expected
+    )
+
+
+def _rejects(db: ProvisioningFirestore, error: type[Exception], *changes: Any) -> None:
+    before = copy.deepcopy(db.docs)
+    with pytest.raises(error):
+        _apply_raw(*changes)
+    assert db.docs == before
+
+
+@pytest.mark.parametrize("before", [None, ("session:read",)])
+def test_a_grant_changed_since_the_simulation_is_not_overwritten(
+    db: ProvisioningFirestore, before: tuple[str, ...] | None
+) -> None:
+    _onboard()
+    stale = GrantChange("acme", "acme-req", before, ("session:create",))
+    _rejects(db, ConcurrencyError, stale)
+
+
+@pytest.mark.parametrize("before", [None, ProviderBinding("otro")])
+def test_a_binding_changed_since_the_simulation_is_not_overwritten(
+    db: ProvisioningFirestore, before: ProviderBinding | None
+) -> None:
+    _onboard()
+    stale = BindingChange("acme", Capability.OCR_DOCUMENT, before, ProviderBinding("nuevo"))
+    _rejects(db, ConcurrencyError, stale)
+
+
+def test_fallbacks_are_read_back(db: ProvisioningFirestore) -> None:
+    extra = ProviderRequest(Capability.OCR_DOCUMENT, "tesseract_ocr", "1.0.0", ("*",), ("*",))
+    providers = (*_providers(), extra)
+    _onboard(providers=providers)
+    binding = _repository().snapshot().tenants["acme"].bindings[Capability.OCR_DOCUMENT]
+    assert binding == ProviderBinding("textract_ocr", ("tesseract_ocr",))
+    assert not _onboard(providers=providers).changes
+
+
+def test_a_published_spec_stops_a_batched_change_before_the_catalog(
+    db: ProvisioningFirestore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(provisioning, "TRANSACTION_LIMIT", 16)
+    plan = _plan(providers=_providers(("BO", "MX", "PY")))
+    persistence.FirestoreFlowSpecRepository(SETTINGS).publish(
+        spec_document(name="Flow-acme", tenant="acme")
+    )
+    before = copy.deepcopy(db.docs)
+    with pytest.raises(ConcurrencyError):
+        _apply(plan)
+    assert db.docs == before
+
+
+_CONCURRENT = {
+    "revision": ("platform_provisioning/revision", "revision", 7),
+    "catalog": ("catalog/ocr.document.v1/providers/BO#*#1.0.0#textract_ocr", "version", "9.9.9"),
+    "config": ("tenants/acme/meta/config", "config", "{}"),
+    "grant": ("tenants/acme/grants/acme-req", "actions", []),
+    "binding": ("tenants/acme/capabilities/ocr.document.v1", "primary", "otro"),
+}
+
+
+@pytest.mark.parametrize("what", _CONCURRENT)
+def test_a_write_between_the_reads_and_the_commit_is_detected(
+    db: ProvisioningFirestore, what: str
+) -> None:
+    _onboard(providers=_providers(("BO",)), spec_document=None)
+    path, name, value = _CONCURRENT[what]
+    for data in (d for p, d in db.docs.items() if p.startswith("catalog/")):
+        data["active"] = False
+    plan = PlanTenantOnboarding(_repository()).execute(
+        _command(
+            providers=_providers(("BO",), providers={**PROVIDERS}),
+            spec_document=None,
+            config={"thresholds": {"liveness_min": 0.5}},
+            requester_client="acme-req",
+            reactivate_provider=True,
+            overwrite=True,
+        )
+    )
+    assert plan.accepted, plan.blockers
+    repository = _repository()
+    snapshot = repository.snapshot()
+    record = snapshot.tenants["acme"]
+    (row,) = [r for r in snapshot.coverage if r.provider_id == "textract_ocr"]
+    changes = {
+        "revision": plan.changes[:1],
+        "catalog": (CoverageChange(row, replace(row, active=True)),),
+        "config": (TenantConfigChange("acme", record.config, {"active": True}),),
+        "grant": (GrantChange("acme", "acme-req", record.grants["acme-req"], ("session:read",)),),
+        "binding": (
+            BindingChange(
+                "acme",
+                Capability.OCR_DOCUMENT,
+                record.bindings[Capability.OCR_DOCUMENT],
+                ProviderBinding("nuevo"),
+            ),
+        ),
+    }[what]
+    db.before_commit = lambda: db.docs[path].update({name: value})
+    with pytest.raises(ConcurrencyError):
+        repository.apply(
+            ProvisioningChangeSet("op", "h", tuple(changes)), expected_revision=snapshot.revision
+        )
+    assert db.docs[path][name] == value
+    assert repository.snapshot().revision == (7 if what == "revision" else snapshot.revision)
+
+
+def test_a_spec_published_between_the_reads_and_the_commit_is_detected(
+    db: ProvisioningFirestore,
+) -> None:
+    plan = _plan()
+    specs = persistence.FirestoreFlowSpecRepository(SETTINGS)
+    db.before_commit = lambda: specs.publish(spec_document(name="Flow-acme", tenant="acme"))
+    with pytest.raises(ConcurrencyError):
+        _apply(plan)
+    assert "platform_tenants/acme" not in db.docs
+
+
+def test_an_occupied_document_at_commit_is_a_concurrency_error(
+    db: ProvisioningFirestore,
+) -> None:
+    plan = _plan()
+
+    def occupied() -> None:
+        raise AlreadyExists("registro")
+
+    db.before_commit = occupied
+    with pytest.raises(ConcurrencyError):
+        _apply(plan)
+
+
+def test_a_snapshot_read_while_the_plane_changes_is_read_again(
+    db: ProvisioningFirestore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repository = _repository()
+    original = provisioning.FirestoreProvisioningRepository._read
+    pending = [_plan()]
+
+    def read(self: Any, database: Any, revision: int) -> Any:
+        result = original(self, database, revision)
+        if pending:
+            plan = pending.pop()
+            monkeypatch.setattr(provisioning.FirestoreProvisioningRepository, "_read", original)
+            _apply(plan)
+            monkeypatch.setattr(provisioning.FirestoreProvisioningRepository, "_read", read)
+        return result
+
+    monkeypatch.setattr(provisioning.FirestoreProvisioningRepository, "_read", read)
+    snapshot = repository.snapshot()
+    assert snapshot.revision == 1
+    assert snapshot.tenants["acme"].config is not None
+
+
+def test_a_break_is_acknowledged_once_when_the_change_takes_several_batches(
+    db: ProvisioningFirestore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _onboard("acme")
+    _tamper(db, "head")
+    monkeypatch.setattr(provisioning, "TRANSACTION_LIMIT", 16)
+    revision = _apply(_plan("globex", providers=_providers(("BO", "MX", "PY"))), "motivo")
+    assert revision > 2
+    marked = [p for p, d in db.docs.items() if "chain_break" in d]
+    assert marked == ["platform_provisioning_changes/0000000002"]
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [
+        {"actions": "session:create"},
+        {"actions": ["session:create", 1]},
+        {"principal": "otro"},
+    ],
+)
+def test_a_malformed_grant_is_read_as_granting_nothing(
+    db: ProvisioningFirestore, stored: dict[str, Any]
+) -> None:
+    _onboard()
+    db.docs["tenants/acme/grants/acme-req"].update(stored)
+    assert _repository().snapshot().tenants["acme"].grants["acme-req"] == ()
+
+
+@pytest.mark.parametrize("principal", ["a/b", "..", "__x__", ""])
+def test_an_invalid_principal_is_rejected_before_writing(
+    db: ProvisioningFirestore, principal: str
+) -> None:
+    _rejects(db, ValidationError, GrantChange("acme", principal, None, ("session:read",)))
+
+
+def test_catalog_row_identifiers_never_collide_and_never_have_slashes(
+    db: ProvisioningFirestore,
+) -> None:
+    row_id = persistence.FirestoreCapabilityRegistry.row_id
+    assert row_id("BO", "*", "a#b", "c") != row_id("BO", "*", "a", "b#c")
+    assert "/" not in row_id("BO", "*", "1/0", "a/b")
+    registry = persistence.FirestoreCapabilityRegistry(SETTINGS)
+    registry.register_provider(
+        Capability.OCR_DOCUMENT,
+        ProviderRef("a/b", "1.0.0"),
+        countries=["BO"],
+        document_types=["*"],
+    )
+    assert registry.is_active(Capability.OCR_DOCUMENT, "a/b")
+    assert all(p.count("/") == 3 for p in db.docs if p.startswith("catalog/"))
 
 
 # -- El script, sin cambios de interfaz ------------------------------------------
