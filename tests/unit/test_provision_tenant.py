@@ -303,6 +303,16 @@ def test_invalid_thresholds_are_rejected(thresholds: dict[str, float]) -> None:
         _plan(_state(), config={"thresholds": thresholds})
 
 
+def test_two_versions_of_a_provider_in_one_request_are_rejected() -> None:
+    ocr = Capability.OCR_DOCUMENT
+    twice = tuple(
+        ProviderRequest(ocr, "textract_ocr", version, ("*",), ("*",))
+        for version in ("1.0.0", "2.0.0")
+    )
+    with pytest.raises(ValidationError):
+        _plan(_state(), providers=twice)
+
+
 def test_a_published_version_is_immutable() -> None:
     state = _state(specs=(spec_document(name="Acme", tenant="acme"),))
     same = _plan(state)

@@ -179,6 +179,7 @@ class PlanTenantOnboarding:
     def execute(self, command: OnboardingCommand) -> ProvisioningPlan:
         tenant_id = TenantId(command.tenant_id).value
         _check_config_input(command.config)
+        _check_single_version(command.providers)
         requested = {p.capability for p in command.providers}
         if command.replace_bindings - requested:
             raise ValidationError(
@@ -320,6 +321,17 @@ def _check_config_input(config: Mapping[str, Any]) -> None:
         )
     if not isinstance(config.get("retention", {}), Mapping):
         raise ValidationError("'retention' debe ser un objeto", field="config.retention")
+
+
+def _check_single_version(providers: Sequence[ProviderRequest]) -> None:
+    versions: dict[tuple[Capability, str], str] = {}
+    for request in providers:
+        identity = (request.capability, request.provider_id)
+        if versions.setdefault(identity, request.version) != request.version:
+            raise ValidationError(
+                f"el pedido trae dos versiones de {request.provider_id} para {request.capability}",
+                field="providers",
+            )
 
 
 def _check_clients(
