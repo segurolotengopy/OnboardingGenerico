@@ -105,6 +105,22 @@ def _submit_document(
     )
 
 
+def _script_face_match(
+    container: Container,
+    tenant: TenantId,
+    session_id: str,
+    photo: Any,
+    similarity: float,
+) -> None:
+    """Guioniza la comparación de la foto verificada contra el anverso ya registrado."""
+    from onboarding_generico.domain.enums import ArtifactSlot
+
+    session = container.sessions.get(tenant, SessionId(session_id))
+    document = session.artifact(ArtifactSlot.DOC_FRONT)
+    if document is not None:
+        container.face_match.script(photo, document.ref, similarity)
+
+
 def _submit_selfie(
     container: Container,
     tenant: TenantId,
@@ -128,7 +144,7 @@ def _submit_selfie(
         injection_detected=injection,
         audited_image=ref,
     )
-    container.face_match.script(ref, ref, similarity)
+    _script_face_match(container, tenant, session_id, ref, similarity)
     return SubmitSelfie(container).execute(
         SubmitSelfieCommand(
             tenant_id=tenant.value,
@@ -416,6 +432,7 @@ def _submit_selfie_without_reference(
     )
     container.liveness.script(started.provider_session_id, score=0.97)
     container.face_match.script(ref, ref, 0.99)  # lo que daría comparar la selfie consigo misma
+    _script_face_match(container, tenant, session_id, ref, 0.99)
     spy = _SpyFaceMatch(container.face_match)
     object.__setattr__(container, "face_match", spy)
     result = SubmitSelfie(container).execute(
@@ -560,7 +577,7 @@ def _selfie_command(
 ) -> SubmitSelfieCommand:
     key = f"sessions/{session_id}/SELFIE"
     ref, digest, size = upload(container, tenant, key, b"selfie")
-    container.face_match.script(ref, ref, 0.93)
+    _script_face_match(container, tenant, session_id, ref, 0.93)
     return SubmitSelfieCommand(
         tenant_id=tenant.value,
         session_id=session_id,
@@ -2126,10 +2143,16 @@ def test_an_unevaluated_attempt_is_voided_with_its_reason(
 
 
 def _scripted_document(
-    container: Container, tenant: TenantId, upload: Any, session_id: str, **ocr: Any
+    container: Container,
+    tenant: TenantId,
+    upload: Any,
+    session_id: str,
+    *,
+    data: bytes = b"imagen-frontal",
+    **ocr: Any,
 ) -> None:
     key = f"sessions/{session_id}/DOC_FRONT"
-    ref, digest, size = upload(container, tenant, key, b"imagen-frontal")
+    ref, digest, size = upload(container, tenant, key, data)
     container.ocr.script(ref, TD1_CANONICAL, **ocr)
     container.mrz.script(ref, TD1_CANONICAL)
     container.llm.script("MX/INE_2019", dict(CLAIMS))
@@ -2436,3 +2459,150 @@ def test_a_document_without_mrz_closes_cross_field_as_skipped(
     stored = container.sessions.get(tenant, SessionId(session_id))
     assert stored.step("mrz_parse").state is StepState.SKIPPED
     assert stored.step("cross_field_validation").state is StepState.SKIPPED
+
+
+# --------------------------------------------------------------------------
+# La comparación que decide es la foto verificada contra el anverso del documento
+# --------------------------------------------------------------------------
+
+
+class _FaceByContent:
+    """Doble local: el rostro es lo que precede a `:` en los bytes de cada imagen.
+
+    El doble en memoria no distingue imágenes (un par sin guion siempre coincide).
+    """
+
+    def __init__(self, container: Container) -> None:
+        self._container = container
+        self._inner = container.face_match
+        self.compared: list[tuple[str, str]] = []
+
+    def compare(
+        self, tenant_id: TenantId, reference: Any, candidate: Any, *, threshold: float = 0.82
+    ) -> Any:
+        faces = [
+            self._container.storage.get(tenant_id, ref).split(b":")[0]
+            for ref in (reference, candidate)
+        ]
+        self.compared.append((reference.key.rsplit("/", 1)[-1], candidate.key.rsplit("/", 1)[-1]))
+        self._inner.script(reference, candidate, 0.95 if faces[0] == faces[1] else 0.10)
+        return self._inner.compare(tenant_id, reference, candidate, threshold=threshold)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+def _submit_faces(
+    container: Container,
+    tenant: TenantId,
+    upload: Any,
+    session_id: str,
+    *,
+    live: bytes,
+    selfie: bytes,
+) -> tuple[Any, _FaceByContent]:
+    started = _start_liveness(container, tenant, session_id)
+    command = _selfie_command(container, tenant, upload, session_id, started.provider_session_id)
+    _, digest, size = upload(container, tenant, command.object_key, selfie)
+    photo = upload(container, tenant, f"sessions/{session_id}/foto", live)[0]
+    container.liveness.script(started.provider_session_id, score=0.97, audited_image=photo)
+    faces = _FaceByContent(container)
+    object.__setattr__(container, "face_match", faces)
+    command = dataclasses.replace(command, sha256=digest, size_bytes=size)
+    return SubmitSelfie(container).execute(command), faces
+
+
+def _document_of(
+    container: Container, tenant: TenantId, upload: Any, session_id: str, face: bytes
+) -> None:
+    _scripted_document(container, tenant, upload, session_id, data=face + b":documento")
+
+
+def test_someone_elses_document_with_ones_own_face_does_not_match_nor_approve(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    session_id = _start(container).session_id
+    _document_of(container, tenant, upload, session_id, b"victima")
+    result, faces = _submit_faces(
+        container, tenant, upload, session_id, live=b"impostor:vivo", selfie=b"impostor:selfie"
+    )
+    assert faces.compared == [("foto", "DOC_FRONT")]
+    assert result.liveness_passed is True and result.matched is False
+    assert result.steps["biometric_matching"] == str(StepState.NEGATIVE)
+    with pytest.raises(DomainError):
+        _start_liveness(container, tenant, session_id)
+    decision = _resolve(container, tenant, session_id)
+    assert "FACE_NO_MATCH" in {r["code"] for r in decision.reasons}
+
+
+def test_the_selfie_no_longer_changes_the_result(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    session_id = _start(container).session_id
+    _document_of(container, tenant, upload, session_id, b"titular")
+    result, faces = _submit_faces(
+        container, tenant, upload, session_id, live=b"titular:vivo", selfie=b"otra:selfie"
+    )
+    assert result.matched is True and faces.compared == [("foto", "DOC_FRONT")]
+    stored = container.sessions.get(tenant, SessionId(session_id))
+    evidence = next(e for e in stored.evidences if str(e.kind) == "FACE_MATCH")
+    assert evidence.scores["candidate_is_document_front"] == 1.0
+    event = next(
+        e
+        for e in _events(container, tenant, session_id, "STEP_COMPLETED")
+        if e.attributes["step_id"] == "biometric_matching"
+    )
+    assert event.attributes["reference_slot"] == "LIVENESS_REFERENCE"
+    assert event.attributes["candidate_slot"] == "DOC_FRONT"
+    assert "sessions/" not in str(dict(event.attributes))
+
+
+class _WithoutDocument:
+    """Repositorio que entrega la sesión sin el anverso a partir de la lectura indicada."""
+
+    def __init__(self, inner: Any, *, from_read: int) -> None:
+        self._inner = inner
+        self._from_read = from_read
+        self._reads = 0
+
+    def get(self, tenant_id: TenantId, session_id: SessionId) -> Any:
+        from onboarding_generico.domain.enums import ArtifactSlot
+
+        session = self._inner.get(tenant_id, session_id)
+        self._reads += 1
+        if self._reads < self._from_read:
+            return session
+        kept = tuple(a for a in session.artifacts if a.slot is not ArtifactSlot.DOC_FRONT)
+        return dataclasses.replace(session, artifacts=kept)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+@pytest.mark.parametrize("from_read", [1, 2], ids=["al-recibir", "durante-la-evaluacion"])
+def test_a_session_without_the_document_image_never_matches(
+    container: Container, tenant: TenantId, upload: Any, from_read: int
+) -> None:
+    session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id)
+    started = _start_liveness(container, tenant, session_id)
+    command = _selfie_command(container, tenant, upload, session_id, started.provider_session_id)
+    photo = _photo(container, tenant, session_id, "foto")
+    container.liveness.script(started.provider_session_id, score=0.97, audited_image=photo)
+    spy = _SpyFaceMatch(container.face_match)
+    object.__setattr__(container, "face_match", spy)
+    real = container.sessions
+    object.__setattr__(container, "sessions", _WithoutDocument(real, from_read=from_read))
+    try:
+        if from_read == 1:
+            with pytest.raises(DomainError, match="el documento debe procesarse antes"):
+                SubmitSelfie(container).execute(command)
+        else:
+            result = SubmitSelfie(container).execute(command)
+            assert result.matched is False
+            assert result.steps["biometric_matching"] == str(StepState.NEGATIVE)
+    finally:
+        object.__setattr__(container, "sessions", real)
+    assert spy.calls == 0
+    stored = real.get(tenant, SessionId(session_id))
+    assert stored.attributes["liveness"]["consumed"] is (from_read != 1)

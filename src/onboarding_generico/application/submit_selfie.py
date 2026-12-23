@@ -1,4 +1,4 @@
-"""Caso de uso: registrar la selfie y ejecutar liveness y comparación facial.
+"""Caso de uso: registrar la selfie, evaluar el liveness y comparar el rostro con el documento.
 
 Orden deliberado: **liveness primero, face match después**. Comparar contra
 una imagen que no superó el reto de vivacidad es gastar cómputo y, peor,
@@ -11,8 +11,10 @@ Reglas que este caso de uso hace cumplir:
   indefinida de categoría especial.
 - El `liveness_session_id` es obligatorio: debe haberlo creado `StartLiveness` para
   esta misma sesión y solo se acepta una vez (uso único, con bloqueo optimista).
-- La comparación facial usa solo la foto de referencia que verificó el proveedor de liveness.
-  Sin esa foto no hay comparación: la selfie nunca se compara consigo misma.
+- La comparación facial que decide es la foto de referencia que verificó el proveedor de
+  liveness (referencia) contra la imagen del anverso del documento registrada en la sesión
+  (candidata). Sin cualquiera de las dos no hay comparación: ni coincidencia ni aprobación.
+- La selfie se recibe y se guarda como artefacto biométrico, pero no decide: no se compara.
 - Una inyección detectada es terminal: **no se reintenta ni se degrada** a un
   proveedor sin certificación iBeta.
 - La similitud en banda gris no fuerza un binario: deriva a revisión humana.
@@ -138,6 +140,11 @@ class SubmitSelfie:
                 if session.is_reachable(liveness_step):
                     raise DomainError("el documento debe procesarse antes de la prueba de vida")
                 raise DomainError("la prueba de vida ya no puede realizarse en esta sesión")
+            if _document_front(session) is None and session.has_open_step(
+                Capability.BIOMETRICS_FACEMATCH
+            ):
+                # Sin la imagen del documento no habría contra qué comparar: no se consume el id.
+                raise DomainError("el documento debe procesarse antes de la prueba de vida")
             # 2. Comprobar la selfie y su integridad (I6) sin escribir nada: una
             #    carga ausente no quema el id.
             selfie_ref = self._resolve_selfie(tenant_id, session_id, command)
@@ -236,12 +243,14 @@ class SubmitSelfie:
         similarity = 0.0
         matched = False
         grey_band = False
-        if liveness.passed and liveness.audited_image is not None:
+        # La vigente: si hubo recaptura, la última que registró la sesión.
+        document = _document_front(session)
+        if liveness.passed and liveness.audited_image is not None and document is not None:
             face = self._run_face_match(
                 tenant_id,
                 session,
                 liveness.audited_image,
-                selfie_ref,
+                document,
                 steps,
                 evidences,
                 audit,
@@ -254,11 +263,13 @@ class SubmitSelfie:
                 similarity, matched, grey_band, session = face
                 attempt.rejected = not matched
         elif liveness.passed:
-            # Sin foto verificada no hay comparación posible: ni coincidencia ni aprobación.
+            # Sin foto verificada o sin documento no hay comparación: ni coincidencia ni
+            # aprobación.
             attempt.rejected = True
-            _logger.warning("liveness superado sin foto de referencia: no hay comparación")
-            session = self._record_missing_reference(
-                session, liveness, steps, evidences, audit, command
+            missing = "reference" if liveness.audited_image is None else "document"
+            _logger.warning("liveness superado sin imagen que comparar", missing=missing)
+            session = self._record_uncompared(
+                session, liveness, f"{missing}_missing", steps, evidences, audit, command
             )
         else:
             _logger.warning(
@@ -449,10 +460,11 @@ class SubmitSelfie:
             )
         return session
 
-    def _record_missing_reference(
+    def _record_uncompared(
         self,
         session: OnboardingSession,
         liveness: LivenessResult,
+        reason: str,
         steps: dict[str, str],
         evidences: list[Evidence],
         audit: PendingAudit,
@@ -462,13 +474,13 @@ class SubmitSelfie:
         step_id = _find_step(session, Capability.BIOMETRICS_FACEMATCH)
         if step_id is None:
             return session
-        provider = ProviderRef(liveness.provider_id, "no-reference-image")
+        provider = ProviderRef(liveness.provider_id, f"no-{reason.split('_')[0]}-image")
         evidence = Evidence.create(
             step_id=step_id,
             kind=EvidenceKind.FACE_MATCH,
             provider=provider,
             verdict=Verdict.FAIL,
-            scores={"similarity": 0.0, "reference_missing": 1.0},
+            scores={"similarity": 0.0, reason: 1.0},
             thresholds={"face_match_min": self._c.settings.face_match_min_similarity},
         )
         session, advanced = _advance(session, step_id, provider, StepState.NEGATIVE, evidence)
@@ -478,7 +490,7 @@ class SubmitSelfie:
             audit.append(
                 EventType.STEP_COMPLETED,
                 actor=command.principal,
-                attributes={"step_id": step_id, "reference_missing": True, "matched": False},
+                attributes={"step_id": step_id, reason: True, "matched": False},
             )
         return session
 
@@ -519,6 +531,8 @@ class SubmitSelfie:
                 "similarity": result.similarity,
                 "quality_candidate": result.quality_candidate,
                 "quality_reference": result.quality_reference,
+                # Qué se comparó: la evidencia solo admite puntuaciones numéricas.
+                "candidate_is_document_front": 1.0,
             },
             thresholds={"face_match_min": threshold, "grey_band_low": grey_low},
         )
@@ -534,7 +548,13 @@ class SubmitSelfie:
             audit.append(
                 EventType.STEP_COMPLETED,
                 actor=command.principal,
-                attributes={"step_id": step_id, "grey_band": grey_band, **result.audit_summary()},
+                attributes={
+                    "step_id": step_id,
+                    "grey_band": grey_band,
+                    "reference_slot": str(ArtifactSlot.LIVENESS_REFERENCE),
+                    "candidate_slot": str(ArtifactSlot.DOC_FRONT),
+                    **result.audit_summary(),
+                },
             )
         return result.similarity, result.matched, grey_band, session
 
@@ -554,6 +574,12 @@ class _Attempt:
     provider_session_id: str
     rejected: bool = False
     saved: bool = False
+
+
+def _document_front(session: OnboardingSession) -> ObjectRef | None:
+    """Imagen del anverso del documento que la sesión registró; nunca una clave del cliente."""
+    artifact = session.artifact(ArtifactSlot.DOC_FRONT)
+    return None if artifact is None else artifact.ref
 
 
 def _provider_id(session: OnboardingSession) -> str:
