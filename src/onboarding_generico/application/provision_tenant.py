@@ -295,16 +295,20 @@ def _check_config_input(config: Mapping[str, Any]) -> None:
         raise ValidationError(
             f"campos de configuración no admitidos: {', '.join(sorted(unknown))}", field="config"
         )
-    tier = config.get("tier")
-    if tier is not None and (not isinstance(tier, str) or tier.lower() not in KNOWN_TIERS):
+    # Un nulo explícito se guardaría y la ejecución fallaría al leerlo.
+    empty = sorted(name for name, value in config.items() if value is None)
+    if empty:
+        raise ValidationError(
+            f"la configuración no admite nulos: {', '.join(empty)}", field=f"config.{empty[0]}"
+        )
+    tier = config.get("tier", "standard")
+    if not isinstance(tier, str) or tier.lower() not in KNOWN_TIERS:
         raise ValidationError("plan del inquilino desconocido", field="config.tier")
-    issuer = config.get("decision_issuer")
-    if issuer is not None and issuer not in {str(member) for member in DecisionIssuer}:
+    issuer = config.get("decision_issuer", str(DecisionIssuer.SIGNALS_ONLY))
+    if not isinstance(issuer, str) or issuer not in {str(member) for member in DecisionIssuer}:
         raise ValidationError("emisor del veredicto desconocido", field="config.decision_issuer")
-    jurisdiction = config.get("jurisdiction")
-    if jurisdiction is not None and not (
-        isinstance(jurisdiction, str) and re.fullmatch(r"[A-Z]{2}", jurisdiction)
-    ):
+    jurisdiction = config.get("jurisdiction", "MX")
+    if not (isinstance(jurisdiction, str) and re.fullmatch(r"[A-Z]{2}", jurisdiction)):
         raise ValidationError("jurisdicción inválida", field="config.jurisdiction")
     thresholds = config.get("thresholds", {})
     if not isinstance(thresholds, Mapping) or not set(thresholds) <= set(

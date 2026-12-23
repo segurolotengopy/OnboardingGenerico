@@ -303,6 +303,25 @@ def test_invalid_thresholds_are_rejected(thresholds: dict[str, float]) -> None:
         _plan(_state(), config={"thresholds": thresholds})
 
 
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("tier", None),
+        ("tier", 1),
+        ("decision_issuer", None),
+        ("decision_issuer", ["MIDDLEWARE"]),
+        ("jurisdiction", None),
+        ("jurisdiction", {"BO": 1}),
+        ("thresholds", None),
+        ("thresholds", {"liveness_min": None}),
+        ("retention", None),
+    ],
+)
+def test_a_null_or_mistyped_configuration_value_is_invalid_input(name: str, value: object) -> None:
+    with pytest.raises(ValidationError):
+        _plan(_state(), config={name: value})
+
+
 def test_two_versions_of_a_provider_in_one_request_are_rejected() -> None:
     ocr = Capability.OCR_DOCUMENT
     twice = tuple(
