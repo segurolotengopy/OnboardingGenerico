@@ -82,6 +82,15 @@ locals {
 
   function_keys = toset(concat(keys(var.zip_functions), keys(var.container_functions)))
 
+  # Manejadores que miden la calidad de la foto del documento (`SubmitDocument`, OpenCV): sus
+  # funciones usan el zip con vision. `tests/unit/test_terraform_wiring.py` compara la lista
+  # con la que sale del codigo.
+  vision_handlers = ["api_sessions"]
+  vision_functions = toset([
+    for name, function in var.zip_functions : name
+    if contains(local.vision_handlers, reverse(split(".", function.handler))[0])
+  ])
+
   # Identificador del modelo que usa `BedrockLlm` cuando no se le indica otro. Por
   # confirmar con una cuenta real (acceso al modelo y perfil de inferencia).
   bedrock_model_id = "anthropic.claude-sonnet-4-5-v1:0"
@@ -566,7 +575,7 @@ resource "aws_lambda_function" "zip" {
   role          = aws_iam_role.execution[each.key].arn
 
   s3_bucket = var.artifacts_bucket_name
-  s3_key    = each.value.s3_key
+  s3_key    = contains(local.vision_functions, each.key) ? var.vision_zip_s3_key : each.value.s3_key
 
   # El objeto de s3_key debe ser el artefacto FIRMADO por el perfil de este
   # entorno; con `Enforce`, un zip sin firma valida se rechaza al desplegar.
@@ -615,6 +624,15 @@ resource "aws_lambda_function" "zip" {
   tags = var.tags
 
   depends_on = [aws_cloudwatch_log_group.functions, aws_iam_role_policy.execution]
+
+  lifecycle {
+    precondition {
+      condition = (contains(local.vision_functions, each.key)
+        ? var.vision_zip_s3_key != null && each.value.s3_key == null
+      : each.value.s3_key != null)
+      error_message = "Las funciones con vision toman su artefacto de vision_zip_s3_key y no declaran s3_key; las demas exigen s3_key."
+    }
+  }
 }
 
 # ---------------------------------------------------------------------------
@@ -679,6 +697,13 @@ resource "aws_lambda_function" "identity_trigger" {
   tags = var.tags
 
   depends_on = [aws_cloudwatch_log_group.functions, aws_iam_role_policy.execution]
+
+  lifecycle {
+    precondition {
+      condition     = each.value.s3_key != null
+      error_message = "Los disparadores de identidad exigen s3_key."
+    }
+  }
 }
 
 # ---------------------------------------------------------------------------
