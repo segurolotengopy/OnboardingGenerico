@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Genera el plan de alta de un inquilino nuevo.
 
+OBSOLETO: el alta se hace con `scripts/provision.py` (ADR-0020). Este script exige el
+identificador en mayúsculas, que el sistema rechaza (`TenantId`), y no escribe nada. Se conserva
+hasta que el titular autorice eliminarlo; no lo use para dar de alta inquilinos.
+
 El alta de un inquilino toca cinco sistemas que deben quedar coherentes entre
 sí: la clave de cifrado, el proveedor de identidad, el rol con etiquetas de
 sesión, el Registro de Capacidades y el plan de uso del gateway. Hacerlo a mano
