@@ -293,6 +293,22 @@ class OnboardingSession:
         first = f"sessions/{self.session_id.value}/{slot}"
         return key == first or key in self.attributes.get("upload_keys", {}).get(str(slot), ())
 
+    def upload_keys_to_seal(self) -> tuple[str, ...]:
+        """Todas las claves de subida entregadas para la sesión, usadas o no.
+
+        Una sesión sin registro de ranuras (anterior a él) sella las claves iniciales de las
+        ranuras que un cliente puede cargar.
+        """
+        slots = self.attributes.get("upload_slots") or (
+            ArtifactSlot.DOC_FRONT,
+            ArtifactSlot.DOC_BACK,
+            ArtifactSlot.SELFIE,
+        )
+        keys = [f"sessions/{self.session_id.value}/{slot}" for slot in slots]
+        for issued in self.attributes.get("upload_keys", {}).values():
+            keys.extend(issued)
+        return tuple(keys)
+
     def uploads_exhausted(self, slot: ArtifactSlot) -> bool:
         return str(slot) in self.attributes.get("exhausted_slots", ())
 

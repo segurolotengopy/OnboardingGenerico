@@ -84,5 +84,15 @@ class ObjectStorage(abc.ABC):
     def delete_prefix(self, tenant_id: TenantId, prefix: str) -> int:
         """Borra todo bajo un prefijo. Base del borrado por sesión y por tenant."""
 
+    @abc.abstractmethod
+    def seal_upload(self, tenant_id: TenantId, key: str) -> None:
+        """Cierra una clave de subida: no admite más subidas del cliente y no conserva contenido.
+
+        Vale aunque la dirección entregada para la clave siga vigente, y alcanza a una subida
+        que haya llegado antes de la llamada. Queda una marca vacía, sin datos personales.
+        Repetible. Si no puede garantizarlo, lanza un error. La marca no es un artefacto:
+        `exists` responde `False` para ella.
+        """
+
 
 __all__ = ["ObjectStorage"]

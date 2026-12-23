@@ -1038,12 +1038,13 @@ class S3ObjectStorage(ObjectStorage):
         if not self._in_scope(tenant_id, ref.key):
             return False
         try:
-            client("s3", self._settings.region).head_object(
+            head = client("s3", self._settings.region).head_object(
                 Bucket=self._bucket_for_key(ref.key), Key=ref.key
             )
         except Exception:
             return False
-        return True
+        # Una marca de sellado (vacía) no es un artefacto.
+        return bool(head.get("ContentLength") != 0)
 
     def presign_put(
         self,
@@ -1103,9 +1104,39 @@ class S3ObjectStorage(ObjectStorage):
             done += 0 if failed else 1
         return done
 
+    def seal_upload(self, tenant_id: TenantId, key: str) -> None:
+        """Escribe una marca vacía y borra todas las demás versiones de la clave.
+
+        La marca va primero: desde que existe, la condición `If-None-Match` firmada en la URL
+        rechaza cualquier carga del cliente (412), y la que haya llegado antes es una versión
+        anterior que el borrado elimina.
+        """
+        scoped = self._scoped(tenant_id, key)
+        bucket = self._bucket_for_key(scoped)
+        s3 = client("s3", self._settings.region)
+        marker = s3.put_object(
+            Bucket=bucket,
+            Key=scoped,
+            Body=b"",
+            ServerSideEncryption="aws:kms",
+            SSEKMSKeyId=self._kms_key_arn(),
+        )
+        # Sin versionado, el `put` ya reemplazó el objeto y la única versión es "null".
+        _, failed = self._purge_versions(
+            s3,
+            bucket,
+            scoped,
+            partial(operator.eq, scoped),
+            spare=str(marker.get("VersionId", "null")),
+        )
+        if failed:
+            raise OnboardingError(
+                "no se pudo sellar la clave de subida", tenant_id=tenant_id.value, failed=failed
+            )
+
     @staticmethod
     def _purge_versions(
-        s3: Any, bucket: str, prefix: str, keep: Callable[[str], bool]
+        s3: Any, bucket: str, prefix: str, keep: Callable[[str], bool], spare: str | None = None
     ) -> tuple[int, int]:
         """Borra versiones y marcadores bajo `prefix` cuya clave cumpla `keep`.
 
@@ -1125,7 +1156,7 @@ class S3ObjectStorage(ObjectStorage):
             entries = [
                 {"Key": e["Key"], "VersionId": e["VersionId"]}
                 for e in (*page.get("Versions", []), *page.get("DeleteMarkers", []))
-                if keep(str(e["Key"]))
+                if keep(str(e["Key"])) and e["VersionId"] != spare
             ]
             for start in range(0, len(entries), 1000):
                 batch = entries[start : start + 1000]

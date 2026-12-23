@@ -172,8 +172,15 @@ class PurgeTenantData:
                     tenant_id, f"sessions/{session.session_id.value}/"
                 )
                 objects_deleted += deleted
+                # Después del borrado: una dirección de subida aún vigente no debe poder dejar
+                # contenido. La marca de purga ya no tiene las claves, así que se sellan antes.
+                sealed = self._seal_uploads(tenant_id, session)
                 # Va antes de la marca: un fallo deja la sesión sin marcar y se repite.
                 self._erase_derived_data(tenant_id, session.session_id)
+                if not sealed:
+                    # La sesión queda sin marcar, con su registro de claves: se repite.
+                    failed.append(session.session_id.value)
+                    continue
                 # La marca reemplaza al expediente con el guardado normal, junto con el último
                 # evento: sin la constancia la marca no se guarda y la purga se puede repetir.
                 if cancelled:
@@ -246,6 +253,20 @@ class PurgeTenantData:
             seen.update(session.session_id.value for session in fresh)
             if not fresh or command.dry_run or not command.shred_tenant_key:
                 return
+
+    def _seal_uploads(self, tenant_id: TenantId, session: Any) -> bool:
+        """Sella todas las claves entregadas; `False` si alguna quedó sin sellar."""
+        sealed = True
+        for key in session.upload_keys_to_seal():
+            try:
+                self._c.storage.seal_upload(tenant_id, key)
+            except Exception as exc:
+                sealed = False
+                _logger.warning(
+                    "clave de subida sin sellar",
+                    code=str(getattr(exc, "code", type(exc).__name__)),
+                )
+        return sealed
 
     def _erase_derived_data(self, tenant_id: TenantId, session_id: SessionId) -> None:
         """Atributos cifrados de idempotencia y casos de revisión de una sesión. Repetible."""
