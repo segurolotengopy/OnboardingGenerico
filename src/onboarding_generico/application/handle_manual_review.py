@@ -189,13 +189,13 @@ class HandleManualReview:
             case = self._c.human_review.get_case(tenant_id, command.case_id)
             if case is None:
                 raise ConcurrencyError("el caso se descartó mientras se resolvía")
-            if case.assigned_to not in {command.reviewer, None}:
-                raise DomainError(
-                    "el caso está asignado a otro revisor",
-                    case_id=command.case_id,
-                )
+            # Las mismas condiciones que exige el puerto se comprueban antes de guardar.
             if case.state == "RESOLVED":
                 raise DomainError("el caso ya fue resuelto", case_id=command.case_id)
+            if case.assigned_to != command.reviewer:
+                raise DomainError(
+                    "el caso no está asignado a este revisor", case_id=command.case_id
+                )
             if session.state not in {SessionState.PENDING_REVIEW, SessionState.IN_REVIEW}:
                 raise DomainError(
                     "la sesión ya no admite una resolución de revisión",
@@ -226,8 +226,10 @@ class HandleManualReview:
                     reviewer=command.reviewer,
                     notes_digest=command.notes_digest,
                 )
+            except (ConcurrencyError, DomainError):
+                raise  # Un rechazo del puerto no se oculta.
             except Exception as exc:
-                # La decisión ya consta: el caso queda abierto y no admite otra resolución.
+                # Fallo técnico. La decisión ya consta: el caso queda abierto y no admite otra.
                 _logger.warning(
                     "decisión guardada con el caso sin cerrar",
                     case_id=command.case_id,

@@ -10,6 +10,7 @@ import pytest
 from test_flow_variants import PRINCIPAL, _Client
 
 from onboarding_generico.application import (
+    AssignCaseCommand,
     HandleManualReview,
     PurgeCommand,
     PurgeTenantData,
@@ -81,6 +82,10 @@ def _prepare(client: _Client, action: str) -> Callable[[], None]:
     )
     case = client.c.human_review.open_case(
         client.tenant, SessionId(client.session_id), reasons=["R1"]
+    )
+
+    HandleManualReview(client.c).assign_next(
+        AssignCaseCommand(tenant_id=client.tenant.value, reviewer="ana", principal=PRINCIPAL)
     )
 
     def resolve() -> None:

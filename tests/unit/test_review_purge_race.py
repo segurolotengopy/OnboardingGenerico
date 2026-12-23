@@ -79,6 +79,10 @@ class _PurgeAfterRead:
 @pytest.mark.parametrize("action", ["assign", "resolve"])
 def test_a_purge_between_the_read_and_the_save_wins(client: _Client, action: str) -> None:
     case_id = _to_review(client)
+    if action == "resolve":
+        HandleManualReview(client.c).assign_next(
+            AssignCaseCommand(tenant_id=client.tenant.value, reviewer="ana", principal=PRINCIPAL)
+        )
     real = client.c.sessions
     object.__setattr__(client.c, "sessions", _PurgeAfterRead(real, lambda: _purge(client)))
     review = HandleManualReview(client.c)
