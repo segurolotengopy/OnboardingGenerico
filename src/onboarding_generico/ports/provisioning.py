@@ -177,8 +177,8 @@ class ProvisioningRepository(abc.ABC):
         catálogo pueden quedar escritas si se corta, y repetir la operación la completa.
         Nunca borra.
 
-        Antes de escribir comprueba el registro de cambios de la revisión vigente y, si no verifica, lanza
-        `IntegrityError` salvo que `changes.acknowledged_break` traiga el motivo.
+        Antes de escribir comprueba el registro de cambios de la revisión vigente y, si no
+        verifica, lanza `IntegrityError` salvo que `changes.acknowledged_break` traiga el motivo.
         """
 
     @abc.abstractmethod

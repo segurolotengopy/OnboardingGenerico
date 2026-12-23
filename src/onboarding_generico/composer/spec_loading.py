@@ -55,14 +55,16 @@ class QuarantiningRegistry(FlowSpecRegistry):
     def resolve(
         self, *, tenant_id: str, country: str, document_type: str, tier: str = "IAL2"
     ) -> ResolvedSpec:
-        best: ResolvedSpec | None = None
-        missing: NoApplicableFlowSpecError | None = None
+        # El resultado de la resolución normal es una especificación o el error de que
+        # ninguna aplica: se conserva tal cual para devolverlo o relanzarlo al final.
+        outcome: ResolvedSpec | NoApplicableFlowSpecError
         try:
-            best = super().resolve(
+            outcome = super().resolve(
                 tenant_id=tenant_id, country=country, document_type=document_type, tier=tier
             )
         except NoApplicableFlowSpecError as exc:
-            missing = exc
+            outcome = exc
+        best = outcome if isinstance(outcome, ResolvedSpec) else None
         for broken in self._broken:
             if broken.tenant not in {tenant_id, GLOBAL_TENANT}:
                 continue
@@ -78,10 +80,9 @@ class QuarantiningRegistry(FlowSpecRegistry):
                 ):
                     continue
             raise broken.error.with_traceback(None)
-        if best is None:
-            assert missing is not None
-            raise missing
-        return best
+        if isinstance(outcome, NoApplicableFlowSpecError):
+            raise outcome
+        return outcome
 
 
 def _resolution(raw: Any) -> ResolutionSpec | None:
