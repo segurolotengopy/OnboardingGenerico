@@ -352,6 +352,7 @@ def build_gcp_container(settings: Settings) -> Container:
     field_policy = default_policy()
     ocr = DocumentAiOcr(settings)
     flow_specs = FirestoreFlowSpecRepository(settings)
+    storage = GcsObjectStorage(settings)
 
     return Container(
         settings=settings,
@@ -361,7 +362,7 @@ def build_gcp_container(settings: Settings) -> Container:
         flow_specs=flow_specs,
         locks=FirestoreMutexLock(settings),
         idempotency=FirestoreIdempotencyStore(settings),
-        storage=GcsObjectStorage(settings),
+        storage=storage,
         keys=keys,
         cipher=AesGcmFieldCipher(keys, field_policy),
         field_policy=field_policy,
@@ -371,7 +372,8 @@ def build_gcp_container(settings: Settings) -> Container:
         authorization=FirestoreAuthorizationProvider(settings),
         ocr=ocr,
         mrz=LocalMrzReader(ocr),
-        alignment=OpenCvAlignment(),
+        # La alineación lee la imagen del almacén: sin él rechazaría todo documento.
+        alignment=OpenCvAlignment(storage),
         forgery=TruForForgery(),
         face_match=InsightFaceMatch(),
         liveness=SaasLivenessClient(settings),

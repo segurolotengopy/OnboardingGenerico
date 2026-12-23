@@ -272,6 +272,7 @@ def test_the_container_is_wired_with_the_google_adapters(
         "mrz": "LocalMrzReader",
     }
     assert {name: described[name] for name in expected} == expected
+    assert container.alignment._storage is container.storage  # type: ignore[attr-defined]
     resolved = container.spec_registry.resolve(
         tenant_id=ACME.value, country="MX", document_type="INE_2019"
     )
