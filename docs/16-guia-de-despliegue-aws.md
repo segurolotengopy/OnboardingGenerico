@@ -385,6 +385,8 @@ terraform apply -target=module.aws_compute
 
 El primer despliegue lleva cinco funciones zip (`pre-token-generation`, `authorizer`, `api`, `expire-sessions` y `gdpr-purge`, con manejadores en `onboarding_generico.handlers.aws.lambda_handlers`) y ninguna de imagen; cada una con su rol. Hay dos zips (`scripts/build_lambda_zip.py`, variantes `base` y `vision`): `api` mide la calidad de la foto del documento con OpenCV y usa el de `vision` (variable `aws_vision_zip_s3_key`, sin `s3_key` propio); las otras cuatro usan el `base` en su `s3_key`. Las de la tabla siguiente corresponden al diseño con saga.
 
+> ⚠️ **Riesgo pendiente de medir: arranque en frío de `api`.** En los ejemplos de los tres entornos, `api` tiene 1.024 MB de memoria, el tiempo de espera por defecto de 30 s y ninguna concurrencia aprovisionada. El arranque en frío cargando OpenCV y numpy no está medido: mídalo en el primer despliegue, antes de que la función reciba tráfico, y ajuste memoria, tiempo de espera o concurrencia según el resultado.
+
 > **Decisión requerida: dimensionado de memoria de las funciones.**
 >
 > El rango real es de **128 MB a 10.240 MB** en incrementos de 1 MB, y la vCPU se asigna proporcionalmente a la memoria.
