@@ -39,7 +39,7 @@ class TenantId:
     value: str
 
     def __post_init__(self) -> None:
-        if not _TENANT_RE.match(self.value):
+        if not _TENANT_RE.fullmatch(self.value):
             raise ValidationError(
                 "tenant_id inválido: se esperan 2-63 caracteres [a-z0-9-] "
                 "que empiecen por alfanumérico",
@@ -102,7 +102,7 @@ class CountryCode:
     value: str
 
     def __post_init__(self) -> None:
-        if self.value != "*" and not _COUNTRY_RE.match(self.value):
+        if self.value != "*" and not _COUNTRY_RE.fullmatch(self.value):
             raise ValidationError(
                 "country_code inválido: se espera ISO 3166-1 alfa-2 o '*'", field="country"
             )
@@ -132,7 +132,7 @@ class ObjectRef:
     content_type: str = "application/octet-stream"
 
     def __post_init__(self) -> None:
-        match = _URI_RE.match(self.uri)
+        match = _URI_RE.fullmatch(self.uri)
         if match is None:
             raise ValidationError(
                 "uri de objeto inválida: se espera s3://bucket/key, gs://bucket/key o mem://bucket/key",
@@ -145,7 +145,7 @@ class ObjectRef:
                 field="uri",
                 bucket=self.bucket,
             )
-        if not _SHA256_RE.match(self.sha256):
+        if not _SHA256_RE.fullmatch(self.sha256):
             raise ValidationError(
                 "sha256 inválido: se esperan 64 hexadecimales en minúscula", field="sha256"
             )
