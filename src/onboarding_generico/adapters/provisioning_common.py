@@ -27,6 +27,15 @@ def record_digest(record: Mapping[str, Any]) -> str:
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
+def break_reason(stored: object) -> str | None:
+    """Motivo guardado de una ruptura reconocida; `None` si el `chain_break` no se puede leer."""
+    try:
+        document = json.loads(str(stored))
+    except (ValueError, RecursionError):
+        return None
+    return str(document.get("reason", "")) if isinstance(document, Mapping) else None
+
+
 def materialized(entry: PublishedSpec) -> PublishedSpec:
     """Lee el documento una sola vez; un fallo de la spec se repite en cada lectura."""
     try:
@@ -73,4 +82,4 @@ def change_summary(change: ProvisioningChange) -> dict[str, Any]:
     return {"type": type(change).__name__, **asdict(change)}
 
 
-__all__ = ["change_summary", "materialized", "record_digest"]
+__all__ = ["break_reason", "change_summary", "materialized", "record_digest"]

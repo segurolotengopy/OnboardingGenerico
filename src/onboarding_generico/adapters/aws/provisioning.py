@@ -40,7 +40,12 @@ from ...ports.provisioning import (
     TenantRecord,
     TenantRegistration,
 )
-from ..provisioning_common import change_summary, materialized, record_digest
+from ..provisioning_common import (
+    break_reason,
+    change_summary,
+    materialized,
+    record_digest,
+)
 from ._client import client, resource
 from .persistence import (
     DynamoDbFlowSpecRepository,
@@ -294,8 +299,11 @@ class DynamoDbProvisioningRepository(ProvisioningRepository):
             if not _sound(stored) or int(stored.get("revision", 0)) != number:
                 problems.append(f"{sort_key}: el contenido no coincide con su hash")
             if "chain_break" in stored:
-                reason = json.loads(str(stored["chain_break"])).get("reason", "")
-                acknowledged.append(f"{sort_key}: {reason}")
+                reason = break_reason(stored["chain_break"])
+                if reason is None:
+                    problems.append(f"{sort_key}: el motivo de la ruptura no se puede leer")
+                else:
+                    acknowledged.append(f"{sort_key}: {reason}")
             elif number != expected or stored.get("previous_hash") != previous:
                 problems.append(f"{sort_key}: no encadena con el registro anterior")
             previous, expected = str(stored.get("change_hash", "")), number + 1

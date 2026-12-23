@@ -531,6 +531,16 @@ def test_an_old_tampered_record_or_a_foreign_one_is_found_by_the_full_verificati
     assert any("no encadena" in p for p in problems)
 
 
+@pytest.mark.parametrize("stored", ["no es JSON", "[1]"])
+def test_an_unreadable_chain_break_is_reported_and_does_not_abort(
+    db: ProvisioningFirestore, stored: str
+) -> None:
+    _onboard("acme")
+    db.docs[_FIRST]["chain_break"] = stored
+    problems = _repository().verify_history().problems
+    assert any("no se puede leer" in problem for problem in problems)
+
+
 def test_a_break_is_only_acknowledged_when_there_is_one(db: ProvisioningFirestore) -> None:
     _onboard()
     before = copy.deepcopy(db.docs)

@@ -15,8 +15,10 @@ Uso:
      "providers": [{"capability": "ocr.document.v1", "provider_id": "textract_ocr",
                     "version": "1.0.0", "countries": ["BO"], "document_types": ["*"]}]}
 
-La configuración del proceso sale de las variables `OG_*` (`OG_CLOUD_PROVIDER=aws`,
-`OG_ENVIRONMENT`, `OG_REGION`, `OG_SPECS_BUCKET`).
+La configuración del proceso sale de las variables `OG_*`. En AWS: `OG_CLOUD_PROVIDER=aws`,
+`OG_ENVIRONMENT`, `OG_REGION`, `OG_SPECS_BUCKET` y, para aplicar, `OG_DESTINATION_NAME`. En
+Google: `OG_CLOUD_PROVIDER=gcp`, `OG_GCP_PROJECT` y, si no es la base por defecto,
+`OG_FIRESTORE_DATABASE`.
 
 Códigos de salida: 0 correcto, 1 bloqueado, 2 entrada inválida, 3 error del proveedor de nube.
 """
@@ -304,7 +306,7 @@ def _run(args: argparse.Namespace) -> int:
     settings = load_settings()
     if args.apply and settings.cloud_provider == "inmemory" and not args.allow_inmemory:
         raise ValidationError(
-            "OG_CLOUD_PROVIDER es 'inmemory': nada se guardaría. Defina OG_CLOUD_PROVIDER=aws "
+            "OG_CLOUD_PROVIDER es 'inmemory': nada se guardaría. Defina OG_CLOUD_PROVIDER=aws o gcp "
             "(o use --allow-inmemory solo para pruebas)",
             field="apply",
         )
