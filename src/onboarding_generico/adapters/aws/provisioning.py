@@ -124,6 +124,7 @@ class DynamoDbProvisioningRepository(ProvisioningRepository):
             coverage=coverage,
             specs=specs,
             client_tenants=clients,
+            destination=f"aws:{self._settings.region}:{self._settings.resource_name('core')}",
         )
 
     def _tenant(self, tenant_id: TenantId, registered: bool) -> TenantRecord:

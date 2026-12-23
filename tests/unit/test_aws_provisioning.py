@@ -113,6 +113,20 @@ def test_simulating_writes_nothing(aws: Aws) -> None:
     assert not aws.objects
 
 
+def test_each_environment_gives_a_different_hash(aws: Aws) -> None:
+    plans = [
+        PlanGlobalPublication(
+            DynamoDbProvisioningRepository(Settings(environment=name, specs_bucket="specs"))
+        ).execute(spec_document())
+        for name in ("dev", "prd")
+    ]
+    assert [p.destination for p in plans] == [
+        "aws:us-east-1:og-dev-core",
+        "aws:us-east-1:og-prd-core",
+    ]
+    assert plans[0].plan_hash != plans[1].plan_hash
+
+
 def test_onboarding_is_read_back_by_the_runtime_and_a_second_run_changes_nothing(
     aws: Aws,
 ) -> None:

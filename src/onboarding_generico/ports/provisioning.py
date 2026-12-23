@@ -76,6 +76,9 @@ class ProvisioningSnapshot:
     specs: tuple[PublishedSpec, ...] = ()
     #: Mapa cliente de identidad -> inquilino. Lo escribe la infraestructura.
     client_tenants: Mapping[str, str] = field(default_factory=dict)
+    #: Identificador no secreto del destino (nube, región y tabla o proyecto): distingue
+    #: entornos en la huella y en la salida.
+    destination: str = ""
 
 
 @dataclass(frozen=True, slots=True)

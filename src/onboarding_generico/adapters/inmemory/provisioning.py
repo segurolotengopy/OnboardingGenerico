@@ -61,6 +61,7 @@ class InMemoryProvisioningRepository(ProvisioningRepository):
                 coverage=tuple(self._coverage.values()),
                 specs=tuple(self._specs.values()),
                 client_tenants=dict(self._clients),
+                destination="inmemory",
             )
 
     def apply(self, changes: ProvisioningChangeSet, *, expected_revision: int) -> int:

@@ -524,8 +524,11 @@ python scripts/provision.py onboard --request alta.json --spec flujo.json \
 
 Códigos de salida: 0 correcto, 1 bloqueado, 2 entrada inválida, 3 error de AWS.
 
+La salida y la huella incluyen el destino (nube, región y tabla), de modo que una huella de `dev` no sirve en `prd`. Sin `OG_CLOUD_PROVIDER`, `--apply` se niega a ejecutar. `--actor` es declarativo: la identidad real es la del rol que ejecuta, que queda en CloudTrail. Antes de escribir se verifica la cadena del registro de cambios.
+
 - **Bloquea** solo lo que empeora: una sesión que deja de poder crearse, una ambigüedad nueva, capacidades faltantes adicionales, un cliente ajeno o ausente del mapa, o una especificación pedida que no sería ejecutable.
 - **Nunca** borra, ni reactiva un inquilino o un proveedor sin `--reactivate` o `--reactivate-provider`.
+- Los principales que no figuran en el pedido (por ejemplo, un cliente rotado) conservan sus concesiones y se avisa; `--revoke-unlisted` los deja sin acciones.
 - Cambiar un valor guardado exige `--overwrite`; reordenar o quitar proveedores, `--replace-binding CAPACIDAD`; un mismo cliente como solicitante y revisor, `--allow-dual-role`.
 - **Corte a mitad:** las filas de catálogo pueden quedar escritas; vuelva a simular, que muestra solo lo que falta.
 - **Reversión:** publique una versión superior de la especificación o suspenda al inquilino. Las versiones no se borran y las filas de catálogo quedan.

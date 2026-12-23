@@ -101,6 +101,8 @@ class ProvisioningPlan:
     notes: tuple[str, ...]
     effective_thresholds: Mapping[str, float]
     plan_hash: str
+    #: Nube, región y tabla o proyecto sobre los que se calculó.
+    destination: str = ""
 
     @property
     def accepted(self) -> bool:
@@ -666,6 +668,7 @@ def _plan(
         if record.config is not None and not record.registered and name not in registered
     ]
     body = {
+        "destination": snapshot.destination,
         "revision": snapshot.revision,
         "changes": _canonical(list(changes)),
         "impacts": _canonical(list(impacts)),
@@ -679,6 +682,7 @@ def _plan(
         notes=tuple(dict.fromkeys([*notes, *unlisted])),
         effective_thresholds=dict(thresholds),
         plan_hash=hashlib.sha256(encoded.encode("utf-8")).hexdigest(),
+        destination=snapshot.destination,
     )
 
 

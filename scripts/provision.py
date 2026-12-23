@@ -79,6 +79,12 @@ def _parser() -> argparse.ArgumentParser:
         help="Quién dice aplicar. Es declarativo: la identidad real es la del rol que ejecuta.",
     )
 
+    common.add_argument(
+        "--allow-inmemory",
+        action="store_true",
+        help="Solo para pruebas: permite --apply sobre el adaptador en memoria.",
+    )
+
     parser = argparse.ArgumentParser(
         description="Alta de inquilinos y publicación de especificaciones globales."
     )
@@ -244,7 +250,8 @@ def render(plan: ProvisioningPlan) -> str:
         if body:
             lines.append(f"\n{title}")
             lines.extend(body)
-    lines.append(f"\nRevisión leída: {plan.revision}")
+    lines.append(f"\nDestino: {plan.destination}")
+    lines.append(f"Revisión leída: {plan.revision}")
     lines.append(f"Huella del plan: {plan.plan_hash}")
     return "\n".join(lines)
 
@@ -252,7 +259,14 @@ def render(plan: ProvisioningPlan) -> str:
 def _run(args: argparse.Namespace) -> int:
     if args.apply and not (args.plan and args.actor):
         raise ValidationError("--apply exige --plan y --actor", field="apply")
-    repository = build_provisioning(load_settings())
+    settings = load_settings()
+    if args.apply and settings.cloud_provider == "inmemory" and not args.allow_inmemory:
+        raise ValidationError(
+            "OG_CLOUD_PROVIDER es 'inmemory': nada se guardaría. Defina OG_CLOUD_PROVIDER=aws "
+            "(o use --allow-inmemory solo para pruebas)",
+            field="apply",
+        )
+    repository = build_provisioning(settings)
     plan = _plan(args, repository)
     print(render(plan))
     if not plan.accepted:

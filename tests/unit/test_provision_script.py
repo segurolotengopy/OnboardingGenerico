@@ -76,7 +76,11 @@ def test_simulates_by_default_and_applies_only_the_confirmed_hash(
     assert repository.snapshot().revision == 0
     for expected in ("concesiones req: +session:create", "catálogo", "Umbrales efectivos"):
         assert expected in output
+    assert "Destino: inmemory" in output
     apply = [*onboard, "--apply", "--actor", "operador", "--plan"]
+    assert script.main([*apply, _hash(output)]) == 2
+    assert repository.snapshot().revision == 0
+    apply = [*onboard, "--allow-inmemory", "--apply", "--actor", "operador", "--plan"]
     assert script.main([*apply, "0" * 64]) == 1
     assert repository.snapshot().revision == 0
     assert script.main([*apply, _hash(output)]) == 0
