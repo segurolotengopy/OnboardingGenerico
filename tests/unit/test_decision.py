@@ -118,6 +118,14 @@ def test_an_unconfirmed_portrait_goes_to_review_whatever_the_similarity(similari
     assert REASON_FACE_NO_MATCH not in decision.reason_codes
 
 
+def test_an_older_inconclusive_partial_match_goes_to_review() -> None:
+    scores = {"similarity": 0.10, "partial_match": 1.0}
+    decision = _engine().evaluate(
+        [_evidence(EvidenceKind.FACE_MATCH, verdict=Verdict.INCONCLUSIVE, scores=scores)]
+    )
+    assert decision.outcome is DecisionOutcome.MANUAL_REVIEW
+
+
 def test_an_inconclusive_match_below_the_grey_band_is_rejected() -> None:
     scores = {"similarity": 0.40, "portrait_review": 0.0}
     decision = _engine().evaluate(

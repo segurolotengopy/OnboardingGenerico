@@ -396,9 +396,10 @@ class DecisionEngine:
             # Un `FAIL` nunca aprueba, sea cual sea la similitud frente a estos umbrales.
             if evidence.verdict is Verdict.FAIL:
                 code, threshold, detail = REASON_FACE_NO_MATCH, grey_low, ""
-            elif (
-                evidence.verdict is Verdict.INCONCLUSIVE
-                and evidence.score("portrait_review") >= 1.0
+            elif evidence.verdict is Verdict.INCONCLUSIVE and (
+                evidence.score("portrait_review") >= 1.0
+                # Una evidencia anterior al control no trae `portrait_review`.
+                or evidence.score("partial_match") >= 1.0
             ):
                 # Coincidencia parcial, sin retrato o sin ubicación confirmada (ADR-0021):
                 # decide una persona, sin mirar la similitud.
