@@ -43,10 +43,11 @@ from ..errors import SpecValidationError
 API_VERSION: str = "og.flow/v1"
 KIND: str = "FlowSpec"
 
-_SEMVER_RE = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
+_SEMVER_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
 _STEP_ID_RE = re.compile(r"^[a-z][a-z0-9_]{1,63}$")
 _CAPABILITY_RE = re.compile(
-    r"^(?P<id>[a-z][a-z0-9._]*\.v\d+)(?:@(?P<range>[\^~]?\d+\.\d+(?:\.\d+)?))?$"
+    r"^(?P<id>[a-z][a-z0-9._]*\.v[0-9]+)"
+    r"(?:@(?P<range>[\^~]?[0-9]+\.[0-9]+(?:\.[0-9]+)?))?$"
 )
 # Nombre, ámbito y proveedor acaban en claves de almacenamiento y en la salida del operador:
 # sin `/`, `#`, espacios ni saltos de línea. El nombre usa el patrón del esquema JSON.
