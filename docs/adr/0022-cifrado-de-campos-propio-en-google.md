@@ -64,6 +64,14 @@ Respecto de [ADR-0006](0006-hierarchical-keyring-en-lugar-de-cachingcryptomateri
 
 La recuperación a un punto en el tiempo de Firestore sigue **apagada**: con ella encendida, una clave destruida podría restaurarse.
 
+### Una llave de KMS por inquilino, también en el plan estándar
+
+Decisión del titular del 23/12/2026. Es una **diferencia deliberada con AWS**, donde solo el plan dedicado tiene llave propia (ADR-0019) y los demás comparten la de la plataforma.
+
+- **Motivo:** mejor aislamiento (el permiso y la destrucción recaen sobre la llave de un solo inquilino) y una baja más limpia (se destruye su llave sin tocar la de nadie más).
+- **Coste:** Google publica unos USD 0,06 al mes por versión de clave de software, más las operaciones ([precios de Cloud KMS](https://cloud.google.com/kms/pricing), consultado el 23/12/2026). Con rotación automática, cada versión activa cuenta.
+- **Cómo se desharía:** el proveedor elegiría la llave según el plan (una compartida de inquilinos, distinta de la de plataforma, para el estándar), Terraform crearía llaves propias solo para el plan dedicado y cada inquilino estándar tendría que rotar su clave para quedar envuelta por la llave compartida, con las versiones anteriores aún legibles hasta volver a cifrar los datos. Las llaves de KMS ya creadas no se pueden borrar; solo destruir sus versiones.
+
 ## Consecuencias
 
 ### Positivas
