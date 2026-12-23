@@ -107,6 +107,7 @@ Este proyecto sigue [Versionado Semántico](https://semver.org/lang/es/).
 
 - **Google solo documento:** un flujo sin rostro puede terminar `APPROVED` con emisor `MIDDLEWARE` sin comparar ningún rostro. Un texto impreso en el documento respalda un campo ante el cruce con el OCR, igual que en AWS; sin MRZ no hay otro control automático.
 - **Pendiente** (responsable: sesión principal de OnboardingGenerico): en AWS, `BedrockLlm` envía la imagen sin reducirla, y una foto que la subida acepta puede superar el límite por imagen de Bedrock.
+- **Pendiente** (responsable: sesión principal de OnboardingGenerico; anotado el 23/12/2026): en AWS, `BedrockLlm` todavía fuerza la herramienta (`tool_choice`). La [documentación de Anthropic](https://platform.claude.com/docs/en/agents-and-tools/tool-use/define-tools) indica un error 400 al forzarla en los modelos recientes, así que la lectura del documento fallaría si se configura uno de ellos en AWS.
 - Las sesiones creadas antes del registro de ranuras no aceptan envíos y salen solo por vencimiento.
 - Nada de este cambio se ejecutó contra AWS ni Google: las pruebas usan dobles en memoria.
 - **Retención legal incompleta** (responsable: sesión principal de OnboardingGenerico): la purga ya respeta el plazo ([`docs/12`](docs/12-retencion-y-borrado.md) §5.3), pero falta registrar el fin de la relación y definir el techo sin aviso, los plazos no están verificados con asesoría legal y el ciclo de vida del almacén cuenta desde la carga. No debe usarse con expedientes reales.
