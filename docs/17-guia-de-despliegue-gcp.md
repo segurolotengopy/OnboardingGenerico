@@ -3,8 +3,8 @@
 | Campo | Valor |
 |---|---|
 | **Estado** | Aprobado |
-| **Versión** | 1.1.0 |
-| **Última actualización** | 2026-08-21 |
+| **Versión** | 1.2.0 |
+| **Última actualización** | 2026-12-23 |
 | **Responsable** | SRE |
 | **Audiencia** | SRE, ingeniería de plataforma |
 | **Documentos relacionados** | [00 — Índice](00-indice.md) · [10 — Multinube](10-multicloud-aws-gcp.md) · [16 — Despliegue AWS](16-guia-de-despliegue-aws.md) · [05 — Multitenancy](05-multitenancy-y-aislamiento.md) |
@@ -159,7 +159,8 @@ Mismo orden que en AWS, con estas diferencias:
 - Todo en una sola región, `us-central1`: llavero, Firestore y buckets.
 - Sin orquestador: `enable_saga = false`; no se crean el workflow, la suscripción push ni los disparadores.
 - La recuperación a un punto en el tiempo de Firestore está apagada en los tres entornos: lo purgado desaparece de inmediato.
-- El barrido programado y el trigger de la purga están apagados: el job todavía no tiene punto de entrada.
+- Los barridos programados (retención y vencimiento) y el trigger de supresión están apagados (§15).
+- Antes de desplegar, lea §14 (identidad, variables, claves y salud) y §15 (lo que todavía no funciona).
 
 ### 4.1 `gcp_kms` — claves
 
@@ -374,40 +375,18 @@ Formulación que se sostiene en una auditoría:
 
 La formulación que **no** se sostiene es "está aislado igual que en AWS".
 
-## 6. 🔴 Cifrado de campo: el trabajo adicional
+## 6. 🔴 Cifrado de campo
 
-**No existe equivalente a la biblioteca de cifrado de base de datos.** Hay que construir tres cosas:
+Google usa **el mismo cifrador que AWS** ([ADR-0022](adr/0022-cifrado-de-campos-propio-en-google.md)): AES-256-GCM campo a campo, firma del registro y `tenant_id` como dato asociado, formato `og-aead-v1`. Ya no se usa Tink.
 
-| Pieza | Qué hay que hacer | Documento |
-|---|---|---|
-| **Cifrado de sobre** | Tink `KmsEnvelopeAead` con `tenant_id\|record_id` como Associated Data. Es directo | [06](06-criptografia-y-gestion-de-claves.md) §7.2 |
-| **Caché de material** | 🔴 **Tink no la trae.** Hay un problema de rendimiento conocido del Envelope AEAD sobre Cloud KMS por la latencia por operación. **La caché con carga atómica no es opcional: es requisito de viabilidad** | [06](06-criptografia-y-gestion-de-claves.md) §5.2 |
-| **Firma de registro** | MAC sobre serialización canónica versionada, verificada **en cada lectura** | [06](06-criptografia-y-gestion-de-claves.md) §7.3 |
-| **Índice determinista** | HMAC truncado, con la longitud impuesta **por proceso** (ADR + prueba), porque ninguna biblioteca la impone | [06](06-criptografia-y-gestion-de-claves.md) §7.4 |
+| Pieza | Cómo está resuelta |
+|---|---|
+| **Clave del inquilino** | Versionada en `tenants/{t}/keys`, envuelta por `cryptoKeys/tenant-<t>` de Cloud KMS |
+| **Llave de KMS** | **Una por inquilino, en todos los planes** (decisión del titular del 23/12/2026; en AWS solo el plan dedicado) |
+| **Caché de material** | La del núcleo, con carga atómica: 300 s como máximo, 60 s en el plan dedicado |
+| **Destrucción** | Lápida en Firestore, borrado de las versiones y destrucción programada en KMS |
 
-> 🔴 **Decisión requerida: longitud del índice determinista.**
->
-> **Es irreversible por las mismas razones que en AWS**, pero con un agravante: **aquí ninguna biblioteca se lo impide**. Puede cambiarla por accidente y romper todos los índices existentes en silencio.
->
-> Controles obligatorios:
-> 1. La longitud vive en un **ADR** y en una constante del código.
-> 2. Una prueba verifica que la longitud desplegada coincide con la del ADR.
-> 3. La normalización del valor está **versionada** y también verificada.
-> 4. La rotación de la clave de índice es una **operación planificada con reindexación completa**, no un cambio de configuración.
-
-Verificación de rendimiento antes de dar por bueno el despliegue:
-
-```bash
-python -m onboarding_generico.tools.bench_crypto \
-  --backend gcp --project "$OG_PROJECT" --tenant acme --ops 10000 --threads 32
-# Esperado:
-#   kms_calls_per_operation   < 0.05
-#   cache_hit_ratio           > 0.95
-#   p95_encrypt_ms            < 5
-#   unique_data_keys_ratio    < 0.05
-```
-
-Si `kms_calls_per_operation` está cerca de 1, la caché no está funcionando y **el sistema no es viable en producción**.
+Coste de las llaves: Google publica unos USD 0,06 al mes por versión de clave de software, más las operaciones ([precios de Cloud KMS](https://cloud.google.com/kms/pricing), consultado el 23/12/2026).
 
 ## 7. Secretos y configuración
 
@@ -608,6 +587,60 @@ Además del checklist completo de [16](16-guia-de-despliegue-aws.md) §9:
 | Solo se pueden crear 2 tenants en Identity Platform | Sin instrumento de facturación | §4.3 |
 | Un job largo se corta a mitad | Los jobs de más de 1 hora pueden sufrir cortes en mantenimiento | Diseñarlos reanudables con reintentos idempotentes |
 | No hay traza de quién leyó un documento | Auditoría del plano de datos deshabilitada | §9. Habilítela; **no se puede recuperar el pasado** |
+
+---
+
+## 14. Identidad, variables, claves y prueba local
+
+### 14.1 Identidad de los comercios
+
+Cada comercio llama con el **token de identidad de su propia cuenta de servicio de Google**. API Gateway lo valida y la aplicación lo verifica de nuevo: RS256, emisor y audiencia exactos, `iat` obligatorio y una vida máxima de una hora, que es la que Google documenta para [estos tokens](https://docs.cloud.google.com/docs/authentication/token-types). El inquilino sale del mapa `sub`→inquilino, que el comercio no controla:
+
+```bash
+# El `sub` es el identificador único de la cuenta de servicio del comercio.
+gcloud iam service-accounts describe "$OG_CLIENT_SA" --format='value(uniqueId)'
+```
+
+Ese valor se declara en `gcp_client_subjects` (`{ "<sub>" = "<tenant_id>" }`); Terraform escribe `platform_config/google:clients:<sub>:tenant_id`. El emisor, las claves y la audiencia son `gcp_oidc_issuer_uri`, `gcp_jwks_uri` y `gcp_oidc_audience`: para cuentas de servicio de Google, `https://accounts.google.com` y `https://www.googleapis.com/oauth2/v3/certs`. Los ejemplos de `terraform.tfvars` traen valores que hay que reemplazar. Identity Platform (§4.3) no interviene en esta identidad.
+
+Con esos tres valores vacíos la aplicación **no arranca**. API Gateway usa su propia cuenta de servicio (`og-{env}-gateway`), que solo puede invocar el servicio de la API.
+
+### 14.2 Variables que entrega Terraform
+
+| Variable | Contenido |
+|---|---|
+| `OG_GCP_PROJECT`, `OG_CLOUD_PROVIDER=gcp` | Proyecto y proveedor |
+| `OG_FIRESTORE_DATABASE` | Base de datos compartida |
+| `OG_ARTIFACT_BUCKET`, `OG_BIOMETRICS_BUCKET` | Depósitos de documentos y de biometría |
+| `OG_SIGNER_SERVICE_ACCOUNT` | Cuenta que firma las URL de subida |
+| `OG_OIDC_ISSUER`, `OG_OIDC_JWKS_URI`, `OG_OIDC_AUDIENCE` | Verificación de los tokens |
+| `OG_KMS_KEY_ALIAS` | Llavero de Cloud KMS (no es un alias) |
+| `OG_DEDICATED_KEY_TENANTS` | Inquilinos del plan dedicado; solo acorta la caché de su clave |
+| `OG_TENANT_IDS` | Inquilinos que recorren los trabajos por lotes |
+| `OG_DOCUMENTAI_PROCESSOR_ID`, `OG_DOCUMENTAI_LOCATION` | Procesador de OCR (§15) |
+
+### 14.3 Salud
+
+La sonda es **`/healthz`**, en la raíz; responde solo `{"status": "ok"}`. `/v1/healthz` responde `401`, porque no es una ruta exenta. ⚠️ Cloud Run [reserva algunas rutas terminadas en «z»](https://docs.cloud.google.com/run/docs/known-issues): compruebe `/healthz` **desde fuera**, a través de la pasarela, en el primer despliegue.
+
+### 14.4 Prueba local
+
+`deploy/docker/docker-compose.yml` arranca la imagen con los adaptadores en memoria y **solo sirve `/healthz`**: sin emisor configurado, el resto responde `401`. Los recorridos se prueban con `pytest`, que usa un verificador de prueba o firma tokens con claves generadas en la prueba (`tests/unit/test_gcp_wiring.py`).
+
+## 15. Pendiente
+
+Con lo que hay hoy, un despliegue en Google **no atiende altas reales**.
+
+- **IA de Google:** `DocumentAiOcr` no recibe `OG_DOCUMENTAI_PROCESSOR_ID` y el modelo de Vertex rechaza imágenes.
+- **Alta de inquilinos:** nadie escribe configuración, concesiones (incluida `tenant:purge` para `svc-gdpr`), catálogo ni flujos; `build_provisioning` no admite Google.
+- **Visión en la imagen:** `Dockerfile.api` no instala el extra `cv` (OpenCV), que la medida de calidad del documento necesita.
+- **Prueba de vida:** Google opera «solo documento» hasta contratar el proveedor; un flujo con selfie no puede completarse.
+- **Barridos programados:** `enable_retention_sweep` y `enable_expiry_sweep` siguen apagados hasta que existan las concesiones de `svc-gdpr`. La alerta de fallos de purga no cubre el job `expire`.
+- **Solicitudes de supresión:** `/internal/erasure-requested` no existe, así que `enable_eventarc_trigger` debe seguir apagado; el barrido de retención no lee solicitudes. Una supresión se atiende ejecutando el job de la API con `purge --tenant-id T [--session-id S]`. La baja completa de un inquilino (destruir su clave) no tiene argumento en la línea de comandos.
+- **Publicación de imágenes:** ningún flujo publica en Artifact Registry (`imagenes.yml` publica en GHCR); hay que construir y subir la imagen de la API a mano. Los jobs usan la misma imagen que el servicio.
+- **Orquestador:** apagado. Si se enciende, la cuenta de ejecución necesitará `roles/run.invoker` sobre los servicios que llame (`invoker_members`), también sobre la API, que ya no lo recibe por ser la de la pasarela.
+- **Comandos de esta guía que no existen todavía:** `onboarding_generico.tools.*` (§5.2, §6 y §11) y `deploy/gcp/Dockerfile.worker` (§10).
+- **Solo se confirma con un proyecto real:** que la pasarela acepte los tokens y las rutas con `:`, la salud desde fuera, la firma de URL por IAM, los permisos efectivos de cada identidad, los índices y la contención de Firestore, y la destrucción programada en KMS.
 
 ---
 
