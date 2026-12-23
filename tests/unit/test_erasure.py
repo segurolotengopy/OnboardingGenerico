@@ -224,7 +224,7 @@ def test_each_jurisdiction_keeps_the_file_until_its_exact_limit(
     "config",
     [
         {"jurisdiction": "AR"},
-        {"jurisdiction": "MX", "retention": {"kyc_file_years": 1}},
+        {"jurisdiction": "MX", "retention": {"kyc_file_retention_days": "3650"}},
     ],
 )
 @pytest.mark.parametrize("sweep", [False, True])

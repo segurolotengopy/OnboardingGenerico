@@ -16,16 +16,52 @@ from datetime import datetime, timedelta
 from typing import Any, Final
 
 from ..errors import ConfigurationError, ValidationError
+from .tenancy import DEFAULT_TENANT_CONFIG
 
 #: Años por jurisdicción. Sin verificar con asesoría legal (ver la advertencia del módulo).
 #: El comercio solo puede alargarlos.
 UNVERIFIED_KYC_FILE_YEARS: Final[Mapping[str, int]] = {"BO": 10, "MX": 10, "PY": 5, "EU": 5}
 
-#: Tope de la prolongación por jurisdicción. Tampoco está verificado con asesoría legal.
-_MAX_YEARS_BY_JURISDICTION: Final[Mapping[str, int]] = {"EU": 10}
+#: Estados miembros de la Unión Europea (códigos ISO 3166-1 alfa-2; Grecia es `GR`), según la
+#: lista de 27 países publicada en european-union.europa.eu. Resuelven al plazo de `EU`. No
+#: incluye el Espacio Económico Europeo ni las extensiones nacionales del plazo.
+EU_MEMBER_STATES: Final[frozenset[str]] = frozenset(
+    {
+        "AT",
+        "BE",
+        "BG",
+        "CY",
+        "CZ",
+        "DE",
+        "DK",
+        "EE",
+        "ES",
+        "FI",
+        "FR",
+        "GR",
+        "HR",
+        "HU",
+        "IE",
+        "IT",
+        "LT",
+        "LU",
+        "LV",
+        "MT",
+        "NL",
+        "PL",
+        "PT",
+        "RO",
+        "SE",
+        "SI",
+        "SK",
+    }
+)
 
-#: Tope técnico para las demás: evita fechas fuera del calendario por un valor mal escrito.
-_MAX_YEARS: Final[int] = 100
+#: Tope del plazo propio en la UE: 10 años en días. Tampoco está verificado con asesoría legal.
+_MAX_EU_DAYS: Final[int] = 3_653
+
+#: Tope técnico del plazo propio: el mismo que admite el alta.
+MAX_OWN_DAYS: Final[int] = 36_500
 
 
 def _add_years(moment: datetime, years: int) -> datetime:
@@ -38,37 +74,53 @@ def _add_years(moment: datetime, years: int) -> datetime:
 
 @dataclass(frozen=True, slots=True)
 class RetentionPolicy:
-    """Si el comercio está obligado a conservar el expediente y por cuántos años."""
+    """Si el comercio está obligado a conservar el expediente y por cuánto tiempo.
+
+    Rige el mayor entre el plazo del país (`years`, 0 si la tabla no lo tiene) y el propio del
+    comercio (`days`, 0 si no configuró uno).
+    """
 
     regulated: bool
     years: int
+    days: int = 0
 
     @classmethod
     def from_config(cls, config: Mapping[str, Any]) -> RetentionPolicy:
-        """Lee `jurisdiction`, `retention.kyc_file_years` y `retention.regulated_entity`.
+        """Lee `jurisdiction`, `retention.kyc_file_retention_days` y `retention.regulated_entity`.
 
-        Se presume obligado salvo `regulated_entity` igual al booleano `False`. `min_years` se
-        ignora: se mezcla en toda configuración y no prueba que el comercio lo eligiera.
+        Se presume obligado salvo `regulated_entity` igual al booleano `False`. El plazo propio
+        tiene un solo nombre: otro campo para lo mismo (`kyc_file_years`, o `min_years` distinto
+        del valor por defecto que trae toda configuración) invalida la configuración.
         """
         jurisdiction = config.get("jurisdiction")
-        if not isinstance(jurisdiction, str) or jurisdiction not in UNVERIFIED_KYC_FILE_YEARS:
-            raise ConfigurationError(
-                "no hay plazo de retención para la jurisdicción", field="jurisdiction"
-            )
+        if not isinstance(jurisdiction, str):
+            raise ConfigurationError("jurisdicción ausente o inválida", field="jurisdiction")
         retention = config.get("retention", {})
         if not isinstance(retention, Mapping):
             raise ConfigurationError("'retention' debe ser un objeto", field="retention")
-        floor = UNVERIFIED_KYC_FILE_YEARS[jurisdiction]
-        years = retention.get("kyc_file_years", floor)
-        ceiling = _MAX_YEARS_BY_JURISDICTION.get(jurisdiction, _MAX_YEARS)
-        if type(years) is not int or not floor <= years <= ceiling:
+        default_min = DEFAULT_TENANT_CONFIG["retention"]["min_years"]
+        if "kyc_file_years" in retention or retention.get("min_years", default_min) != default_min:
             raise ConfigurationError(
-                "plazo de retención fuera de rango para la jurisdicción",
-                field="retention.kyc_file_years",
+                "el plazo propio solo se configura en 'kyc_file_retention_days'",
+                field="retention",
+            )
+        in_eu = jurisdiction == "EU" or jurisdiction in EU_MEMBER_STATES
+        years = UNVERIFIED_KYC_FILE_YEARS.get("EU" if in_eu else jurisdiction, 0)
+        days = retention.get("kyc_file_retention_days", 0)
+        if "kyc_file_retention_days" in retention:
+            ceiling = _MAX_EU_DAYS if in_eu else MAX_OWN_DAYS
+            if type(days) is not int or not 1 <= days <= ceiling:
+                raise ConfigurationError(
+                    "plazo propio de retención fuera de rango",
+                    field="retention.kyc_file_retention_days",
+                )
+        if not years and not days:
+            raise ConfigurationError(
+                "no hay plazo de retención para la jurisdicción", field="jurisdiction"
             )
         if retention.get("regulated_entity") is False:
             return cls(regulated=False, years=0)
-        return cls(regulated=True, years=years)
+        return cls(regulated=True, years=years, days=days)
 
     def purgeable_from(self, created_at: datetime, ended_at: datetime | None) -> datetime | None:
         """Desde cuándo se puede purgar el expediente; `None` si no hay fin de relación.
@@ -78,7 +130,8 @@ class RetentionPolicy:
         if ended_at is None:
             return None
         try:
-            return _add_years(max(created_at, ended_at), self.years)
+            start = max(created_at, ended_at)
+            return max(_add_years(start, self.years), start + timedelta(days=self.days))
         except (ValueError, OverflowError) as exc:
             raise ValidationError(
                 "fecha de fin de relación fuera de rango", field="relationship_ended_at"
@@ -86,7 +139,13 @@ class RetentionPolicy:
 
     def created_before(self, now: datetime) -> datetime:
         """Cota exclusiva de creación: un expediente creado después no puede haber vencido."""
-        return _add_years(now, -self.years) + timedelta(microseconds=1)
+        by_years = _add_years(now, -self.years)
+        return min(by_years, now - timedelta(days=self.days)) + timedelta(microseconds=1)
 
 
-__all__ = ["UNVERIFIED_KYC_FILE_YEARS", "RetentionPolicy"]
+__all__ = [
+    "EU_MEMBER_STATES",
+    "MAX_OWN_DAYS",
+    "UNVERIFIED_KYC_FILE_YEARS",
+    "RetentionPolicy",
+]

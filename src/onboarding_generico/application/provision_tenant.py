@@ -19,6 +19,7 @@ from ..composer.registry import GLOBAL_TENANT, parse_semver
 from ..composer.spec import FlowSpec
 from ..composer.validator import CapabilityCatalog, FlowSpecValidator
 from ..domain.enums import Capability, DecisionIssuer, DocumentType
+from ..domain.retention import RetentionPolicy
 from ..domain.tenancy import (
     DEFAULT_TENANT_CONFIG,
     KNOWN_TIERS,
@@ -29,7 +30,13 @@ from ..domain.tenancy import (
     merge_tenant_config,
 )
 from ..domain.value_objects import TenantId
-from ..errors import ConcurrencyError, DomainError, OnboardingError, ValidationError
+from ..errors import (
+    ConcurrencyError,
+    ConfigurationError,
+    DomainError,
+    OnboardingError,
+    ValidationError,
+)
 from ..ports.provisioning import (
     BindingChange,
     CoverageChange,
@@ -204,6 +211,7 @@ class PlanTenantOnboarding:
 
         _check_clients(command, tenant_id, snapshot, blockers)
         config = _plan_config(command, record, changes, blockers, notes)
+        _check_retention_period(config)
         if not record.registered:
             changes.append(TenantRegistration(tenant_id))
         _plan_grants(command, record, changes, blockers, notes)
@@ -361,6 +369,15 @@ def _check_config_input(config: Mapping[str, Any]) -> None:
     _check_retention(config.get("retention", {}))
 
 
+def _check_retention_period(config: Mapping[str, Any]) -> None:
+    """Rechaza un alta cuya jurisdicción no tenga plazo de país ni plazo propio."""
+    try:
+        RetentionPolicy.from_config(config)
+    except ConfigurationError as exc:
+        field = f"config.{exc.details.get('field', 'retention')}"
+        raise ValidationError(exc.message, field=field) from exc
+
+
 def _check_retention(retention: Any) -> None:
     """Lista cerrada: la retención queda íntegra en el registro y no puede llevar texto libre."""
     if not isinstance(retention, Mapping):
@@ -368,6 +385,9 @@ def _check_retention(retention: Any) -> None:
     for name, value in retention.items():
         if name == "inherits_from":
             valid = isinstance(value, str) and value in _RETENTION_SOURCES
+        elif name == "regulated_entity":
+            # La excepción solo la fija quien opera el alta: la API no escribe configuración.
+            valid = isinstance(value, bool)
         elif name in _RETENTION_RANGES:
             low, high = _RETENTION_RANGES[name]
             valid = isinstance(value, int) and not isinstance(value, bool) and low <= value <= high
@@ -375,7 +395,7 @@ def _check_retention(retention: Any) -> None:
             # Sin repetir la clave: podría ser el dato que se quiere dejar fuera.
             raise ValidationError(
                 "'retention' trae un campo desconocido; se admiten "
-                f"{', '.join(['inherits_from', *_RETENTION_RANGES])}",
+                f"{', '.join(['inherits_from', 'regulated_entity', *_RETENTION_RANGES])}",
                 field="config.retention",
             )
         if not valid:

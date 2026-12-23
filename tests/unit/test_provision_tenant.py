@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -25,6 +26,7 @@ from onboarding_generico.application.provision_tenant import (
     parse_providers,
 )
 from onboarding_generico.domain.enums import Capability
+from onboarding_generico.domain.retention import RetentionPolicy
 from onboarding_generico.domain.tenancy import (
     DEFAULT_TENANT_CONFIG,
     REQUESTER_ACTIONS,
@@ -36,6 +38,7 @@ from onboarding_generico.errors import (
     SpecValidationError,
     ValidationError,
 )
+from onboarding_generico.ports.config_port import ConfigProvider
 from onboarding_generico.ports.provisioning import (
     BindingChange,
     CoverageChange,
@@ -489,3 +492,49 @@ def test_a_global_publication_that_breaks_an_unlisted_tenant_blocks() -> None:
 def test_only_a_global_document_can_be_published_globally() -> None:
     with pytest.raises(ValidationError):
         PlanGlobalPublication(_Stub(_state())).execute(spec_document(tenant="acme"))
+
+
+# -- Retención legal ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        {"jurisdiction": "AR"},
+        {"jurisdiction": "AR", "retention": {"regulated_entity": False}},
+        {"retention": {"kyc_file_years": 12}},
+        {"retention": {"min_years": 12}},
+        {"jurisdiction": "DE", "retention": {"kyc_file_retention_days": 3654}},
+        {"retention": {"regulated_entity": "false"}},
+    ],
+)
+def test_onboarding_rejects_an_unusable_retention(config: dict[str, Any]) -> None:
+    with pytest.raises(ValidationError):
+        _plan(_state(), config=config)
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        {"jurisdiction": "ES"},
+        {"jurisdiction": "AR", "retention": {"kyc_file_retention_days": 3653}},
+        {"jurisdiction": "PY", "retention": {"kyc_file_retention_days": 3653}},
+        {"retention": {"regulated_entity": False}},
+    ],
+)
+def test_onboarding_admits_the_fields_of_the_retention_rule(config: dict[str, Any]) -> None:
+    plan = _plan(_state(), config=config)
+
+    change = next(c for c in plan.changes if isinstance(c, TenantConfigChange))
+    assert change.after["jurisdiction"] == config.get("jurisdiction", "MX")
+    assert RetentionPolicy.from_config(change.after)
+
+
+def test_the_merchant_api_cannot_write_the_tenant_configuration() -> None:
+    """La excepción de retención solo la fija quien opera el alta."""
+    handlers = Path(__file__).resolve().parents[2] / "src" / "onboarding_generico" / "handlers"
+    writers = ("provision_tenant", "build_provisioning", "put_tenant_config", "register_tenant")
+    for source in handlers.rglob("*.py"):
+        text = source.read_text(encoding="utf-8")
+        assert not [name for name in writers if name in text], source.name
+    assert not {name for name in dir(ConfigProvider) if name.startswith(("put", "set", "register"))}

@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from onboarding_generico.domain.retention import RetentionPolicy
+from onboarding_generico.domain.retention import EU_MEMBER_STATES, RetentionPolicy
 from onboarding_generico.errors import ConfigurationError, ValidationError
 
 CREATED = datetime(2026, 1, 10, 12, 0, tzinfo=UTC)
@@ -22,16 +22,33 @@ def test_the_table_applies_when_the_merchant_configured_nothing(
     jurisdiction: str, years: int
 ) -> None:
     # `min_years` viene en toda configuración por defecto: no acorta ni alarga nada.
-    config = {"jurisdiction": jurisdiction, "retention": {"min_years": 1}}
+    config = {"jurisdiction": jurisdiction, "retention": {"min_years": 5}}
 
     assert RetentionPolicy.from_config(config) == RetentionPolicy(regulated=True, years=years)
 
 
-@pytest.mark.parametrize(("jurisdiction", "years"), [("BO", 12), ("PY", 5), ("EU", 10)])
-def test_a_merchant_can_only_extend_the_period(jurisdiction: str, years: int) -> None:
-    config = {"jurisdiction": jurisdiction, "retention": {"kyc_file_years": years}}
+@pytest.mark.parametrize("jurisdiction", sorted(EU_MEMBER_STATES))
+def test_a_member_state_has_the_eu_period(jurisdiction: str) -> None:
+    assert RetentionPolicy.from_config({"jurisdiction": jurisdiction}).years == 5
 
-    assert RetentionPolicy.from_config(config).years == years
+
+def test_there_are_twenty_seven_member_states() -> None:
+    assert len(EU_MEMBER_STATES) == 27
+
+
+@pytest.mark.parametrize(
+    ("jurisdiction", "days", "years_later"),
+    [("PY", 3653, 10), ("PY", 30, 5), ("BO", 1825, 10), ("ES", 3653, 10), ("AR", 1826, 5)],
+)
+def test_the_longer_of_the_country_and_the_own_period_applies(
+    jurisdiction: str, days: int, years_later: int
+) -> None:
+    config = {"jurisdiction": jurisdiction, "retention": {"kyc_file_retention_days": days}}
+    deadline = RetentionPolicy.from_config(config).purgeable_from(CREATED, ENDED)
+
+    assert deadline is not None
+    assert deadline.year == ENDED.year + years_later
+    assert deadline >= ENDED + timedelta(days=days)
 
 
 @pytest.mark.parametrize(
@@ -44,14 +61,15 @@ def test_a_merchant_can_only_extend_the_period(jurisdiction: str, years: int) ->
         {"jurisdiction": ["MX"]},
         {"jurisdiction": "AR", "retention": {"regulated_entity": False}},
         {"jurisdiction": "MX", "retention": "10"},
-        {"jurisdiction": "MX", "retention": {"kyc_file_years": 9}},
-        {"jurisdiction": "PY", "retention": {"kyc_file_years": 4}},
-        {"jurisdiction": "EU", "retention": {"kyc_file_years": 11}},
-        {"jurisdiction": "MX", "retention": {"kyc_file_years": 101}},
-        {"jurisdiction": "MX", "retention": {"kyc_file_years": "10"}},
-        {"jurisdiction": "MX", "retention": {"kyc_file_years": 10.0}},
-        {"jurisdiction": "MX", "retention": {"kyc_file_years": True}},
-        {"jurisdiction": "MX", "retention": {"kyc_file_years": None}},
+        {"jurisdiction": "MX", "retention": {"kyc_file_years": 12}},
+        {"jurisdiction": "MX", "retention": {"min_years": 12}},
+        {"jurisdiction": "ES", "retention": {"kyc_file_retention_days": 3654}},
+        {"jurisdiction": "MX", "retention": {"kyc_file_retention_days": 0}},
+        {"jurisdiction": "MX", "retention": {"kyc_file_retention_days": 36_501}},
+        {"jurisdiction": "MX", "retention": {"kyc_file_retention_days": "3650"}},
+        {"jurisdiction": "MX", "retention": {"kyc_file_retention_days": 3650.0}},
+        {"jurisdiction": "MX", "retention": {"kyc_file_retention_days": True}},
+        {"jurisdiction": "MX", "retention": {"kyc_file_retention_days": None}},
     ],
 )
 def test_an_invalid_configuration_fails_closed(config: dict[str, Any]) -> None:
