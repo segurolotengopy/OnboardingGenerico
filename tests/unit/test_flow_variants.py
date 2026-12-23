@@ -43,7 +43,12 @@ from onboarding_generico.container import (
     build_inmemory_container,
     provision_demo_tenant,
 )
-from onboarding_generico.domain.enums import ArtifactSlot, SessionState, StepState
+from onboarding_generico.domain.enums import (
+    ArtifactSlot,
+    Capability,
+    SessionState,
+    StepState,
+)
 from onboarding_generico.domain.session import MAX_UPLOAD_REQUESTS
 from onboarding_generico.domain.value_objects import ObjectRef, SessionId, TenantId
 from onboarding_generico.errors import DomainError, ProviderError, ValidationError
@@ -412,8 +417,14 @@ def _check(
         elif face is not StepState.SUCCEEDED and result is not None:
             # Sin extracción al aceptar el anverso no hay zona del documento (ADR-0021): la
             # salida es la revisión humana, nunca la aprobación.
+            reads_front = any(
+                s.capability is Capability.EXTRACTION_SEMANTIC
+                and not session.waits_for_back(s.step_id)
+                for s in session.steps
+            )
             unlocated = (
-                session.document_text_area is None
+                not reads_front
+                and session.document_text_area is None
                 and face is StepState.INCONCLUSIVE
                 and session.state is SessionState.PENDING_REVIEW
             )
