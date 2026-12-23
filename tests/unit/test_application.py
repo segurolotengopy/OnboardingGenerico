@@ -3100,7 +3100,8 @@ def test_the_reviewer_receives_the_images_of_the_session(
     assert case is not None
     stored = container.sessions.get(tenant, SessionId(session_id))
     keys = {artifact.ref.key for artifact in stored.artifacts}
-    assert len(keys) == len(case.artifact_urls) == 3
+    # El doble usa la misma clave para la selfie y la foto de la prueba de vida.
+    assert len(case.artifact_urls) == len(stored.artifacts) == 3
     assert all(any(key in url for url in case.artifact_urls) for key in keys)
 
 
