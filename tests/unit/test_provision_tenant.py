@@ -131,6 +131,21 @@ def test_one_client_for_both_roles_needs_the_explicit_option() -> None:
     assert set(grant.after) == REQUESTER_ACTIONS | REVIEWER_ACTIONS
 
 
+def test_rotating_a_client_shows_the_old_grants_and_revokes_them_only_on_request() -> None:
+    old = tuple(sorted(REQUESTER_ACTIONS | REVIEWER_ACTIONS))
+    record = replace(tenant_record("acme"), grants={"viejo": old, "ya-revocado": ()})
+    kept = _plan(_state(record))
+    assert kept.accepted, kept.blockers
+    assert any(note.startswith("ATENCIÓN: 'viejo'") for note in kept.notes)
+    assert not any("ya-revocado" in note for note in kept.notes)
+    touched = {c.principal for c in kept.changes if isinstance(c, GrantChange)}
+    assert "viejo" not in touched
+    revoked = _plan(_state(record), revoke_unlisted=True)
+    assert revoked.accepted, revoked.blockers
+    (change,) = [c for c in revoked.changes if isinstance(c, GrantChange) and c.before]
+    assert (change.principal, change.before, change.after) == ("viejo", old, ())
+
+
 def test_a_suspended_tenant_stays_suspended_unless_reactivated() -> None:
     state = _state(tenant_record("acme", active=False))
     kept = _plan(state, providers=(), spec_document=None)

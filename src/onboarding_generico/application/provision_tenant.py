@@ -54,6 +54,8 @@ from .provisioning_impact import (
     key_space,
 )
 
+#: Prefijo de los avisos sobre quién conserva acceso.
+ACCESS_WARNING = "ATENCIÓN: "
 _PROVIDER_TOKEN = re.compile(r"[A-Za-z0-9_.\-]{1,64}")
 _COUNTRY = re.compile(r"[A-Z]{2}|\*")
 _DOCUMENT_TYPES = frozenset(str(member) for member in DocumentType) | {"*"}
@@ -83,6 +85,8 @@ class OnboardingCommand:
     reactivate_provider: bool = False
     allow_dual_role: bool = False
     overwrite: bool = False
+    #: Quita las concesiones de principales que no figuran en el pedido.
+    revoke_unlisted: bool = False
     replace_bindings: frozenset[Capability] = frozenset()
 
 
@@ -188,7 +192,7 @@ class PlanTenantOnboarding:
         config = _plan_config(command, record, changes, blockers, notes)
         if not record.registered:
             changes.append(TenantRegistration(tenant_id))
-        _plan_grants(command, record, changes, blockers)
+        _plan_grants(command, record, changes, blockers, notes)
         _plan_coverage(command, snapshot, changes, blockers, notes)
         _plan_bindings(command, record, changes, notes)
         spec = self._plan_spec(command, tenant_id, snapshot, changes, blockers, notes)
@@ -361,6 +365,7 @@ def _plan_grants(
     record: TenantRecord,
     changes: list[ProvisioningChange],
     blockers: list[str],
+    notes: list[str],
 ) -> None:
     desired: dict[str, frozenset[str]] = {command.requester_client: REQUESTER_ACTIONS}
     desired[command.reviewer_client] = (
@@ -371,11 +376,23 @@ def _plan_grants(
         stored = record.grants.get(principal)
         if stored is not None and set(stored) == actions:
             continue
-        if stored is not None and not command.overwrite:
+        # Una concesión vacía (revocada) no da nada: volver a concederla no reemplaza nada.
+        if stored and not command.overwrite:
             blockers.append(
                 f"'{principal}' ya tiene otras concesiones (reemplazarlas exige --overwrite)"
             )
         changes.append(GrantChange(record.tenant_id, principal, stored, tuple(sorted(actions))))
+    for principal, held in sorted(record.grants.items()):
+        if principal in desired or not held:
+            continue
+        if command.revoke_unlisted:
+            # No se borra el ítem: queda sin acciones, que no concede nada.
+            changes.append(GrantChange(record.tenant_id, principal, held, ()))
+        else:
+            notes.append(
+                f"{ACCESS_WARNING}'{principal}' no figura en el pedido y conserva "
+                f"{', '.join(sorted(held))} (quitarlo exige --revoke-unlisted)"
+            )
 
 
 def _plan_coverage(
@@ -666,6 +683,7 @@ def _plan(
 
 
 __all__ = [
+    "ACCESS_WARNING",
     "ApplyProvisioningPlan",
     "OnboardingCommand",
     "PlanGlobalPublication",

@@ -131,6 +131,16 @@ def test_onboarding_is_read_back_by_the_runtime_and_a_second_run_changes_nothing
     assert aws.writes == writes
 
 
+def test_a_revoked_client_is_denied_by_the_runtime(aws: Aws) -> None:
+    _onboard()
+    aws.bind_client("acme-req2", "acme")
+    _onboard(requester_client="acme-req2", revoke_unlisted=True)
+    authorization = DynamoDbAuthorizationProvider(SETTINGS)
+    acme = TenantId("acme")
+    assert authorization.authorize("acme-req2", acme, "session:create")
+    assert not authorization.authorize("acme-req", acme, "session:create")
+
+
 def test_more_than_a_hundred_operations_are_batched_and_chained(aws: Aws) -> None:
     countries = tuple(f"{a}{b}" for a in "BC" for b in "ABCDEFGHIJ")
     _onboard(providers=_providers((*countries, "*")))

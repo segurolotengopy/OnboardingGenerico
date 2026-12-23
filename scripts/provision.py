@@ -33,6 +33,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from onboarding_generico.application.provision_tenant import (
+    ACCESS_WARNING,
     ApplyProvisioningPlan,
     OnboardingCommand,
     PlanGlobalPublication,
@@ -91,6 +92,11 @@ def _parser() -> argparse.ArgumentParser:
     onboard.add_argument("--reactivate-provider", action="store_true")
     onboard.add_argument("--allow-dual-role", action="store_true")
     onboard.add_argument("--overwrite", action="store_true")
+    onboard.add_argument(
+        "--revoke-unlisted",
+        action="store_true",
+        help="Deja sin acciones a los principales que no figuran en el pedido.",
+    )
     onboard.add_argument("--replace-binding", action="append", default=[], metavar="CAPACIDAD")
     publish = commands.add_parser(
         "publish-global", parents=[common], help="Publica una especificación GLOBAL."
@@ -133,6 +139,7 @@ def _plan(args: argparse.Namespace, repository: ProvisioningRepository) -> Provi
         reactivate_provider=args.reactivate_provider,
         allow_dual_role=args.allow_dual_role,
         overwrite=args.overwrite,
+        revoke_unlisted=args.revoke_unlisted,
         replace_bindings=replaced,
     )
     return PlanTenantOnboarding(repository).execute(command)
@@ -220,14 +227,16 @@ def _describe_impacts(plan: ProvisioningPlan) -> list[str]:
 
 
 def render(plan: ProvisioningPlan) -> str:
+    access = [f"  {note}" for note in plan.notes if note.startswith(ACCESS_WARNING)]
     sections: list[tuple[str, Sequence[str]]] = [
+        ("Accesos que se conservan", access),
         ("Cambios (antes -> después)", _describe_changes(plan) or ["  ninguno"]),
         ("Impacto por inquilino y país", _describe_impacts(plan) or ["  ninguno"]),
         (
             "Umbrales efectivos",
             [f"  {k} = {v}" for k, v in sorted(plan.effective_thresholds.items())],
         ),
-        ("Avisos", [f"  {note}" for note in plan.notes]),
+        ("Avisos", [f"  {n}" for n in plan.notes if not n.startswith(ACCESS_WARNING)]),
         ("Bloqueos", [f"  {reason}" for reason in plan.blockers]),
     ]
     lines: list[str] = []
