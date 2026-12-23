@@ -89,7 +89,9 @@ def _start(container: Container, **overrides: Any) -> Any:
 def _with_field_lines(text: str, claims: dict[str, Any]) -> str:
     """Agrega al OCR las líneas impresas de las que sale la zona del documento (ADR-0021)."""
     fields = ("id_number", "first_name", "last_name", "birth_date", "expiry_date")
-    return "\n".join([text, *(str(claims[name]) for name in fields if claims.get(name))])
+    # Sin la línea de nombres de la MRZ: repetiría un campo y no habría zona del documento.
+    kept = [line for line in text.split("\n") if "<<" not in line or any(map(str.isdigit, line))]
+    return "\n".join([*kept, *(str(claims[name]) for name in fields if claims.get(name))])
 
 
 def _submit_document(

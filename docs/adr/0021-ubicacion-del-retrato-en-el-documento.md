@@ -50,7 +50,7 @@ La comparación facial enfrenta la foto verificada de la prueba de vida con los 
 
 Se adopta la opción A como **filtro**, con revisión humana.
 
-- La región es la envolvente de los bloques donde aparecen el número de documento, los nombres, los apellidos y las fechas de nacimiento y de caducidad. Un campo hallado en más de un bloque se descarta; con menos de tres campos no hay región. Se guarda con el anverso aceptado, como cuatro enteros en diezmilésimas.
+- La región es la envolvente de los bloques donde aparecen el número de documento, los nombres, los apellidos y las fechas de nacimiento y de caducidad. Todo campo leído debe aparecer en exactamente un bloque y hacen falta al menos tres; si no, no hay región. Un bloque solo cuenta si su caja tiene forma de línea de texto (alto de hasta el 10 % y superficie de hasta el 8 % de la imagen) y no contiene a otro de los anclados, y la envolvente no puede superar el 50 % de la imagen (topes **por calibrar**). Se guarda con el anverso aceptado, como cuatro enteros en diezmilésimas.
 - Todos los rostros deben caer, al menos en un 95 % de su superficie, en la región ampliada en 0,6 veces su tamaño por cada lado, y el mayor debe ocupar entre el 1 % y el 25 % de esa región ampliada. Son constantes de plataforma **por calibrar con fotos reales**: ningún inquilino puede aflojarlas.
 - La regla la aplica el caso de uso, igual para todas las nubes.
 - Una coincidencia parcial, un documento sin rostro y una coincidencia sin ubicación confirmada quedan como inconclusas, con la razón `FACE_PORTRAIT_UNCONFIRMED`, y las decide una persona.
@@ -58,15 +58,24 @@ Se adopta la opción A como **filtro**, con revisión humana.
 
 Este control **no** acredita que el documento sea auténtico.
 
+### Condiciones para encender el interruptor
+
+`OG_DOCUMENT_FACE_AUTO_MATCH` no se enciende mientras no se cumplan las tres:
+
+1. Hay una verificación de falsificación activa en el flujo.
+2. La orientación de la imagen está normalizada, o verificada como igual en el OCR (Textract) y en el comparador (Rekognition). Una caja girada o reflejada puede pasar de fuera a dentro, y quien sube la imagen controla su EXIF.
+3. Los márgenes y los topes están calibrados con fotos reales.
+
 ## Consecuencias
 
 ### Positivas
 
-- La cara a tamaño natural junto al documento, con el retrato tapado, ya no se aprueba.
+- La cara a tamaño natural junto al documento, con el retrato tapado, deja de aprobarse cuando la región sale solo del texto del propio documento. No es así si hay texto impreso junto a esa cara (ver abajo).
 
 ### Negativas
 
 - Una foto propia pegada sobre el retrato pasa el filtro, y también una cara pequeña o lejana junto al borde de la región.
+- Texto impreso junto a una cara externa puede desplazar la región: si el documento trae un dato en un formato que no se reconoce (una fecha con el mes en letras) o no lo trae legible (la caducidad), el mismo dato impreso junto a la cara ancla el campo, y el filtro la da por buena mientras la envolvente siga bajo los topes.
 - Más revisiones legítimas: fechas con el mes en letras, nombres repartidos en varias líneas o repetidos en la zona de lectura mecánica.
 - En los flujos que no extraen los datos al aceptar el anverso (sin extracción, o con una extracción que espera al dorso) no hay región: el cotejo siempre va a revisión humana.
 - Con un proveedor que no informa los rostros (Google hoy) el cotejo siempre va a revisión humana.

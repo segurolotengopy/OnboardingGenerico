@@ -167,7 +167,9 @@ class Settings:
     default_decision_issuer: str = "SIGNALS_ONLY"
     face_match_min_similarity: float = 0.82
     face_match_grey_band_low: float = 0.74
-    #: Apagado: toda coincidencia facial va a revisión humana (ADR-0021).
+    #: Apagado: toda coincidencia facial va a revisión humana (ADR-0021). No encender sin
+    #: antifalsificación activa, orientación de imagen normalizada o verificada igual en
+    #: Textract y Rekognition, y calibración con fotos reales.
     document_face_auto_match: bool = False
     liveness_min_score: float = 0.90
     ocr_min_field_confidence: float = 0.85

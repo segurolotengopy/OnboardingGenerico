@@ -588,7 +588,7 @@ def _run_document(container: Any, tenant: TenantId, session_id: str, claims: dic
     data = b"imagen-frontal"
     ref = container.storage.put(tenant, key, data, content_type="image/jpeg")
     fields = ("id_number", "first_name", "last_name", "birth_date", "expiry_date")
-    container.ocr.script(ref, "\n".join([TD1, *(claims[name] for name in fields)]))
+    container.ocr.script(ref, "\n".join(claims[name] for name in fields))
     container.mrz.script(ref, TD1)
     container.llm.script("MX/INE_2019", claims)
     return SubmitDocument(container).execute(

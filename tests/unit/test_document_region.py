@@ -68,17 +68,19 @@ def test_the_area_is_the_envelope_of_the_recognised_fields_only() -> None:
         ("D23145890", "12 AGO 1974", "Eriksson"),  # mes en letras
     ],
 )
-def test_without_three_anchored_fields_there_is_no_area(texts: tuple[str, ...]) -> None:
+def test_without_every_field_anchored_there_is_no_area(texts: tuple[str, ...]) -> None:
     assert locate_text_area(_lines(*texts), CLAIMS) is None
 
 
 @pytest.mark.parametrize("text", ["12-08-1974", "12.08.1974", "1974/8/12", "12 08 1974"])
 def test_the_accepted_date_formats(text: str) -> None:
-    assert locate_text_area(_lines("D23145890", "Eriksson", text), CLAIMS) is not None
+    claims = {name: CLAIMS[name] for name in ("id_number", "last_name", "birth_date")}
+    assert locate_text_area(_lines("D23145890", "Eriksson", text), claims) is not None
 
 
 def test_name_words_out_of_order_in_one_block_anchor_it() -> None:
-    assert locate_text_area(_lines("D23145890", "MARIA, ANNA", "Eriksson"), CLAIMS) is not None
+    claims = {name: CLAIMS[name] for name in ("id_number", "first_name", "last_name")}
+    assert locate_text_area(_lines("D23145890", "MARIA, ANNA", "Eriksson"), claims) is not None
 
 
 def test_blocks_without_a_usable_box_do_not_anchor() -> None:
@@ -171,3 +173,83 @@ def test_the_auto_match_switch_is_off_by_default() -> None:
     assert load_settings({}).document_face_auto_match is False
     enabled = load_settings({"OG_DOCUMENT_FACE_AUTO_MATCH": "true"})
     assert enabled.document_face_auto_match is True
+
+
+def test_one_field_with_a_value_that_does_not_anchor_leaves_no_area() -> None:
+    assert locate_text_area(_lines(*TEXTS[:4]), CLAIMS) is None
+    without_expiry = {k: v for k, v in CLAIMS.items() if k != "expiry_date"}
+    assert locate_text_area(_lines(*TEXTS[:4]), without_expiry) is not None
+
+
+@pytest.mark.parametrize(
+    "box",
+    [
+        BoundingBox(0.40, 0.30, 0.30, 0.11),  # demasiado alta
+        BoundingBox(0.05, 0.30, 0.90, 0.095),  # demasiada superficie
+        BoundingBox(0.39, 0.34, 0.35, 0.07),  # contiene a otro bloque anclado
+    ],
+)
+def test_a_block_that_is_not_a_text_line_leaves_no_area(box: BoundingBox) -> None:
+    lines = _lines(*TEXTS)
+    assert locate_text_area([(lines[0][0], box), *lines[1:]], CLAIMS) is None
+
+
+def test_fields_spread_over_the_whole_image_leave_no_area() -> None:
+    lines = _lines(*TEXTS)
+    far = BoundingBox(0.02, 0.95, 0.20, 0.04)
+    wide = [(lines[0][0], far), *lines[1:4], (lines[4][0], BoundingBox(0.78, 0.02, 0.20, 0.04))]
+    assert locate_text_area(wide, CLAIMS) is None
+
+
+#: Retrato tapado: los datos del documento arriba a la izquierda y la cara propia fuera.
+_OUTER_FACE = BoundingBox(0.65, 0.35, 0.15, 0.25)
+_PRINTED_BY_THE_FACE = BoundingBox(0.62, 0.62, 0.25, 0.04)
+
+
+def _document_block(index: int) -> BoundingBox:
+    return BoundingBox(0.05, 0.20 + index * 0.05, 0.30, 0.04)
+
+
+def _attack(*document: str, printed: tuple[str, BoundingBox]) -> DocumentFaceCheck:
+    lines: list[tuple[str, BoundingBox | None]] = [
+        (text, _document_block(index)) for index, text in enumerate(document)
+    ]
+    return check_faces(locate_text_area([*lines, printed], CLAIMS), [_OUTER_FACE])
+
+
+def test_documented_limit_a_recognisable_date_printed_by_an_outer_face() -> None:
+    """Límite documentado (ADR-0021): el documento trae el mes en letras."""
+    check = _attack(
+        "D23145890",
+        "Anna María",
+        "Eriksson",
+        "12 AUG 1974",
+        "15/04/2012",
+        printed=("12/08/1974", _PRINTED_BY_THE_FACE),
+    )
+    assert check is DocumentFaceCheck.INSIDE
+
+
+def test_documented_limit_a_missing_expiry_printed_by_an_outer_face() -> None:
+    """Límite documentado (ADR-0021): el documento no trae la caducidad legible."""
+    check = _attack(
+        "D23145890",
+        "Anna María",
+        "Eriksson",
+        "12/08/1974",
+        printed=("VENCE 15/04/2012", _PRINTED_BY_THE_FACE),
+    )
+    assert check is DocumentFaceCheck.INSIDE
+
+
+def test_a_diagonal_line_across_the_image_locates_nothing() -> None:
+    check = _attack(
+        "D-231",
+        "A. M.",
+        "12 AUG 1974",
+        printed=(
+            "D23145890 ANNA MARIA ERIKSSON 12/08/1974 15/04/2012",
+            BoundingBox(0.02, 0.05, 0.95, 0.90),
+        ),
+    )
+    assert check is DocumentFaceCheck.NO_GEOMETRY

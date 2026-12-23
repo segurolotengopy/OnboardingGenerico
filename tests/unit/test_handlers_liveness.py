@@ -139,7 +139,7 @@ def _submit_document(call: Any, container: Container, tenant: TenantId, session_
     data = b"imagen-frontal"
     ref = container.storage.put(tenant, key, data, content_type="image/jpeg")
     fields = ("id_number", "first_name", "last_name", "birth_date", "expiry_date")
-    container.ocr.script(ref, "\n".join([_TD1, *(_CLAIMS[name] for name in fields)]))
+    container.ocr.script(ref, "\n".join(_CLAIMS[name] for name in fields))
     container.mrz.script(ref, _TD1)
     container.llm.script("MX/INE_2019", dict(_CLAIMS))
     body = {

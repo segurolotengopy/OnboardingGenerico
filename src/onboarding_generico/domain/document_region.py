@@ -51,6 +51,11 @@ class PortraitPolicy:
     min_inside: float = 0.95
     min_face_ratio: float = 0.01
     max_face_ratio: float = 0.25
+    #: Topes de la caja de un bloque para aceptarla como una línea de texto.
+    max_line_height: float = 0.10
+    max_line_area: float = 0.08
+    #: Tope de superficie de la envolvente de los campos respecto de la imagen.
+    max_region_area: float = 0.50
 
 
 PORTRAIT_POLICY: Final[PortraitPolicy] = PortraitPolicy()
@@ -71,9 +76,13 @@ def locate_text_area(
 ) -> BoundingBox | None:
     """Envolvente de los bloques donde aparecen los campos; `None` si no alcanzan.
 
-    Cada campo ancla en un solo bloque: si aparece en varios, se descarta.
+    Todo campo con valor en `claims` debe anclar en exactamente un bloque con forma de línea de
+    texto; si uno solo no lo hace, no hay región. Tampoco la hay con un bloque que contenga a
+    otro de los anclados, ni con una envolvente que abarque demasiada imagen. Esto reduce, pero
+    **no impide**, que texto impreso fuera del documento desplace la región (ADR-0021).
     """
-    anchors: list[BoundingBox] = []
+    anchors: dict[int, BoundingBox] = {}
+    fields = 0
     for name in ("id_number", "first_name", "last_name", "birth_date", "expiry_date"):
         value = claims.get(name)
         if not value:
@@ -85,20 +94,31 @@ def locate_text_area(
         else:
             hits = _date_blocks(lines, value)
         if len(hits) != 1:
-            continue
+            return None
         box = lines[hits[0]][1]
-        if box is not None and _is_finite_box(box):
-            anchors.append(box)
-    if len(anchors) < PORTRAIT_POLICY.min_fields:
+        if box is None or not _is_line_box(box):
+            return None
+        anchors[hits[0]] = box
+        fields += 1
+    if fields < PORTRAIT_POLICY.min_fields:
         return None
-    left = min(box.left for box in anchors)
-    top = min(box.top for box in anchors)
+    if any(
+        _contains(outer, inner)
+        for index, outer in anchors.items()
+        for other, inner in anchors.items()
+        if index != other
+    ):
+        return None
+    left = min(box.left for box in anchors.values())
+    top = min(box.top for box in anchors.values())
     area = BoundingBox(
         left=left,
         top=top,
-        width=max(box.left + box.width for box in anchors) - left,
-        height=max(box.top + box.height for box in anchors) - top,
+        width=max(box.left + box.width for box in anchors.values()) - left,
+        height=max(box.top + box.height for box in anchors.values()) - top,
     )
+    if area.width * area.height > PORTRAIT_POLICY.max_region_area:
+        return None
     return area if _is_within(area, _ROUNDING) else None
 
 
@@ -145,6 +165,23 @@ def _is_within(box: BoundingBox, overflow: float) -> bool:
         and box.top >= -overflow
         and box.left + box.width <= 1.0 + overflow
         and box.top + box.height <= 1.0 + overflow
+    )
+
+
+def _is_line_box(box: BoundingBox) -> bool:
+    return (
+        _is_finite_box(box)
+        and box.height <= PORTRAIT_POLICY.max_line_height
+        and box.width * box.height <= PORTRAIT_POLICY.max_line_area
+    )
+
+
+def _contains(outer: BoundingBox, inner: BoundingBox) -> bool:
+    return (
+        outer.left <= inner.left + _ROUNDING
+        and outer.top <= inner.top + _ROUNDING
+        and outer.left + outer.width >= inner.left + inner.width - _ROUNDING
+        and outer.top + outer.height >= inner.top + inner.height - _ROUNDING
     )
 
 
