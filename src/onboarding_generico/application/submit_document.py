@@ -30,6 +30,7 @@ from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar
 
+from ..domain.document_region import BoundingBox, locate_text_area
 from ..domain.enums import (
     SERVER_ONLY_SLOTS,
     ArtifactSlot,
@@ -61,6 +62,7 @@ from ..errors import (
     ValidationError,
 )
 from ..observability import correlation_scope, get_logger
+from ..ports.ocr import OcrResult
 from .pending_audit import PendingAudit
 from .request_upload import issue_upload
 from .start_session import UploadTarget
@@ -235,9 +237,10 @@ class SubmitDocument:
                     result = self._result(session, slot, steps, None, (), (), (), True)
                     return self._with_next_upload(result, tenant_id)
 
-            text, session = self._run_ocr(
+            ocr_result, session = self._run_ocr(
                 tenant_id, session, aligned_ref, steps, evidences, audit, command, back=back
             )
+            text = ocr_result.text
             claims, session = self._run_extraction(
                 tenant_id, session, aligned_ref, text, steps, evidences, audit, command, back=back
             )
@@ -253,7 +256,11 @@ class SubmitDocument:
             )
 
             if not back:
-                session = self._bind_if_read(before, session, ref)
+                area = locate_text_area(
+                    [(block.text, block.box) for block in ocr_result.blocks],
+                    {k: v for k, v in claims.as_dict().items() if isinstance(v, str)},
+                )
+                session = self._bind_if_read(before, session, ref, area)
             if session.document_image is not None:
                 # Defensa adicional (I6): se liga solo si el objeto sigue siendo el leído.
                 try:
@@ -354,10 +361,10 @@ class SubmitDocument:
         command: SubmitDocumentCommand,
         *,
         back: bool,
-    ) -> tuple[str, OnboardingSession]:
+    ) -> tuple[OcrResult, OnboardingSession]:
         step_id = self._find_step(session, Capability.OCR_DOCUMENT, back=back)
         if back and step_id is None:
-            return "", session
+            return OcrResult(), session
         chain_of_providers = self._c.capabilities.resolve_provider(
             tenant_id,
             Capability.OCR_DOCUMENT,
@@ -404,7 +411,7 @@ class SubmitDocument:
         if not back:
             raw = {"raw_text": ocr_result.text}
             self._store_claims(audit, tenant_id, session.session_id, raw)
-        return ocr_result.text, session
+        return ocr_result, session
 
     def _run_extraction(
         self,
@@ -703,7 +710,10 @@ class SubmitDocument:
 
     @staticmethod
     def _bind_if_read(
-        before: OnboardingSession, after: OnboardingSession, ref: ObjectRef
+        before: OnboardingSession,
+        after: OnboardingSession,
+        ref: ObjectRef,
+        text_area: BoundingBox | None,
     ) -> OnboardingSession:
         """Liga `ref` si con este envío el anverso queda aceptado.
 
@@ -720,7 +730,7 @@ class SubmitDocument:
         ]
         read_now = any(not s.is_terminal and after.step(s.step_id).is_terminal for s in readers)
         if after.document_image is None and (read_now or not readers):
-            return after.bind_document_image(ref)
+            return after.bind_document_image(ref, text_area)
         return after
 
     def _advance(
