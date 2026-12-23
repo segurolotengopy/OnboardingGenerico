@@ -1,0 +1,107 @@
+"""Regla de retención legal: plazos por jurisdicción, límite exacto y falla cerrada.
+
+Los plazos no están verificados con asesoría legal: aquí se prueba la configuración, no la ley.
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import pytest
+
+from onboarding_generico.domain.retention import RetentionPolicy
+from onboarding_generico.errors import ConfigurationError
+
+CREATED = datetime(2026, 1, 10, 12, 0, tzinfo=UTC)
+ENDED = datetime(2027, 5, 1, 8, 30, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(("jurisdiction", "years"), [("BO", 10), ("MX", 10), ("PY", 5), ("EU", 5)])
+def test_the_table_applies_when_the_merchant_configured_nothing(
+    jurisdiction: str, years: int
+) -> None:
+    # `min_years` viene en toda configuración por defecto: no acorta ni alarga nada.
+    config = {"jurisdiction": jurisdiction, "retention": {"min_years": 1}}
+
+    assert RetentionPolicy.from_config(config) == RetentionPolicy(regulated=True, years=years)
+
+
+@pytest.mark.parametrize(("jurisdiction", "years"), [("BO", 12), ("PY", 5), ("EU", 10)])
+def test_a_merchant_can_only_extend_the_period(jurisdiction: str, years: int) -> None:
+    config = {"jurisdiction": jurisdiction, "retention": {"kyc_file_years": years}}
+
+    assert RetentionPolicy.from_config(config).years == years
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        {},
+        {"jurisdiction": "AR"},
+        {"jurisdiction": "mx"},
+        {"jurisdiction": None},
+        {"jurisdiction": ["MX"]},
+        {"jurisdiction": "AR", "retention": {"regulated_entity": False}},
+        {"jurisdiction": "MX", "retention": "10"},
+        {"jurisdiction": "MX", "retention": {"kyc_file_years": 9}},
+        {"jurisdiction": "PY", "retention": {"kyc_file_years": 4}},
+        {"jurisdiction": "EU", "retention": {"kyc_file_years": 11}},
+        {"jurisdiction": "MX", "retention": {"kyc_file_years": 101}},
+        {"jurisdiction": "MX", "retention": {"kyc_file_years": "10"}},
+        {"jurisdiction": "MX", "retention": {"kyc_file_years": 10.0}},
+        {"jurisdiction": "MX", "retention": {"kyc_file_years": True}},
+        {"jurisdiction": "MX", "retention": {"kyc_file_years": None}},
+    ],
+)
+def test_an_invalid_configuration_fails_closed(config: dict[str, Any]) -> None:
+    with pytest.raises(ConfigurationError):
+        RetentionPolicy.from_config(config)
+
+
+@pytest.mark.parametrize("value", [True, None, 0, "false"])
+def test_only_the_boolean_false_exempts(value: Any) -> None:
+    config = {"jurisdiction": "MX", "retention": {"regulated_entity": value}}
+
+    assert RetentionPolicy.from_config(config).regulated is True
+
+
+def test_an_exempt_merchant_has_no_period() -> None:
+    config = {"jurisdiction": "MX", "retention": {"regulated_entity": False}}
+
+    assert RetentionPolicy.from_config(config) == RetentionPolicy(regulated=False, years=0)
+
+
+def test_without_an_end_of_relationship_the_period_never_expires() -> None:
+    assert RetentionPolicy(regulated=True, years=5).purgeable_from(CREATED, None) is None
+
+
+def test_the_period_runs_from_the_later_of_creation_and_end() -> None:
+    policy = RetentionPolicy(regulated=True, years=5)
+
+    assert policy.purgeable_from(CREATED, ENDED) == ENDED.replace(year=2032)
+    early = CREATED - timedelta(days=400)
+    assert policy.purgeable_from(CREATED, early) == CREATED.replace(year=2031)
+
+
+def test_a_leap_day_without_equivalent_moves_to_the_first_of_march() -> None:
+    leap = datetime(2028, 2, 29, 23, 59, tzinfo=UTC)
+
+    assert RetentionPolicy(True, 5).purgeable_from(leap, leap) == datetime(
+        2033, 3, 1, 23, 59, tzinfo=UTC
+    )
+    assert RetentionPolicy(True, 4).purgeable_from(leap, leap) == leap.replace(year=2032)
+
+
+@pytest.mark.parametrize(
+    "now", [datetime(2031, 1, 10, 12, 0, tzinfo=UTC), datetime(2028, 2, 29, 0, 0, tzinfo=UTC)]
+)
+def test_the_listing_bound_never_leaves_out_an_expired_file(now: datetime) -> None:
+    policy = RetentionPolicy(regulated=True, years=5)
+    for offset in (timedelta(days=-2), timedelta(0), timedelta(microseconds=1), timedelta(days=2)):
+        created = datetime(now.year - 5, now.month, 28 if now.month == 2 else now.day, tzinfo=UTC)
+        created = created.replace(hour=now.hour) + offset
+        deadline = policy.purgeable_from(created, created)
+        assert deadline is not None
+        if deadline <= now:
+            assert created < policy.created_before(now)
