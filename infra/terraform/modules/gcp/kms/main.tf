@@ -30,6 +30,13 @@
 
 locals {
   name = "og-${var.env}"
+
+  # Inquilinos del plan dedicado: el codigo exige que figuren en OG_DEDICATED_KEY_TENANTS.
+  # Son los mismos planes que `DEDICATED_TIERS` en `domain/tenancy.py`.
+  dedicated_tenants = {
+    for k, v in var.tenants : k => v
+    if contains(["premium", "dedicated", "dedicado"], lower(v.tier))
+  }
 }
 
 resource "google_kms_key_ring" "this" {

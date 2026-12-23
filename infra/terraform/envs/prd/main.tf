@@ -486,6 +486,7 @@ module "gcp_compute" {
   documentai_processor_id = var.gcp_documentai_processor_id
   documentai_location     = var.gcp_documentai_location
   tenant_ids              = keys(var.tenants)
+  dedicated_tenant_ids    = module.gcp_kms[0].dedicated_tenant_ids
 
   # La misma cuenta que recibe el modulo gcp/api.
   gateway_service_account_email = module.gcp_identity[0].runtime_service_account_email

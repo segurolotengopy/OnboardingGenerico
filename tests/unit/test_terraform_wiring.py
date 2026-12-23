@@ -18,6 +18,8 @@ from pathlib import Path
 
 import pytest
 
+from onboarding_generico.domain.tenancy import DEDICATED_TIERS
+
 _ROOT = Path(__file__).resolve().parents[2]
 _TERRAFORM = _ROOT / "infra" / "terraform"
 _COMPUTE = _TERRAFORM / "modules" / "aws" / "compute" / "main.tf"
@@ -180,6 +182,7 @@ def test_gcp_passes_exactly_the_environment_the_code_needs() -> None:
             "DOCUMENTAI_PROCESSOR_ID",
             "DOCUMENTAI_LOCATION",
             "TENANT_IDS",
+            "DEDICATED_KEY_TENANTS",
         )
     )
     unknown = set(keys) - _config_variables() - _VARIABLES_PENDING_IN_CONFIG
@@ -200,6 +203,22 @@ def test_gcp_compute_receives_the_identity_values_of_the_gateway() -> None:
         assert _attribute(body, "tenant_ids") == "keys(var.tenants)", env
         assert _attribute(body, "documentai_processor_id") == "var.gcp_documentai_processor_id"
         assert _attribute(body, "documentai_location") == "var.gcp_documentai_location"
+
+
+def test_gcp_compute_receives_the_dedicated_tenants_as_aws_does() -> None:
+    compute = _gcp("compute")
+    assert _attribute(compute, "OG_DEDICATED_KEY_TENANTS") == (
+        'join(",", sort(var.dedicated_tenant_ids))'
+    )
+    plans = sorted(f'"{tier}"' for tier in DEDICATED_TIERS)
+    for kms in (_gcp("kms"), _aws("kms")):
+        found = re.search(r"contains\(\[([^\]]*)\], lower\(v\.tier\)\)", kms)
+        assert found and sorted(found.group(1).split(", ")) == plans
+    output = _block(_gcp("kms", "outputs.tf"), 'output "dedicated_tenant_ids"')
+    assert _attribute(output, "value") == "sort(keys(local.dedicated_tenants))"
+    for env in _ENVS:
+        body = _env_module(env, "gcp_compute")
+        assert _attribute(body, "dedicated_tenant_ids") == "module.gcp_kms[0].dedicated_tenant_ids"
 
 
 def test_gcp_service_and_purge_job_have_no_variable_outside_the_common_environment() -> None:

@@ -147,6 +147,11 @@ variable "tenant_ids" {
   type        = list(string)
 }
 
+variable "dedicated_tenant_ids" {
+  description = "Inquilinos del plan dedicado (salida del modulo gcp/kms)."
+  type        = list(string)
+}
+
 variable "log_level" {
   description = "Nivel de registro que se inyecta como variable de entorno."
   type        = string
