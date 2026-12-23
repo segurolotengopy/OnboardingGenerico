@@ -568,7 +568,7 @@ module "gcp_gdpr" {
   env        = var.env
   region     = var.gcp_region
 
-  purge_image                     = "${module.gcp_compute[0].artifact_registry_host}/gdpr-purge:v1"
+  purge_image                     = module.gcp_compute[0].gateway_service_image
   purge_service_account_email     = module.gcp_identity[0].purge_service_account_email
   scheduler_service_account_email = module.gcp_identity[0].purge_service_account_email
   environment                     = module.gcp_compute[0].common_environment
@@ -582,7 +582,7 @@ module "gcp_gdpr" {
   dead_letter_topic_id     = module.gcp_orchestration[0].domain_events_dlq_topic_id
   notification_channel_ids = values(module.gcp_observability[0].notification_channel_ids)
 
-  # El job de purga aun no tiene punto de entrada.
+  # Apagado hasta que existan las concesiones de `svc-gdpr` en Firestore.
   enable_retention_sweep = false
   labels                 = local.common_labels
 }

@@ -23,9 +23,8 @@ locals {
 # ---------------------------------------------------------------------------
 # Job de purga
 #
-# El job todavia no tiene punto de entrada en el codigo: por eso el barrido
-# programado y el trigger de Eventarc quedan apagados por defecto. No los active
-# hasta que la imagen de purga sepa ejecutarse como proceso por lotes.
+# Ejecuta el barrido de retencion sobre los inquilinos de OG_TENANT_IDS con la
+# imagen de la API. El barrido programado queda apagado por defecto.
 # ---------------------------------------------------------------------------
 
 resource "google_cloud_run_v2_job" "purge" {
@@ -49,6 +48,9 @@ resource "google_cloud_run_v2_job" "purge" {
 
       containers {
         image = var.purge_image
+        # La imagen de la API arranca el servidor: el job necesita su propio comando.
+        command = ["python"]
+        args    = ["-m", "onboarding_generico.handlers.gcp.jobs", "retention-sweep"]
 
         resources {
           limits = {

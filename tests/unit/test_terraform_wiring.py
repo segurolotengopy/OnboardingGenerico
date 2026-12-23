@@ -497,6 +497,17 @@ def test_gcp_purge_key_grants_have_keys_known_at_plan_time() -> None:
         assert passed == "module.gcp_kms[0].tenant_key_ids", env
 
 
+def test_gcp_batch_jobs_run_the_job_entry_point_with_the_api_image() -> None:
+    """La imagen de la API arranca el servidor: sin `command` un job no terminaría nunca."""
+    job = _block(_gcp("gdpr"), 'resource "google_cloud_run_v2_job" "purge"')
+    assert _attribute(job, "command") == '["python"]'
+    assert _attribute(job, "args") == (
+        '["-m", "onboarding_generico.handlers.gcp.jobs", "retention-sweep"]'
+    )
+    for env in _ENVS:
+        image = _attribute(_env_module(env, "gcp_gdpr"), "purge_image")
+        assert image == "module.gcp_compute[0].gateway_service_image", env
+
 # ---------------------------------------------------------------------------
 # AWS: despliegue sin orquestador
 # ---------------------------------------------------------------------------

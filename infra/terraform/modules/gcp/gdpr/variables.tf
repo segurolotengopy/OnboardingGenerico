@@ -126,7 +126,7 @@ variable "enable_eventarc_trigger" {
 }
 
 variable "enable_retention_sweep" {
-  description = "Crea el barrido programado. Apagado mientras el job no tenga punto de entrada; despues debe activarse, porque Firestore no permite reproducir el stream."
+  description = "Crea el barrido programado de retencion. Apagado por defecto; debe activarse cuando cada inquilino tenga la concesion de `svc-gdpr`."
   type        = bool
   default     = false
 }
