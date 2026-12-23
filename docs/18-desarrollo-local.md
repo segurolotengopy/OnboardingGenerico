@@ -164,8 +164,11 @@ SESSION=$(curl -sS -X POST "$OG_API/v1/sessions" \
 SESSION_ID=$(echo "$SESSION" | jq -r .session_id)
 
 # 2. Subir artefactos (en local, la URL prefirmada apunta al propio servidor)
-UPLOAD=$(echo "$SESSION" | jq -r '.upload_targets[] | select(.slot=="DOC_FRONT") | .url')
-curl -sS -X PUT "$UPLOAD" --upload-file tests/fixtures/passport_front.jpg
+# La carga debe llevar tal cual las cabeceras de `required_headers`; cada clave admite una sola
+TARGET=$(echo "$SESSION" | jq -c '.upload_targets[] | select(.slot=="DOC_FRONT")')
+mapfile -t HEADERS < <(echo "$TARGET" | jq -r '.required_headers | to_entries[] | "\(.key): \(.value)"')
+curl -sS -X PUT "$(echo "$TARGET" | jq -r .url)" "${HEADERS[@]/#/-H}" \
+  --upload-file tests/fixtures/passport_front.jpg
 
 # 3. Confirmar
 curl -sS -X POST "$OG_API/v1/sessions/$SESSION_ID/artifacts:commit" \

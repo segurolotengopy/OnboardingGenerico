@@ -31,7 +31,6 @@ dimensionado se decide midiendo, no por instrucciones vectoriales.
 from __future__ import annotations
 
 import json
-import os
 from collections.abc import Callable, Mapping
 from typing import Any
 
@@ -48,6 +47,7 @@ from ...application.start_liveness import StartLiveness, StartLivenessCommand
 from ...application.start_session import StartSession, StartSessionCommand
 from ...application.submit_document import SubmitDocument, SubmitDocumentCommand
 from ...application.submit_selfie import SubmitSelfie, SubmitSelfieCommand
+from ...config import load_settings
 from ...container import Container, build_container
 from ...domain.value_objects import SessionId, TenantId
 from ...errors import ConfigurationError, OnboardingError, ValidationError
@@ -347,8 +347,7 @@ def _purge_records(records: Any) -> dict[str, Any]:
 
 def _purge_sweep() -> dict[str, Any]:
     """Barrido de retención sobre los inquilinos configurados."""
-    # `config.py` todavía no expone esta variable; se lee aquí.
-    tenants = [t.strip() for t in os.environ.get("OG_TENANT_IDS", "").split(",") if t.strip()]
+    tenants = load_settings().tenant_ids
     if not tenants:
         # Un barrido que no recorre a nadie no debe pasar por exitoso.
         raise ConfigurationError("OG_TENANT_IDS está vacía", variable="OG_TENANT_IDS")

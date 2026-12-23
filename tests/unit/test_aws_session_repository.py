@@ -488,6 +488,19 @@ def test_more_than_99_events_is_a_validation_error(
     assert len(low_level.calls[0]) == 100
 
 
+def test_session_data_takes_one_event_slot(
+    repo: DynamoDbSessionRepository, table: _FakeTable, low_level: _FakeLowLevelClient
+) -> None:
+    session = _session()
+    data = {"encrypted": {"x": "y"}}
+    with pytest.raises(ValidationError) as caught:
+        repo.save_with_audit(session, _chain(session.session_id.value, n=99), session_data=data)
+    assert caught.value.details["max_events"] == 98
+    assert table.items == {} and low_level.calls == []
+    repo.save_with_audit(session, _chain(session.session_id.value, n=98), session_data=data)
+    assert len(low_level.calls[0]) == 100
+
+
 def test_transaction_conflict_reason_is_a_concurrency_error(
     repo: DynamoDbSessionRepository, low_level: _FakeLowLevelClient
 ) -> None:

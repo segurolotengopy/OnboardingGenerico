@@ -147,7 +147,12 @@ class ResolveDecision:
             session, review_case_id = self._apply(session, decision, command, audit)
             # Sesión y auditoría se guardan como un solo acto: sin eventos huérfanos ni
             # decisión sin constancia.
-            chain = audit.commit(session, expected_version=read_version)
+            try:
+                chain = audit.commit(session, expected_version=read_version)
+            except Exception:
+                if review_case_id is not None:
+                    self._discard_orphan_case(tenant_id, session_id)
+                raise
             self._publish(tenant_id, session, decision, chain)
 
             self._c.telemetry.increment(
@@ -273,6 +278,29 @@ class ResolveDecision:
                 attributes={"retention_state": str(SessionState.RETAINED)},
             )
         return session, review_case_id
+
+    def _discard_orphan_case(self, tenant_id: TenantId, session_id: SessionId) -> None:
+        """Descarta el caso abierto para una decisión que no llegó a guardarse.
+
+        Sin esto, una purga simultánea dejaría un caso con el identificador de la sesión y los
+        motivos. Si la sesión quedó en revisión o decidida, otra ejecución la guardó y sus
+        casos son legítimos: no se tocan. Un fallo aquí no tapa el error original.
+        """
+        keep = {
+            SessionState.PENDING_REVIEW,
+            SessionState.IN_REVIEW,
+            SessionState.DECIDED,
+            SessionState.RETAINED,
+        }
+        try:
+            if self._c.sessions.get(tenant_id, session_id).state in keep:
+                return
+            self._c.human_review.discard_session_cases(tenant_id, session_id)
+        except Exception as exc:
+            _logger.error(
+                "no se pudo descartar el caso de revisión huérfano",
+                code=str(getattr(exc, "code", type(exc).__name__)),
+            )
 
     def _publish(
         self,
