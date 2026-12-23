@@ -6,7 +6,6 @@ import contextlib
 import dataclasses
 import threading
 from datetime import timedelta
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -2817,9 +2816,7 @@ def test_a_partial_match_goes_to_review(
 
     class _Partial:
         def compare(self, *args: Any, **kwargs: Any) -> Any:
-            result = real.compare(*args, **kwargs)
-            values = {f.name: getattr(result, f.name) for f in dataclasses.fields(result)}
-            return SimpleNamespace(**values, partial_match=True, audit_summary=result.audit_summary)
+            return dataclasses.replace(real.compare(*args, **kwargs), partial_match=True)
 
         def __getattr__(self, name: str) -> Any:
             return getattr(real, name)

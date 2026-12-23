@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 
 from onboarding_generico.adapters.aws import ai
-from onboarding_generico.adapters.aws.ai import DocumentFace, RekognitionFaceMatch
+from onboarding_generico.adapters.aws.ai import RekognitionFaceMatch
 from onboarding_generico.config import Settings
 from onboarding_generico.domain.value_objects import ObjectRef, TenantId
 from onboarding_generico.errors import (
@@ -23,6 +23,7 @@ from onboarding_generico.errors import (
     TenantIsolationError,
     ValidationError,
 )
+from onboarding_generico.ports.face_match import DocumentFace
 from onboarding_generico.ports.ocr import BoundingBox
 
 TENANT = TenantId("acme")

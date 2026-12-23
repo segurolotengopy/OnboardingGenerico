@@ -41,7 +41,7 @@ from ...errors import (
     ProviderUnavailableError,
     ValidationError,
 )
-from ...ports.face_match import FaceMatchPort, FaceMatchResult
+from ...ports.face_match import DocumentFace, FaceMatchPort, FaceMatchResult
 from ...ports.liveness import LivenessPort, LivenessResult, LivenessSession
 from ...ports.llm import ExtractionResult, LlmPort, LlmUsage
 from ...ports.object_storage import ObjectStorage
@@ -533,19 +533,6 @@ class RekognitionLiveness(LivenessPort):
 _REKOGNITION_THROTTLING_CODES = frozenset(
     {"ThrottlingException", "ProvisionedThroughputExceededException"}
 )
-
-
-@dataclass(frozen=True, slots=True)
-class DocumentFace:
-    """Un rostro hallado en la imagen del documento.
-
-    La caja viene tal como la informa el servicio: proporciones de la imagen (ya orientada
-    según su EXIF), que en un rostro cortado por el borde pueden salir apenas de [0, 1].
-    `similarity` es `None` si el servicio no lo devolvió como coincidencia.
-    """
-
-    box: BoundingBox
-    similarity: float | None
 
 
 @dataclass(frozen=True, slots=True)
