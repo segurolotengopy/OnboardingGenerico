@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """Arma el paquete zip de las funciones Lambda que llevan firma de código (ADR-0018).
 
-Un solo zip sirve a todas las funciones zip: contiene el paquete y las dependencias del
-extra `aws`; cada función elige su manejador con `handler`
-(`onboarding_generico.handlers.aws.lambda_handlers.<nombre>`).
+Hay dos variantes. `base` contiene el paquete y las dependencias del extra `aws`. `vision` suma
+el extra `aws-vision` (OpenCV y numpy) y es solo para las funciones que miden la calidad de la
+foto del documento (`vision_handlers` en el módulo de Terraform). En ambas, cada función elige su
+manejador con `handler` (`onboarding_generico.handlers.aws.lambda_handlers.<nombre>`).
 
 La versión de Python y la arquitectura se leen de los valores por defecto del módulo
 `infra/terraform/modules/aws/compute`. Si un entorno los sobrescribe, el script se detiene.
 
-Las dependencias salen solo de `deploy/lambda/requirements-aws-<arquitectura>.txt`, con
+Las dependencias salen solo de `deploy/lambda/requirements-aws-<arquitectura>.txt` (o
+`requirements-aws-vision-<arquitectura>.txt`), con
 versiones fijas y hashes (`--require-hashes`): lo que se firma es lo que se revisó. El zip es
 reproducible: con las mismas entradas da los mismos bytes. El artefacto se firma después con
 AWS Signer (guía 16, sección 4.5.1).
@@ -20,8 +22,16 @@ Para actualizar las restricciones (por ejemplo, al cambiar el extra `aws`), desd
         --python-platform aarch64-manylinux_2_34 --only-binary :all: --no-header \
         --output-file requirements-aws-arm64.txt
 
+y después, con las versiones compartidas fijadas por el archivo anterior:
+
+    uv pip compile ../../pyproject.toml --extra aws --extra aws-vision \\
+        --constraint requirements-aws-arm64.txt --generate-hashes --python-version 3.14 \\
+        --python-platform aarch64-manylinux_2_34 --only-binary :all: --no-header \\
+        --output-file requirements-aws-vision-arm64.txt
+
 Uso:
     python scripts/build_lambda_zip.py --output dist/lambda/onboarding-aws.zip
+    python scripts/build_lambda_zip.py --variant vision  # dist/lambda/onboarding-aws-vision.zip
     python scripts/build_lambda_zip.py --deps-dir DIR   # solo pruebas: sin red ni hashes
 """
 
@@ -39,8 +49,15 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 PACKAGE = "onboarding_generico"
 
-#: Límite de Lambda para el paquete descomprimido, capas incluidas.
+#: Límite de Lambda para el paquete descomprimido, capas incluidas (250 MB). Fuente:
+#: https://docs.aws.amazon.com/lambda/latest/dg/gettingstarted-limits.html
 MAX_UNZIPPED_BYTES = 262_144_000
+
+#: Variante -> extras de `pyproject.toml`, prefijo de las restricciones y nombre del zip.
+VARIANTS: dict[str, tuple[tuple[str, ...], str, str]] = {
+    "base": (("aws",), "requirements-aws", "onboarding-aws.zip"),
+    "vision": (("aws", "aws-vision"), "requirements-aws-vision", "onboarding-aws-vision.zip"),
+}
 
 #: Etiquetas de rueda admitidas por el runtime (Amazon Linux 2023, glibc 2.34).
 PLATFORMS = {
@@ -78,15 +95,17 @@ def terraform_target(root: Path = ROOT) -> tuple[str, str]:
     return runtime.removeprefix("python"), architecture
 
 
-def aws_requirements(root: Path = ROOT) -> list[str]:
-    """Dependencias de ejecución: las básicas más el extra `aws`."""
+def aws_requirements(root: Path = ROOT, variant: str = "base") -> list[str]:
+    """Dependencias de ejecución: las básicas más los extras de la variante."""
     project = tomllib.loads((root / "pyproject.toml").read_text("utf-8"))["project"]
-    return [*project.get("dependencies", []), *project["optional-dependencies"]["aws"]]
+    extras = VARIANTS[variant][0]
+    optional = project["optional-dependencies"]
+    return [*project.get("dependencies", []), *(r for extra in extras for r in optional[extra])]
 
 
-def requirements_file(architecture: str, root: Path = ROOT) -> Path:
+def requirements_file(architecture: str, root: Path = ROOT, variant: str = "base") -> Path:
     """Restricciones con hashes de la arquitectura. Sin ellas no se descarga nada."""
-    path = root / "deploy" / "lambda" / f"requirements-aws-{architecture}.txt"
+    path = root / "deploy" / "lambda" / f"{VARIANTS[variant][1]}-{architecture}.txt"
     if not path.is_file():
         raise BuildError(
             f"falta {path.relative_to(root)}: genérelo con `uv pip compile --generate-hashes` "
@@ -95,14 +114,17 @@ def requirements_file(architecture: str, root: Path = ROOT) -> Path:
     return path
 
 
-def pip_command(target: Path, python_version: str, architecture: str) -> list[str]:
+def pip_command(
+    target: Path, python_version: str, architecture: str, variant: str = "base"
+) -> list[str]:
     """Instalación de ruedas binarias para el runtime de destino, no para este equipo."""
     command = [sys.executable, "-m", "pip", "install", "--target", str(target)]
     for tag in MANYLINUX:
         command += ["--platform", f"{tag}_{PLATFORMS[architecture]}"]
     command += ["--implementation", "cp", "--python-version", python_version]
     command += ["--only-binary=:all:", "--disable-pip-version-check"]
-    return [*command, "--require-hashes", "--requirement", str(requirements_file(architecture))]
+    lock = requirements_file(architecture, variant=variant)
+    return [*command, "--require-hashes", "--requirement", str(lock)]
 
 
 def _included(relative: Path) -> bool:
@@ -153,13 +175,15 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("--output", type=Path, default=ROOT / "dist/lambda/onboarding-aws.zip")
+    parser.add_argument("--variant", choices=sorted(VARIANTS), default="base")
+    parser.add_argument("--output", type=Path, help="Por defecto, dist/lambda/<nombre>.zip")
     parser.add_argument(
         "--deps-dir",
         type=Path,
         help="Solo pruebas: dependencias ya instaladas, sin comprobar hashes.",
     )
     args = parser.parse_args(argv)
+    output = args.output or ROOT / "dist/lambda" / VARIANTS[args.variant][2]
 
     try:
         python_version, architecture = terraform_target()
@@ -169,19 +193,19 @@ def main(argv: list[str] | None = None) -> int:
                 "AVISO: --deps-dir no comprueba hashes: no firme ni publique este zip.",
                 file=sys.stderr,
             )
-            names = build_zip(args.deps_dir, args.output)
+            names = build_zip(args.deps_dir, output)
         else:
             with tempfile.TemporaryDirectory() as temporary:
                 deps = Path(temporary)
                 subprocess.run(  # noqa: S603 - argumentos propios, sin shell
-                    pip_command(deps, python_version, architecture), check=True
+                    pip_command(deps, python_version, architecture, args.variant), check=True
                 )
-                names = build_zip(deps, args.output)
+                names = build_zip(deps, output)
     except (BuildError, subprocess.CalledProcessError) as error:
         print(f"No se pudo armar el paquete: {error}", file=sys.stderr)
         return 1
 
-    print(f"{args.output}: {len(names)} archivos, {args.output.stat().st_size} bytes")
+    print(f"{output}: {len(names)} archivos, {output.stat().st_size} bytes")
     return 0
 
 
