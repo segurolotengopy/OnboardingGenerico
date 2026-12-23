@@ -28,6 +28,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from ..domain.decision import DecisionThresholds
+from ..domain.document_region import DocumentFaceCheck, check_faces
 from ..domain.enums import (
     ArtifactSlot,
     Capability,
@@ -274,8 +275,7 @@ class SubmitSelfie:
                 # El paso no puede correr (dependencias abiertas): no hubo comparación ni rechazo.
                 _logger.warning("comparación facial omitida: el paso no puede ejecutarse")
             else:
-                similarity, matched, grey_band, session = face
-                attempt.rejected = not matched
+                similarity, matched, grey_band, attempt.rejected, session = face
         elif liveness.passed and liveness.audited_image is not None and blocked:
             # El documento no permite comparar (lectura dudosa o fallida): no hubo rechazo.
             _logger.warning("comparación facial omitida: el paso no puede ejecutarse")
@@ -535,8 +535,12 @@ class SubmitSelfie:
         evidences: list[Evidence],
         audit: PendingAudit,
         command: SubmitSelfieCommand,
-    ) -> tuple[float, bool, bool, OnboardingSession] | None:
-        """Compara los rostros; `None` si el paso existe pero no puede correr todavía."""
+    ) -> tuple[float, bool, bool, bool, OnboardingSession] | None:
+        """Compara los rostros; `None` si el paso existe pero no puede correr todavía.
+
+        Devuelve similitud, coincidencia aprobada, banda gris, rechazo del cotejo y sesión. Una
+        coincidencia que queda por confirmar no es coincidencia aprobada ni rechazo.
+        """
         step_id = _find_step(session, Capability.BIOMETRICS_FACEMATCH)
         if step_id is not None and not session.can_run(step_id):
             return None
@@ -544,14 +548,33 @@ class SubmitSelfie:
         grey_low = self._c.settings.face_match_grey_band_low
         result = self._c.face_match.compare(tenant_id, reference, candidate, threshold=threshold)
         # Coincidencia parcial (no todos los rostros del documento): la resuelve una persona.
-        partial = bool(getattr(result, "partial_match", False))
-        matched = result.matched and not partial
+        partial = result.partial_match
+        rejected = partial or not result.matched
         grey_band = partial or grey_low <= result.similarity < threshold
+        # ADR-0021: el rostro debe estar en la zona del documento. La regla se aplica aquí,
+        # igual para todas las nubes.
+        faces = result.target_faces
+        face_check = check_faces(
+            session.document_text_area,
+            None if faces is None else [face.box for face in faces],
+        )
+        portrait_review = False
+        if partial or faces == ():
+            verdict, portrait_review = Verdict.INCONCLUSIVE, True
+        elif not result.matched:
+            verdict = Verdict.INCONCLUSIVE if grey_band else Verdict.FAIL
+        elif (
+            face_check is not DocumentFaceCheck.INSIDE
+            or not self._c.settings.document_face_auto_match
+        ):
+            verdict, portrait_review = Verdict.INCONCLUSIVE, True
+        else:
+            verdict = Verdict.PASS
+        matched = verdict is Verdict.PASS
         if step_id is None:
-            return result.similarity, matched, grey_band, session
+            return result.similarity, matched, grey_band, rejected, session
 
         provider = ProviderRef(result.provider_id, result.model_version)
-        verdict = Verdict.PASS if matched else (Verdict.INCONCLUSIVE if grey_band else Verdict.FAIL)
         evidence = Evidence.create(
             step_id=step_id,
             kind=EvidenceKind.FACE_MATCH,
@@ -564,14 +587,16 @@ class SubmitSelfie:
                 # Qué se comparó: la evidencia solo admite puntuaciones numéricas.
                 "candidate_is_document_front": 1.0,
                 "partial_match": 1.0 if partial else 0.0,
+                # 1.0: la ubicación del retrato no se confirmó y decide una persona.
+                "portrait_review": 1.0 if portrait_review else 0.0,
             },
             thresholds={"face_match_min": threshold, "grey_band_low": grey_low},
         )
-        state = (
-            StepState.SUCCEEDED
-            if matched
-            else (StepState.INCONCLUSIVE if grey_band else StepState.NEGATIVE)
-        )
+        state = {
+            Verdict.PASS: StepState.SUCCEEDED,
+            Verdict.INCONCLUSIVE: StepState.INCONCLUSIVE,
+            Verdict.FAIL: StepState.NEGATIVE,
+        }[verdict]
         session, advanced = _advance(session, step_id, provider, state, evidence)
         if advanced:
             steps[step_id] = str(state)
@@ -587,9 +612,10 @@ class SubmitSelfie:
                     **result.audit_summary(),
                     "matched": matched,
                     "partial_match": partial,
+                    "document_face_check": str(face_check),
                 },
             )
-        return result.similarity, matched, grey_band, session
+        return result.similarity, matched, grey_band, rejected, session
 
 
 #: Intentos para liberar una prueba de vida si otro caso de uso guarda a la vez.

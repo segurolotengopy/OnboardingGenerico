@@ -8,6 +8,7 @@ no es una dependencia del proyecto.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import hashlib
 import json
 import logging
@@ -17,12 +18,19 @@ from typing import Any
 import pytest
 
 from onboarding_generico.application import StartSession, StartSessionCommand
+from onboarding_generico.config import Settings
 from onboarding_generico.container import Container, provision_demo_tenant
 from onboarding_generico.domain.value_objects import SessionId, TenantId
 from onboarding_generico.handlers.aws import lambda_handlers as aws
 from onboarding_generico.handlers.gcp import entrypoints as gcp
 
 PRINCIPAL = "svc-requester"
+
+
+@pytest.fixture()
+def settings(settings: Settings) -> Settings:
+    """Con la aprobación automática encendida: se esperan cotejos que aprueban."""
+    return dataclasses.replace(settings, document_face_auto_match=True)
 
 
 @pytest.fixture(autouse=True)
@@ -130,7 +138,8 @@ def _submit_document(call: Any, container: Container, tenant: TenantId, session_
     key = f"sessions/{session_id}/DOC_FRONT"
     data = b"imagen-frontal"
     ref = container.storage.put(tenant, key, data, content_type="image/jpeg")
-    container.ocr.script(ref, _TD1)
+    fields = ("id_number", "first_name", "last_name", "birth_date", "expiry_date")
+    container.ocr.script(ref, "\n".join([_TD1, *(_CLAIMS[name] for name in fields)]))
     container.mrz.script(ref, _TD1)
     container.llm.script("MX/INE_2019", dict(_CLAIMS))
     body = {

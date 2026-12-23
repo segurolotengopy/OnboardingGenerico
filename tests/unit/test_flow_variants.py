@@ -16,7 +16,10 @@ import copy
 import hashlib
 import itertools
 from collections.abc import Iterator
+from dataclasses import replace
 from typing import Any
+
+import pytest
 
 from onboarding_generico.application import (
     RequestUploadCommand,
@@ -93,6 +96,12 @@ PREFIXES: tuple[tuple[str, ...], ...] = (
     ("exhaust_back", "good"),
     ("exhaust_selfie",),
 )
+
+
+@pytest.fixture()
+def settings(settings: Settings) -> Settings:
+    """Con la aprobación automática encendida: se esperan cotejos que aprueban."""
+    return replace(settings, document_face_auto_match=True)
 
 
 def _inherited(step: str, present: set[str]) -> list[str]:
@@ -237,7 +246,9 @@ class _Client:
     def document(self, slot: str, *, blurry: bool = False, data: bytes = b"") -> None:
         self.counter += 1
         ref, key = self._upload(slot, data or f"img{self.counter}".encode())
-        self.c.ocr.script(ref, MRZ)
+        # Las líneas impresas de las que sale la zona del documento (ADR-0021). Sin la MRZ:
+        # repetiría los nombres y, sin fecha de caducidad en los datos, no quedarían tres campos.
+        self.c.ocr.script(ref, "\n".join(CLAIMS.values()))
         self.c.mrz.script(ref, MRZ)
         self.c.llm.script("MX/INE_2019", dict(CLAIMS))
         if blurry:
@@ -399,7 +410,15 @@ def _check(
             if unreviewed and face is not StepState.SUCCEEDED:
                 failures.append(f"{name} {prefix}: aprobado sin cotejo")
         elif face is not StepState.SUCCEEDED and result is not None:
-            failures.append(f"{name} {prefix}: cotejo {face}, sesión {session.state}")
+            # Sin extracción al aceptar el anverso no hay zona del documento (ADR-0021): la
+            # salida es la revisión humana, nunca la aprobación.
+            unlocated = (
+                session.document_text_area is None
+                and face is StepState.INCONCLUSIVE
+                and session.state is SessionState.PENDING_REVIEW
+            )
+            if not unlocated:
+                failures.append(f"{name} {prefix}: cotejo {face}, sesión {session.state}")
 
 
 def test_no_accepted_flow_leaves_a_session_without_a_way_out(

@@ -28,7 +28,9 @@ from onboarding_generico.application import (
     SubmitSelfieCommand,
     SubmitSelfieResult,
 )
+from onboarding_generico.config import Settings
 from onboarding_generico.container import Container, provision_demo_tenant
+from onboarding_generico.domain.document_region import BoundingBox
 from onboarding_generico.domain.enums import DecisionOutcome, SessionState, StepState
 from onboarding_generico.domain.events import verify_chain
 from onboarding_generico.domain.value_objects import ObjectRef, SessionId, TenantId, utc_now
@@ -66,6 +68,12 @@ CLAIMS = {
 # --------------------------------------------------------------------------
 
 
+@pytest.fixture()
+def settings(settings: Settings) -> Settings:
+    """Con la aprobación automática encendida: aquí se prueba el flujo hasta APPROVED."""
+    return dataclasses.replace(settings, document_face_auto_match=True)
+
+
 def _start(container: Container, **overrides: Any) -> Any:
     arguments: dict[str, Any] = {
         "tenant_id": "acme",
@@ -76,6 +84,12 @@ def _start(container: Container, **overrides: Any) -> Any:
     }
     arguments.update(overrides)
     return StartSession(container).execute(StartSessionCommand(**arguments))
+
+
+def _with_field_lines(text: str, claims: dict[str, Any]) -> str:
+    """Agrega al OCR las líneas impresas de las que sale la zona del documento (ADR-0021)."""
+    fields = ("id_number", "first_name", "last_name", "birth_date", "expiry_date")
+    return "\n".join([text, *(str(claims[name]) for name in fields if claims.get(name))])
 
 
 def _submit_document(
@@ -89,9 +103,10 @@ def _submit_document(
 ) -> Any:
     key = f"sessions/{session_id}/DOC_FRONT"
     ref, digest, size = upload(container, tenant, key, b"imagen-frontal")
-    container.ocr.script(ref, mrz_text)
+    extracted = dict(claims if claims is not None else CLAIMS)
+    container.ocr.script(ref, _with_field_lines(mrz_text, extracted))
     container.mrz.script(ref, mrz_text)
-    container.llm.script("MX/INE_2019", dict(claims if claims is not None else CLAIMS))
+    container.llm.script("MX/INE_2019", extracted)
     return SubmitDocument(container).execute(
         SubmitDocumentCommand(
             tenant_id=tenant.value,
@@ -2161,7 +2176,7 @@ def _scripted_document(
 ) -> None:
     key = f"sessions/{session_id}/DOC_FRONT"
     ref, digest, size = upload(container, tenant, key, data)
-    container.ocr.script(ref, TD1_CANONICAL, **ocr)
+    container.ocr.script(ref, _with_field_lines(TD1_CANONICAL, CLAIMS), **ocr)
     container.mrz.script(ref, TD1_CANONICAL)
     container.llm.script("MX/INE_2019", dict(CLAIMS))
     SubmitDocument(container).execute(
@@ -2672,7 +2687,7 @@ def _submit_side(
 ) -> Any:
     key = f"sessions/{session_id}/{key_name}"
     ref, digest, size = upload(container, tenant, key, data)
-    container.ocr.script(ref, TD1_CANONICAL)
+    container.ocr.script(ref, _with_field_lines(TD1_CANONICAL, CLAIMS))
     container.mrz.script(ref, TD1_CANONICAL)
     container.llm.script("MX/INE_2019", dict(CLAIMS))
     return SubmitDocument(container).execute(
@@ -2888,3 +2903,163 @@ def test_an_object_changed_while_it_is_read_is_not_bound(
         _submit_document(container, tenant, upload, session_id)
     stored = container.sessions.get(tenant, SessionId(session_id))
     assert stored.document_image is None and stored.evidences == ()
+
+
+# --------------------------------------------------------------------------
+# Rostro dentro del documento (ADR-0021)
+# --------------------------------------------------------------------------
+
+_PORTRAIT = BoundingBox(0.40, 0.15, 0.15, 0.20)
+_GHOST = BoundingBox(0.70, 0.30, 0.05, 0.07)
+_FAR = BoundingBox(0.02, 0.75, 0.15, 0.20)
+
+
+def _selfie_on_scripted_faces(
+    container: Container,
+    tenant: TenantId,
+    upload: Any,
+    session_id: str,
+    faces: Any,
+    *,
+    partial: bool = False,
+    similarity: float = 0.93,
+) -> Any:
+    document = container.sessions.get(tenant, SessionId(session_id)).document_image
+    assert document is not None
+    container.face_match.script_faces(document, faces, partial_match=partial)
+    return _submit_selfie(container, tenant, upload, session_id, similarity=similarity)
+
+
+def _face_check(container: Container, tenant: TenantId, session_id: str) -> str:
+    events = _events(container, tenant, session_id, "STEP_COMPLETED")
+    event = next(e for e in events if e.attributes["step_id"] == "biometric_matching")
+    return str(event.attributes["document_face_check"])
+
+
+@pytest.mark.parametrize(
+    ("faces", "partial", "expected"),
+    [
+        ([_FAR], False, "OUTSIDE"),  # retrato tapado y cara fuera del documento
+        ([_PORTRAIT, _FAR], True, "OUTSIDE"),  # cara propia junto al retrato visible
+        ([_PORTRAIT, _GHOST], True, "INSIDE"),  # fantasma bajo el umbral
+        (None, False, "NO_GEOMETRY"),
+        ((), False, "NO_PORTRAIT"),
+        ([BoundingBox(0.40, 0.25, 0.02, 0.02)], False, "IMPLAUSIBLE_SIZE"),
+    ],
+)
+def test_an_unconfirmed_portrait_goes_to_review(
+    container: Container,
+    tenant: TenantId,
+    upload: Any,
+    faces: Any,
+    partial: bool,
+    expected: str,
+) -> None:
+    session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id)
+    result = _selfie_on_scripted_faces(
+        container, tenant, upload, session_id, faces, partial=partial
+    )
+    assert result.matched is False
+    assert result.steps["biometric_matching"] == str(StepState.INCONCLUSIVE)
+    assert _face_check(container, tenant, session_id) == expected
+    decision = _resolve(container, tenant, session_id)
+    assert decision.state == str(SessionState.PENDING_REVIEW)
+    assert decision.review_case_id is not None
+
+
+def test_data_repeated_around_the_face_locates_nothing(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    session_id = _start(container).session_id
+    printed = _with_field_lines(_with_field_lines(TD1_CANONICAL, CLAIMS), CLAIMS)
+    ref, digest, size = upload(container, tenant, f"sessions/{session_id}/DOC_FRONT", b"doc")
+    container.ocr.script(ref, printed)
+    container.mrz.script(ref, TD1_CANONICAL)
+    container.llm.script("MX/INE_2019", dict(CLAIMS))
+    SubmitDocument(container).execute(
+        _document_command(
+            tenant, session_id, "DOC_FRONT", f"sessions/{session_id}/DOC_FRONT", digest, size
+        )
+    )
+    assert container.sessions.get(tenant, SessionId(session_id)).document_text_area is None
+    result = _submit_selfie(container, tenant, upload, session_id)
+    assert result.matched is False
+    assert _face_check(container, tenant, session_id) == "NO_GEOMETRY"
+
+
+def test_a_match_inside_the_document_goes_to_review_with_the_switch_off(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    off = dataclasses.replace(container.settings, document_face_auto_match=False)
+    object.__setattr__(container, "settings", off)
+    session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id)
+    result = _submit_selfie(container, tenant, upload, session_id)
+    assert result.matched is False and result.grey_band is False
+    assert result.steps["biometric_matching"] == str(StepState.INCONCLUSIVE)
+    assert _face_check(container, tenant, session_id) == "INSIDE"
+    assert _resolve(container, tenant, session_id).state == str(SessionState.PENDING_REVIEW)
+
+
+@pytest.mark.parametrize(
+    "faces",
+    [
+        [_PORTRAIT, _GHOST],
+        # Límite documentado: una foto pegada sobre el retrato ocupa su lugar y pasa el filtro.
+        [_PORTRAIT],
+    ],
+    ids=["retrato-y-fantasma", "foto-pegada-sobre-el-retrato"],
+)
+def test_faces_inside_the_document_are_approved_with_the_switch_on(
+    container: Container, tenant: TenantId, upload: Any, faces: Any
+) -> None:
+    session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id)
+    result = _selfie_on_scripted_faces(container, tenant, upload, session_id, faces)
+    assert result.matched is True
+    assert result.steps["biometric_matching"] == str(StepState.SUCCEEDED)
+    assert _face_check(container, tenant, session_id) == "INSIDE"
+    assert _resolve(container, tenant, session_id).state == str(SessionState.RETAINED)
+
+
+def test_neither_the_audit_nor_the_evidence_carry_boxes_or_field_values(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id)
+    _selfie_on_scripted_faces(container, tenant, upload, session_id, [_FAR])
+    stored = container.sessions.get(tenant, SessionId(session_id))
+    trail = container.sessions.audit_trail(tenant, SessionId(session_id))
+    text = str([dict(e.attributes) for e in trail]) + str(
+        [(dict(e.scores), dict(e.thresholds)) for e in stored.evidences]
+    )
+    for hidden in ("target_faces", "text_area", "BoundingBox", "ERIKSSON", CLAIMS["id_number"]):
+        assert hidden not in text
+
+
+@pytest.mark.parametrize(
+    ("faces", "partial", "released"),
+    [([_FAR], False, True), ([_PORTRAIT, _FAR], True, False)],
+    ids=["coincidencia-por-confirmar", "coincidencia-parcial"],
+)
+def test_a_match_pending_review_is_not_a_rejection_if_saving_fails(
+    container: Container,
+    tenant: TenantId,
+    upload: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    faces: Any,
+    partial: bool,
+    released: bool,
+) -> None:
+    session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id)
+
+    def _down(*args: Any, **kwargs: Any) -> None:
+        raise ConcurrencyError("no se pudo guardar")
+
+    monkeypatch.setattr(container.sessions, "save_with_audit", _down)
+    with pytest.raises(ConcurrencyError):
+        _selfie_on_scripted_faces(container, tenant, upload, session_id, faces, partial=partial)
+    stored = container.sessions.get(tenant, SessionId(session_id))
+    assert (stored.attributes["liveness"].get("released") is True) is released

@@ -573,6 +573,7 @@ def _build_container() -> tuple[Any, TenantId]:
             "OG_CLOUD_PROVIDER": "inmemory",
             "OG_ARTIFACT_BUCKET": "og-test-artifacts",
             "OG_LOG_LEVEL": "CRITICAL",
+            "OG_DOCUMENT_FACE_AUTO_MATCH": "true",
         }
     )
     container = build_inmemory_container(settings)
@@ -586,7 +587,8 @@ def _run_document(container: Any, tenant: TenantId, session_id: str, claims: dic
     key = f"sessions/{session_id}/DOC_FRONT"
     data = b"imagen-frontal"
     ref = container.storage.put(tenant, key, data, content_type="image/jpeg")
-    container.ocr.script(ref, TD1)
+    fields = ("id_number", "first_name", "last_name", "birth_date", "expiry_date")
+    container.ocr.script(ref, "\n".join([TD1, *(claims[name] for name in fields)]))
     container.mrz.script(ref, TD1)
     container.llm.script("MX/INE_2019", claims)
     return SubmitDocument(container).execute(
