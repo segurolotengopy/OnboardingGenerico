@@ -200,6 +200,30 @@ resource "google_firestore_index" "audit_by_session" {
   }
 }
 
+# Cola de revision humana: `state ==`, orden por `priority` descendente y
+# `created_at` ascendente.
+resource "google_firestore_index" "reviews_queue" {
+  project     = var.project_id
+  database    = google_firestore_database.shared.name
+  collection  = "reviews"
+  query_scope = "COLLECTION"
+
+  fields {
+    field_path = "state"
+    order      = "ASCENDING"
+  }
+
+  fields {
+    field_path = "priority"
+    order      = "DESCENDING"
+  }
+
+  fields {
+    field_path = "created_at"
+    order      = "ASCENDING"
+  }
+}
+
 # El agregado completo de la sesion no se consulta: indexarlo gasta entradas de
 # indice (tope de 40.000 por documento).
 resource "google_firestore_field" "session_aggregate_exemption" {

@@ -245,6 +245,11 @@ def test_gcp_firestore_indexes_match_the_queries() -> None:
             '"COLLECTION"',
             (("session_id", "ASCENDING"), ("sequence", "ASCENDING")),
         ),
+        (
+            '"reviews"',
+            '"COLLECTION"',
+            (("state", "ASCENDING"), ("priority", "DESCENDING"), ("created_at", "ASCENDING")),
+        ),
     }
 
 
