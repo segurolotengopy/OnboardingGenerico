@@ -563,7 +563,7 @@ def test_aws_authorizer_cache_is_disabled() -> None:
 def test_aws_machine_to_machine_identity() -> None:
     identity = _aws("identity")
     client = _block(identity, 'resource "aws_cognito_user_pool_client" "tenant"')
-    assert _attribute(client, "for_each") == "var.tenant_ids"
+    assert _attribute(client, "for_each") == "local.tenant_clients"
     assert _attribute(client, "allowed_oauth_flows") == '["client_credentials"]'
     assert 'resource "aws_cognito_user_pool_domain"' in identity
     assert 'resource "aws_cognito_resource_server"' in identity
@@ -577,7 +577,7 @@ def test_aws_machine_to_machine_identity() -> None:
         )
         compute = _env_module(env, "aws_compute")
         assert _attribute(compute, "cognito_allowed_client_ids") == (
-            "values(module.aws_identity[0].tenant_client_ids)"
+            "module.aws_identity[0].all_client_ids"
         )
 
 
@@ -642,8 +642,6 @@ def _statements(module: str, document: str) -> list[Statement]:
     body = _block(_aws(module), f'data "aws_iam_policy_document" "{document}"')
     found = []
     for statement in _blocks(body, "(?:statement|content)"):
-        if "effect" not in statement:
-            continue
         conditions = tuple(
             (
                 _expression(c, "test").strip('"'),
@@ -655,7 +653,8 @@ def _statements(module: str, document: str) -> list[Statement]:
         actions = ",".join(sorted(re.findall(r'"([^"]+)"', _expression(statement, "actions"))))
         found.append(
             (
-                _expression(statement, "effect").strip('"'),
+                # Sin `effect`, Terraform asume `Allow`.
+                _expression(statement, "effect").strip('"') if "effect" in statement else "Allow",
                 actions,
                 _expression(statement, "resources"),
                 conditions,
@@ -768,6 +767,7 @@ _EXPECTED_POLICIES: dict[tuple[str, str], list[Statement]] = {
             "s3:DeleteObjectVersion",
             '[forarninvar.erasable_bucket_arns:"${arn}/tenants/*"]',
         ),
+        _allow("s3:PutObject", '[forarninvar.erasable_bucket_arns:"${arn}/tenants/*"]'),
         _allow("s3:ListBucketVersions", "var.erasable_bucket_arns", _TENANT_PREFIX),
         _allow("kms:ScheduleKeyDeletion kms:DescribeKey", "var.tenant_kms_key_arns"),
         _allow("sqs:SendMessage", "[aws_sqs_queue.purge_dlq.arn]"),
@@ -790,11 +790,19 @@ def test_aws_no_policy_escapes_the_comparison() -> None:
     )
 
 
-def test_aws_request_functions_cannot_write_platform_partitions() -> None:
-    for name in ("pre_token_generation", "authorizer", "api"):
-        document = _block(_aws("compute"), f'data "aws_iam_policy_document" "{name}"')
-        sources = _expression(document, "source_policy_documents")
-        assert "data.aws_iam_policy_document.deny_platform_writes.json" in sources, name
+def test_aws_no_function_can_write_platform_partitions() -> None:
+    compute = _aws("compute")
+    base = _block(compute, 'data "aws_iam_policy_document" "base"')
+    assert _expression(base, "source_policy_documents") == (
+        "[data.aws_iam_policy_document.deny_platform_writes.json]"
+    )
+    # Toda política de función hereda de `base`, y también las funciones sin política propia.
+    for name in ("pre_token_generation", "authorizer", "api", "expire_sessions", "gdpr_purge"):
+        document = _block(compute, f'data "aws_iam_policy_document" "{name}"')
+        assert _expression(document, "source_policy_documents") == (
+            "[data.aws_iam_policy_document.base.json]"
+        ), name
+    assert "data.aws_iam_policy_document.base.json)" in compute
 
 
 def test_aws_every_invocation_permission_names_its_source() -> None:
@@ -803,9 +811,11 @@ def test_aws_every_invocation_permission_names_its_source() -> None:
         for path in sorted(_AWS.rglob("main.tf"))
         for body in _resources(_read(path), "aws_lambda_permission")
     ]
-    assert len(permissions) == 3
-    for body in permissions:
-        assert _attribute(body, "source_arn")
+    assert sorted(_attribute(body, "source_arn") for body in permissions) == [
+        '"${aws_api_gateway_rest_api.this.execution_arn}/*/*"',
+        "aws_cloudwatch_event_rule.expiry_sweep[each.key].arn",
+        "aws_cognito_user_pool.this.arn",
+    ]
 
 
 def test_aws_each_function_has_its_own_role_and_policy() -> None:
@@ -953,10 +963,12 @@ def test_aws_event_rule_matches_the_source_the_code_sends() -> None:
 
 
 def test_aws_expiry_sweep_is_scheduled() -> None:
-    assert 'event.get("mode") == "EXPIRY_SWEEP"' in _read(_HANDLERS)
+    assert 'event.get("mode") != "EXPIRY_SWEEP"' in _read(_HANDLERS)
     compute = _aws("compute")
     rule = _block(compute, 'resource "aws_cloudwatch_event_rule" "expiry_sweep"')
     assert _attribute(rule, "schedule_expression") == "var.expiry_schedule_expression"
+    assert _attribute(rule, "state") == '"ENABLED"'
+    assert "is_enabled" not in rule
     target = _block(compute, 'resource "aws_cloudwatch_event_target" "expiry_sweep"')
     assert _attribute(target, "arn") == "aws_lambda_function.zip[each.key].arn"
     assert _attribute(target, "input") == 'jsonencode({ mode = "EXPIRY_SWEEP" })'
@@ -998,7 +1010,7 @@ def test_aws_client_tenant_map_has_the_shape_the_adapter_reads() -> None:
     assert _attribute(item, "range_key") == '"SK"'
     assert _attribute(item, "PK") == f'{{ S = "{read[1]}" }}'
     assert _attribute(item, "SK") == f'{{ S = "{read[2]}{key[1]}${{each.value.id}}{key[2]}" }}'
-    assert _attribute(item, "value") == "{ S = each.key }"
+    assert _attribute(item, "value") == "{ S = local.tenant_clients[each.key].tenant }"
     for env in _ENVS:
         body = _env_module(env, "aws_identity")
         assert _attribute(body, "core_table_name") == "module.aws_data[0].core_table_name"
@@ -1009,3 +1021,54 @@ def test_aws_scheduler_can_use_the_key_of_the_failure_queue() -> None:
     statement = policy[policy.index('"kms:Decrypt"') - 80 :]
     assert '"kms:GenerateDataKey"' in statement
     assert _attribute(statement, "Resource") == "[var.kms_key_arn]"
+
+
+def test_aws_each_tenant_has_a_requester_and_a_reviewer_client() -> None:
+    identity = _aws("identity")
+    assert _expression(identity, "client_roles") == '["requester","reviewer"]'
+    clients = _block(identity, "tenant_clients =")
+    assert re.sub(r"\s+", "", clients) == (
+        "forpairinsetproduct(var.tenant_ids,local.client_roles):"
+        '"${pair[0]}-${pair[1]}"=>{tenant=pair[0],role=pair[1]}'
+    )
+    client = _block(identity, 'resource "aws_cognito_user_pool_client" "tenant"')
+    assert _attribute(client, "name") == '"${local.name}-tenant-${each.key}"'
+    assert identity.count('resource "aws_cognito_user_pool_client"') == 2  # más el cliente SRP
+    outputs = _aws("identity", "outputs.tf")
+    everyone = _block(outputs, 'output "all_client_ids"')
+    assert _expression(everyone, "value") == (
+        "[forclientinaws_cognito_user_pool_client.tenant:client.id]"
+    )
+    assert "client_secret" not in _block(outputs, 'output "tenant_client_ids"')
+
+
+@pytest.mark.parametrize("env", _ENVS)
+def test_aws_tenants_and_usage_plans_must_match(env: str) -> None:
+    main = _read(_TERRAFORM / "envs" / env / "main.tf")
+    guard = _block(main, 'resource "terraform_data" "tenant_plans_match"')
+    assert _attribute(_block(guard, "precondition"), "condition") == (
+        "sort(keys(var.tenants)) == sort(keys(var.aws_tenant_usage_plans))"
+    )
+    assert _attribute(guard, "count") == "local.deploy_aws ? 1 : 0"
+
+
+def test_aws_only_empty_seal_markers_expire_after_a_day() -> None:
+    storage = _aws("storage")
+    lifecycle = _block(storage, 'resource "aws_s3_bucket_lifecycle_configuration" "this"')
+    rules = {
+        _attribute(rule, "id").strip('"'): rule
+        for rule in _blocks(lifecycle, "content")
+        if re.search(r"(?m)^\s*id\s*=", rule)
+    }
+    seal = rules["expire-empty-seal-markers"]
+    assert re.sub(r"\s+", "", _block(seal, "filter")) == "object_size_less_than=1"
+    assert _attribute(_block(seal, "expiration"), "days") == "1"
+    assert _attribute(_block(seal, "noncurrent_version_expiration"), "noncurrent_days") == "1"
+    markers = rules["expired-delete-markers"]
+    assert re.sub(r"\s+", "", _block(markers, "expiration")) == "expired_object_delete_marker=true"
+    condition = "for_each = contains(local.write_once_buckets, each.key) ? [1] : []"
+    assert lifecycle.count(condition) == 2
+    # La URL de subida no puede durar más que la marca.
+    config = (_SRC / "config.py").read_text(encoding="utf-8")
+    maximum = re.search(r'"PRESIGN_TTL_SECONDS", 900, minimum=60, maximum=([\d_]+)', config)
+    assert maximum and int(maximum[1]) < 86_400

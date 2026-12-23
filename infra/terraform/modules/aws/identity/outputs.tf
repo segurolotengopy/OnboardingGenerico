@@ -45,6 +45,15 @@ output "platform_role_arn" {
 }
 
 output "tenant_client_ids" {
-  description = "Mapa de tenant_id a identificador de su cliente client_credentials."
-  value       = { for k, v in aws_cognito_user_pool_client.tenant : k => v.id }
+  description = "Por inquilino, identificador de sus clientes client_credentials: solicitante (requester) y revisor (reviewer)."
+  value = {
+    for tenant in var.tenant_ids : tenant => {
+      for role in local.client_roles : role => aws_cognito_user_pool_client.tenant["${tenant}-${role}"].id
+    }
+  }
+}
+
+output "all_client_ids" {
+  description = "Identificadores de todos los clientes de inquilino, para la lista que admite el autorizador."
+  value       = [for client in aws_cognito_user_pool_client.tenant : client.id]
 }

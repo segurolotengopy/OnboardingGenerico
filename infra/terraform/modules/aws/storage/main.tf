@@ -162,6 +162,44 @@ resource "aws_s3_bucket_lifecycle_configuration" "this" {
     }
   }
 
+  # Marcas de sellado: la purga deja un objeto vacio en cada clave de subida entregada. La URL
+  # vive como maximo 12 horas, asi que pasado un dia la marca ya no protege nada. El filtro
+  # `object_size_less_than = 1` solo alcanza objetos sin ningun byte.
+  dynamic "rule" {
+    for_each = contains(local.write_once_buckets, each.key) ? [1] : []
+    content {
+      id     = "expire-empty-seal-markers"
+      status = "Enabled"
+
+      filter {
+        object_size_less_than = 1
+      }
+
+      expiration {
+        days = 1
+      }
+
+      noncurrent_version_expiration {
+        noncurrent_days = 1
+      }
+    }
+  }
+
+  # Marcadores de borrado que quedan solos (S3 no admite esto junto con `days`).
+  dynamic "rule" {
+    for_each = contains(local.write_once_buckets, each.key) ? [1] : []
+    content {
+      id     = "expired-delete-markers"
+      status = "Enabled"
+
+      filter {}
+
+      expiration {
+        expired_object_delete_marker = true
+      }
+    }
+  }
+
   dynamic "rule" {
     for_each = each.value.versioning ? [1] : []
     content {

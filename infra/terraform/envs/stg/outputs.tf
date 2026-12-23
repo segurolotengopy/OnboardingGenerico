@@ -29,7 +29,7 @@ output "aws_user_pool_client_secret" {
 }
 
 output "aws_tenant_client_ids" {
-  description = "Mapa de tenant_id a su cliente client_credentials, para darlo de alta en la configuracion de plataforma."
+  description = "Por inquilino, identificadores de sus clientes solicitante y revisor (sin secretos)."
   value       = try(module.aws_identity[0].tenant_client_ids, {})
 }
 

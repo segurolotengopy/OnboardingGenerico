@@ -170,6 +170,15 @@ data "aws_iam_policy_document" "purge" {
     resources = [for arn in var.erasable_bucket_arns : "${arn}/tenants/*"]
   }
 
+  # La purga sella cada clave de subida entregada con un objeto vacio (`seal_upload`). La
+  # politica del deposito exige la clave de plataforma en esa escritura.
+  statement {
+    sid       = "SealUploadKeys"
+    effect    = "Allow"
+    actions   = ["s3:PutObject"]
+    resources = [for arn in var.erasable_bucket_arns : "${arn}/tenants/*"]
+  }
+
   statement {
     sid       = "ListObjectVersions"
     effect    = "Allow"

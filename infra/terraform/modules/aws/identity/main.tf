@@ -124,9 +124,20 @@ resource "aws_cognito_user_pool_client" "backend" {
 # ---------------------------------------------------------------------------
 # Acceso maquina a maquina de los sistemas requirentes (`client_credentials`)
 #
-# Un cliente por inquilino. El inquilino de cada cliente se da de alta en la
-# configuracion de plataforma (tabla core); sin ese dato el disparador no emite token.
+# Dos clientes por inquilino, por separacion de funciones: el solicitante pide altas y el
+# revisor las resuelve. Lo que puede hacer cada uno no vive en Cognito sino en las
+# concesiones que escribe la operacion de alta. El inquilino de cada cliente queda escrito
+# en la configuracion de plataforma (tabla core); sin ese dato no se emite token.
 # ---------------------------------------------------------------------------
+
+locals {
+  client_roles = ["requester", "reviewer"]
+
+  tenant_clients = {
+    for pair in setproduct(var.tenant_ids, local.client_roles) :
+    "${pair[0]}-${pair[1]}" => { tenant = pair[0], role = pair[1] }
+  }
+}
 
 resource "aws_cognito_user_pool_domain" "this" {
   domain       = var.domain_prefix != "" ? var.domain_prefix : "${local.name}-${local.account_id}"
@@ -145,7 +156,7 @@ resource "aws_cognito_resource_server" "api" {
 }
 
 resource "aws_cognito_user_pool_client" "tenant" {
-  for_each = var.tenant_ids
+  for_each = local.tenant_clients
 
   name         = "${local.name}-tenant-${each.key}"
   user_pool_id = aws_cognito_user_pool.this.id
@@ -176,7 +187,7 @@ resource "aws_dynamodb_table_item" "client_tenant" {
   item = jsonencode({
     PK    = { S = "PLATFORM#CONFIG" }
     SK    = { S = "KEY#cognito/clients/${each.value.id}/tenant_id" }
-    value = { S = each.key }
+    value = { S = local.tenant_clients[each.key].tenant }
   })
 }
 

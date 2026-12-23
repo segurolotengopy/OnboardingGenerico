@@ -97,7 +97,7 @@ variable "tags" {
 }
 
 variable "tenant_ids" {
-  description = "Inquilinos que reciben un cliente client_credentials."
+  description = "Inquilinos que reciben dos clientes client_credentials: solicitante y revisor."
   type        = set(string)
   default     = []
 }

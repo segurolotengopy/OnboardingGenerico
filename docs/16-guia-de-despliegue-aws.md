@@ -350,7 +350,7 @@ Cada función Lambda recibe solo las variables `OG_` que su código lee; el deta
 terraform apply -target=module.aws_identity
 ```
 
-Crea el pool de usuarios (plan Essentials, o Plus con protección avanzada), el dominio, el servidor de recursos, un cliente `client_credentials` por inquilino, el disparador V3_0 (`pre_token_generation`) y los roles con alcance de tenant. Aplíquelo junto con `aws_compute`: se necesitan mutuamente.
+Crea el pool de usuarios (plan Essentials, o Plus con protección avanzada), el dominio, el servidor de recursos, dos clientes `client_credentials` por inquilino (solicitante y revisor), el disparador V3_0 (`pre_token_generation`) y los roles con alcance de tenant. Aplíquelo junto con `aws_compute`: se necesitan mutuamente.
 
 > **Decisión requerida: ¿un pool de usuarios compartido o uno por tenant?**
 >
@@ -457,7 +457,15 @@ terraform apply   # ya sin -target: el resto en un solo plan
 
 **Barrido de vencimiento.** Una regla programada invoca `expire-sessions` con `{"mode": "EXPIRY_SWEEP"}` cada 15 minutos (`aws_expiry_schedule_expression`). Recorre los inquilinos de `tenants` y exige que el principal `svc-gdpr` tenga la concesión `tenant:purge` en cada uno.
 
-**Claves de API.** Salvo `healthz`, las rutas exigen la cabecera `x-api-key` además del token. Terraform crea una clave y un plan de uso (límite de tasa y cuota) por cada entrada de `aws_tenant_usage_plans`; el operador entrega la clave al requirente por un canal seguro a partir de la salida `aws_tenant_api_key_values` (sensible). Un inquilino sin plan de uso no tiene clave y el gateway responde 403. La clave solo limita y mide el consumo: la identidad la da el token.
+**Claves de API.** Salvo `healthz`, las rutas exigen la cabecera `x-api-key` además del token. Terraform crea una clave y un plan de uso (límite de tasa y cuota) por cada entrada de `aws_tenant_usage_plans`; el operador entrega la clave al requirente por un canal seguro a partir de la salida `aws_tenant_api_key_values` (sensible). Un inquilino sin plan de uso no tiene clave y el gateway responde 403. La clave solo limita y mide el consumo: la identidad la da el token. `tenants` y `aws_tenant_usage_plans` deben nombrar los mismos inquilinos; si no, `terraform plan` falla.
+
+**Marcas de sellado.** Al purgar, la aplicación deja un objeto vacío en cada clave de subida entregada. En los depósitos de documentos y biometría esos objetos expiran pasado un día.
+
+**Límites y pendientes conocidos.**
+
+- Con un token propio y la clave de API de otro inquilino se consume la cuota ajena y se elude el límite propio, sin acceso a datos. Se corregiría atando la clave al inquilino en el autorizador.
+- El rol del operador que ejecutará el alta de inquilinos todavía no tiene política: se define en el PR del alta, cuando exista el adaptador y se sepa qué llama.
+- El barrido de vencimiento necesita la concesión `tenant:purge` del principal `svc-gdpr` en cada inquilino; la escribe el alta.
 
 > **Decisión requerida: ¿Standard puro o el patrón anidado Standard + Express?**
 >
@@ -553,7 +561,7 @@ aws kms list-grants --key-id "$OG_TENANT_CMK_ARN" --profile "$OG_PROFILE" \
 
 ### 5.1 Identidad del tenant: cliente de aplicación
 
-Terraform crea un cliente `client_credentials` por cada entrada de `tenants` y escribe en la tabla `core` qué inquilino corresponde a cada uno; no se crean clientes ni ítems a mano. Los identificadores salen así:
+Terraform crea dos clientes `client_credentials` por cada entrada de `tenants`, el solicitante (pide altas) y el revisor (las resuelve), y escribe en la tabla `core` qué inquilino corresponde a cada uno; no se crean clientes ni ítems a mano. Los identificadores salen así:
 
 ```bash
 terraform output aws_tenant_client_ids

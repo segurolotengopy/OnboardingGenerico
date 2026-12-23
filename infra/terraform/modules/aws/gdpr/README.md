@@ -7,7 +7,8 @@
   de fallo.
 - **Cola SQS de mensajes fallidos** cifrada, con retencion maxima y denegacion de transporte inseguro.
 - **Politica de supresion** adjunta al rol propio de la funcion de purga: borrado en `core`,
-  destruccion de claves en `keystore`, todas las versiones de los objetos y, solo para las CMK
+  destruccion de claves en `keystore`, todas las versiones de los objetos, la marca vacia con que
+  sella cada clave de subida y, solo para las CMK
   dedicadas, `kms:ScheduleKeyDeletion`. La clave de plataforma nunca queda incluida.
 - **Barrido programado** con EventBridge Scheduler para reintentos y expiraciones de retencion.
 - **Tres alarmas de cumplimiento**: cola de fallos no vacia, errores de la funcion, y retraso del

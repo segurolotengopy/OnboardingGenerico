@@ -5,7 +5,8 @@
 - **Cognito User Pool** con atributo inmutable `custom:tenant_id`, politica de contrasena estricta y
   trigger de **pre token generation V3_0**, necesario para agregar `tenant_id` al token de acceso de
   `client_credentials`. Exige el plan `ESSENTIALS` o `PLUS` (con proteccion avanzada), con costo por uso.
-- **Dominio, servidor de recursos y un cliente `client_credentials` por inquilino**. El inquilino de cada
+- **Dominio, servidor de recursos y dos clientes `client_credentials` por inquilino** (solicitante y
+  revisor). El inquilino de cada
   cliente queda escrito en la tabla core (`PLATFORM#CONFIG` / `KEY#cognito/clients/<id>/tenant_id`);
   sin ese item no se emite token. El identificador sale en `aws_tenant_client_ids`.
 - **Cliente de aplicacion** con secreto, solo flujos SRP y refresh. Hoy el trigger no emite token a

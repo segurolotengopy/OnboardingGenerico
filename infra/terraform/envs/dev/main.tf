@@ -117,6 +117,19 @@ locals {
 # AWS
 # ===========================================================================
 
+# `tenants` y `aws_tenant_usage_plans` deben nombrar los mismos inquilinos: sin plan no hay
+# clave de API (el gateway responde 403) y un plan de mas entrega una clave sin inquilino.
+resource "terraform_data" "tenant_plans_match" {
+  count = local.deploy_aws ? 1 : 0
+
+  lifecycle {
+    precondition {
+      condition     = sort(keys(var.tenants)) == sort(keys(var.aws_tenant_usage_plans))
+      error_message = "tenants y aws_tenant_usage_plans deben nombrar exactamente los mismos inquilinos."
+    }
+  }
+}
+
 module "aws_kms" {
   count  = local.deploy_aws ? 1 : 0
   source = "../../modules/aws/kms"
@@ -219,7 +232,7 @@ module "aws_compute" {
   specs_bucket_arn       = module.aws_storage[0].specs_bucket_arn
 
   cognito_user_pool_id       = module.aws_identity[0].user_pool_id
-  cognito_allowed_client_ids = values(module.aws_identity[0].tenant_client_ids)
+  cognito_allowed_client_ids = module.aws_identity[0].all_client_ids
 
   event_bus_name = module.aws_observability[0].event_bus_name
   event_bus_arn  = module.aws_observability[0].event_bus_arn

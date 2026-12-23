@@ -16,6 +16,9 @@ una llave KMS distinta a la configurada. En `specs` solo se niega una cabecera d
 (la publicacion no la envia y rige el cifrado por defecto). En `documents` y `biometrics`, ademas, una
 subida sin firma en la cabecera (URL prefirmada o formulario POST) y sin `If-None-Match` se rechaza: cada objeto del cliente se escribe una sola vez.
 
+En `documents` y `biometrics`, los objetos vacios (marcas de sellado de la purga) expiran pasado un
+dia, con sus versiones anteriores y los marcadores de borrado que queden solos.
+
 ## Como se usa
 
 ```hcl

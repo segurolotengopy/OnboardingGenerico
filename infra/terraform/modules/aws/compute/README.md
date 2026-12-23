@@ -23,8 +23,7 @@
   | `expire-sessions` | `GetItem`, `Query` y `PutItem` en `core` |
   | `gdpr-purge` | cerrojo y cola de fallos; el borrado lo adjunta `aws/gdpr` |
 
-  `pre-token-generation`, `authorizer` y `api` tienen negada la escritura sobre las particiones
-  `PLATFORM#*` y `SPEC#*`.
+  Todas tienen negada la escritura sobre las particiones `PLATFORM#*` y `SPEC#*`.
 
   Todas suman descifrado con la clave de plataforma, logs y X-Ray. El aislamiento por inquilino lo
   aporta el cifrado (`tenant_id` como Associated Data y contexto de cifrado de las CMK dedicadas).

@@ -240,8 +240,11 @@ resource "aws_iam_role_policy_attachment" "xray" {
   policy_arn = "arn:${local.partition}:iam::aws:policy/AWSXRayDaemonWriteAccess"
 }
 
-# Comun a todas: las tablas y las variables de entorno van cifradas con la clave de plataforma.
+# Comun a todas: las tablas y las variables de entorno van cifradas con la clave de plataforma,
+# y ninguna escribe las particiones de plataforma.
 data "aws_iam_policy_document" "base" {
+  source_policy_documents = [data.aws_iam_policy_document.deny_platform_writes.json]
+
   statement {
     sid       = "PlatformKeyDecrypt"
     effect    = "Allow"
@@ -250,8 +253,8 @@ data "aws_iam_policy_document" "base" {
   }
 }
 
-# Las funciones que atienden peticiones no escriben la configuracion de plataforma (de ahi
-# sale el inquilino de cada cliente) ni las especificaciones publicadas. La autorizacion de
+# Ninguna funcion es de operacion de plataforma: ninguna escribe la configuracion de plataforma
+# (de ahi sale el inquilino de cada cliente) ni las especificaciones publicadas. La autorizacion de
 # `TransactWriteItems` es la de `PutItem`, `UpdateItem` y `DeleteItem`, asi que tambien queda
 # cubierta.
 data "aws_iam_policy_document" "deny_platform_writes" {
@@ -275,10 +278,7 @@ data "aws_iam_policy_document" "deny_platform_writes" {
 
 # `pre_token_generation`: lee el mapa cliente->inquilino de la configuracion de plataforma.
 data "aws_iam_policy_document" "pre_token_generation" {
-  source_policy_documents = [
-    data.aws_iam_policy_document.base.json,
-    data.aws_iam_policy_document.deny_platform_writes.json,
-  ]
+  source_policy_documents = [data.aws_iam_policy_document.base.json]
 
   statement {
     sid       = "ReadClientTenantMap"
@@ -296,10 +296,7 @@ data "aws_iam_policy_document" "pre_token_generation" {
 
 # `lambda_authorizer`: lee la concesion del principal.
 data "aws_iam_policy_document" "authorizer" {
-  source_policy_documents = [
-    data.aws_iam_policy_document.base.json,
-    data.aws_iam_policy_document.deny_platform_writes.json,
-  ]
+  source_policy_documents = [data.aws_iam_policy_document.base.json]
 
   statement {
     sid       = "ReadGrants"
@@ -351,10 +348,7 @@ data "aws_iam_policy_document" "expire_sessions" {
 
 # `api_sessions`: sesiones, artefactos, prueba de vida, decision y revision humana.
 data "aws_iam_policy_document" "api" {
-  source_policy_documents = [
-    data.aws_iam_policy_document.base.json,
-    data.aws_iam_policy_document.deny_platform_writes.json,
-  ]
+  source_policy_documents = [data.aws_iam_policy_document.base.json]
 
   statement {
     sid    = "CoreTableAccess"
@@ -561,10 +555,10 @@ resource "aws_cloudwatch_log_group" "functions" {
 # ---------------------------------------------------------------------------
 
 resource "aws_lambda_function" "zip" {
-  # checkov:skip=CKV_AWS_116:Estas funciones se invocan de forma sincrona, desde la
-  # integracion de API Gateway y desde `arn:aws:states:::lambda:invoke`.
-  # `dead_letter_config` solo actua en invocaciones asincronas, asi que la cola
-  # nunca recibiria nada; los fallos los maneja el `Catch` de la maquina de estados.
+  # checkov:skip=CKV_AWS_116:Sin cola de fallos a proposito. `authorizer` y `api` se invocan de
+  # forma sincrona; `gdpr-purge` recibe el stream (con destino de fallos en `aws/gdpr`) y un
+  # barrido; `expire-sessions` es asincrona, pero su evento es fijo y sin datos: la corrida
+  # siguiente rehace el trabajo y el fallo lo avisa la alarma de errores de la funcion.
   for_each = { for k, v in var.zip_functions : k => v if !contains(local.identity_trigger_keys, k) }
 
   function_name = "${local.name}-${each.key}"
@@ -631,10 +625,8 @@ resource "aws_lambda_function" "zip" {
 # ---------------------------------------------------------------------------
 
 resource "aws_lambda_function" "identity_trigger" {
-  # checkov:skip=CKV_AWS_116:Estas funciones se invocan de forma sincrona, desde la
-  # integracion de API Gateway y desde `arn:aws:states:::lambda:invoke`.
-  # `dead_letter_config` solo actua en invocaciones asincronas, asi que la cola
-  # nunca recibiria nada; los fallos los maneja el `Catch` de la maquina de estados.
+  # checkov:skip=CKV_AWS_116:Cognito invoca el disparador de forma sincrona;
+  # `dead_letter_config` solo actua en invocaciones asincronas.
   for_each = { for k, v in var.zip_functions : k => v if contains(local.identity_trigger_keys, k) }
 
   function_name = "${local.name}-${each.key}"
@@ -806,6 +798,7 @@ resource "aws_cloudwatch_event_rule" "expiry_sweep" {
   name                = "${local.name}-expiry-sweep"
   description         = "Vence las sesiones sin decidir cuyo plazo ya paso."
   schedule_expression = var.expiry_schedule_expression
+  state               = "ENABLED"
   tags                = var.tags
 }
 
