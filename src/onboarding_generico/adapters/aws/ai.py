@@ -25,7 +25,6 @@ import re
 import unicodedata
 import uuid
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
 from datetime import date
 from typing import Any
 
@@ -41,13 +40,16 @@ from ...errors import (
     ProviderUnavailableError,
     ValidationError,
 )
-from ...ports.face_match import FaceMatchPort, FaceMatchResult
+from ...observability import get_logger
+from ...ports.face_match import DocumentFace, FaceMatchPort, FaceMatchResult
 from ...ports.liveness import LivenessPort, LivenessResult, LivenessSession
 from ...ports.llm import ExtractionResult, LlmPort, LlmUsage
 from ...ports.object_storage import ObjectStorage
 from ...ports.ocr import BoundingBox, OcrPort, OcrResult, TextBlock
 from ._client import client
 from .persistence import S3ObjectStorage
+
+_logger = get_logger("adapters.aws.ai")
 
 #: Campos que el modelo deduce del diseño del documento en vez de transcribirlos: no se
 #: pueden cruzar contra el texto del OCR.
@@ -535,35 +537,6 @@ _REKOGNITION_THROTTLING_CODES = frozenset(
 )
 
 
-@dataclass(frozen=True, slots=True)
-class DocumentFace:
-    """Un rostro hallado en la imagen del documento.
-
-    La caja viene tal como la informa el servicio: proporciones de la imagen (ya orientada
-    según su EXIF), que en un rostro cortado por el borde pueden salir apenas de [0, 1].
-    `similarity` es `None` si el servicio no lo devolvió como coincidencia.
-    """
-
-    box: BoundingBox
-    similarity: float | None
-
-
-@dataclass(frozen=True, slots=True)
-class DocumentFaceMatchResult(FaceMatchResult):
-    """Resultado con la señal de revisión que el puerto todavía no tiene.
-
-    `partial_match` es `True` si algún rostro del documento coincide con la persona viva y
-    otro no: no es un rechazo limpio y debe verlo una persona. `target_faces` sirve para
-    comprobar dónde está cada rostro; no va a registros ni a la auditoría.
-    """
-
-    partial_match: bool = False
-    target_faces: tuple[DocumentFace, ...] = ()
-
-    def audit_summary(self) -> dict[str, object]:
-        return {**FaceMatchResult.audit_summary(self), "partial_match": self.partial_match}
-
-
 class RekognitionFaceMatch(FaceMatchPort):
     """Comparación facial con `CompareFaces` de Amazon Rekognition.
 
@@ -576,8 +549,8 @@ class RekognitionFaceMatch(FaceMatchPort):
 
     * El rostro propio junto al documento de otra persona **sí da coincidencia** si el
       retrato del documento está tapado o no se detecta: el servicio ve un solo rostro, el
-      propio. Aquí no se comprueba que el rostro esté dentro del documento; ese control lo
-      agrega otro trabajo en curso (decisión del titular del 23/12/2026).
+      propio. Aquí no se comprueba que el rostro esté dentro del documento; lo hace el caso de
+      uso con `target_faces` (ADR-0021).
     * Con dos personas en la foto de la prueba de vida, cuenta solo el rostro mayor.
     * El servicio compara hasta 100 rostros de la imagen del documento.
     * Los retratos «fantasma», si puntúan bajo el umbral, aumentan las revisiones.
@@ -606,7 +579,7 @@ class RekognitionFaceMatch(FaceMatchPort):
         candidate: ObjectRef,
         *,
         threshold: float = 0.82,
-    ) -> DocumentFaceMatchResult:
+    ) -> FaceMatchResult:
         """Exige la foto de prueba de vida y el anverso de una misma sesión, en cualquier orden."""
         # Con 0 o menos, un resultado sin rostro contaría como coincidencia.
         if not 0.0 < threshold <= 1.0:
@@ -637,7 +610,7 @@ class RekognitionFaceMatch(FaceMatchPort):
         lowest = min(similarities, default=0.0)
         matched = bool(similarities) and not unmatched and lowest >= threshold
         quality = min((sharpness for _, sharpness, _ in faces), default=0.0)
-        return DocumentFaceMatchResult(
+        return FaceMatchResult(
             similarity=lowest,
             threshold=threshold,
             matched=matched,
@@ -699,9 +672,12 @@ class RekognitionFaceMatch(FaceMatchPort):
                 raise ProviderThrottledError(
                     "Rekognition limitó la tasa de peticiones", provider_id=self.PROVIDER_ID
                 ) from exc
-            # Incluye `InvalidParameterException`: AWS la usa cuando no detecta rostros, pero
-            # no documenta un mensaje que la distinga de otros parámetros inválidos. Es un
-            # fallo técnico (libera el intento), no un rechazo de la persona.
+            # AWS usa `InvalidParameterException` cuando no detecta rostros, pero no documenta
+            # un mensaje que la distinga de otros parámetros inválidos. Sin rostros nunca se
+            # aprueba (va a revisión humana) y así no se reintenta sin fin.
+            if str(error.get("Error", {}).get("Code", "")) == "InvalidParameterException":
+                _logger.warning("Rekognition no halló rostros que comparar")
+                return [], []
             raise ProviderUnavailableError(
                 "Rekognition no pudo comparar las imágenes", provider_id=self.PROVIDER_ID
             ) from exc
@@ -778,7 +754,6 @@ def _is_percentage(value: Any) -> bool:
 __all__ = [
     "BedrockLlm",
     "DocumentFace",
-    "DocumentFaceMatchResult",
     "RekognitionFaceMatch",
     "RekognitionLiveness",
     "TextractOcr",

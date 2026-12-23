@@ -18,6 +18,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from ..errors import DomainError, InvalidStateTransitionError, ValidationError
+from .document_region import BoundingBox
 from .enums import (
     ArtifactSlot,
     Capability,
@@ -137,6 +138,9 @@ STEP_SATISFYING_STATES: frozenset[StepState] = frozenset(
 #: Direcciones de subida nuevas que se entregan por ranura y por sesión. Las de la creación
 #: de la sesión no cuentan.
 MAX_UPLOAD_REQUESTS = 5
+
+#: La zona de los campos del documento se guarda en enteros: diezmilésimas de la imagen.
+_AREA_SCALE = 10_000
 
 
 #: Capacidades que algún caso de uso ejecuta. Un paso abierto de otra capacidad nadie lo
@@ -265,6 +269,17 @@ class OnboardingSession:
         """
         image = self.attributes.get("document_image")
         return ObjectRef(**image) if isinstance(image, Mapping) else None
+
+    @property
+    def document_text_area(self) -> BoundingBox | None:
+        """Zona de los campos leídos en el anverso aceptado; `None` si falta o está mal formada."""
+        area = self.attributes.get("document_text_area")
+        if not isinstance(area, list | tuple) or len(area) != 4:
+            return None
+        # Acotado antes de dividir: un entero enorme haría fallar la conversión a flotante.
+        if not all(type(side) is int and abs(side) <= 2 * _AREA_SCALE for side in area):
+            return None
+        return BoundingBox(*(side / _AREA_SCALE for side in area))
 
     @property
     def back_steps(self) -> frozenset[str]:
@@ -505,11 +520,14 @@ class OnboardingSession:
             version=self.version + 1,
         )
 
-    def bind_document_image(self, ref: ObjectRef) -> OnboardingSession:
+    def bind_document_image(
+        self, ref: ObjectRef, text_area: BoundingBox | None = None
+    ) -> OnboardingSession:
         """Liga a la sesión el anverso aceptado: es la única candidata del cotejo facial.
 
         Se liga una sola vez. Se guarda la referencia completa (con su `sha256`), no la
-        ranura: un envío posterior no puede cambiar contra qué se compara.
+        ranura: un envío posterior no puede cambiar contra qué se compara. La zona de los campos
+        leídos (`text_area`) se guarda en el mismo acto, en diezmilésimas y sin texto.
         """
         self._assert_mutable("ligar la imagen del documento")
         if self.document_image is not None:
@@ -522,9 +540,13 @@ class OnboardingSession:
             "size_bytes": ref.size_bytes,
             "content_type": ref.content_type,
         }
+        attributes = {**self.attributes, "document_image": image}
+        if text_area is not None:
+            sides = (text_area.left, text_area.top, text_area.width, text_area.height)
+            attributes["document_text_area"] = [round(side * _AREA_SCALE) for side in sides]
         return replace(
             self,
-            attributes={**self.attributes, "document_image": image},
+            attributes=attributes,
             version=self.version + 1,
         )
 

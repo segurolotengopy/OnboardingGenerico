@@ -13,6 +13,7 @@ from onboarding_generico.domain.decision import (
     REASON_DOC_INCOHERENT,
     REASON_FACE_GREY_BAND,
     REASON_FACE_NO_MATCH,
+    REASON_FACE_PORTRAIT_UNCONFIRMED,
     REASON_FORGERY_SUSPECTED,
     REASON_MISSING_EVIDENCE,
     REASON_MRZ_CHECK_DIGIT,
@@ -22,6 +23,7 @@ from onboarding_generico.domain.decision import (
     DecisionEngine,
     DecisionThresholds,
 )
+from onboarding_generico.domain.document_region import FACE_CHECK_CODES, DocumentFaceCheck
 from onboarding_generico.domain.enums import (
     DecisionIssuer,
     DecisionOutcome,
@@ -46,6 +48,14 @@ def _evidence(
         verdict=verdict,
         scores=scores or {},
     )
+
+
+#: Señal del control del retrato: sin ella un `PASS` no se aprueba solo (ADR-0021).
+_INSIDE = {"document_face_check": FACE_CHECK_CODES[DocumentFaceCheck.INSIDE]}
+
+
+def _inside(similarity: float) -> dict[str, float]:
+    return {**_INSIDE, "similarity": similarity}
 
 
 def _engine(
@@ -83,7 +93,7 @@ def test_clean_case_is_approved_with_default_reason() -> None:
     decision = _engine().evaluate(
         [
             _evidence(EvidenceKind.LIVENESS, scores={"liveness_score": 0.97}),
-            _evidence(EvidenceKind.FACE_MATCH, scores={"similarity": 0.93}),
+            _evidence(EvidenceKind.FACE_MATCH, scores=_inside(0.93)),
         ]
     )
     assert decision.outcome is DecisionOutcome.APPROVED
@@ -100,10 +110,75 @@ def test_face_match_below_grey_band_is_rejected() -> None:
 
 def test_face_match_inside_grey_band_goes_to_review() -> None:
     """La banda gris no fuerza un binario: deriva a persona."""
-    decision = _engine().evaluate([_evidence(EvidenceKind.FACE_MATCH, scores={"similarity": 0.78})])
+    decision = _engine().evaluate([_evidence(EvidenceKind.FACE_MATCH, scores=_inside(0.78))])
     assert decision.outcome is DecisionOutcome.MANUAL_REVIEW
     assert REASON_FACE_GREY_BAND in decision.reason_codes
     assert decision.risk_level is RiskLevel.MEDIUM
+
+
+@pytest.mark.parametrize("similarity", [0.10, 0.99])
+def test_an_unconfirmed_portrait_goes_to_review_whatever_the_similarity(similarity: float) -> None:
+    scores = {"similarity": similarity, "portrait_review": 1.0}
+    decision = _engine().evaluate(
+        [_evidence(EvidenceKind.FACE_MATCH, verdict=Verdict.INCONCLUSIVE, scores=scores)]
+    )
+    assert decision.outcome is DecisionOutcome.MANUAL_REVIEW
+    assert REASON_FACE_PORTRAIT_UNCONFIRMED in decision.reason_codes
+    assert REASON_FACE_NO_MATCH not in decision.reason_codes
+
+
+@pytest.mark.parametrize(
+    ("check", "partial", "expected"),
+    [
+        (DocumentFaceCheck.NO_GEOMETRY, 0.0, {"FACE_PORTRAIT_NO_GEOMETRY"}),
+        (DocumentFaceCheck.NO_PORTRAIT, 0.0, {"FACE_PORTRAIT_NOT_FOUND"}),
+        (DocumentFaceCheck.OUTSIDE, 0.0, {"FACE_PORTRAIT_OUTSIDE"}),
+        (DocumentFaceCheck.IMPLAUSIBLE_SIZE, 0.0, {"FACE_PORTRAIT_IMPLAUSIBLE_SIZE"}),
+        (DocumentFaceCheck.INSIDE, 0.0, {"FACE_PORTRAIT_UNCONFIRMED"}),
+        (DocumentFaceCheck.INSIDE, 1.0, {"FACE_PARTIAL_MATCH"}),
+        (DocumentFaceCheck.OUTSIDE, 1.0, {"FACE_PARTIAL_MATCH", "FACE_PORTRAIT_OUTSIDE"}),
+    ],
+)
+def test_each_portrait_check_gives_its_own_reason(
+    check: DocumentFaceCheck, partial: float, expected: set[str]
+) -> None:
+    scores = {
+        "similarity": 0.10,
+        "portrait_review": 1.0,
+        "partial_match": partial,
+        "document_face_check": FACE_CHECK_CODES[check],
+    }
+    decision = _engine().evaluate(
+        [_evidence(EvidenceKind.FACE_MATCH, verdict=Verdict.INCONCLUSIVE, scores=scores)]
+    )
+    assert decision.outcome is DecisionOutcome.MANUAL_REVIEW
+    assert {code for code in decision.reason_codes if code.startswith("FACE_")} == expected
+
+
+def test_an_older_inconclusive_partial_match_goes_to_review() -> None:
+    scores = {"similarity": 0.10, "partial_match": 1.0}
+    decision = _engine().evaluate(
+        [_evidence(EvidenceKind.FACE_MATCH, verdict=Verdict.INCONCLUSIVE, scores=scores)]
+    )
+    assert decision.outcome is DecisionOutcome.MANUAL_REVIEW
+    assert REASON_FACE_PORTRAIT_UNCONFIRMED in decision.reason_codes
+
+
+def test_an_inconclusive_match_below_the_grey_band_is_rejected() -> None:
+    scores = {"similarity": 0.40, "portrait_review": 0.0}
+    decision = _engine().evaluate(
+        [_evidence(EvidenceKind.FACE_MATCH, verdict=Verdict.INCONCLUSIVE, scores=scores)]
+    )
+    assert decision.outcome is DecisionOutcome.REJECTED
+
+
+def test_a_failed_match_never_approves_even_with_loose_thresholds() -> None:
+    engine = _engine(face_match_min=0.5, face_match_grey_band_low=0.5)
+    decision = engine.evaluate(
+        [_evidence(EvidenceKind.FACE_MATCH, verdict=Verdict.FAIL, scores={"similarity": 0.6})]
+    )
+    assert decision.outcome is DecisionOutcome.REJECTED
+    assert REASON_FACE_NO_MATCH in decision.reason_codes
 
 
 def test_liveness_below_threshold_is_rejected() -> None:
@@ -230,7 +305,7 @@ def test_most_severe_outcome_wins() -> None:
 
 def test_evaluation_is_deterministic() -> None:
     evidences = [
-        _evidence(EvidenceKind.FACE_MATCH, scores={"similarity": 0.78}),
+        _evidence(EvidenceKind.FACE_MATCH, scores=_inside(0.78)),
         _evidence(EvidenceKind.LIVENESS, scores={"liveness_score": 0.95}),
     ]
     engine = _engine()
@@ -243,7 +318,7 @@ def test_evaluation_is_deterministic() -> None:
 
 def test_reasons_carry_threshold_and_observed_value() -> None:
     """Sin umbral y valor observado la decisión no es reproducible."""
-    decision = _engine().evaluate([_evidence(EvidenceKind.FACE_MATCH, scores={"similarity": 0.78})])
+    decision = _engine().evaluate([_evidence(EvidenceKind.FACE_MATCH, scores=_inside(0.78))])
     reason = next(r for r in decision.reasons if r.code == REASON_FACE_GREY_BAND)
     assert reason.observed == pytest.approx(0.78)
     assert reason.threshold == pytest.approx(0.82)
@@ -252,7 +327,7 @@ def test_reasons_carry_threshold_and_observed_value() -> None:
 
 def test_tenant_thresholds_change_the_outcome() -> None:
     """El mismo hecho con otro umbral produce otro veredicto, y queda registrado."""
-    evidence = [_evidence(EvidenceKind.FACE_MATCH, scores={"similarity": 0.78})]
+    evidence = [_evidence(EvidenceKind.FACE_MATCH, scores=_inside(0.78))]
     strict = _engine(face_match_min=0.90, face_match_grey_band_low=0.85).evaluate(evidence)
     lax = _engine(face_match_min=0.70, face_match_grey_band_low=0.60).evaluate(evidence)
     assert strict.outcome is DecisionOutcome.REJECTED
@@ -282,3 +357,50 @@ def test_decision_serialization_has_no_pii() -> None:
     assert "similarity" not in serialized or "0.5" in serialized
     assert "first_name" not in serialized
     assert decision.as_dict()["issuer"] == "MIDDLEWARE"
+
+
+@pytest.mark.parametrize(
+    "signal",
+    [None, 0.0, 1.0, 2.0, 3.0, 4.0, 6.0, 99.0, float("nan"), float("inf"), "5", "x", True],
+)
+def test_a_pass_without_an_exact_inside_signal_goes_to_review(signal: object) -> None:
+    scores: dict[str, object] = {"similarity": 0.99}
+    if signal is not None:
+        scores["document_face_check"] = signal
+    decision = _engine().evaluate(
+        [_evidence(EvidenceKind.FACE_MATCH, scores=scores)]  # type: ignore[arg-type]
+    )
+    assert decision.outcome is DecisionOutcome.MANUAL_REVIEW
+    assert REASON_FACE_PORTRAIT_UNCONFIRMED in decision.reason_codes
+
+
+@pytest.mark.parametrize("name", ["similarity", "partial_match", "portrait_review"])
+@pytest.mark.parametrize("value", ["x", None, float("nan")])
+@pytest.mark.parametrize("verdict", [Verdict.PASS, Verdict.INCONCLUSIVE])
+def test_a_score_that_is_not_a_number_never_approves(
+    name: str, value: object, verdict: Verdict
+) -> None:
+    scores: dict[str, object] = {**_INSIDE, "similarity": 0.99, name: value}
+    decision = _engine().evaluate(
+        [_evidence(EvidenceKind.FACE_MATCH, verdict=verdict, scores=scores)]  # type: ignore[arg-type]
+    )
+    assert decision.outcome is DecisionOutcome.MANUAL_REVIEW
+
+
+@pytest.mark.parametrize(
+    ("verdict", "partial", "approved"),
+    [
+        (Verdict.PASS, 0.0, True),
+        (Verdict.PASS, 1.0, False),
+        (Verdict.NOT_APPLICABLE, 0.0, False),
+    ],
+)
+def test_only_a_clean_pass_inside_the_document_approves(
+    verdict: Verdict, partial: float, approved: bool
+) -> None:
+    scores = {**_INSIDE, "similarity": 0.99, "partial_match": partial}
+    decision = _engine().evaluate(
+        [_evidence(EvidenceKind.FACE_MATCH, verdict=verdict, scores=scores)]
+    )
+    assert (decision.outcome is DecisionOutcome.APPROVED) is approved
+    assert (REASON_FACE_PORTRAIT_UNCONFIRMED in decision.reason_codes) is not approved

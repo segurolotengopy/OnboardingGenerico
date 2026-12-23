@@ -105,6 +105,7 @@ class ResolveDecision:
             self._c.authorization.assert_authorized(command.principal, tenant_id, "session:decide")
             session = self._c.sessions.get(tenant_id, session_id)
             self._assert_single_decision(session)
+            self._assert_not_in_review(session)
             self._assert_alive(session)
             self._assert_no_open_steps(session)
             self._assert_not_evaluating(session)
@@ -131,6 +132,9 @@ class ResolveDecision:
                 thresholds,
                 issuer=self._c.config.get_decision_issuer(tenant_id),
                 required_kinds=_required_kinds(session),
+                # El interruptor se consulta también al decidir: apagarlo alcanza a las altas
+                # abiertas que ya superaron el cotejo.
+                confirm_face_pass=not self._c.settings.document_face_auto_match,
             )
             trail = self._c.sessions.audit_trail(tenant_id, session_id)
             chain = AuditChain(tenant_id.value, session_id.value, trail)
@@ -204,6 +208,15 @@ class ResolveDecision:
         session.assert_not_expired()
 
     @staticmethod
+    def _assert_not_in_review(session: OnboardingSession) -> None:
+        """Con un caso de revisión, solo la resolución del revisor decide la sesión."""
+        if session.state in {SessionState.PENDING_REVIEW, SessionState.IN_REVIEW}:
+            raise DomainError(
+                "la sesión espera la revisión humana: la decide el revisor",
+                state=str(session.state),
+            )
+
+    @staticmethod
     def _assert_no_open_steps(session: OnboardingSession) -> None:
         """Exige cerrar los pasos requeridos que la persona todavía puede completar.
 
@@ -247,6 +260,8 @@ class ResolveDecision:
                 session.session_id,
                 reasons=decision.reason_codes,
                 priority=_priority(decision),
+                # Referencias, nunca binarios: sin ellas el revisor decide a ciegas.
+                artifacts=tuple(artifact.ref for artifact in session.artifacts),
             )
             review_case_id = case.case_id
             audit.append(
@@ -361,6 +376,12 @@ def _needs_review(decision: Decision) -> bool:
         REASON_AML_HIT,
         REASON_DOC_INCOHERENT,
         REASON_FACE_GREY_BAND,
+        REASON_FACE_PARTIAL_MATCH,
+        REASON_FACE_PORTRAIT_IMPLAUSIBLE_SIZE,
+        REASON_FACE_PORTRAIT_NO_GEOMETRY,
+        REASON_FACE_PORTRAIT_NOT_FOUND,
+        REASON_FACE_PORTRAIT_OUTSIDE,
+        REASON_FACE_PORTRAIT_UNCONFIRMED,
         REASON_FORGERY_SUSPECTED,
         REASON_INCONCLUSIVE_STEP,
         REASON_MISSING_EVIDENCE,
@@ -373,6 +394,12 @@ def _needs_review(decision: Decision) -> bool:
         REASON_AML_HIT,
         REASON_DOC_INCOHERENT,
         REASON_FACE_GREY_BAND,
+        REASON_FACE_PARTIAL_MATCH,
+        REASON_FACE_PORTRAIT_IMPLAUSIBLE_SIZE,
+        REASON_FACE_PORTRAIT_NO_GEOMETRY,
+        REASON_FACE_PORTRAIT_NOT_FOUND,
+        REASON_FACE_PORTRAIT_OUTSIDE,
+        REASON_FACE_PORTRAIT_UNCONFIRMED,
         REASON_FORGERY_SUSPECTED,
         REASON_INCONCLUSIVE_STEP,
         REASON_MISSING_EVIDENCE,
