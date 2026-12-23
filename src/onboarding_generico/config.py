@@ -123,6 +123,17 @@ class Settings:
     service_name: str = "onboarding-generico"
     #: Proyecto de GCP. Vacío con `cloud_provider` distinto de `gcp`.
     gcp_project: str = ""
+    #: Base de datos de Firestore que usa el runtime de Google.
+    firestore_database: str = "(default)"
+    #: Cuenta de servicio con la que se firman las URL en Google (sin clave local).
+    signer_service_account: str = ""
+    #: Emisor, claves públicas y audiencia de los tokens de los comercios en Google.
+    oidc_issuer: str = ""
+    oidc_jwks_uri: str = ""
+    oidc_audience: str = ""
+    #: Procesador de Document AI y su ubicación.
+    documentai_processor_id: str = ""
+    documentai_location: str = "us"
 
     # Identidad (AWS)
     #: Grupo de usuarios de Cognito que emite los tokens. Vacío: el autorizador deniega todo.
@@ -255,6 +266,13 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         region=_get(source, "REGION", "us-east-1"),
         service_name=_get(source, "SERVICE_NAME", "onboarding-generico"),
         gcp_project=_get(source, "GCP_PROJECT", ""),
+        firestore_database=_get(source, "FIRESTORE_DATABASE", "(default)"),
+        signer_service_account=_get(source, "SIGNER_SERVICE_ACCOUNT", ""),
+        oidc_issuer=_get(source, "OIDC_ISSUER", ""),
+        oidc_jwks_uri=_get(source, "OIDC_JWKS_URI", ""),
+        oidc_audience=_get(source, "OIDC_AUDIENCE", ""),
+        documentai_processor_id=_get(source, "DOCUMENTAI_PROCESSOR_ID", ""),
+        documentai_location=_get(source, "DOCUMENTAI_LOCATION", "us"),
         cognito_user_pool_id=_get(source, "COGNITO_USER_POOL_ID", ""),
         cognito_allowed_client_ids=_client_ids(
             source, _get(source, "COGNITO_ALLOWED_CLIENT_IDS", "")
