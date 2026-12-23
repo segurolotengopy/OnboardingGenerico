@@ -893,6 +893,27 @@ class GcsObjectStorage(ObjectStorage):
         return deleted, failed
 
 
+#: Valores de `CryptoKeyVersionState` que importan aquí, por si llega el entero sin nombre.
+_KMS_STATES: Final[Mapping[int, str]] = {
+    1: "ENABLED",
+    2: "DISABLED",
+    3: "DESTROYED",
+    4: "DESTROY_SCHEDULED",
+}
+#: Estados en los que el material ya no existe o tiene la destrucción programada.
+_KMS_GONE: Final[frozenset[str]] = frozenset({"DESTROYED", "DESTROY_SCHEDULED"})
+
+
+def _kms_state(state: Any) -> str:
+    """Nombre del estado de una versión, venga como enum, entero o texto."""
+    name = getattr(state, "name", None)
+    if name is not None:
+        return str(name)
+    if isinstance(state, int):
+        return _KMS_STATES.get(state, "UNKNOWN")
+    return str(state)
+
+
 def _kms_aad(tenant_id: TenantId, purpose: str) -> bytes:
     """AAD de Cloud KMS; cifrar y descifrar usan esta misma función."""
     return (
@@ -973,7 +994,8 @@ class TinkKeyProvider(KeyProvider):
         versions = client.list_crypto_key_versions(request={"parent": self._key_name(tenant_id)})
         destroyed = 0
         for version in versions:
-            if str(version.state) == "ENABLED":
+            # Una versión deshabilitada se puede volver a habilitar: también se destruye.
+            if _kms_state(version.state) in {"ENABLED", "DISABLED"}:
                 client.destroy_crypto_key_version(request={"name": version.name})
                 destroyed += 1
         return destroyed > 0
@@ -983,7 +1005,8 @@ class TinkKeyProvider(KeyProvider):
         versions = list(
             client.list_crypto_key_versions(request={"parent": self._key_name(tenant_id)})
         )
-        return all(str(v.state) != "ENABLED" for v in versions)
+        # Sin versiones no hubo destrucción que comprobar.
+        return bool(versions) and all(_kms_state(v.state) in _KMS_GONE for v in versions)
 
 
 class TinkFieldCipher(FieldCipher):
