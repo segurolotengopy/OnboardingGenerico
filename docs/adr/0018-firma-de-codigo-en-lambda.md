@@ -58,7 +58,7 @@ Hechos tomados de la documentación oficial (consultada el 2026-12-22):
 2. La variable `code_signing_policy` vale `Enforce` por defecto y en los tres entornos (`dev`, `stg`, `prd`). `Warn` queda disponible para una migración controlada, no como régimen estable.
 3. El objeto de `s3_key` (y el de la capa compartida) debe ser el artefacto firmado.
 4. **Excepción.** Las funciones de imagen de contenedor llevan `# checkov:skip=CKV_AWS_272` con referencia a este ADR. Es la única supresión de este hallazgo.
-5. **Compensación para las imágenes.** Los repositorios de ECR ya tienen etiquetas inmutables y escaneo al publicar, y el flujo de imágenes (`.github/workflows/imagenes.yml`) emite procedencia y SBOM. La firma de imágenes con Notation en ECR queda como trabajo futuro, sin fecha comprometida.
+5. **Compensación para las imágenes.** Los repositorios de ECR ya tienen etiquetas inmutables y escaneo al publicar (`modules/aws/compute/main.tf`). El flujo de imágenes (`.github/workflows/imagenes.yml`) emite procedencia y SBOM, pero publica en `ghcr.io`, no en ECR: esa evidencia aplica hoy a las imágenes de GHCR y nada las copia todavía a ECR. Al definir ese paso se debe conservar la procedencia y el SBOM. La firma de imágenes con Notation en ECR queda como trabajo futuro, sin fecha comprometida.
 6. **Publicación.** Mientras no exista un flujo que publique a AWS, la firma se hace a mano (guía 16, §4.5.1). El flujo automático se diseña con el primer despliegue, porque exige un rol OIDC y una cuenta.
 
 ## Consecuencias

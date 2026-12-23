@@ -409,29 +409,40 @@ terraform apply -target=module.aws_compute
 Las funciones zip solo se despliegan si su paquete está firmado por el perfil de AWS Signer del entorno (`code_signing_policy = "Enforce"`). El depósito de artefactos debe tener versionado habilitado. Como el perfil lo crea este mismo módulo, se aplica primero solo el perfil:
 
 ```bash
-terraform apply -target=module.aws_compute.aws_signer_signing_profile.lambda
-# Nombre del perfil creado (tambien es la salida `aws_signing_profile_name` tras un apply completo)
-export OG_SIGNING_PROFILE=$(aws signer list-signing-profiles --profile "$OG_PROFILE" \
-  --query "profiles[?starts_with(profileName, 'og_${OG_ENV}_lambda_')].profileName | [0]" --output text)
+# Signer y el deposito de artefactos viven en la cuenta del ENTORNO, no en la del
+# estado: use el perfil de la cuenta del entorno, no `og-shared`.
+export OG_ENV_PROFILE=REEMPLAZAR-perfil-de-la-cuenta-del-entorno
+export OG_ARTIFACTS=REEMPLAZAR-og-artifacts-${OG_ENV}   # = aws_artifacts_bucket_name
+
+terraform apply -target='module.aws_compute[0].aws_signer_signing_profile.lambda'
+# Nombre del perfil creado (tambien es la salida `aws_signing_profile_name` tras un apply completo).
+# Se filtra por el prefijo del entorno y se toma el mas reciente si hubiera varios.
+export OG_SIGNING_PROFILE=$(aws signer list-signing-profiles --profile "$OG_ENV_PROFILE" \
+  --query "sort_by(profiles[?starts_with(profileName, 'og_${OG_ENV}_lambda_') && status=='Active'], &createdAt)[-1].profileName" \
+  --output text)
 
 # 1. Subir el zip sin firmar y anotar su versión de objeto
-VERSION=$(aws s3api put-object --profile "$OG_PROFILE" --bucket "$OG_ARTIFACTS" \
+VERSION=$(aws s3api put-object --profile "$OG_ENV_PROFILE" --bucket "$OG_ARTIFACTS" \
   --key unsigned/api-v1.zip --body api-v1.zip --query VersionId --output text)
 
 # 2. Iniciar el trabajo de firma
-JOB=$(aws signer start-signing-job --profile "$OG_PROFILE" --profile-name "$OG_SIGNING_PROFILE" \
+JOB=$(aws signer start-signing-job --profile "$OG_ENV_PROFILE" --profile-name "$OG_SIGNING_PROFILE" \
   --source "s3={bucketName=$OG_ARTIFACTS,key=unsigned/api-v1.zip,version=$VERSION}" \
   --destination "s3={bucketName=$OG_ARTIFACTS,prefix=lambdas/}" --query jobId --output text)
 
 # 3. Esperar a que termine (consulta cada 20 s)
-aws signer wait successful-signing-job --profile "$OG_PROFILE" --job-id "$JOB"
+aws signer wait successful-signing-job --profile "$OG_ENV_PROFILE" --job-id "$JOB"
 
 # 4. Obtener la clave del objeto firmado y usarla como s3_key
-aws signer describe-signing-job --profile "$OG_PROFILE" --job-id "$JOB" \
+aws signer describe-signing-job --profile "$OG_ENV_PROFILE" --job-id "$JOB" \
   --query signedObject.s3.key --output text
 ```
 
-Ponga esa clave firmada en el `s3_key` de la función en `terraform.tfvars` y aplique. La capa compartida (`shared_layer_s3_key`) también debe firmarse con el mismo perfil. Un zip sin firma válida hace fallar el despliegue; solo se bloquean despliegues nuevos, no el código ya desplegado. Las funciones de imagen de contenedor no admiten esta firma (ver el ADR-0018 y la compensación allí descrita). El flujo automático de publicación queda para el primer despliegue, porque exige un rol OIDC y una cuenta.
+Ponga esa clave firmada en el `s3_key` de la función en `terraform.tfvars` y aplique. Un zip sin firma válida hace fallar el despliegue; solo se bloquean despliegues nuevos, no el código ya desplegado. Las funciones de imagen de contenedor no admiten esta firma (ver el ADR-0018 y la compensación allí descrita). El flujo automático de publicación queda para el primer despliegue, porque exige un rol OIDC y una cuenta.
+
+**Capa compartida.** Si define `shared_layer_s3_key`, la capa también debe estar firmada por el mismo perfil, o Lambda rechaza la función. Repita los pasos 1 a 4 con el zip de la capa (por ejemplo `--key unsigned/shared-layer-v1.zip`, y `prefix=layers/` en el destino) y ponga la clave firmada que devuelve el paso 4 en `shared_layer_s3_key`, no la del zip sin firmar.
+
+**Volver a `Warn` en dev.** `Warn` permite desplegar un zip sin firma válida y deja registro de la advertencia. Conviene solo de forma temporal en `dev`: para migrar funciones que aún no tienen artefacto firmado, o para depurar un problema de firma sin bloquear el despliegue. Para activarlo, ponga `code_signing_policy = "Warn"` en el módulo `aws_compute` de `envs/dev/main.tf` y aplique; para volver a `Enforce`, restablezca el valor y aplique. No lo use en `stg` ni en `prd`.
 
 ### 4.6 `aws_orchestration`, `aws_api`, `aws_observability` y `aws_gdpr`
 
