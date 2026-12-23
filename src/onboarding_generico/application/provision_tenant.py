@@ -539,7 +539,10 @@ def _blocking_reasons(impacts: Sequence[Impact]) -> list[str]:
 def _requested_keys_blockers(
     spec: FlowSpec, tenant_id: str, after: ProvisioningSnapshot
 ) -> list[str]:
-    """Toda clave que declara la spec pedida tiene que ser ejecutable para su inquilino."""
+    """Toda clave que declara la spec pedida tiene que ser ejecutable para su inquilino.
+
+    Una spec que no coincide con ninguna clave evaluada tampoco sirve a nadie: bloquea.
+    """
     keys = [
         key
         for key in key_space(after)
@@ -547,6 +550,8 @@ def _requested_keys_blockers(
             country=key.country, document_type=key.document_type, tier=key.tier
         )
     ]
+    if not keys:
+        return ["la especificación pedida no es ejecutable en ninguna clave"]
     result = evaluate(after, keys=keys, tenants=[tenant_id])
     reasons: list[str] = []
     for key in keys:

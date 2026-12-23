@@ -191,6 +191,23 @@ def test_the_requested_spec_must_be_executable() -> None:
     assert any("no es ejecutable" in reason for reason in plan.blockers)
 
 
+@pytest.mark.parametrize(
+    "resolution",
+    [
+        {"document_types": ["PASAPORTE"]},
+        {"document_types": ["PASSPORT", "PASAPORTE"]},
+        {"tiers": []},
+    ],
+)
+def test_a_requested_spec_that_matches_nothing_is_never_accepted(
+    resolution: dict[str, list[str]],
+) -> None:
+    document = spec_document(name="Acme")
+    document["resolution"].update(resolution)
+    with pytest.raises(SpecValidationError):
+        _plan(_state(), spec_document=document)
+
+
 def test_bolivia_never_delegates_the_decision() -> None:
     plan = _plan(_state(), config={"decision_issuer": "MIDDLEWARE"})
     assert any("Bolivia" in reason for reason in plan.blockers)
