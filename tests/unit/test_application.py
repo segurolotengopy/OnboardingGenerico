@@ -30,7 +30,7 @@ from onboarding_generico.application import (
 from onboarding_generico.container import Container, provision_demo_tenant
 from onboarding_generico.domain.enums import DecisionOutcome, SessionState, StepState
 from onboarding_generico.domain.events import verify_chain
-from onboarding_generico.domain.value_objects import SessionId, TenantId
+from onboarding_generico.domain.value_objects import ObjectRef, SessionId, TenantId
 from onboarding_generico.errors import (
     AuthorizationError,
     CapabilityNotProvisionedError,
@@ -571,6 +571,85 @@ def _selfie_command(
     )
 
 
+def _delete_upload(container: Container, tenant: TenantId, key: str) -> None:
+    assert container.storage.delete_prefix(tenant, key) == 1
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "sessions/{sid}/SIN-CARGA",
+        "sessions/{sid}/DOC_FRONT",
+        "sessions/{sid}/otra/SELFIE",
+        "sessions/{sid}/SELFIE-2",
+        "sessions/{other}/SELFIE",
+        "tenants/globex/sessions/{sid}/SELFIE",
+        "sessions/{sid}/../{sid}/SELFIE",
+    ],
+)
+def test_selfie_key_must_be_the_selfie_slot_of_this_session(
+    container: Container, tenant: TenantId, upload: Any, key: str
+) -> None:
+    session_id = _start(container).session_id
+    other = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id)
+    started = _start_liveness(container, tenant, session_id)
+    good = _selfie_command(container, tenant, upload, session_id, started.provider_session_id)
+    bad = dataclasses.replace(good, object_key=key.format(sid=session_id, other=other))
+    with pytest.raises(ValidationError) as caught:
+        SubmitSelfie(container).execute(bad)
+    assert caught.value.details["field"] == "object_key"
+    stored = container.sessions.get(tenant, SessionId(session_id))
+    assert stored.attributes["liveness"]["consumed"] is False
+
+
+class _TwoBuckets:
+    """Almacén en memoria que exige el depósito que corresponde a la ranura de cada clave."""
+
+    def __init__(self, real: Any, biometrics: str) -> None:
+        self._real = real
+        self._biometrics = biometrics
+
+    def _map(self, ref: Any) -> Any:
+        slot = ref.key.rsplit("/", 1)[-1].split("-", 1)[0]
+        expected = self._biometrics if slot == "SELFIE" else self._real.bucket
+        assert ref.bucket == expected, ref.key
+        return ObjectRef.build(
+            scheme="mem",
+            bucket=self._real.bucket,
+            key=ref.key,
+            sha256=ref.sha256,
+            size_bytes=ref.size_bytes,
+            content_type=ref.content_type,
+        )
+
+    def exists(self, tenant_id: TenantId, ref: Any) -> Any:
+        return self._real.exists(tenant_id, self._map(ref))
+
+    def get(self, tenant_id: TenantId, ref: Any) -> Any:
+        return self._real.get(tenant_id, self._map(ref))
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._real, name)
+
+
+def test_selfie_reference_points_to_the_biometrics_bucket(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    from onboarding_generico.domain.enums import ArtifactSlot
+
+    session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id)
+    started = _start_liveness(container, tenant, session_id)
+    command = _selfie_command(container, tenant, upload, session_id, started.provider_session_id)
+    settings = dataclasses.replace(container.settings, biometrics_bucket="og-test-biometrics")
+    object.__setattr__(container, "settings", settings)
+    object.__setattr__(container, "storage", _TwoBuckets(container.storage, "og-test-biometrics"))
+    SubmitSelfie(container).execute(command)
+    selfie = container.sessions.get(tenant, SessionId(session_id)).artifact(ArtifactSlot.SELFIE)
+    assert selfie is not None and selfie.ref.bucket == "og-test-biometrics"
+
+
 def _start_liveness(container: Container, tenant: TenantId, session_id: str) -> Any:
     return StartLiveness(container).execute(
         StartLivenessCommand(
@@ -760,12 +839,13 @@ def test_missing_upload_does_not_burn_the_liveness_id(
     _submit_document(container, tenant, upload, session_id)
     started = _start_liveness(container, tenant, session_id)
     good = _selfie_command(container, tenant, upload, session_id, started.provider_session_id)
-    missing = dataclasses.replace(good, object_key=f"sessions/{session_id}/SIN-CARGA")
+    _delete_upload(container, tenant, good.object_key)
     with pytest.raises(ValidationError) as caught:
-        SubmitSelfie(container).execute(missing)
+        SubmitSelfie(container).execute(good)
     assert caught.value.details["field"] == "object_key"
     stored = container.sessions.get(tenant, SessionId(session_id))
     assert stored.attributes["liveness"]["consumed"] is False
+    upload(container, tenant, good.object_key, b"selfie")
     assert SubmitSelfie(container).execute(good).liveness_passed is True
 
 
@@ -775,7 +855,9 @@ def test_invalid_id_does_not_reveal_whether_the_upload_exists(
     session_id = _start(container).session_id
     _start_liveness(container, tenant, session_id)
     good = _selfie_command(container, tenant, upload, session_id, "liv-inventado")
-    missing = dataclasses.replace(good, object_key=f"sessions/{session_id}/SIN-CARGA")
+    missing_id = _start(container).session_id
+    missing = _selfie_command(container, tenant, upload, missing_id, "liv-inventado")
+    _delete_upload(container, tenant, missing.object_key)
     for command in (good, missing):
         with pytest.raises(ValidationError) as caught:
             SubmitSelfie(container).execute(command)

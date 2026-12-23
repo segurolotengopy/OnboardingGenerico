@@ -139,7 +139,7 @@ class SubmitSelfie:
                 raise DomainError("la prueba de vida ya no puede realizarse en esta sesión")
             # 2. Comprobar la selfie y su integridad (I6) sin escribir nada: una
             #    carga ausente no quema el id.
-            selfie_ref = self._resolve_selfie(tenant_id, command)
+            selfie_ref = self._resolve_selfie(tenant_id, session_id, command)
             # 3. Uso único: consumir con `expected_version`; de dos envíos
             #    simultáneos con el mismo id solo uno llega a guardar.
             consumed = session.consume_liveness_session(provider_session_id)
@@ -337,12 +337,26 @@ class SubmitSelfie:
         except Exception:
             _logger.warning("no se pudo liberar la prueba de vida tras un fallo")
 
-    def _resolve_selfie(self, tenant_id: TenantId, command: SubmitSelfieCommand) -> ObjectRef:
-        """Comprueba que la selfie está en el almacén y es íntegra. No escribe."""
+    def _resolve_selfie(
+        self, tenant_id: TenantId, session_id: SessionId, command: SubmitSelfieCommand
+    ) -> ObjectRef:
+        """Comprueba que la selfie está en el almacén y es íntegra. No escribe.
+
+        La clave debe ser la de la ranura `SELFIE` de esta sesión y este inquilino: el
+        adaptador elige el depósito por el último segmento, y la selfie vive en el de
+        biometría.
+        """
+        key = _scoped_key(tenant_id, command.object_key)
+        expected = _scoped_key(tenant_id, f"sessions/{session_id.value}/{ArtifactSlot.SELFIE}")
+        if key != expected:
+            raise ValidationError(
+                "la clave no es la de la selfie de esta sesión: use la URL prefirmada",
+                field="object_key",
+            )
         ref = ObjectRef.build(
             scheme={"aws": "s3", "gcp": "gs"}.get(self._c.settings.cloud_provider, "mem"),
-            bucket=self._c.settings.artifact_bucket,
-            key=_scoped_key(tenant_id, command.object_key),
+            bucket=self._c.settings.biometrics_bucket_name,
+            key=key,
             sha256=command.sha256,
             size_bytes=command.size_bytes,
             content_type=command.content_type,
