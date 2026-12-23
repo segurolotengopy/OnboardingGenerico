@@ -291,6 +291,40 @@ def test_liveness_without_the_selfie_slot_is_rejected(flow_spec_document: dict[s
     assert not report.ok
 
 
+def test_a_cross_check_without_data_is_never_a_pass(
+    container: Container, tenant: TenantId, flow_spec_document: dict[str, Any]
+) -> None:
+    """Sin extracción no hay datos del anverso que contrastar con la MRZ del dorso."""
+    document = dict(_two_face_variants(flow_spec_document))["dos caras TrueTrueTrueTrueTrue"]
+    document["metadata"]["version"] = "9.0.0"
+    document["steps"] = [s for s in document["steps"] if s["id"] != "semantic_extraction"]
+    for step in document["steps"]:
+        step["depends_on"] = [
+            "data_extraction_ocr" if d == "semantic_extraction" else d for d in step["depends_on"]
+        ]
+    container.spec_registry.publish(FlowSpec.parse(document))
+    client = _Client(container, tenant)
+    client.document("DOC_FRONT")
+    client.document("DOC_BACK")
+    client.selfie()
+    result = client.decide()
+
+    cross = [e for e in client.session().evidences if e.kind is EvidenceKind.CROSS_FIELD]
+    assert [e.verdict for e in cross] == [Verdict.INCONCLUSIVE]
+    assert client.session().step(FACE).state is StepState.SUCCEEDED
+    assert result.review_case_id is not None
+
+
+def test_a_read_back_admits_no_other_back(two_face: _Client) -> None:
+    spare = _request(two_face, "DOC_BACK")
+    two_face.document("DOC_FRONT")
+    two_face.document("DOC_BACK")
+    two_face.targets["DOC_BACK"] = spare.target.url
+
+    with pytest.raises(DomainError, match="ya fue leído"):
+        two_face.document("DOC_BACK")
+
+
 def test_two_readers_of_the_same_face_are_rejected(flow_spec_document: dict[str, Any]) -> None:
     document = dict(_two_face_variants(flow_spec_document))["dos caras TrueTrueTrueTrueTrue"]
     for step in document["steps"]:

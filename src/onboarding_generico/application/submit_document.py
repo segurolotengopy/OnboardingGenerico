@@ -610,18 +610,25 @@ class SubmitDocument:
             if session.step(step_id).is_terminal:
                 steps[step_id] = str(StepState.SKIPPED)
             return session
+        # Sin datos con qué comparar no hay coherencia que afirmar: revisión humana.
+        empty = mrz_result.is_consistent and not mrz_result.compared
+        verdict = Verdict.PASS if mrz_result.is_consistent else Verdict.FAIL
+        state = StepState.SUCCEEDED if mrz_result.is_consistent else StepState.NEGATIVE
+        if empty:
+            # La evidencia inconclusa lleva a revisión; el paso se cierra como omitido para
+            # no impedir el cotejo facial que dependa de él.
+            verdict, state = Verdict.INCONCLUSIVE, StepState.SKIPPED
         evidence = Evidence.create(
             step_id=step_id,
             kind=EvidenceKind.CROSS_FIELD,
             provider=provider,
-            verdict=Verdict.PASS if mrz_result.is_consistent else Verdict.FAIL,
+            verdict=verdict,
             scores={
                 "discrepancies": float(len(mrz_result.discrepancies)),
                 "minor_discrepancies": float(len(mrz_result.minor_discrepancies)),
             },
             thresholds={"max_discrepancies": 0.0},
         )
-        state = StepState.SUCCEEDED if mrz_result.is_consistent else StepState.NEGATIVE
         session = self._advance(session, step_id, provider, state, evidence)
         steps[step_id] = str(state)
         evidences.append(evidence)
