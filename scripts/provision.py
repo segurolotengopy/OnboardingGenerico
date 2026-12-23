@@ -45,10 +45,12 @@ from onboarding_generico.application.provisioning_impact import Outcome
 from onboarding_generico.config import load_settings
 from onboarding_generico.container import build_provisioning
 from onboarding_generico.domain.enums import Capability
+from onboarding_generico.domain.tenancy import PUBLIC_CONFIG_FIELDS
 from onboarding_generico.errors import (
     ConcurrencyError,
     ConfigurationError,
     DomainError,
+    IntegrityError,
     MissingDependencyError,
     OnboardingError,
     ValidationError,
@@ -67,17 +69,15 @@ from onboarding_generico.ports.provisioning import (
 
 OK, BLOCKED, INVALID, AWS_ERROR = 0, 1, 2, 3
 
-#: Campos de configuración cuyo valor se muestra; de cualquier otro, solo el nombre.
-VISIBLE_FIELDS = frozenset(
-    {"active", "jurisdiction", "decision_issuer", "thresholds", "retention", "tier"}
-)
-
 
 def _parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--apply", action="store_true", help="Escribe (exige --plan y --actor).")
     common.add_argument("--plan", help="Huella mostrada por la simulación.")
-    common.add_argument("--actor", help="Quién aplica; queda en el registro de cambios.")
+    common.add_argument(
+        "--actor",
+        help="Quién dice aplicar. Es declarativo: la identidad real es la del rol que ejecuta.",
+    )
 
     parser = argparse.ArgumentParser(
         description="Alta de inquilinos y publicación de especificaciones globales."
@@ -167,7 +167,7 @@ def _describe_changes(plan: ProvisioningPlan) -> list[str]:
                 old, new = before.get(name), change.after.get(name)
                 if old == new:
                     continue
-                if name in VISIBLE_FIELDS:
+                if name in PUBLIC_CONFIG_FIELDS:
                     lines.append(f"  configuración {name}: {_json(old)} -> {_json(new)}")
                 else:
                     lines.append(f"  configuración {name}: cambia (valor no mostrado)")
@@ -279,7 +279,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     configure_logging(level="CRITICAL")
     try:
         return _run(args)
-    except (ConcurrencyError, DomainError) as exc:
+    except (ConcurrencyError, DomainError, IntegrityError) as exc:
         print(f"Bloqueado: {exc.message}", file=sys.stderr)
         return BLOCKED
     except (ValidationError, ConfigurationError, MissingDependencyError) as exc:

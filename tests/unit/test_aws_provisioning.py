@@ -38,6 +38,7 @@ from onboarding_generico.domain.enums import Capability
 from onboarding_generico.domain.value_objects import TenantId
 from onboarding_generico.errors import (
     ConcurrencyError,
+    IntegrityError,
     NoApplicableFlowSpecError,
     OnboardingError,
     SpecValidationError,
@@ -141,6 +142,40 @@ def test_a_revoked_client_is_denied_by_the_runtime(aws: Aws) -> None:
     assert not authorization.authorize("acme-req", acme, "session:create")
 
 
+def _records(aws: Aws) -> list[dict[str, Any]]:
+    return [i for i in _items(aws, "PLATFORM#PROVISIONING") if i["SK"].startswith("CHANGE#")]
+
+
+def test_the_record_keeps_the_values_that_changed(aws: Aws) -> None:
+    _onboard()
+    _onboard(config={"thresholds": {"liveness_min": 0.5}}, overwrite=True)
+    (entry,) = [
+        e for e in json.loads(_records(aws)[-1]["changes"]) if e["type"] == "TenantConfigChange"
+    ]
+    assert entry["before"]["thresholds"]["liveness_min"] == 0.90
+    assert entry["after"]["thresholds"]["liveness_min"] == 0.5
+
+
+@pytest.mark.parametrize("tamper", ["first", "deleted", "appended", "head"])
+def test_a_broken_chain_stops_the_next_change(aws: Aws, tamper: str) -> None:
+    _onboard("acme")
+    _onboard("globex")
+    table = aws.tables["og-dev-core"]
+    first = ("PLATFORM#PROVISIONING", "CHANGE#0000000001")
+    if tamper == "first":
+        table[first]["declared_actor"] = "otro"
+    elif tamper == "deleted":
+        del table[first]
+    elif tamper == "appended":
+        table["PLATFORM#PROVISIONING", "CHANGE#9999999999"] = dict(table[first])
+    else:
+        table["PLATFORM#PROVISIONING", "REVISION"]["change_hash"] = "0" * 64
+    writes = aws.writes
+    with pytest.raises(IntegrityError):
+        _onboard("initech")
+    assert aws.writes == writes
+
+
 def test_more_than_a_hundred_operations_are_batched_and_chained(aws: Aws) -> None:
     countries = tuple(f"{a}{b}" for a in "BC" for b in "ABCDEFGHIJ")
     _onboard(providers=_providers((*countries, "*")))
@@ -148,7 +183,7 @@ def test_more_than_a_hundred_operations_are_batched_and_chained(aws: Aws) -> Non
     records = [i for i in _items(aws, "PLATFORM#PROVISIONING") if i["SK"].startswith("CHANGE#")]
     assert [r["revision"] for r in records] == list(range(1, len(aws.transactions) + 1))
     assert [r["previous_hash"] for r in records] == ["", *(r["change_hash"] for r in records[:-1])]
-    assert {r["actor"] for r in records} == {"op"}
+    assert {r["declared_actor"] for r in records} == {"op"}
     # Lo propio del inquilino va entero en la última transacción.
     last = {entry["type"] for entry in json.loads(records[-1]["changes"])}
     assert "CoverageChange" not in last

@@ -384,7 +384,7 @@ El plano de datos son cuatro tablas, no una. La single-table cubre el **dominio 
 | Mapa cliente→inquilino | `PLATFORM#CONFIG` | `KEY#cognito/clients/<cliente>/tenant_id` | `value` | Lo escribe la infraestructura |
 | Directorio de inquilinos | `PLATFORM#TENANTS` | `TENANT#<tid>` | `tenant_id` | Se escribe en la misma transacción que `META` ([ADR-0020](adr/0020-alta-de-inquilinos-como-operacion-del-paquete.md)) |
 | Revisión del plano de control | `PLATFORM#PROVISIONING` | `REVISION` | `revision`, `change_hash` | Toda transacción de aprovisionamiento la exige y la incrementa |
-| Registro de cambios | `PLATFORM#PROVISIONING` | `CHANGE#<revisión:010d>` | `actor`, `plan_hash`, `previous_hash`, `change_hash`, `changes`, `occurred_at` | Solo de agregado y encadenado. Sin PII |
+| Registro de cambios | `PLATFORM#PROVISIONING` | `CHANGE#<revisión:010d>` | `declared_actor`, `plan_hash`, `previous_hash`, `change_hash`, `changes`, `occurred_at` | Solo de agregado y encadenado; la cadena se verifica antes de escribir. El actor es declarativo. Sin PII |
 
 ### 4.3 Índices secundarios
 

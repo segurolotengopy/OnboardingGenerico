@@ -32,6 +32,11 @@ DEFAULT_TENANT_CONFIG: dict[str, Any] = {
 DEDICATED_TIERS: Final[frozenset[str]] = frozenset({"premium", "dedicated", "dedicado"})
 KNOWN_TIERS: Final[frozenset[str]] = DEDICATED_TIERS | {"standard", "regulado", "regulated"}
 
+#: Campos de la configuración que no son secretos: se muestran y quedan en el registro.
+PUBLIC_CONFIG_FIELDS: Final[frozenset[str]] = frozenset(
+    {"active", "jurisdiction", "decision_issuer", "thresholds", "retention", "tier"}
+)
+
 #: Acciones del contrato de API.
 TENANT_ACTIONS: Final[frozenset[str]] = frozenset(
     {
@@ -74,6 +79,7 @@ __all__ = [
     "DEDICATED_TIERS",
     "DEFAULT_TENANT_CONFIG",
     "KNOWN_TIERS",
+    "PUBLIC_CONFIG_FIELDS",
     "PURGE_ACTIONS",
     "PURGE_PRINCIPAL",
     "REQUESTER_ACTIONS",

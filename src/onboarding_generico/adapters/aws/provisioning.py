@@ -20,9 +20,11 @@ from typing import Any, Final
 
 from ...config import Settings
 from ...domain.enums import Capability
+from ...domain.tenancy import PUBLIC_CONFIG_FIELDS
 from ...domain.value_objects import TenantId
 from ...errors import (
     ConcurrencyError,
+    IntegrityError,
     OnboardingError,
     TenantIsolationError,
     ValidationError,
@@ -196,6 +198,7 @@ class DynamoDbProvisioningRepository(ProvisioningRepository):
         revision, previous_hash = self._revision()
         if revision != expected_revision:
             raise ConcurrencyError("la revisión cambió: vuelva a simular")
+        self._verify_chain(revision, previous_hash)
         coverage = [c for c in changes.changes if isinstance(c, CoverageChange)]
         rest = [c for c in changes.changes if not isinstance(c, CoverageChange)]
         # Todo se valida antes de la primera escritura.
@@ -224,6 +227,34 @@ class DynamoDbProvisioningRepository(ProvisioningRepository):
             revision += 1
         return revision
 
+    def _verify_chain(self, revision: int, head: str) -> None:
+        """Todo el registro, desde el primer cambio, tiene que encadenar hasta la revisión.
+
+        Detecta un registro alterado, borrado o añadido por fuera. No detecta que alguien con
+        permiso de escritura reescriba la cadena entera y la revisión.
+        """
+        records = self._query("core", _CONTROL, "CHANGE#")
+        previous = ""
+        intact = len(records) == revision
+        for number, stored in enumerate(records, start=1):
+            body = {name: value for name, value in stored.items() if name != "change_hash"}
+            body["revision"] = int(body.get("revision", 0))
+            intact = (
+                intact
+                and stored.get("SK") == f"CHANGE#{number:010d}"
+                and body.get("previous_hash") == previous
+                and stored.get("change_hash") == _digest(body)
+            )
+            previous = str(stored.get("change_hash", ""))
+        if intact and previous == head:
+            return
+        if self._revision()[0] != revision:
+            raise ConcurrencyError("otro cambio se aplicó a la vez: vuelva a simular")
+        raise IntegrityError(
+            "el registro de cambios no verifica su cadena de hash: no se escribió nada; "
+            "investigue quién modificó PLATFORM#PROVISIONING antes de continuar"
+        )
+
     def _commit(
         self,
         batch: Sequence[tuple[ProvisioningChange, _Operation]],
@@ -236,14 +267,14 @@ class DynamoDbProvisioningRepository(ProvisioningRepository):
             "PK": _CONTROL,
             "SK": f"CHANGE#{following:010d}",
             "revision": following,
-            "actor": changes.actor,
+            # Declarativo: la identidad real es la del rol que ejecuta (CloudTrail).
+            "declared_actor": changes.actor,
             "plan_hash": changes.plan_hash,
             "previous_hash": previous_hash,
             "occurred_at": datetime.now(UTC).isoformat(),
             "changes": json.dumps([_summary(change) for change, _ in batch], sort_keys=True),
         }
-        encoded = json.dumps(record, sort_keys=True, separators=(",", ":"))
-        change_hash = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+        change_hash = _digest(record)
         guard: dict[str, Any] = (
             {"ConditionExpression": "attribute_not_exists(SK)"}
             if revision == 0
@@ -360,6 +391,12 @@ class DynamoDbProvisioningRepository(ProvisioningRepository):
         }
 
 
+def _digest(record: Mapping[str, Any]) -> str:
+    """Hash de un registro de cambio sin su propio `change_hash`."""
+    encoded = json.dumps(dict(record), sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
 def _absent() -> dict[str, Any]:
     return {"ConditionExpression": "attribute_not_exists(SK)"}
 
@@ -424,14 +461,19 @@ def _summary(change: ProvisioningChange) -> dict[str, Any]:
         }
     if isinstance(change, TenantConfigChange):
         before = change.before or {}
+        differing = sorted(
+            name
+            for name in set(before) | set(change.after)
+            if before.get(name) != change.after.get(name)
+        )
+        public = [name for name in differing if name in PUBLIC_CONFIG_FIELDS]
         return {
             "type": type(change).__name__,
             "tenant_id": change.tenant_id,
-            "fields": sorted(
-                name
-                for name in set(before) | set(change.after)
-                if before.get(name) != change.after.get(name)
-            ),
+            # De lo que no es un campo conocido queda solo el nombre.
+            "fields": differing,
+            "before": {name: before.get(name) for name in public},
+            "after": {name: change.after.get(name) for name in public},
         }
     return {"type": type(change).__name__, **asdict(change)}
 
