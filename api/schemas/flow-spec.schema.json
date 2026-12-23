@@ -15,15 +15,16 @@
       "required": ["name", "version"],
       "additionalProperties": false,
       "properties": {
-        "name": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9-]{2,63}$" },
+        "name": { "type": "string", "pattern": "^(?! )[ -\"$-.0-~]{1,128}(?<! )$" },
         "tenant": {
           "type": "string",
+          "pattern": "^(?! )[ -\"$-.0-9;-~]{1,63}(?<! )$",
           "default": "GLOBAL",
           "description": "Inquilino propietario. 'GLOBAL' designa una plantilla base que los inquilinos heredan y especializan."
         },
         "version": {
           "type": "string",
-          "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)$",
+          "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$",
           "description": "Versionado semántico estricto, sin prefijo ni sufijo. Un cambio de MAJOR indica que las sesiones antiguas no son comparables con las nuevas."
         },
         "description": { "type": "string", "maxLength": 500 }
@@ -45,8 +46,8 @@
           "items": { "$ref": "#/$defs/documentType" }
         },
         "tiers": {
-          "type": "array",
-          "items": { "enum": ["IAL1", "IAL2", "IAL3"] },
+          "type": "array", "minItems": 1,
+          "items": { "enum": ["IAL1", "IAL2", "IAL3", "*"] },
           "description": "Nivel de aseguramiento de identidad declarado (NIST SP 800-63A-4). Es una afirmación auditable: el conjunto de pasos debe sustentarla."
         },
         "channels": { "type": "array", "items": { "enum": ["MOBILE_SDK", "WEB", "API_ONLY", "AGENT_ASSISTED"] } },
@@ -126,10 +127,10 @@
           "description": "Identificador versionado de la capacidad con restricción opcional de versión del adaptador, por ejemplo 'ocr.document.v1@^1.4'. La versión mayor forma parte del identificador para que un cambio incompatible de contrato no pase inadvertido.",
           "examples": ["document.alignment.v1@^1.0", "ocr.document.v1@^1.4", "biometrics.liveness.v2@^2.0"]
         },
-        "provider": { "type": "string", "minLength": 1, "description": "Proveedor primario. Debe estar registrado, activo y autorizado para el inquilino; si no lo está, la especificación se rechaza al resolverla, no al ejecutarla." },
+        "provider": { "type": "string", "pattern": "^[!-~](?:[ -~]{0,126}[!-~])?$", "description": "Proveedor primario. Debe estar registrado, activo y autorizado para el inquilino; si no lo está, la especificación se rechaza al resolverla, no al ejecutarla." },
         "fallback_provider": {
           "type": "array",
-          "items": { "type": "string" },
+          "items": { "type": "string", "pattern": "^[!-~](?:[ -~]{0,126}[!-~])?$" },
           "description": "Cadena de proveedores alternos, en orden. Se recorre cuando el paso falla o queda inconcluso. NO se recorre ante un resultado negativo: 'no coincide' es una respuesta válida, y reintentarla contra otro proveedor facturable solo compra la respuesta que uno quería oír."
         },
         "depends_on": {

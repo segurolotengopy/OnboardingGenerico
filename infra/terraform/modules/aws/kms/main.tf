@@ -31,7 +31,7 @@ locals {
   root_arn   = "arn:${data.aws_partition.current.partition}:iam::${data.aws_caller_identity.current.account_id}:root"
 
   # Solo el plan dedicado tiene CMK propia; el resto usa la de la plataforma. Son los mismos
-  # planes que `DEDICATED_TIERS` en `adapters/aws/tenant_config.py`.
+  # planes que `DEDICATED_TIERS` en `domain/tenancy.py`.
   dedicated_tenants = {
     for k, v in var.tenants : k => v
     if contains(["premium", "dedicated", "dedicado"], lower(v.tier))

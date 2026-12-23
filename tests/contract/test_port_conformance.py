@@ -35,6 +35,9 @@ from test_aws_tenant_state import _Resource  # noqa: E402
 import onboarding_generico  # noqa: E402
 from onboarding_generico.adapters import inmemory  # noqa: E402
 from onboarding_generico.adapters.aws import human_review as dynamo_review  # noqa: E402
+from onboarding_generico.adapters.inmemory.provisioning import (  # noqa: E402
+    InMemoryProvisioningRepository,
+)
 from onboarding_generico.config import Settings  # noqa: E402
 from onboarding_generico.crypto.envelope import (  # noqa: E402
     EnvelopeCipher,
@@ -71,6 +74,7 @@ def _instances() -> list[Any]:
         inmemory.InMemoryMutexLock(),
         inmemory.InMemoryObjectStorage(),
         inmemory.InMemoryOcrProvider(),
+        InMemoryProvisioningRepository(),
         inmemory.InMemorySaga(),
         inmemory.InMemorySecretsProvider(),
         inmemory.InMemorySessionRepository(),
@@ -443,6 +447,21 @@ def test_repository_port_exposes_no_dynamodb_primitives() -> None:
             )
     for token in forbidden:
         assert token not in surface, f"el puerto de repositorio expone '{token}'"
+
+
+def test_provisioning_port_exposes_no_dynamodb_primitives() -> None:
+    """El plano de control tampoco puede hablar de claves, consultas ni tablas."""
+    from onboarding_generico.ports.provisioning import ProvisioningRepository
+
+    surface = {
+        name: sorted(inspect.signature(getattr(ProvisioningRepository, name)).parameters)
+        for name in ProvisioningRepository.__abstractmethods__
+    }
+    assert surface == {
+        "snapshot": ["self"],
+        "apply": ["changes", "expected_revision", "self"],
+        "verify_history": ["self"],
+    }
 
 
 def test_field_policy_forbids_pii_in_index_keys() -> None:

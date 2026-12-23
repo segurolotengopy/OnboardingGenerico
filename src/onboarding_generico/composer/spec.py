@@ -34,6 +34,7 @@ from ..domain.enums import (
     DataClass,
     DecisionIssuer,
     DecisionOutcome,
+    DocumentType,
     OnFailure,
     WaitClass,
 )
@@ -42,11 +43,21 @@ from ..errors import SpecValidationError
 API_VERSION: str = "og.flow/v1"
 KIND: str = "FlowSpec"
 
-_SEMVER_RE = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
+_SEMVER_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
 _STEP_ID_RE = re.compile(r"^[a-z][a-z0-9_]{1,63}$")
 _CAPABILITY_RE = re.compile(
-    r"^(?P<id>[a-z][a-z0-9._]*\.v\d+)(?:@(?P<range>[\^~]?\d+\.\d+(?:\.\d+)?))?$"
+    r"^(?P<id>[a-z][a-z0-9._]*\.v[0-9]+)"
+    r"(?:@(?P<range>[\^~]?[0-9]+\.[0-9]+(?:\.[0-9]+)?))?$"
 )
+# Las mismas reglas que `api/schemas/flow-spec.schema.json`: ASCII imprimible, sin caracteres de
+# control ni espacios en los extremos. El nombre y el ámbito forman claves de almacenamiento:
+# `/` separa segmentos del objeto publicado, `#` separa la versión en la cabecera y el primer `:`
+# separa el ámbito del nombre. El proveedor no forma parte de ninguna clave de la especificación.
+_NAME_RE = re.compile(r"""^(?! )[ -"$-.0-~]{1,128}(?<! )$""")
+_SCOPE_RE = re.compile(r"""^(?! )[ -"$-.0-9;-~]{1,63}(?<! )$""")
+_PROVIDER_RE = re.compile(r"^[!-~](?:[ -~]{0,126}[!-~])?$")
+_DOCUMENT_TYPES = frozenset(str(member) for member in DocumentType) | {"*"}
+_TIERS = frozenset({"IAL1", "IAL2", "IAL3", "*"})
 
 
 def _require(data: Mapping[str, Any], key: str, path: str, expected: str) -> Any:
@@ -72,6 +83,15 @@ def _require_str_list(value: Any, path: str) -> tuple[str, ...]:
     for index, item in enumerate(value):
         _require_type(item, str, f"{path}[{index}]", "una cadena")
     return tuple(value)
+
+
+def _require_token(value: Any, pattern: re.Pattern[str], path: str) -> str:
+    _require_type(value, str, path, "una cadena")
+    if not pattern.fullmatch(value):
+        raise SpecValidationError(
+            f"identificador inválido: se espera el patrón {pattern.pattern}", check="V1", path=path
+        )
+    return str(value)
 
 
 def _require_number_map(value: Any, path: str) -> dict[str, float]:
@@ -121,7 +141,7 @@ class CapabilityRef:
 
     @classmethod
     def parse(cls, raw: str, path: str) -> CapabilityRef:
-        match = _CAPABILITY_RE.match(raw)
+        match = _CAPABILITY_RE.fullmatch(raw)
         if match is None:
             raise SpecValidationError(
                 "referencia de capacidad mal formada; se espera "
@@ -171,9 +191,12 @@ class RetryPolicy:
             raise SpecValidationError(
                 "'jitter' debe ser 'full', 'equal' o 'none'", check="V1", path=f"{path}.jitter"
             )
-        return cls(
-            max_attempts=max_attempts, base_ms=int(raw.get("base_ms", 200)), jitter=str(jitter)
-        )
+        base_ms = raw.get("base_ms", 200)
+        if not isinstance(base_ms, int) or isinstance(base_ms, bool):
+            raise SpecValidationError(
+                "'base_ms' debe ser un entero", check="V1", path=f"{path}.base_ms"
+            )
+        return cls(max_attempts=max_attempts, base_ms=base_ms, jitter=str(jitter))
 
 
 @dataclass(frozen=True, slots=True)
@@ -252,7 +275,7 @@ class StepSpec:
         _require_type(raw, dict, path, "un objeto de paso")
         step_id = _require(raw, "id", path, "identificador único del paso")
         _require_type(step_id, str, f"{path}.id", "una cadena")
-        if not _STEP_ID_RE.match(step_id):
+        if not _STEP_ID_RE.fullmatch(step_id):
             raise SpecValidationError(
                 "identificador de paso inválido: 2-64 caracteres [a-z0-9_] empezando por letra",
                 check="V1",
@@ -296,11 +319,17 @@ class StepSpec:
                 path=f"{path}.fallback_provider",
             )
 
+        provider = ""
+        if "provider" in raw:
+            provider = _require_token(raw["provider"], _PROVIDER_RE, f"{path}.provider")
+        for index, reserve in enumerate(fallback):
+            _require_token(reserve, _PROVIDER_RE, f"{path}.fallback_provider[{index}]")
+
         return cls(
             step_id=step_id,
             capability=capability,
             depends_on=_require_str_list(raw.get("depends_on", ()), f"{path}.depends_on"),
-            provider=str(raw.get("provider", "")),
+            provider=provider,
             fallback_provider=fallback,
             inputs=dict(_require_type(raw.get("inputs", {}), dict, f"{path}.inputs", "un objeto")),
             thresholds=_require_number_map(raw.get("thresholds", {}), f"{path}.thresholds"),
@@ -440,6 +469,17 @@ class ResolutionSpec:
                     check="V1",
                     path=f"{path}.countries[{index}]",
                 )
+        unknown = [value for value in documents if value not in _DOCUMENT_TYPES]
+        if unknown:
+            raise SpecValidationError(
+                "tipo de documento desconocido", check="V1", path=f"{path}.document_types"
+            )
+        if not tiers or any(value not in _TIERS for value in tiers):
+            raise SpecValidationError(
+                "'tiers' exige al menos un nivel entre IAL1, IAL2, IAL3 o '*'",
+                check="V1",
+                path=f"{path}.tiers",
+            )
         priority = raw.get("priority", 0)
         if not isinstance(priority, int) or isinstance(priority, bool):
             raise SpecValidationError(
@@ -532,9 +572,9 @@ class FlowSpec:
             "$.metadata",
             "un objeto",
         )
-        name = str(_require(metadata, "name", "$.metadata", "nombre de la spec"))
+        name = _require(metadata, "name", "$.metadata", "nombre de la spec")
         version = str(_require(metadata, "version", "$.metadata", "versión semver"))
-        if not _SEMVER_RE.match(version):
+        if not _SEMVER_RE.fullmatch(version):
             raise SpecValidationError(
                 "la versión debe ser semver estricto MAJOR.MINOR.PATCH sin prefijos",
                 check="V1",
@@ -570,9 +610,12 @@ class FlowSpec:
             document.get("retention", {"inherits_from": "tenant"}), dict, "$.retention", "un objeto"
         )
 
+        name = _require_token(name, _NAME_RE, "$.metadata.name")
+        tenant = _require_token(metadata.get("tenant", "GLOBAL"), _SCOPE_RE, "$.metadata.tenant")
+
         spec = cls(
             name=name,
-            tenant=str(metadata.get("tenant", "GLOBAL")),
+            tenant=tenant,
             version=version,
             description=str(metadata.get("description", "")),
             resolution=ResolutionSpec.parse(

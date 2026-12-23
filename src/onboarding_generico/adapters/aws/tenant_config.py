@@ -16,27 +16,43 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterable, Mapping
-from typing import Any, Final
+from typing import Any
 
 from ...config import Settings
 from ...domain.enums import DecisionIssuer
+from ...domain.tenancy import DEDICATED_TIERS, DEFAULT_TENANT_CONFIG, KNOWN_TIERS
 from ...domain.value_objects import TenantId
 from ...errors import AuthorizationError, ConfigurationError, TenantIsolationError
 from ...ports.config_port import AuthorizationProvider, ConfigProvider
-from ..inmemory.security import DEFAULT_TENANT_CONFIG, InMemoryAuthorizationProvider
+from ..inmemory.security import InMemoryAuthorizationProvider
 from ._client import resource
 from .persistence import _pk
-
-#: Planes admitidos en `tier`. La CMK propia la decide `OG_DEDICATED_KEY_TENANTS`; aquí solo se
-#: rechaza un valor mal escrito, para que no pase por plan compartido.
-DEDICATED_TIERS: Final[frozenset[str]] = frozenset({"premium", "dedicated", "dedicado"})
-KNOWN_TIERS: Final[frozenset[str]] = DEDICATED_TIERS | {"standard", "regulado", "regulated"}
 
 
 def require_known_tier(tenant_id: TenantId, config: Mapping[str, Any]) -> None:
     tier = config.get("tier")
     if tier is not None and (not isinstance(tier, str) or tier.lower() not in KNOWN_TIERS):
         raise ConfigurationError("plan del inquilino desconocido", tenant_id=tenant_id.value)
+
+
+def tenant_config_item(tenant_id: TenantId, config: Mapping[str, Any]) -> dict[str, Any]:
+    """Ítem `META`; `config` ya viene combinada con la configuración por defecto."""
+    return {
+        "PK": _pk(tenant_id),
+        "SK": "META",
+        "tenant_id": tenant_id.value,
+        "config": json.dumps(dict(config), sort_keys=True),
+    }
+
+
+def grant_item(principal: str, tenant_id: TenantId, actions: Iterable[str]) -> dict[str, Any]:
+    return {
+        "PK": _pk(tenant_id),
+        "SK": f"GRANT#{principal}",
+        "tenant_id": tenant_id.value,
+        "principal": principal,
+        "actions": sorted(actions),
+    }
 
 
 class _CoreTable:
@@ -119,12 +135,7 @@ class DynamoDbConfigProvider(_CoreTable, ConfigProvider):
         """Alta o reemplazo de la configuración (aprovisionamiento, fuera del puerto)."""
         require_known_tier(tenant_id, config or {})
         self._table().put_item(
-            Item={
-                "PK": _pk(tenant_id),
-                "SK": "META",
-                "tenant_id": tenant_id.value,
-                "config": json.dumps({**DEFAULT_TENANT_CONFIG, **(config or {})}, sort_keys=True),
-            }
+            Item=tenant_config_item(tenant_id, {**DEFAULT_TENANT_CONFIG, **(config or {})})
         )
 
 
@@ -158,15 +169,12 @@ class DynamoDbAuthorizationProvider(_CoreTable, AuthorizationProvider):
         unknown = resolved - InMemoryAuthorizationProvider.ACTIONS
         if unknown:
             raise ConfigurationError("acciones desconocidas", actions=sorted(unknown))
-        self._table().put_item(
-            Item={
-                "PK": _pk(tenant_id),
-                "SK": f"GRANT#{principal}",
-                "tenant_id": tenant_id.value,
-                "principal": principal,
-                "actions": sorted(resolved),
-            }
-        )
+        self._table().put_item(Item=grant_item(principal, tenant_id, resolved))
 
 
-__all__ = ["DynamoDbAuthorizationProvider", "DynamoDbConfigProvider"]
+__all__ = [
+    "DEDICATED_TIERS",
+    "KNOWN_TIERS",
+    "DynamoDbAuthorizationProvider",
+    "DynamoDbConfigProvider",
+]

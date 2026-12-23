@@ -38,6 +38,7 @@ from .ports.llm import LlmPort
 from .ports.mrz_reader import MrzReaderPort
 from .ports.object_storage import ObjectStorage
 from .ports.ocr import OcrPort
+from .ports.provisioning import ProvisioningRepository
 from .ports.repository import (
     CapabilityRegistryRepository,
     FlowSpecRepository,
@@ -384,6 +385,25 @@ def build_gcp_container(settings: Settings) -> Container:
     )
 
 
+def build_provisioning(settings: Settings) -> ProvisioningRepository:
+    """Repositorio de aprovisionamiento (plano de control, ADR-0020).
+
+    Va aparte de `Container` a propósito: la API nunca recibe escritura de plataforma.
+    """
+    if settings.cloud_provider == "aws":
+        from .adapters.aws.provisioning import DynamoDbProvisioningRepository
+
+        return DynamoDbProvisioningRepository(settings)
+    if settings.cloud_provider == "inmemory":
+        from .adapters.inmemory.provisioning import InMemoryProvisioningRepository
+
+        return InMemoryProvisioningRepository()
+    raise ConfigurationError(
+        "el aprovisionamiento no está implementado para este proveedor",
+        cloud_provider=settings.cloud_provider,
+    )
+
+
 def provision_demo_tenant(
     container: Container,
     tenant_id: TenantId,
@@ -438,5 +458,6 @@ __all__ = [
     "build_container",
     "build_gcp_container",
     "build_inmemory_container",
+    "build_provisioning",
     "provision_demo_tenant",
 ]
