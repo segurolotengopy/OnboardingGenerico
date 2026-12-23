@@ -18,7 +18,8 @@ from __future__ import annotations
 import dataclasses
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from datetime import timedelta
+from typing import TYPE_CHECKING, Any, Final
 
 from ..domain.decision import Decision, DecisionEngine, DecisionThresholds
 from ..domain.enums import (
@@ -43,6 +44,9 @@ if TYPE_CHECKING:  # pragma: no cover
     from ..container import Container
 
 _logger = get_logger("application.resolve_decision")
+
+#: Margen para que termine la evaluación de una prueba de vida recién consumida.
+LIVENESS_EVALUATION_GRACE: Final[timedelta] = timedelta(seconds=120)
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,6 +107,7 @@ class ResolveDecision:
             self._assert_single_decision(session)
             self._assert_alive(session)
             self._assert_no_open_steps(session)
+            self._assert_not_evaluating(session)
             read_version = session.version
 
             tenant_thresholds = DecisionThresholds.from_mapping(
@@ -198,6 +203,15 @@ class ResolveDecision:
             raise DomainError(
                 "no se puede decidir: quedan pasos requeridos sin cerrar",
                 open_steps=open_steps,
+                state=str(session.state),
+            )
+
+    @staticmethod
+    def _assert_not_evaluating(session: OnboardingSession) -> None:
+        """No decide mientras la prueba de vida recién consumida se está evaluando."""
+        if session.is_liveness_being_evaluated(within=LIVENESS_EVALUATION_GRACE):
+            raise DomainError(
+                "no se puede decidir todavía: la prueba de vida se está evaluando",
                 state=str(session.state),
             )
 

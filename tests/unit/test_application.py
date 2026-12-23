@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import threading
+from datetime import timedelta
 from typing import Any
 
 import pytest
@@ -30,7 +31,7 @@ from onboarding_generico.application import (
 from onboarding_generico.container import Container, provision_demo_tenant
 from onboarding_generico.domain.enums import DecisionOutcome, SessionState, StepState
 from onboarding_generico.domain.events import verify_chain
-from onboarding_generico.domain.value_objects import ObjectRef, SessionId, TenantId
+from onboarding_generico.domain.value_objects import ObjectRef, SessionId, TenantId, utc_now
 from onboarding_generico.errors import (
     AuthorizationError,
     CapabilityNotProvisionedError,
@@ -1543,13 +1544,69 @@ def test_an_expired_and_abandoned_liveness_is_never_approved(
     started = _start_liveness(container, tenant, session_id)
     current = container.sessions.get(tenant, SessionId(session_id))
     container.sessions.save(
-        current.consume_liveness_session(started.provider_session_id),
+        current.consume_liveness_session(
+            started.provider_session_id, now=utc_now() - timedelta(seconds=121)
+        ),
         expected_version=current.version,
     )
     result = _resolve(container, tenant, session_id)
     assert "MISSING_REQUIRED_EVIDENCE" in {r["code"] for r in result.reasons}
     assert result.state == str(SessionState.PENDING_REVIEW)
     assert result.review_case_id is not None
+
+
+@pytest.mark.parametrize(
+    ("age_seconds", "blocked"), [(0, True), (110, True), (121, False), (None, False)]
+)
+def test_a_decision_waits_while_the_liveness_is_being_evaluated(
+    container: Container,
+    tenant: TenantId,
+    upload: Any,
+    age_seconds: int | None,
+    blocked: bool,
+) -> None:
+    session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id)
+    started = _start_liveness(container, tenant, session_id)
+    current = container.sessions.get(tenant, SessionId(session_id))
+    moment = utc_now() - timedelta(seconds=age_seconds or 0)
+    consumed = current.consume_liveness_session(started.provider_session_id, now=moment)
+    if age_seconds is None:  # atadura guardada antes de que existiera `consumed_at`
+        binding = dict(consumed.attributes["liveness"])
+        del binding["consumed_at"]
+        consumed = dataclasses.replace(consumed, attributes={"liveness": binding})
+    container.sessions.save(consumed, expected_version=current.version)
+    if blocked:
+        with pytest.raises(DomainError) as caught:
+            _resolve(container, tenant, session_id)
+        assert caught.value.http_status == 409
+    else:
+        assert _resolve(container, tenant, session_id).state == str(SessionState.PENDING_REVIEW)
+
+
+def test_a_decision_asked_in_the_middle_of_the_evaluation_is_a_409(
+    container: Container, tenant: TenantId, upload: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id)
+    real = container.liveness.get_result
+    caught: list[DomainError] = []
+
+    def _decide_meanwhile(*args: Any, **kwargs: Any) -> Any:
+        try:
+            ResolveDecision(container).execute(
+                ResolveDecisionCommand(
+                    tenant_id=tenant.value, session_id=session_id, principal=TEST_PRINCIPAL
+                )
+            )
+        except DomainError as exc:
+            caught.append(exc)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(container.liveness, "get_result", _decide_meanwhile)
+    _submit_selfie(container, tenant, upload, session_id)
+    assert len(caught) == 1 and caught[0].http_status == 409
+    assert _resolve(container, tenant, session_id).state != str(SessionState.PENDING_REVIEW)
 
 
 def test_a_voided_attempt_that_can_still_be_repeated_blocks_the_decision(
@@ -1855,6 +1912,10 @@ def test_a_rejection_that_could_not_be_saved_still_blocks_the_retry(
         )
     with pytest.raises(DomainError):
         _start_liveness(container, tenant, session_id)
+    # Recién consumida, todavía se la considera en evaluación.
+    with pytest.raises(DomainError, match="se está evaluando"):
+        _resolve_now(container, tenant, session_id)
+    _age_consumption(container, tenant, session_id)
     # La persona ya no puede terminar (la atadura quedó usada): la decisión va a revisión.
     result = _resolve(container, tenant, session_id)
     assert result.state == str(SessionState.PENDING_REVIEW)
@@ -2096,6 +2157,18 @@ def test_a_doubtful_document_reading_goes_to_review_instead_of_a_dead_end(
     assert result.review_case_id is not None
     codes = {r["code"] for r in result.reasons}
     assert {"MISSING_REQUIRED_EVIDENCE", "OCR_LOW_CONFIDENCE"} <= codes
+
+
+def _age_consumption(container: Container, tenant: TenantId, session_id: str) -> None:
+    """Retrasa `consumed_at` más allá del margen de evaluación."""
+    session = container.sessions.get(tenant, SessionId(session_id))
+    binding = {
+        **session.attributes["liveness"],
+        "consumed_at": (utc_now() - timedelta(seconds=121)).isoformat(),
+    }
+    container.sessions.save(
+        dataclasses.replace(session, attributes={**session.attributes, "liveness": binding})
+    )
 
 
 def _set_steps(

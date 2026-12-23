@@ -229,6 +229,30 @@ class OnboardingSession:
                 return False
         return True
 
+    def is_liveness_being_evaluated(
+        self, *, within: timedelta, now: datetime | None = None
+    ) -> bool:
+        """`True` si la prueba de vida se consumió hace menos de `within` y sigue en evaluación.
+
+        Es la ventana en la que `is_reachable` ya no la ve alcanzable (usada y sin liberar)
+        pero el resultado todavía puede llegar: los pasos de prueba de vida y de comparación
+        facial siguen abiertos (se cierran juntos, en el guardado final). Una atadura sin
+        `consumed_at`, anterior a ese dato, no cuenta como evaluación en curso.
+        """
+        binding = self.attributes.get("liveness")
+        if (
+            not isinstance(binding, Mapping)
+            or binding.get("consumed") is not True
+            or binding.get("released") is True
+            or not self.has_open_step(Capability.BIOMETRICS_LIVENESS)
+            or not self.has_open_step(Capability.BIOMETRICS_FACEMATCH)
+        ):
+            return False
+        consumed_at = binding.get("consumed_at")
+        if not isinstance(consumed_at, str):
+            return False
+        return (now or utc_now()) - datetime.fromisoformat(consumed_at) < within
+
     def is_reachable(self, step_id: str) -> bool:
         """`True` si el paso está abierto y la persona todavía puede completarlo.
 
@@ -371,7 +395,9 @@ class OnboardingSession:
             self, attributes={**self.attributes, "liveness": binding}, version=self.version + 1
         )
 
-    def consume_liveness_session(self, provider_session_id: str | None) -> OnboardingSession:
+    def consume_liveness_session(
+        self, provider_session_id: str | None, *, now: datetime | None = None
+    ) -> OnboardingSession:
         """Marca como usada la prueba de vida atada a esta sesión (uso único).
 
         Falta, no coincide o ya se usó: el mismo error, sin el identificador,
@@ -388,9 +414,13 @@ class OnboardingSession:
             raise ValidationError(
                 "la prueba de vida no es válida para este onboarding", field="liveness_session_id"
             )
+        consumed_at = (now or utc_now()).astimezone(UTC).isoformat()
         return replace(
             self,
-            attributes={**self.attributes, "liveness": {**binding, "consumed": True}},
+            attributes={
+                **self.attributes,
+                "liveness": {**binding, "consumed": True, "consumed_at": consumed_at},
+            },
             version=self.version + 1,
         )
 
