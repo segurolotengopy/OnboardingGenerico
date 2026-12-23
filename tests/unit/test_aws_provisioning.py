@@ -6,6 +6,7 @@ aceptado empeora a otro inquilino.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import random
 from dataclasses import replace
@@ -33,12 +34,18 @@ from onboarding_generico.application.provision_tenant import (
     ProviderRequest,
     ProvisioningPlan,
 )
-from onboarding_generico.application.provisioning_impact import OutcomeKind, compare, evaluate
+from onboarding_generico.application.provisioning_impact import (
+    OutcomeKind,
+    ResolutionKey,
+    compare,
+    evaluate,
+)
 from onboarding_generico.config import Settings
 from onboarding_generico.domain.enums import Capability
 from onboarding_generico.domain.value_objects import TenantId
 from onboarding_generico.errors import (
     ConcurrencyError,
+    DomainError,
     IntegrityError,
     NoApplicableFlowSpecError,
     OnboardingError,
@@ -553,3 +560,70 @@ def test_the_destination_name_is_shown_and_changes_the_hash(aws: Aws) -> None:
     one, other = plan("cliente-a"), plan("cliente-b")
     assert one.destination.endswith(":cliente-a")
     assert one.plan_hash != other.plan_hash
+
+
+# -- Bolivia: ningún corte puede dejar la delegación -----------------------------
+
+
+def _delegating_acme() -> None:
+    """`acme` con `MIDDLEWARE`, cobertura en México y el flujo global para cualquier país."""
+    _publish(spec_document(countries=("*",)))
+    _onboard(
+        config={"decision_issuer": "MIDDLEWARE"},
+        providers=_providers(("MX",)),
+        spec_document=None,
+    )
+
+
+def _delegates_in_bolivia() -> bool:
+    snapshot = _repository().snapshot()
+    stored = snapshot.tenants["acme"].config or {}
+    if stored.get("decision_issuer") != "MIDDLEWARE":
+        return False
+    registry = load_flow_spec_registry(DynamoDbFlowSpecRepository(SETTINGS))
+    spec = registry.resolve(tenant_id="acme", country="BO", document_type="PASSPORT").spec
+    keys = [ResolutionKey("BO", "PASSPORT", tier) for tier in spec.resolution.tiers]
+    outcomes = evaluate(snapshot, keys=keys, tenants=["acme"])
+    return any(outcome.kind is OutcomeKind.EXECUTABLE for outcome in outcomes.values())
+
+
+def _bolivia_command(**config: Any) -> OnboardingCommand:
+    return _command(
+        config=config, providers=_providers(("BO",)), spec_document=None, overwrite=True
+    )
+
+
+@pytest.mark.parametrize("cut", range(3))
+def test_no_cut_can_leave_a_delegating_tenant_executable_in_bolivia(aws: Aws, cut: int) -> None:
+    _delegating_acme()
+    repository = _repository()
+    plan = PlanTenantOnboarding(repository).execute(
+        _bolivia_command(decision_issuer="SIGNALS_ONLY")
+    )
+    assert any("se corta" in reason for reason in plan.blockers)
+    writes = aws.writes
+    aws.cut_at = writes + cut
+    with pytest.raises(DomainError):
+        ApplyProvisioningPlan(repository).execute(plan, confirmed_hash=plan.plan_hash, actor="op")
+    aws.cut_at = None
+    assert aws.writes == writes
+    assert not _delegates_in_bolivia()
+
+
+@pytest.mark.parametrize("cut", range(3))
+def test_changing_the_issuer_first_allows_bolivia_with_any_cut(aws: Aws, cut: int) -> None:
+    _delegating_acme()
+    _onboard(
+        config={"decision_issuer": "SIGNALS_ONLY"},
+        providers=(),
+        spec_document=None,
+        overwrite=True,
+    )
+    repository = _repository()
+    plan = PlanTenantOnboarding(repository).execute(_bolivia_command())
+    assert plan.accepted, plan.blockers
+    aws.cut_at = aws.writes + cut
+    with contextlib.suppress(CutError):
+        ApplyProvisioningPlan(repository).execute(plan, confirmed_hash=plan.plan_hash, actor="op")
+    aws.cut_at = None
+    assert not _delegates_in_bolivia()

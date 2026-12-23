@@ -215,6 +215,7 @@ class PlanTenantOnboarding:
         impacts = compare(snapshot, after)
         blockers.extend(_blocking_reasons(impacts))
         _check_delegation(snapshot, after, blockers, notes, onboarded=tenant_id)
+        _check_partial_delegation(snapshot, changes, blockers)
         if spec is not None:
             blockers.extend(_requested_keys_blockers(spec, tenant_id, after))
         return _plan(snapshot, changes, impacts, blockers, notes, config["thresholds"])
@@ -648,6 +649,28 @@ def _check_delegation(
                 f"{DELEGATION_WARNING}'{name}' ya tenía 'MIDDLEWARE' como emisor del veredicto "
                 "en Bolivia; este plan no lo introduce ni lo empeora y hay que corregirlo"
             )
+
+
+def _check_partial_delegation(
+    snapshot: ProvisioningSnapshot,
+    changes: Sequence[ProvisioningChange],
+    blockers: list[str],
+) -> None:
+    """La misma regla sobre lo que puede dejar un corte: el catálogo nuevo y nada más.
+
+    El catálogo se escribe antes que la transacción con la configuración, los vínculos y las
+    especificaciones. Como sus filas solo amplían lo ejecutable, basta juzgarlo completo.
+    """
+    coverage = [change for change in changes if isinstance(change, CoverageChange)]
+    if not coverage:
+        return
+    found: list[str] = []
+    _check_delegation(snapshot, _project(snapshot, coverage), found, [])
+    blockers.extend(
+        f"{reason} (si la aplicación se corta tras escribir el catálogo; cambie antes el "
+        "emisor en una operación aparte, sin proveedores)"
+        for reason in found
+    )
 
 
 def _delegates(record: TenantRecord) -> bool:
