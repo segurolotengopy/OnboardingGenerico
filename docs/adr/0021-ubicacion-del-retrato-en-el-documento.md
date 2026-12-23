@@ -75,6 +75,7 @@ Este control **no** acredita que el documento sea auténtico.
 ### Negativas
 
 - Una foto propia pegada sobre el retrato pasa el filtro, y también una cara pequeña o lejana junto al borde de la región.
+- Con el interruptor encendido también aprueban: el número de documento impreso con espacios en el documento y escrito junto a la cara sin ellos; un nombre partido en dos líneas en el documento y escrito entero junto a la cara; y todos los campos impresos junto a la cara cuando los del documento no se leen o no se reconocen.
 - Un anverso que trae los nombres también en la zona de lectura mecánica (MRZ) no ancla los nombres, porque aparecen en más de un bloque: esas altas van **siempre** a revisión.
 - Texto impreso junto a una cara externa puede desplazar la región: si el documento trae un dato en un formato que no se reconoce (una fecha con el mes en letras) o no lo trae legible (la caducidad), el mismo dato impreso junto a la cara ancla el campo, y el filtro la da por buena mientras la envolvente siga bajo los topes.
 - Más revisiones legítimas: fechas con el mes en letras, nombres repartidos en varias líneas.
