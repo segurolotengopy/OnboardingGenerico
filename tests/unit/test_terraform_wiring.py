@@ -597,9 +597,11 @@ def test_aws_only_dedicated_tenants_get_a_key() -> None:
     kms = _aws("kms")
     tiers = re.search(r"contains\(\[([^\]]*)\], lower\(v\.tier\)\)", kms)
     assert tiers
-    code = _read(_SRC / "adapters" / "aws" / "tenant_config.py")
+    # Los niveles dedicados son una regla de dominio: el adaptador de AWS los toma de ahí.
+    code = _read(_SRC / "domain" / "tenancy.py")
     expected = re.search(r"DEDICATED_TIERS.*?frozenset\(\{([^}]*)\}\)", code)
     assert expected
+    assert "DEDICATED_TIERS" in _read(_SRC / "adapters" / "aws" / "tenant_config.py")
     assert set(re.findall(r'"(\w+)"', tiers[1])) == set(re.findall(r'"(\w+)"', expected[1]))
     for header in (
         'data "aws_iam_policy_document" "tenant_key"',
