@@ -32,6 +32,19 @@ DEFAULT_TENANT_CONFIG: dict[str, Any] = {
 DEDICATED_TIERS: Final[frozenset[str]] = frozenset({"premium", "dedicated", "dedicado"})
 KNOWN_TIERS: Final[frozenset[str]] = DEDICATED_TIERS | {"standard", "regulado", "regulated"}
 
+#: Jurisdicciones donde el sujeto obligado no puede delegar la Debida Diligencia
+#: (Bolivia: art. 32(II) del Instructivo UIF).
+DELEGATION_PROHIBITED_JURISDICTIONS: Final[frozenset[str]] = frozenset({"BO"})
+
+
+def prohibits_delegation(jurisdiction: object) -> bool:
+    """`True` si la jurisdicción no admite `MIDDLEWARE`, sin importar espacios ni mayúsculas."""
+    return (
+        isinstance(jurisdiction, str)
+        and jurisdiction.strip().upper() in DELEGATION_PROHIBITED_JURISDICTIONS
+    )
+
+
 #: Campos de la configuración que no son secretos: se muestran y quedan en el registro.
 PUBLIC_CONFIG_FIELDS: Final[frozenset[str]] = frozenset(
     {"active", "jurisdiction", "decision_issuer", "thresholds", "retention", "tier"}
@@ -78,6 +91,7 @@ def merge_tenant_config(*layers: Mapping[str, Any]) -> dict[str, Any]:
 __all__ = [
     "DEDICATED_TIERS",
     "DEFAULT_TENANT_CONFIG",
+    "DELEGATION_PROHIBITED_JURISDICTIONS",
     "KNOWN_TIERS",
     "PUBLIC_CONFIG_FIELDS",
     "PURGE_ACTIONS",
@@ -86,4 +100,5 @@ __all__ = [
     "REVIEWER_ACTIONS",
     "TENANT_ACTIONS",
     "merge_tenant_config",
+    "prohibits_delegation",
 ]

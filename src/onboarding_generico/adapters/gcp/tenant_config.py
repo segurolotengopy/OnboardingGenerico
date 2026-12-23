@@ -34,7 +34,12 @@ from typing import Any
 
 from ...config import Settings
 from ...domain.enums import DecisionIssuer
-from ...domain.tenancy import DEFAULT_TENANT_CONFIG, KNOWN_TIERS, TENANT_ACTIONS
+from ...domain.tenancy import (
+    DEFAULT_TENANT_CONFIG,
+    KNOWN_TIERS,
+    TENANT_ACTIONS,
+    prohibits_delegation,
+)
 from ...domain.value_objects import TenantId
 from ...errors import AuthorizationError, ConfigurationError, TenantIsolationError
 from ...ports.config_port import AuthorizationProvider, ConfigProvider
@@ -143,7 +148,7 @@ class FirestoreConfigProvider(_FirestoreDocuments, ConfigProvider):
             str(config.get("decision_issuer", DecisionIssuer.SIGNALS_ONLY.value))
         )
         # Art. 32(II) del Instructivo UIF: en Bolivia la Debida Diligencia no se delega.
-        if config.get("jurisdiction") == "BO" and issuer is DecisionIssuer.MIDDLEWARE:
+        if prohibits_delegation(config.get("jurisdiction")) and issuer is DecisionIssuer.MIDDLEWARE:
             raise ConfigurationError(
                 "un tenant con jurisdicción BO no admite 'MIDDLEWARE' como emisor del veredicto",
                 tenant_id=tenant_id.value,

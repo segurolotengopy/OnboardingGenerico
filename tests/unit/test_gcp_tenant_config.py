@@ -283,3 +283,14 @@ def test_a_platform_value_that_is_not_text_is_an_absent_key(
     db.docs["platform_config/clave"] = {"value": value}
     assert config.get("clave") is None
     assert config.get("clave", "x") == "x"
+
+
+@pytest.mark.parametrize("jurisdiction", ["bo", " BO ", "Bo\t"])
+def test_bolivia_rule_ignores_case_and_spaces(
+    config: FirestoreConfigProvider, jurisdiction: str
+) -> None:
+    config.put_tenant_config(
+        TENANT, {"jurisdiction": jurisdiction, "decision_issuer": "MIDDLEWARE"}
+    )
+    with pytest.raises(ConfigurationError):
+        config.get_decision_issuer(TENANT)
