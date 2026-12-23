@@ -38,9 +38,6 @@ SUPPORTED_DECISION_ISSUERS: Final[frozenset[str]] = frozenset(
 )
 
 
-#: Formas admitidas de `OG_VERTEX_LOCATION`. El valor forma parte del nombre del servidor al que
-#: se envía la imagen: no se admite texto libre.
-_VERTEX_LOCATION_RE: Final = re.compile(r"us|eu|global|[a-z]+-[a-z]+[1-9][0-9]?")
 _DESTINATION_RE = re.compile(r"[a-z][a-z0-9-]{1,62}")
 
 
@@ -142,7 +139,8 @@ class Settings:
     vertex_model_id: str = ""
     #: Punto de acceso de Claude en Vertex: `us` o `eu` (multirregión), `global` o una región.
     #: La decisión vigente es `us`. Con `global`, la imagen del documento puede procesarse
-    #: fuera de Estados Unidos.
+    #: fuera de Estados Unidos. La forma se comprueba al usarlo: un valor erróneo no debe
+    #: impedir la purga.
     vertex_location: str = "us"
 
     # Identidad (AWS)
@@ -236,11 +234,6 @@ class Settings:
             raise ConfigurationError(
                 "OG_GCP_PROJECT es obligatorio con OG_CLOUD_PROVIDER=gcp",
                 variable=ENV_PREFIX + "GCP_PROJECT",
-            )
-        if not _VERTEX_LOCATION_RE.fullmatch(self.vertex_location):
-            raise ConfigurationError(
-                "OG_VERTEX_LOCATION admite `us`, `eu`, `global` o el nombre de una región",
-                variable=ENV_PREFIX + "VERTEX_LOCATION",
             )
         if self.face_match_grey_band_low > self.face_match_min_similarity:
             raise ConfigurationError(

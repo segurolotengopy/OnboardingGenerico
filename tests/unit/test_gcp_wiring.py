@@ -55,6 +55,7 @@ from onboarding_generico.domain.value_objects import (  # noqa: E402
 )
 from onboarding_generico.errors import MissingDependencyError  # noqa: E402
 from onboarding_generico.handlers.gcp import entrypoints as gcp  # noqa: E402
+from onboarding_generico.handlers.gcp import jobs  # noqa: E402
 
 ACME = TenantId("acme")
 GLOBEX = TenantId("globex")
@@ -334,6 +335,12 @@ def _serve() -> tuple[Container, Any]:
 
 
 def _send_front(container: Container, app: Any) -> tuple[str, dict[str, Any]]:
+    session_id, status, submitted = _post_front(container, app)
+    assert status == 200, submitted
+    return session_id, submitted
+
+
+def _post_front(container: Container, app: Any) -> tuple[str, int, dict[str, Any]]:
     """Abre la sesión, sube el anverso y lo procesa con los proveedores de Google."""
     status, started = _post(
         app,
@@ -360,8 +367,7 @@ def _send_front(container: Container, app: Any) -> tuple[str, dict[str, Any]]:
         },
         REQUESTER,
     )
-    assert status == 200, submitted
-    return session_id, submitted
+    return session_id, status, submitted
 
 
 def test_a_document_only_onboarding_from_start_to_purge(
@@ -407,16 +413,17 @@ def test_a_document_only_onboarding_from_start_to_purge(
 
 
 @pytest.mark.parametrize(
-    ("claims", "outcome"),
-    [(CLAIMS, "APPROVED"), ({**CLAIMS, "place_of_birth": "Estocolmo"}, "MANUAL_REVIEW")],
+    ("unread", "outcome"),
+    [("", "APPROVED"), ("SEXO F", "MANUAL_REVIEW")],
     ids=["all-backed-by-the-ocr", "one-invented"],
 )
 def test_an_invented_field_never_approves_on_its_own(
-    cloud: _Cloud, flow_spec_document: dict[str, Any], claims: dict[str, str], outcome: str
+    cloud: _Cloud, flow_spec_document: dict[str, Any], unread: str, outcome: str
 ) -> None:
     _seed(flow_spec_document)
     container, app = _serve()
-    cloud.vertex.content = _tool(claims)
+    # El modelo afirma el dato aunque el OCR no lo haya leído.
+    cloud.documentai.document = _document([(line, []) for line in OCR_LINES if line != unread])
     session_id, submitted = _send_front(container, app)
     assert submitted["cross_check"]["discrepancies"] == []
 
@@ -429,6 +436,37 @@ def test_an_invented_field_never_approves_on_its_own(
         if e.kind is EvidenceKind.SEMANTIC_EXTRACTION
     ]
     assert evidence.scores["min_field_confidence"] == (1.0 if outcome == "APPROVED" else 0.0)
+
+
+def test_without_a_model_the_jobs_and_the_erasure_request_still_work(
+    cloud: _Cloud, flow_spec_document: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("OG_VERTEX_MODEL_ID")
+    monkeypatch.setenv("OG_VERTEX_LOCATION", "mal formada")
+    _seed(flow_spec_document)
+    container = build_container()
+    gcp.reset_container(container)
+    session_id = _open_session(container)
+
+    assert jobs.main(["expire"]) == 0
+    assert jobs.main(["retention-sweep"]) == 0
+    assert jobs.main(["purge", "--tenant-id", "acme", "--session-id", session_id.value]) == 0
+    assert container.sessions.get(ACME, session_id).state is SessionState.PURGED
+    assert set(cloud.gcs.bucket("docs").objects.values()) == {b""}
+
+
+def test_without_a_model_an_onboarding_fails_and_approves_nothing(
+    cloud: _Cloud, flow_spec_document: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("OG_VERTEX_MODEL_ID")
+    _seed(flow_spec_document)
+    container, app = _serve()
+
+    session_id, status, body = _post_front(container, app)
+    assert status == 500 and body["error"]["code"] == "OG_CONFIGURATION", (status, body)
+    assert cloud.vertex.calls == []
+    status, decided = _post(app, f"/v1/sessions/{session_id}/decision", {}, REQUESTER)
+    assert status == 409 and "outcome" not in decided, (status, decided)
 
 
 def test_a_flow_that_requires_a_face_is_never_approved_on_google(
@@ -447,12 +485,8 @@ def test_a_flow_that_requires_a_face_is_never_approved_on_google(
         container.face_match.compare(ACME, ref, ref)
 
 
-def test_the_batch_jobs_purge_an_abandoned_session(
-    cloud: _Cloud, flow_spec_document: dict[str, Any]
-) -> None:
-    _seed(flow_spec_document)
-    container = build_container()
-    gcp.reset_container(container)
+def _open_session(container: Container) -> SessionId:
+    """Sesión abierta con una foto subida y sin decidir."""
     from onboarding_generico.application import StartSession, StartSessionCommand
 
     started = StartSession(container).execute(
@@ -466,6 +500,16 @@ def test_the_batch_jobs_purge_an_abandoned_session(
     )
     session_id = SessionId(started.session_id)
     container.storage.put(ACME, f"sessions/{session_id.value}/DOC_FRONT", b"foto")
+    return session_id
+
+
+def test_the_batch_jobs_purge_an_abandoned_session(
+    cloud: _Cloud, flow_spec_document: dict[str, Any]
+) -> None:
+    _seed(flow_spec_document)
+    container = build_container()
+    gcp.reset_container(container)
+    session_id = _open_session(container)
 
     assert gcp.expire_sessions_job()["results"][0]["expired_count"] == 0
     assert gcp.purge_job({"tenant_id": "acme", "session_id": session_id.value})["failed"] == []

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import logging
 from types import SimpleNamespace
 from typing import Any
 
@@ -45,8 +46,16 @@ JPEG = b"\xff\xd8\xff" + b"imagen sintetica"
 PNG = b"\x89PNG\r\n\x1a\n" + b"imagen sintetica"
 
 # Datos inventados para la prueba: no corresponden a ninguna persona.
-OCR_TEXT = "NOMBRES: MARIA JOSE\nAPELLIDOS PEREZ LOPEZ\nN° 1.234.567-8\nSEXO F"
-CLAIMS = {"first_name": "Maria Jose", "id_number": "1.234.567-8", "sex": "F"}
+OCR_TEXT = (
+    "NOMBRES: MARIA JOSE\nAPELLIDOS PEREZ LOPEZ\nN° 1.234.567-8\nNACIMIENTO 05/03/1990\nSEXO F"
+)
+CLAIMS = {
+    "first_name": "Maria Jose",
+    "last_name": "Perez Lopez",
+    "id_number": "1.234.567-8",
+    "birth_date": "1990-03-05",
+    "sex": "F",
+}
 
 
 def _ref(key: str, data: bytes = JPEG, content_type: str = "image/jpeg") -> ObjectRef:
@@ -102,6 +111,7 @@ ERRORS = [
 class _FakeAnthropic:
     def __init__(self, content: Any, error: Exception | None = None) -> None:
         self.content, self.error = content, error
+        self.stop_reason = "tool_use"
         self.clients: list[dict[str, Any]] = []
         self.calls: list[dict[str, Any]] = []
         self.messages = self
@@ -116,12 +126,14 @@ class _FakeAnthropic:
         if self.error:
             raise self.error
         return SimpleNamespace(
-            content=self.content, usage=SimpleNamespace(input_tokens=10, output_tokens=2)
+            content=self.content,
+            stop_reason=self.stop_reason,
+            usage=SimpleNamespace(input_tokens=10, output_tokens=2),
         )
 
 
-def _tool(data: Any) -> list[Any]:
-    return [SimpleNamespace(type="tool_use", input=data)]
+def _tool(data: Any, name: str = "emit_identity_claims") -> list[Any]:
+    return [SimpleNamespace(type="tool_use", name=name, input=data)]
 
 
 def _llm(
@@ -158,10 +170,8 @@ def test_the_image_type_comes_from_the_content(
     assert result.usage.input_tokens == 10
 
 
-@pytest.mark.parametrize("data", [b"%PDF-", b"GIF89a", JPEG + bytes(5_000_000)])
-def test_an_unsupported_or_oversized_image_is_not_sent(
-    monkeypatch: pytest.MonkeyPatch, data: bytes
-) -> None:
+@pytest.mark.parametrize("data", [b"%PDF-", b"GIF89a"])
+def test_an_unsupported_image_is_not_sent(monkeypatch: pytest.MonkeyPatch, data: bytes) -> None:
     fake = _FakeAnthropic(_tool(CLAIMS))
     llm = _llm(monkeypatch, fake, data)
     with pytest.raises(ValidationError):
@@ -202,6 +212,15 @@ def test_without_ocr_text_nothing_is_confirmed(monkeypatch: pytest.MonkeyPatch) 
     assert set(result.field_confidence.values()) == {0.0}
 
 
+def test_the_tool_is_requested_but_not_forced(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = _FakeAnthropic(_tool(CLAIMS))
+    _extract(_llm(monkeypatch, fake), FRONT)
+    assert fake.calls[0]["tool_choice"] == {"type": "auto"}
+    content = fake.calls[0]["messages"][0]["content"]
+    assert "emit_identity_claims" in content[-1]["text"]
+    assert content[0]["text"] == f"Extraiga los campos.\n{OCR_TEXT}"
+
+
 def test_text_around_the_tool_block_is_ignored(monkeypatch: pytest.MonkeyPatch) -> None:
     content = [SimpleNamespace(type="text", text='{"first_name": "Otro"}'), *_tool(CLAIMS)]
     result = _extract(_llm(monkeypatch, _FakeAnthropic(content)), FRONT)
@@ -217,6 +236,13 @@ def test_text_around_the_tool_block_is_ignored(monkeypatch: pytest.MonkeyPatch) 
         _tool(None),
         _tool("{"),
         _tool([1]),
+        _tool(CLAIMS, name="otra"),
+        _tool(CLAIMS) * 2,
+        _tool({k: v for k, v in CLAIMS.items() if k != "birth_date"}),
+        _tool({**CLAIMS, "place_of_birth": "x"}),
+        _tool({**CLAIMS, "id_number": 1234567}),
+        _tool({**CLAIMS, "first_name": None}),
+        _tool({**CLAIMS, "sex": "Z"}),
     ],
 )
 def test_a_malformed_answer_breaks_the_contract(
@@ -224,6 +250,13 @@ def test_a_malformed_answer_breaks_the_contract(
 ) -> None:
     with pytest.raises(ProviderContractViolationError):
         _extract(_llm(monkeypatch, _FakeAnthropic(content)), FRONT)
+
+
+def test_a_truncated_answer_breaks_the_contract(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = _FakeAnthropic(_tool(CLAIMS))
+    fake.stop_reason = "max_tokens"
+    with pytest.raises(ProviderContractViolationError):
+        _extract(_llm(monkeypatch, fake), FRONT)
 
 
 @pytest.mark.parametrize(("status", "error", "retryable"), ERRORS)
@@ -243,20 +276,35 @@ def test_a_network_error_is_retryable(monkeypatch: pytest.MonkeyPatch) -> None:
         _extract(_llm(monkeypatch, fake), FRONT)
 
 
-def test_without_model_the_provider_is_not_built() -> None:
+def test_without_model_the_first_extraction_fails() -> None:
+    llm = ClaudeOnVertexLlm(Settings(), storage=_Storage())  # type: ignore[arg-type]
     with pytest.raises(ConfigurationError) as caught:
-        ClaudeOnVertexLlm(Settings(), storage=_Storage())  # type: ignore[arg-type]
+        _extract(llm, FRONT)
     assert caught.value.details["variable"] == "OG_VERTEX_MODEL_ID"
 
 
-def test_the_location_is_us_by_default_and_has_a_closed_form() -> None:
-    env = {"OG_VERTEX_MODEL_ID": "m"}
-    assert load_settings(env).vertex_location == "us"
-    for value in ("eu", "global", "us-east5", "europe-west1", "asia-southeast1"):
-        assert load_settings({**env, "OG_VERTEX_LOCATION": value}).vertex_location == value
+def test_there_is_no_default_model() -> None:
+    assert load_settings({}).vertex_model_id == ""
+
+
+def _configured(location: str) -> ClaudeOnVertexLlm:
+    settings = load_settings({"OG_VERTEX_MODEL_ID": "m", "OG_VERTEX_LOCATION": location})
+    return ClaudeOnVertexLlm(settings, storage=_Storage())  # type: ignore[arg-type]
+
+
+def test_the_location_is_us_by_default_and_has_a_closed_form(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert load_settings({}).vertex_location == "us"
+    fake = _FakeAnthropic(_tool(CLAIMS))
+    monkeypatch.setattr(ai, "require", lambda module, package: fake)
+    for value in ("us", "eu", "global", "us-east5", "europe-west1", "asia-southeast1"):
+        _extract(_configured(value), FRONT)
+    assert len(fake.calls) == 6
     for value in ("US", "uk", "us-east5.example.com", "us/x", "evil.test/", "us-east"):
         with pytest.raises(ConfigurationError):
-            load_settings({**env, "OG_VERTEX_LOCATION": value})
+            _extract(_configured(value), FRONT)
+    assert len(fake.calls) == 6
 
 
 def test_a_missing_sdk_names_the_gcp_extra(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -440,3 +488,102 @@ def test_the_local_mrz_reader_reads_the_ocr_lines(monkeypatch: pytest.MonkeyPatc
     fake = _FakeDocumentAi(_document([(line, []) for line in mrz]))
     record = LocalMrzReader(_ocr(monkeypatch, fake)).read(TENANT, FRONT)
     assert record.document_number == "L898902C3"
+
+
+def test_the_ocr_text_never_reaches_a_log(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, capsys: Any
+) -> None:
+    secret = "CANARIO-OCR-7731"
+    records: list[str] = []
+    monkeypatch.setattr(
+        logging.Logger,
+        "_log",
+        lambda self, level, msg, args, **kwargs: records.append(f"{msg} {args} {kwargs}"),
+    )
+    monkeypatch.setattr(logging.Logger, "isEnabledFor", lambda self, level: True)
+    ocr = _ocr(monkeypatch, _FakeDocumentAi(_document([(secret, [])])))
+    text = ocr.detect_text(TENANT, FRONT).text
+    assert text == secret
+    _extract(_llm(monkeypatch, _FakeAnthropic(_tool(CLAIMS))), FRONT, text=text)
+    with pytest.raises(ProviderContractViolationError):
+        _extract(_llm(monkeypatch, _FakeAnthropic([])), FRONT, text=text)
+    out = capsys.readouterr()
+    assert secret not in f"{records}{caplog.text}{out.out}{out.err}"
+
+
+# ---------------------------------------------------------------------- Reducción de la imagen
+
+
+class _FakeCv2:
+    """El tamaño de la salida es proporcional a los píxeles; no decodifica lo corrupto."""
+
+    IMREAD_COLOR = 1
+    INTER_AREA = 3
+    IMWRITE_JPEG_QUALITY = 1
+    error = RuntimeError
+
+    def __init__(self, bytes_per_pixel: float) -> None:
+        self.bytes_per_pixel = bytes_per_pixel
+        self.sizes: list[tuple[int, int]] = []
+
+    def imdecode(self, buffer: bytes, flags: int) -> Any:
+        assert flags == self.IMREAD_COLOR  # con otra, no se aplica la orientación EXIF
+        return None if b"corrupta" in buffer else SimpleNamespace(shape=(6000, 8000, 3))
+
+    def resize(self, image: Any, size: tuple[int, int], interpolation: int) -> tuple[int, int]:
+        self.sizes.append(size)
+        return size
+
+    def imencode(self, extension: str, size: tuple[int, int], params: list[int]) -> Any:
+        length = int(size[0] * size[1] * self.bytes_per_pixel)
+        return True, SimpleNamespace(tobytes=lambda: JPEG[:3] + bytes(length - 3))
+
+
+def _use_vision(monkeypatch: pytest.MonkeyPatch, cv2: Any) -> None:
+    numpy = SimpleNamespace(uint8=None, frombuffer=lambda data, dtype: data)
+    modules = {"cv2": cv2, "numpy": numpy}
+    monkeypatch.setattr(ai.importlib, "import_module", lambda name: modules[name])
+
+
+@pytest.mark.parametrize("size", [6_000_000, 12_000_000])
+@pytest.mark.parametrize("magic", [JPEG, PNG])
+def test_a_large_image_is_reduced_before_sending(
+    monkeypatch: pytest.MonkeyPatch, size: int, magic: bytes
+) -> None:
+    cv2 = _FakeCv2(bytes_per_pixel=0.7)
+    _use_vision(monkeypatch, cv2)
+    data = magic + bytes(size - len(magic))
+    fake = _FakeAnthropic(_tool(CLAIMS))
+    _extract(_llm(monkeypatch, fake, data), _ref(FRONT.key, data))
+    source = fake.calls[0]["messages"][0]["content"][1]["source"]
+    assert source["media_type"] == "image/jpeg"
+    assert 0 < len(base64.b64decode(source["data"])) <= ai.MAX_IMAGE_BYTES
+    # Conserva la proporción y baja de escalón hasta caber.
+    assert cv2.sizes == [(4096, 3072), (3072, 2304)]
+
+
+@pytest.mark.parametrize(
+    ("data", "bytes_per_pixel"),
+    [(JPEG + b"corrupta" + bytes(6_000_000), 0.7), (JPEG + bytes(6_000_000), 100.0)],
+    ids=["corrupt", "still-too-large"],
+)
+def test_an_image_that_cannot_be_reduced_is_not_sent(
+    monkeypatch: pytest.MonkeyPatch, data: bytes, bytes_per_pixel: float
+) -> None:
+    _use_vision(monkeypatch, _FakeCv2(bytes_per_pixel))
+    fake = _FakeAnthropic(_tool(CLAIMS))
+    with pytest.raises(ValidationError):
+        _extract(_llm(monkeypatch, fake, data), _ref(FRONT.key, data))
+    assert fake.calls == []
+
+
+def test_without_opencv_a_large_image_is_not_sent(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _missing(name: str) -> Any:
+        raise ImportError(name)
+
+    monkeypatch.setattr(ai.importlib, "import_module", _missing)
+    data = JPEG + bytes(6_000_000)
+    fake = _FakeAnthropic(_tool(CLAIMS))
+    with pytest.raises(MissingDependencyError):
+        _extract(_llm(monkeypatch, fake, data), _ref(FRONT.key, data))
+    assert fake.calls == []

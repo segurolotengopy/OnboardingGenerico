@@ -17,7 +17,9 @@ dentro de la petición: por el estado del orquestador solo viaja el `ObjectRef`.
 from __future__ import annotations
 
 import base64
+import importlib
 import math
+import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -25,6 +27,7 @@ from ...config import Settings
 from ...domain.value_objects import Confidence, ObjectRef, TenantId
 from ...errors import (
     ConfigurationError,
+    MissingDependencyError,
     ProviderContractViolationError,
     ProviderError,
     ProviderThrottledError,
@@ -44,6 +47,26 @@ from .persistence import GcsObjectStorage
 #: y Anthropic 10 MB en base64 (https://platform.claude.com/docs/en/build-with-claude/vision);
 #: se usa el menor. Consultadas el 23/12/2026.
 MAX_IMAGE_BYTES = 5_000_000
+
+#: Intentos para que una imagen mayor entre en el límite: lado mayor en píxeles y calidad JPEG.
+_REDUCTIONS = ((4096, 92), (3072, 90), (2560, 85), (2048, 80), (1600, 75))
+
+_TOOL_NAME = "emit_identity_claims"
+_TOOL_INSTRUCTION = (
+    f"Responda únicamente con una llamada a la herramienta {_TOOL_NAME}. Si no puede leer un "
+    "campo obligatorio, envíelo como texto vacío; si no puede leer uno opcional, omítalo. No "
+    "agregue campos."
+)
+#: Formas admitidas de `OG_VERTEX_LOCATION`.
+_LOCATION_RE = re.compile(r"us|eu|global|[a-z]+-[a-z]+[1-9][0-9]?")
+_JSON_TYPES: dict[str, type | tuple[type, ...]] = {
+    "string": str,
+    "boolean": bool,
+    "integer": int,
+    "number": (int, float),
+    "object": Mapping,
+    "array": list,
+}
 
 
 class DocumentAiOcr(OcrPort):
@@ -121,7 +144,9 @@ class ClaudeOnVertexLlm(LlmPort):
     texto del OCR (`document_fields.field_confidence`) y, sin respaldo, vale 0.
 
     El modelo y el punto de acceso salen de `Settings` (`OG_VERTEX_MODEL_ID`,
-    `OG_VERTEX_LOCATION`); sin modelo no se construye. La decisión vigente es `us`
+    `OG_VERTEX_LOCATION`) y se comprueban en la primera extracción, no al construir: los trabajos
+    de purga y vencimiento usan el mismo contenedor y no dependen del modelo. La decisión vigente
+    es `us`
     (multirregión de Estados Unidos); con `global` la imagen del documento puede procesarse
     fuera de Estados Unidos.
 
@@ -140,11 +165,6 @@ class ClaudeOnVertexLlm(LlmPort):
     PROVIDER_ID = "vertex_claude"
 
     def __init__(self, settings: Settings, storage: ObjectStorage | None = None) -> None:
-        if not settings.vertex_model_id:
-            raise ConfigurationError(
-                "no hay modelo de Claude en Vertex AI configurado",
-                variable="OG_VERTEX_MODEL_ID",
-            )
         self._settings = settings
         self._model_id = settings.vertex_model_id
         self._location = settings.vertex_location
@@ -160,10 +180,13 @@ class ClaudeOnVertexLlm(LlmPort):
         template: str = "",
         enable_prompt_cache: bool = False,
     ) -> ExtractionResult:
+        self._require_configuration()
         _require_scope(tenant_id, image_refs)
         content: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
         for ref in image_refs:
             content.append(self._image_block(tenant_id, ref))
+        # Va aparte del prompt, cuyo texto tras la primera línea es el del OCR.
+        content.append({"type": "text", "text": _TOOL_INSTRUCTION})
         if enable_prompt_cache:
             content[0]["cache_control"] = {"type": "ephemeral"}
 
@@ -178,29 +201,20 @@ class ClaudeOnVertexLlm(LlmPort):
                 messages=[{"role": "user", "content": content}],
                 tools=[
                     {
-                        "name": "emit_identity_claims",
+                        "name": _TOOL_NAME,
                         "description": "Emite los campos de identidad extraídos del documento.",
                         "input_schema": dict(schema),
                     }
                 ],
-                tool_choice={"type": "tool", "name": "emit_identity_claims"},
+                # No se fuerza la herramienta: hay modelos que responden 400 si se fuerza.
+                # https://platform.claude.com/docs/en/agents-and-tools/tool-use/define-tools
+                # (consultada el 23/12/2026).
+                tool_choice={"type": "auto"},
             )
         except Exception as exc:
             raise _service_error(exc, "Vertex AI", self.PROVIDER_ID) from exc
 
-        tool_use = next(
-            (
-                block
-                for block in getattr(response, "content", None) or ()
-                if getattr(block, "type", "") == "tool_use"
-            ),
-            None,
-        )
-        if tool_use is None or not isinstance(getattr(tool_use, "input", None), Mapping):
-            raise ProviderContractViolationError(
-                "el modelo no emitió la herramienta esperada", provider_id=self.PROVIDER_ID
-            )
-        data = dict(tool_use.input)
+        data = self._claims(response, schema)
         # Contrato con la aplicación: la primera línea del prompt es la instrucción y el resto
         # es el texto del OCR. Sin texto, ningún campo queda confirmado.
         confidences = field_confidence(data, schema, prompt.partition("\n")[2])
@@ -219,11 +233,47 @@ class ClaudeOnVertexLlm(LlmPort):
             model_id=self._model_id,
         )
 
+    def _claims(self, response: Any, schema: Mapping[str, Any]) -> dict[str, Any]:
+        """Entrada de la única llamada a la herramienta, completa y conforme al esquema.
+
+        Cualquier otra cosa (texto libre, rechazo, respuesta cortada, otra herramienta, campos de
+        más, de menos o de otro tipo) es un incumplimiento del proveedor y no llega a decidirse.
+        """
+        calls = [
+            block
+            for block in getattr(response, "content", None) or ()
+            if getattr(block, "type", "") == "tool_use"
+        ]
+        if (
+            len(calls) != 1
+            or getattr(calls[0], "name", "") != _TOOL_NAME
+            or getattr(response, "stop_reason", "") == "max_tokens"
+            or not _conforms(getattr(calls[0], "input", None), schema)
+        ):
+            raise ProviderContractViolationError(
+                "el modelo no emitió la herramienta esperada", provider_id=self.PROVIDER_ID
+            )
+        return dict(calls[0].input)
+
+    def _require_configuration(self) -> None:
+        if not self._model_id:
+            raise ConfigurationError(
+                "no hay modelo de Claude en Vertex AI configurado",
+                variable="OG_VERTEX_MODEL_ID",
+            )
+        # El valor forma parte del nombre del servidor al que se envía la imagen.
+        if not _LOCATION_RE.fullmatch(self._location):
+            raise ConfigurationError(
+                "OG_VERTEX_LOCATION admite `us`, `eu`, `global` o el nombre de una región",
+                variable="OG_VERTEX_LOCATION",
+            )
+
     def _image_block(self, tenant_id: TenantId, ref: ObjectRef) -> dict[str, Any]:
         data = self._storage.get(tenant_id, ref)
         media_type = _image_type(data)
         if len(data) > MAX_IMAGE_BYTES:
-            raise ValidationError("la imagen del documento es demasiado grande", field="image")
+            # Solo cambia la copia que se envía: el OCR y el retrato usan el objeto guardado.
+            data, media_type = _reduce(data), "image/jpeg"
         encoded = base64.b64encode(data).decode("ascii")
         return {
             "type": "image",
@@ -256,6 +306,50 @@ def _image_type(data: bytes) -> str:
     if not media_type.startswith("image/"):
         raise ValidationError("la imagen del documento no es JPEG ni PNG", field="image")
     return media_type
+
+
+def _conforms(data: Any, schema: Mapping[str, Any]) -> bool:
+    """Campos obligatorios presentes, ninguno de más, y tipo y catálogo de cada uno."""
+    if not isinstance(data, Mapping) or not set(schema.get("required", ())) <= set(data):
+        return False
+    properties = schema.get("properties", {})
+    for name, value in data.items():
+        rules = properties.get(name)
+        if rules is None or not isinstance(value, _JSON_TYPES.get(rules.get("type"), object)):
+            return False
+        if "enum" in rules and value not in rules["enum"]:
+            return False
+    return True
+
+
+def _reduce(data: bytes) -> bytes:
+    """Copia JPEG que cabe en `MAX_IMAGE_BYTES`, ya girada según la orientación EXIF."""
+    try:
+        cv2 = importlib.import_module("cv2")
+        numpy = importlib.import_module("numpy")
+    except ImportError as exc:
+        raise MissingDependencyError("opencv-python-headless", "aws-vision") from exc
+    try:
+        # `IMREAD_COLOR` aplica la orientación EXIF, que la copia ya no lleva.
+        image = cv2.imdecode(numpy.frombuffer(data, dtype=numpy.uint8), cv2.IMREAD_COLOR)
+        if image is None:
+            raise ValidationError("la imagen del documento no se puede leer", field="image")
+        height, width = image.shape[:2]
+        for side, quality in _REDUCTIONS:
+            scale = min(1.0, side / max(height, width))
+            resized = cv2.resize(
+                image,
+                (max(1, round(width * scale)), max(1, round(height * scale))),
+                interpolation=cv2.INTER_AREA,
+            )
+            done, buffer = cv2.imencode(".jpg", resized, [cv2.IMWRITE_JPEG_QUALITY, quality])
+            encoded: bytes = buffer.tobytes() if done else b""
+            if 0 < len(encoded) <= MAX_IMAGE_BYTES:
+                return encoded
+    except cv2.error:
+        # Sin encadenar la causa: su mensaje puede describir el contenido.
+        raise ValidationError("la imagen del documento no se puede leer", field="image") from None
+    raise ValidationError("la imagen del documento es demasiado grande", field="image")
 
 
 def _service_error(exc: Exception, service: str, provider_id: str) -> ProviderError:
