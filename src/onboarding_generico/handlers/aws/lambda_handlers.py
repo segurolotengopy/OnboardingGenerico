@@ -1,6 +1,6 @@
 """Manejadores de Lambda, todos con firma `(event, context)`.
 
-Cinco entradas:
+Seis entradas:
 
 ===================  =====================================================
 Manejador            Papel
@@ -10,6 +10,7 @@ Manejador            Papel
 `step_dispatch`      Ejecutor de un paso, con cadena de reserva
 `gdpr_purge`         Trabajo de purga y crypto-shredding
 `api_sessions`       API HTTP de sesiones
+`pre_token_generation` Disparador de Cognito que pone `tenant_id` en el token
 ===================  =====================================================
 
 Dos decisiones de arranque que importan:
@@ -30,7 +31,8 @@ dimensionado se decide midiendo, no por instrucciones vectoriales.
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+import os
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from ...adapters.aws.identity import AuthenticationError, CognitoTokenVerifier
@@ -46,7 +48,8 @@ from ...application.start_session import StartSession, StartSessionCommand
 from ...application.submit_document import SubmitDocument, SubmitDocumentCommand
 from ...application.submit_selfie import SubmitSelfie, SubmitSelfieCommand
 from ...container import Container, build_container
-from ...errors import OnboardingError, ValidationError
+from ...domain.value_objects import SessionId, TenantId
+from ...errors import ConfigurationError, OnboardingError, ValidationError
 from ...observability import correlation_scope, get_logger, new_correlation_id
 
 _logger = get_logger("handlers.aws")
@@ -242,19 +245,150 @@ def step_dispatch(event: Mapping[str, Any], context: Any) -> dict[str, Any]:
 
 
 def gdpr_purge(event: Mapping[str, Any], context: Any) -> dict[str, Any]:
-    """Trabajo de purga. Se dispara por EventBridge Scheduler o a mano."""
-    container = get_container()
+    """Trabajo de purga. Admite las tres formas con que se lo invoca.
+
+    - ``Records``: lote del stream de la tabla core. Devuelve `batchItemFailures`
+      para que Lambda reintente lo que no se purgó y, agotados los intentos, lo
+      derive a la cola de fallos.
+    - ``{"mode": "RETENTION_SWEEP"}``: barrido programado de los inquilinos de
+      `OG_TENANT_IDS`.
+    - ``{"tenant_id": ...}``: invocación directa sobre un inquilino.
+    """
     with correlation_scope(correlation_id=_correlation_id(event)):
-        result = PurgeTenantData(container).execute(
-            PurgeCommand(
-                tenant_id=str(event["tenant_id"]),
-                principal=str(event.get("principal", "svc-gdpr")),
-                session_id=event.get("session_id"),
-                shred_tenant_key=bool(event.get("shred_tenant_key", False)),
-                dry_run=bool(event.get("dry_run", False)),
+        if "Records" in event:
+            return _purge_records(event["Records"])
+        if event.get("mode") == "RETENTION_SWEEP":
+            return _ok(_purge_sweep())
+        if not event.get("tenant_id"):
+            raise ValidationError("evento de purga no reconocido", field="tenant_id")
+        return _ok(
+            _purge(
+                PurgeCommand(
+                    tenant_id=str(event["tenant_id"]),
+                    principal=str(event.get("principal", "svc-gdpr")),
+                    session_id=event.get("session_id"),
+                    shred_tenant_key=bool(event.get("shred_tenant_key", False)),
+                    dry_run=bool(event.get("dry_run", False)),
+                )
             )
         )
-        return _ok(result.as_dict())
+
+
+def _purge(command: PurgeCommand) -> dict[str, Any]:
+    result = PurgeTenantData(get_container()).execute(command)
+    return {**result.as_dict(), "failed": list(getattr(result, "failed", ()))}
+
+
+def _purge_records(records: Any) -> dict[str, Any]:
+    """Purga cada solicitud del lote; un registro que falla no detiene a los demás.
+
+    Contrato del ítem `ERASURE_REQUEST`: `PK = TENANT#<inquilino>` y `session_id`.
+    Sin `session_id` se rechaza: una solicitud de supresión no debe convertirse en
+    un barrido. Nunca destruye la clave del inquilino.
+    """
+    results: list[dict[str, Any]] = []
+    failed: list[dict[str, str]] = []
+    batch_failures: list[dict[str, str]] = []
+    for record in records:
+        sequence = ""
+        try:
+            change = record["dynamodb"]
+            sequence = str(change.get("SequenceNumber", ""))
+            image = change["NewImage"]
+            key = (change.get("Keys") or image)["PK"]["S"]
+            prefix, _, tenant = str(key).partition("#")
+            if image["entity_type"]["S"] != "ERASURE_REQUEST" or prefix != "TENANT":
+                raise ValidationError("el registro no es una solicitud de supresión")
+            command = PurgeCommand(
+                tenant_id=TenantId(tenant).value,
+                session_id=SessionId(str(image["session_id"]["S"])).value,
+            )
+            outcome = _purge(command)
+            results.append(outcome)
+            if not outcome["failed"]:
+                continue
+            code = "OG_PURGE_INCOMPLETE"
+        except Exception as exc:
+            # Solo el código o el tipo: el mensaje podría citar datos del registro.
+            code = str(getattr(exc, "code", type(exc).__name__))
+        _logger.error("solicitud de supresión sin completar", code=code, item=sequence)
+        failed.append({"item": sequence, "code": code})
+        if sequence:
+            batch_failures.append({"itemIdentifier": sequence})
+    return {"batchItemFailures": batch_failures, "results": results, "failed": failed}
+
+
+def _purge_sweep() -> dict[str, Any]:
+    """Barrido de retención sobre los inquilinos configurados."""
+    # `config.py` todavía no expone esta variable; se lee aquí.
+    tenants = [t.strip() for t in os.environ.get("OG_TENANT_IDS", "").split(",") if t.strip()]
+    if not tenants:
+        # Un barrido que no recorre a nadie no debe pasar por exitoso.
+        raise ConfigurationError("OG_TENANT_IDS está vacía", variable="OG_TENANT_IDS")
+    results: list[dict[str, Any]] = []
+    failed: list[dict[str, str]] = []
+    for tenant in tenants:
+        try:
+            outcome = _purge(PurgeCommand(tenant_id=tenant))
+        except Exception as exc:
+            code = str(getattr(exc, "code", type(exc).__name__))
+        else:
+            results.append(outcome)
+            if not outcome["failed"]:
+                continue
+            code = "OG_PURGE_INCOMPLETE"
+        _logger.error("barrido de purga sin completar", code=code, tenant=tenant)
+        failed.append({"tenant_id": tenant, "code": code})
+    return {"mode": "RETENTION_SWEEP", "results": results, "failed": failed}
+
+
+# --------------------------------------------------------------------------
+# Disparador de Cognito
+# --------------------------------------------------------------------------
+
+
+class TenantNotAssignedError(Exception):
+    """El cliente de aplicación no tiene inquilino: Cognito no debe emitir el token."""
+
+
+#: Recibe el `clientId` y devuelve su inquilino, o `None` si no tiene.
+TenantOfClient = Callable[[str], "str | None"]
+
+
+def _tenant_from_config(client_id: str) -> str | None:
+    """Mapa cliente→inquilino en la configuración de plataforma, que el cliente no controla."""
+    return get_container().config.get(f"cognito/clients/{client_id}/tenant_id")
+
+
+_tenant_of_client: TenantOfClient = _tenant_from_config
+
+
+def set_tenant_of_client(resolver: TenantOfClient | None = None) -> None:
+    """Sustituye la fuente del mapa cliente→inquilino; sin argumento la restablece."""
+    global _tenant_of_client
+    _tenant_of_client = resolver or _tenant_from_config
+
+
+def pre_token_generation(event: dict[str, Any], context: Any) -> dict[str, Any]:
+    """Disparador `pre token generation` V3_0: agrega `tenant_id` al token de acceso.
+
+    Falla cerrado (`docs/05` §3.1 y ADR-0005): sin inquilino asignado se lanza y
+    Cognito no emite token. No se usa nada que venga en `request`, que el cliente
+    puede influir (`clientMetadata`, `scopes`).
+    """
+    client_id = str((event.get("callerContext") or {}).get("clientId") or "")
+    tenant = _tenant_of_client(client_id) if client_id else None
+    try:
+        tenant_id = TenantId(str(tenant or ""))
+    except ValidationError:
+        _logger.warning("token no emitido: cliente sin inquilino")
+        raise TenantNotAssignedError("cliente sin inquilino asignado") from None
+    event["response"] = {
+        "claimsAndScopeOverrideDetails": {
+            "accessTokenGeneration": {"claimsToAddOrOverride": {"tenant_id": tenant_id.value}}
+        }
+    }
+    return event
 
 
 # --------------------------------------------------------------------------
@@ -264,6 +398,12 @@ def gdpr_purge(event: Mapping[str, Any], context: Any) -> dict[str, Any]:
 
 def api_sessions(event: Mapping[str, Any], context: Any) -> dict[str, Any]:
     """API HTTP de sesiones, artefactos, decisión y revisión."""
+    # Sonda de salud: sin identidad y sin tocar el contenedor ni sus dependencias.
+    if str(event.get("httpMethod", "")).upper() == "GET" and str(event.get("path", "")) in {
+        "/healthz",
+        "/v1/healthz",
+    }:
+        return _ok({"status": "ok"})
     container = get_container()
     method = str(event.get("httpMethod", "GET")).upper()
     path = str(event.get("path", "/"))
@@ -436,13 +576,16 @@ def _error_response(
 
 
 __all__ = [
+    "TenantNotAssignedError",
     "api_sessions",
     "composer",
     "gdpr_purge",
     "get_container",
     "get_token_verifier",
     "lambda_authorizer",
+    "pre_token_generation",
     "reset_container",
     "reset_token_verifier",
+    "set_tenant_of_client",
     "step_dispatch",
 ]

@@ -52,7 +52,7 @@ info:
     ## Diferencias entre nubes
 
     - `POST /reviews:next` y `POST /reviews:resolve` solo existen en AWS.
-    - `GET /healthz` solo existe en GCP.
+    - `GET /healthz` existe en las dos nubes; en AWS responde solo `status`.
     - Un campo obligatorio ausente responde `400` (`OG_VALIDATION`, con el nombre del campo) en
       las dos nubes; en GCP, un cuerpo que no es un objeto JSON responde `422` de FastAPI.
 
@@ -388,7 +388,7 @@ paths:
     get:
       tags: [Operación]
       operationId: healthz
-      summary: Sonda de salud (solo GCP)
+      summary: Sonda de salud
       description: Está en la raíz del servicio, no bajo `/v1`, y no exige identidad.
       security: []
       servers:
@@ -401,13 +401,13 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [status, adapters]
+                required: [status]
                 properties:
                   status: { type: string, enum: [ok] }
                   adapters:
                     type: object
                     additionalProperties: true
-                    description: Descripción de los adaptadores activos del contenedor.
+                    description: Descripción de los adaptadores activos del contenedor (solo GCP).
 
 components:
 
