@@ -124,6 +124,39 @@ def test_date_separators_do_not_matter(monkeypatch: pytest.MonkeyPatch, line: st
     assert result.field_confidence["birth_date"] == 1.0
 
 
+def test_the_instruction_line_is_not_ocr_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = _FakeBedrock({"first_name": "Mariana"})
+    monkeypatch.setattr(ai, "client", lambda service, region: fake)
+    result = BedrockLlm(Settings()).extract_structured(
+        TENANT, f"Extraiga los campos de Mariana.\n{OCR_TEXT}", IDENTITY_SCHEMA
+    )
+    assert result.field_confidence["first_name"] == 0.0
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "text"),
+    [
+        ("id_number", "12345678", "SERIE 1234\n5678"),
+        ("id_number", "12345678", "SERIE 1234 5678"),
+        ("id_number", "5678", "SERIE 1234-5678"),
+        ("birth_date", "1990-03-05", "05/03\n1990"),
+        ("sex", "M", "NOMBRE JUAN M PEREZ"),
+        ("sex", "M", "SEXO F\nM"),
+    ],
+)
+def test_loose_fragments_do_not_confirm(
+    monkeypatch: pytest.MonkeyPatch, field: str, value: str, text: str
+) -> None:
+    result, _ = _extract(monkeypatch, {field: value}, text=text)
+    assert result.field_confidence[field] == 0.0
+
+
+@pytest.mark.parametrize("text", ["SEXO: F", "Sexo/Sex F", "SEXO\nF", "F 1\nGÉNERO F"])
+def test_sex_is_confirmed_next_to_its_label(monkeypatch: pytest.MonkeyPatch, text: str) -> None:
+    result, _ = _extract(monkeypatch, {"sex": "F"}, text=text)
+    assert result.field_confidence["sex"] == 1.0
+
+
 def test_a_missing_required_field_gets_no_confidence(monkeypatch: pytest.MonkeyPatch) -> None:
     result, _ = _extract(monkeypatch, {"first_name": "Maria Jose"})
     assert result.field_confidence["id_number"] == 0.0

@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import itertools
+import math
 import re
 import unicodedata
 import uuid
@@ -48,6 +50,13 @@ from .persistence import S3ObjectStorage
 #: Campos que el modelo deduce del diseño del documento en vez de transcribirlos: no se
 #: pueden cruzar contra el texto del OCR.
 _INFERRED_FIELDS = frozenset({"document_type"})
+
+#: Etiquetas impresas que acompañan a los campos de catálogo corto. Sin etiqueta conocida,
+#: un valor de catálogo o de un solo carácter no se da nunca por confirmado.
+_SHORT_FIELD_LABELS = {"sex": frozenset({"sexo", "sex", "genero"})}
+
+#: Campos que deben coincidir con una sola palabra impresa, sin unir varias.
+_SINGLE_WORD_FIELDS = frozenset({"id_number"})
 
 
 class TextractOcr(OcrPort):
@@ -220,22 +229,32 @@ class BedrockLlm(LlmPort):
         """Confianza por campo, cruzando lo que leyó el modelo con el texto del OCR.
 
         El modelo no emite una confianza calibrada por campo, así que no se le pide: un valor
-        que aparece en el OCR vale 1,0 y uno que no aparece vale 0,0, de modo que la
-        aplicación lo derive a revisión. Se ignoran diferencias de mayúsculas, diacríticos,
-        espacios y separadores. Un campo obligatorio sin valor también vale 0,0.
+        impreso según el OCR vale 1,0 y el resto vale 0,0, de modo que la aplicación lo derive
+        a revisión. Se ignoran diferencias de mayúsculas, diacríticos, espacios y separadores,
+        siempre sobre palabras completas. Los números y las fechas no se arman uniendo líneas,
+        el número de documento debe ser una sola palabra y los campos de catálogo corto (sexo)
+        exigen su etiqueta al lado. Un campo obligatorio sin valor también vale 0,0.
+
+        **Límite conocido:** el cruce confirma que el valor está impreso, no en qué campo lo
+        está, y un texto impreso por un atacante también confirma. Sin MRZ no hay otro control
+        automático.
         """
-        words = _words(ocr_text)
-        date_parts = _date_parts(ocr_text)
+        lines = ocr_text.splitlines()
         properties = schema.get("properties", {})
         confidences: dict[str, float] = {}
         for name in dict.fromkeys([*data, *schema.get("required", ())]):
             if name in _INFERRED_FIELDS:
                 continue
             value = str(data.get(name) or "")
-            if properties.get(name, {}).get("format") == "date":
-                found = _date_in(date_parts, value) or _value_in(words, value)
+            rules = properties.get(name, {})
+            if rules.get("format") == "date":
+                found = _date_in(lines, value)
+            elif "enum" in rules or len("".join(_words(value))) == 1:
+                found = _labelled_in(lines, _SHORT_FIELD_LABELS.get(name, frozenset()), value)
+            elif name in _SINGLE_WORD_FIELDS:
+                found = "".join(_words(value)) in _words(ocr_text)
             else:
-                found = _value_in(words, value)
+                found = _value_in(lines, value)
             confidences[name] = 1.0 if found else 0.0
         return confidences
 
@@ -255,33 +274,53 @@ def _words(text: str) -> list[str]:
     return [word for chunk in chunks if (word := re.sub(r"[\W_]+", "", chunk))]
 
 
-def _date_parts(text: str) -> list[str]:
-    """Grupos de letras o dígitos: aquí cualquier separador parte, para leer las fechas."""
+def _parts(text: str) -> list[str]:
+    """Grupos de letras o dígitos: aquí cualquier separador parte (fechas y etiquetas)."""
     return re.findall(r"[^\W_]+", _plain(text))
 
 
-def _value_in(words: Sequence[str], value: str) -> bool:
+def _value_in(lines: Sequence[str], value: str) -> bool:
     """`True` si el valor coincide con una secuencia de palabras completas del texto.
 
-    Comparar palabras completas evita que `123` se dé por leído dentro de `12345` o que una
-    letra suelta, como el sexo, se encuentre dentro de cualquier palabra.
+    Un valor sin dígitos puede ocupar varias líneas (apellidos); uno con dígitos, no.
     """
     target = "".join(_words(value))
     if not target:
         return False
-    for start in range(len(words)):
-        joined = ""
-        for word in words[start:]:
-            joined += word
-            if joined == target:
-                return True
-            if not target.startswith(joined):
-                break
+    if any(char.isdigit() for char in target):
+        groups = [_words(line) for line in lines]
+    else:
+        groups = [[word for line in lines for word in _words(line)]]
+    for words in groups:
+        for start in range(len(words)):
+            joined = ""
+            for word in words[start:]:
+                joined += word
+                if joined == target:
+                    return True
+                if not target.startswith(joined):
+                    break
     return False
 
 
-def _date_in(parts: Sequence[str], value: str) -> bool:
-    """Busca una fecha ISO en el texto como día-mes-año o año-mes-día.
+def _labelled_in(lines: Sequence[str], labels: frozenset[str], value: str) -> bool:
+    """`True` si el valor está junto a su etiqueta: en la misma línea o solo en la siguiente."""
+    target = _parts(value)
+    if len(target) != 1:
+        return False
+    previous: list[str] = []
+    for line in lines:
+        parts = _parts(line)
+        if parts == target and previous and set(previous) <= labels:
+            return True
+        if any(a in labels and b == target[0] for a, b in itertools.pairwise(parts)):
+            return True
+        previous = parts
+    return False
+
+
+def _date_in(lines: Sequence[str], value: str) -> bool:
+    """Busca una fecha ISO, dentro de una línea, como día-mes-año o año-mes-día.
 
     No se acepta mes-día-año: daría por buena una fecha con día y mes invertidos.
     """
@@ -290,16 +329,20 @@ def _date_in(parts: Sequence[str], value: str) -> bool:
     except ValueError:
         return False
     day, month, year = parsed.day, parsed.month, parsed.year
-    if {f"{day:02}{month:02}{year}", f"{year}{month:02}{day:02}"} & set(parts):
-        return True
-    for window in zip(parts, parts[1:], parts[2:], strict=False):
-        if not all(part.isdecimal() for part in window):
-            continue
-        first, second, third = window
-        if (len(third) == 4 and (int(first), int(second), int(third)) == (day, month, year)) or (
-            len(first) == 4 and (int(first), int(second), int(third)) == (year, month, day)
-        ):
+    compact = {f"{day:02}{month:02}{year}", f"{year}{month:02}{day:02}"}
+    for line in lines:
+        parts = _parts(line)
+        if compact & set(parts):
             return True
+        for window in zip(parts, parts[1:], parts[2:], strict=False):
+            if not all(part.isdecimal() for part in window):
+                continue
+            first, second, third = window
+            numbers = (int(first), int(second), int(third))
+            if (len(third) == 4 and numbers == (day, month, year)) or (
+                len(first) == 4 and numbers == (year, month, day)
+            ):
+                return True
     return False
 
 
@@ -462,12 +505,18 @@ class RekognitionFaceMatch(FaceMatchPort):
     resuelve por su clave, con la misma regla que `S3ObjectStorage`: **no** se usa
     `ref.bucket`.
 
-    Solo hay coincidencia si hay exactamente un rostro en cada imagen. `CompareFaces`
-    únicamente enumera los rostros de la imagen destino (de la de origen toma el mayor), así
-    que, cuando la primera llamada daría coincidencia, se repite con las imágenes invertidas
-    para contar los de la referencia.
+    `CompareFaces` toma el rostro **mayor** de su imagen de origen y enumera todos los de la
+    imagen destino, así que:
 
-    La calidad informada es la nitidez que devuelve el servicio, llevada a [0, 1].
+    * **Contra el anverso del documento** (una llamada): el documento va como origen de la
+      llamada y la foto de la prueba de vida como destino. Decide el retrato principal (un
+      retrato «fantasma» más chico no se compara) y en la foto de la prueba de vida debe
+      haber exactamente un rostro.
+    * **Entre dos capturas faciales** (hasta dos llamadas): solo hay coincidencia con un
+      rostro en cada una; si la primera llamada daría coincidencia, se repite invertida.
+
+    La calidad informada es la nitidez que devuelve el servicio, llevada a [0, 1]. Del rostro
+    de la imagen de origen el servicio no la informa: queda en 0.
     """
 
     __slots__ = ("_settings", "_storage")
@@ -486,18 +535,28 @@ class RekognitionFaceMatch(FaceMatchPort):
         *,
         threshold: float = 0.82,
     ) -> FaceMatchResult:
-        source = self._s3_object(tenant_id, reference)
-        target = self._s3_object(tenant_id, candidate)
-        similarity, quality_candidate = self._single_face(source, target)
-        quality_reference = 0.0
-        if similarity >= threshold:
-            reverse_similarity, quality_reference = self._single_face(target, source)
-            # Se conserva la menor de las dos: con más de un rostro en la referencia es 0.
-            similarity = min(similarity, reverse_similarity)
+        # Con 0 o menos, un resultado sin rostro contaría como coincidencia.
+        if not 0.0 < threshold <= 1.0:
+            raise ConfigurationError(
+                "el umbral de comparación facial debe ser mayor que 0 y no superar 1",
+                variable="OG_FACE_MATCH_MIN_SIMILARITY",
+            )
+        first = self._s3_object(tenant_id, reference)
+        second = self._s3_object(tenant_id, candidate)
+        quality_reference = quality_candidate = 0.0
+        if _is_document_front(candidate):
+            similarity, quality_reference = self._single_face(second, first)
+        elif _is_document_front(reference):
+            similarity, quality_candidate = self._single_face(first, second)
+        else:
+            similarity, quality_candidate = self._single_face(first, second)
+            if similarity is not None and similarity >= threshold:
+                reverse, quality_reference = self._single_face(second, first)
+                similarity = None if reverse is None else min(similarity, reverse)
         return FaceMatchResult(
-            similarity=similarity,
+            similarity=similarity or 0.0,
             threshold=threshold,
-            matched=similarity >= threshold,
+            matched=similarity is not None and similarity >= threshold,
             provider_id=self.PROVIDER_ID,
             quality_reference=quality_reference,
             quality_candidate=quality_candidate,
@@ -514,8 +573,12 @@ class RekognitionFaceMatch(FaceMatchPort):
 
     def _single_face(
         self, source: Mapping[str, Any], target: Mapping[str, Any]
-    ) -> tuple[float, float]:
-        """`(similitud, calidad)` del único rostro del destino; `(0, 0)` si no hay uno solo."""
+    ) -> tuple[float | None, float]:
+        """`(similitud, calidad)` del único rostro del destino.
+
+        La similitud es `None` si el destino no tiene exactamente un rostro o si el servicio
+        no lo devolvió como coincidencia.
+        """
         try:
             response = client("rekognition", self._settings.region).compare_faces(
                 SourceImage=source,
@@ -526,33 +589,45 @@ class RekognitionFaceMatch(FaceMatchPort):
             )
         except Exception as exc:
             error = getattr(exc, "response", None) or {}
-            code = str(error.get("Error", {}).get("Code", ""))
-            if code == "InvalidParameterException":
-                # Es lo que devuelve el servicio cuando no detecta ningún rostro.
-                return 0.0, 0.0
-            if code in _REKOGNITION_THROTTLING_CODES:
+            if str(error.get("Error", {}).get("Code", "")) in _REKOGNITION_THROTTLING_CODES:
                 raise ProviderThrottledError(
                     "Rekognition limitó la tasa de peticiones", provider_id=self.PROVIDER_ID
                 ) from exc
+            # Incluye `InvalidParameterException`: AWS la usa cuando no detecta rostros, pero
+            # no documenta un mensaje que la distinga de otros parámetros inválidos. Es un
+            # fallo técnico (libera el intento), no un rechazo de la persona.
             raise ProviderUnavailableError(
-                "Rekognition no respondió", provider_id=self.PROVIDER_ID
+                "Rekognition no pudo comparar las imágenes", provider_id=self.PROVIDER_ID
             ) from exc
 
         matches = response.get("FaceMatches") or []
         unmatched = response.get("UnmatchedFaces") or []
-        if len(matches) + len(unmatched) != 1 or not matches:
-            return 0.0, 0.0
-        match = matches[0]
-        quality = (match.get("Face") or {}).get("Quality") or {}
-        return (
-            _ratio(match.get("Similarity", 0.0)),
-            _ratio(quality.get("Sharpness", 0.0)),
-        )
+        if len(matches) != 1 or unmatched:
+            return None, 0.0
+        similarity = matches[0].get("Similarity")
+        if not _is_percentage(similarity):
+            raise ProviderContractViolationError(
+                "Rekognition devolvió una similitud inválida", provider_id=self.PROVIDER_ID
+            )
+        sharpness = ((matches[0].get("Face") or {}).get("Quality") or {}).get("Sharpness")
+        quality = float(str(sharpness)) / 100.0 if _is_percentage(sharpness) else 0.0
+        return similarity / 100.0, quality
 
 
-def _ratio(percentage: Any) -> float:
-    """Porcentaje del proveedor (0 a 100) llevado a [0, 1]."""
-    return max(0.0, min(1.0, float(percentage) / 100.0))
+def _is_document_front(ref: ObjectRef) -> bool:
+    """`True` si la clave es la del anverso del documento (mismo criterio que el depósito)."""
+    slot = ref.key.rstrip("/").rsplit("/", 1)[-1].split("-", 1)[0]
+    return slot == str(ArtifactSlot.DOC_FRONT)
+
+
+def _is_percentage(value: Any) -> bool:
+    """Número finito entre 0 y 100."""
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and 0 <= value <= 100
+    )
 
 
 __all__ = ["BedrockLlm", "RekognitionFaceMatch", "RekognitionLiveness", "TextractOcr"]
