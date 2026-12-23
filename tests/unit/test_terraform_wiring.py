@@ -523,6 +523,7 @@ def test_gcp_batch_jobs_run_the_job_entry_point_with_the_api_image() -> None:
         image = _attribute(_env_module(env, "gcp_gdpr"), "purge_image")
         assert image == "module.gcp_compute[0].gateway_service_image", env
 
+
 # ---------------------------------------------------------------------------
 # AWS: despliegue sin orquestador
 # ---------------------------------------------------------------------------
