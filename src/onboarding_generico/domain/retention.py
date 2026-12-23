@@ -77,7 +77,8 @@ class RetentionPolicy:
     """Si el comercio está obligado a conservar el expediente y por cuánto tiempo.
 
     Rige el mayor entre el plazo del país (`years`, 0 si la tabla no lo tiene) y el propio del
-    comercio (`days`, 0 si no configuró uno).
+    comercio (`days`, 0 si no configuró uno). Al comercio no obligado no le rige el del país
+    (`years` es 0), pero sí el propio si lo declaró.
     """
 
     regulated: bool
@@ -119,7 +120,7 @@ class RetentionPolicy:
                 "no hay plazo de retención para la jurisdicción", field="jurisdiction"
             )
         if retention.get("regulated_entity") is False:
-            return cls(regulated=False, years=0)
+            return cls(regulated=False, years=0, days=days)
         return cls(regulated=True, years=years, days=days)
 
     def purgeable_from(self, created_at: datetime, ended_at: datetime | None) -> datetime | None:

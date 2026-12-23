@@ -395,6 +395,46 @@ def test_an_empty_session_id_is_rejected_without_touching_anything(
     assert approved.c.storage.object_count(approved.tenant) == objects
 
 
+def test_an_exempt_merchant_with_its_own_period_keeps_the_file_until_then(
+    approved: _Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _configure(
+        approved,
+        jurisdiction="MX",
+        retention={"regulated_entity": False, "kyc_file_retention_days": 100},
+    )
+    created = approved.session().created_at
+    _set_attributes(approved, relationship_ended_at=created.isoformat())
+    limit = created + timedelta(days=100)
+
+    _clock(monkeypatch, limit - timedelta(days=1))
+    assert _purge(approved, sweep=True).sessions_purged == ()
+    result = _purge(approved)
+
+    assert result.sessions_purged == ()
+    assert [r["purgeable_from"] for r in result.retained] == [limit.isoformat()]
+    _assert_minimized(approved)
+
+    _clock(monkeypatch, limit)
+    assert _purge(approved, sweep=True).sessions_purged == (approved.session_id,)
+
+
+def test_an_exempt_merchant_with_its_own_period_keeps_the_key_on_offboarding(
+    approved: _Client,
+) -> None:
+    _configure(
+        approved,
+        jurisdiction="MX",
+        retention={"regulated_entity": False, "kyc_file_retention_days": 100},
+    )
+
+    result = _offboard(approved)
+
+    assert result.sessions_purged == ()
+    assert result.key_withheld is True and result.key_shredded is False
+    _assert_minimized(approved)
+
+
 class _Cut:
     """Puerto que falla en la llamada `nth` de `method`, antes o después de hacerla."""
 

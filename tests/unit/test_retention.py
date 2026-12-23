@@ -90,6 +90,19 @@ def test_an_exempt_merchant_has_no_period() -> None:
     assert RetentionPolicy.from_config(config) == RetentionPolicy(regulated=False, years=0)
 
 
+def test_an_exempt_merchant_keeps_its_own_period_and_not_the_country_one() -> None:
+    config = {
+        "jurisdiction": "MX",
+        "retention": {"regulated_entity": False, "kyc_file_retention_days": 100},
+    }
+
+    policy = RetentionPolicy.from_config(config)
+
+    assert policy == RetentionPolicy(regulated=False, years=0, days=100)
+    assert policy.purgeable_from(CREATED, ENDED) == ENDED + timedelta(days=100)
+    assert policy.purgeable_from(CREATED, None) is None
+
+
 def test_without_an_end_of_relationship_the_period_never_expires() -> None:
     assert RetentionPolicy(regulated=True, years=5).purgeable_from(CREATED, None) is None
 

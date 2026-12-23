@@ -13,7 +13,8 @@ Tres realidades legales que este caso de uso codifica:
 3. **Una sesión sin decisión se cancela y se purga en el mismo acto** cuando se pide su
    supresión, por identificador o en la baja del inquilino (`shred_tenant_key`). El barrido
    programado de retención no toca las sesiones en curso. Un expediente decidido solo se purga
-   entero cuando venció su plazo de retención (`domain.retention`) o el comercio no está obligado;
+   entero cuando venció su plazo de retención (`domain.retention`) o el comercio no está obligado
+   ni declaró un plazo propio;
    antes, un pedido de borrado solo elimina la biometría y lo deja `BLOCKED`. Los plazos no están
    verificados con asesoría legal.
 4. **La constancia de que la sesión existió sobrevive.** El log de auditoría
@@ -244,8 +245,11 @@ class PurgeTenantData:
                     )
                     policy, unevaluated = None, True
                 expired = deadline is not None and deadline <= now
-                # Un comercio no obligado borra todo ante un pedido; el barrido no basta.
-                exempt = policy is not None and not policy.regulated and requested
+                # Un comercio no obligado y sin plazo propio borra todo ante un pedido; el
+                # barrido no basta. Con plazo propio, conserva como los demás.
+                exempt = (
+                    policy is not None and not policy.regulated and not policy.days and requested
+                )
                 if not (expired or exempt):
                     # Un pedido (también la baja) borra la biometría; el barrido solo retoma un
                     # borrado ya pedido que quedó a medias.

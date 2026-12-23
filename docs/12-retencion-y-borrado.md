@@ -214,7 +214,7 @@ La regla (`domain/retention.py`) lee tres datos de la configuración del inquili
 |---|---|
 | `jurisdiction` | Elige el plazo del país |
 | `retention.kyc_file_retention_days` | Plazo propio del comercio, en días. Rige **el mayor** entre este y el del país: nunca menos que el del país. Una jurisdicción sin plazo en la tabla usa el propio |
-| `retention.regulated_entity` | Se presume obligado. Solo el booleano `false`, por instrucción escrita del responsable, exime. Lo fija quien opera el alta, nunca la API del comercio |
+| `retention.regulated_entity` | Se presume obligado. Solo el booleano `false`, por instrucción escrita del responsable, exime del plazo **del país**; el plazo propio, si se declaró, sigue rigiendo. Lo fija quien opera el alta, nunca la API del comercio |
 
 El plazo tiene un solo nombre: `kyc_file_years`, o `min_years` distinto de su valor por defecto (5), invalidan la configuración. El alta rechaza una jurisdicción sin plazo de país ni propio.
 
@@ -223,10 +223,11 @@ El plazo vence en `max(creación de la sesión, fin de la relación) + plazo` (u
 | Situación de un expediente decidido | Pedido sobre la sesión | Baja del inquilino | Barrido |
 |---|---|---|---|
 | Plazo vencido | Purga completa | Purga completa | Purga completa |
-| Comercio no obligado | Purga completa | Purga completa | Purga completa solo con fin de relación registrado |
+| Comercio no obligado y sin plazo propio | Purga completa | Purga completa | Purga completa solo con fin de relación registrado |
 | Plazo vigente o sin fin registrado | Se borra la biometría; queda `BLOCKED` | Se borra la biometría; queda `BLOCKED` | No se toca; se informa |
 | Configuración o fecha que no se entiende | Se borra la biometría; queda `BLOCKED`; `failed` | Igual | No se toca; `failed` |
 
+- Un comercio no obligado **con** plazo propio sigue las filas de plazo vencido o vigente, con ese plazo.
 - Un expediente `DECIDED` sin sellar se sella y sigue la misma tabla.
 - La biometría que se borra es la selfie, el video y la foto de referencia de la prueba de vida. **El retrato impreso en el documento se conserva con el documento.**
 - Lo que queda bajo retención se informa en `retained` (`session_id`, `code: OG_RETENTION_ACTIVE`, `purgeable_from`, que es `null` sin fin registrado). No es un fallo: el lote no lo reintenta. **Nadie puede forzar el borrado total.**
