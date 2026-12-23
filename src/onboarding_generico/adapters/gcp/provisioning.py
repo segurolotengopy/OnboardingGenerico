@@ -13,17 +13,17 @@ Terraform; aquí solo se lee. Las claves de KMS de cada inquilino también las c
 
 Diferencias con el adaptador de AWS:
 
-- **Una sola transacción** por `apply`, con el catálogo, lo propio de los inquilinos, las specs
-  (que van dentro del documento, sin subida previa), el registro y la revisión. Un corte no deja
-  nada escrito; si la respuesta se pierde después de confirmar, volver a simular muestra lo que
-  falte (o nada). AWS escribe el catálogo en lotes aparte.
+- **Una sola transacción** por `apply` cuando cabe en `TRANSACTION_LIMIT` escrituras, con el
+  catálogo, lo propio de los inquilinos, las specs (que van dentro del documento, sin subida
+  previa), el registro y la revisión: un corte no deja nada escrito. Si no cabe, como en AWS,
+  las filas del catálogo van antes en lotes (cada uno con su registro y su revisión) y lo demás
+  en la transacción final: un corte puede dejar parte del catálogo, y repetir la operación la
+  completa. Si la respuesta se pierde después de confirmar, volver a simular muestra lo que
+  falte (o nada).
 - Todas las lecturas que condicionan la escritura se hacen dentro de la transacción: si otro
   escritor cambia una, Firestore la reejecuta y la revisión ya no coincide.
-- Un cambio que no cabe en `TRANSACTION_LIMIT` escrituras se rechaza antes de escribir.
-- **Catálogo:** hay un documento por capacidad y proveedor, con listas de países y de tipos de
-  documento, una sola versión y una sola marca `active`; el lector concede su producto. Si las
-  filas pedidas no se pueden expresar así sin conceder de más (o mezclan versiones o estados),
-  no se escribe nada. AWS guarda una fila por combinación y sí admite esos casos.
+- El catálogo guarda una fila por combinación, como en AWS
+  (`persistence.FirestoreCapabilityRegistry` documenta el esquema).
 - Firestore no tiene IAM por documento: a diferencia de AWS, la negación de escritura de
   plataforma para la identidad de la API no puede aplicarse sobre estas colecciones.
 """
@@ -64,7 +64,11 @@ from ...ports.provisioning import (
 # Mismo formato de registro y de huella que en AWS; no dependen de ningún SDK.
 from ..aws.provisioning import _digest, _materialized, _summary
 from ._client import firestore_client, firestore_transactional
-from .persistence import FirestoreFlowSpecRepository, _has_class_name
+from .persistence import (
+    FirestoreCapabilityRegistry,
+    FirestoreFlowSpecRepository,
+    _has_class_name,
+)
 from .tenant_config import _is_document_id, grant_document, tenant_config_document
 
 #: Escrituras por transacción que se admiten (cota conservadora).
@@ -83,11 +87,12 @@ _Write = tuple[str, Any, dict[str, Any]]
 
 
 class FirestoreProvisioningRepository(ProvisioningRepository):
-    __slots__ = ("_settings", "_specs")
+    __slots__ = ("_catalog", "_settings", "_specs")
 
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
         self._specs = FirestoreFlowSpecRepository(settings)
+        self._catalog = FirestoreCapabilityRegistry(settings)
 
     def _db(self) -> Any:
         return firestore_client(self._settings.gcp_project, self._settings.firestore_database)
@@ -123,10 +128,9 @@ class FirestoreProvisioningRepository(ProvisioningRepository):
                 continue
             tenants[name] = _tenant(db, tenant_id, name in registered)
         coverage = tuple(
-            row
+            _row(capability, document.to_dict() or {})
             for capability in Capability
-            for document in _providers(db, capability).stream()
-            for row in _rows(capability, document.id, document.to_dict() or {}).values()
+            for document in self._catalog.catalog_rows(capability).stream()
         )
         return ProvisioningSnapshot(
             revision=revision,
@@ -181,26 +185,49 @@ class FirestoreProvisioningRepository(ProvisioningRepository):
     # -- Escritura ----------------------------------------------------------
 
     def apply(self, changes: ProvisioningChangeSet, *, expected_revision: int) -> int:
-        """Todo el conjunto, con su registro y la revisión, en una sola transacción."""
-        coverage: dict[tuple[Capability, str], list[CoverageChange]] = {}
+        """En una transacción si cabe; si no, el catálogo en lotes y lo demás al final."""
+        coverage: list[ProvisioningChange] = []
         rest: list[ProvisioningChange] = []
         for change in changes.changes:
             if isinstance(change, CoverageChange):
-                _require_document_id(change.after.provider_id, "providers")
-                key = (change.after.capability, change.after.provider_id)
-                coverage.setdefault(key, []).append(change)
-            else:
-                if isinstance(change, GrantChange):
-                    _require_document_id(change.principal, "principal")
-                rest.append(change)
-        # Cada cambio propio y cada proveedor es un documento; más el registro y la revisión.
-        if len(rest) + len(coverage) + 2 > TRANSACTION_LIMIT:
+                coverage.append(change)
+                continue
+            if isinstance(change, GrantChange):
+                _require_document_id(change.principal, "principal")
+            rest.append(change)
+        # Cada cambio es un documento; cada transacción suma el registro y la revisión.
+        size = TRANSACTION_LIMIT - 2
+        if len(rest) > size:
             raise ValidationError(
                 "el cambio no cabe en una sola transacción",
                 field="changes",
-                max_changes=TRANSACTION_LIMIT - 2,
+                max_changes=size,
             )
         db = self._db()
+        if len(changes.changes) <= size:
+            batches = [list(changes.changes)]
+        else:
+            batches = [coverage[start : start + size] for start in range(0, len(coverage), size)]
+            if rest:
+                # Antes de escribir el catálogo: lo demás sigue como al simular.
+                for change in rest:
+                    self._write_for(db, None, change)
+                batches.append(rest)
+        revision = expected_revision
+        for index, batch in enumerate(batches):
+            revision = self._commit(db, changes, batch, revision, first=index == 0)
+        return revision
+
+    def _commit(
+        self,
+        db: Any,
+        changes: ProvisioningChangeSet,
+        batch: Sequence[ProvisioningChange],
+        expected_revision: int,
+        *,
+        first: bool,
+    ) -> int:
+        """Escribe un lote con su registro y la revisión, o nada."""
 
         def _run(tx: Any) -> int:
             # Todas las lecturas antes de cualquier escritura y sin efectos externos: el SDK
@@ -209,7 +236,8 @@ class FirestoreProvisioningRepository(ProvisioningRepository):
             if revision != expected_revision:
                 raise ConcurrencyError("la revisión cambió: vuelva a simular")
             following, broken = _check_last_record(db, tx, revision, previous_hash)
-            acknowledged = changes.acknowledged_break
+            # La ruptura se reconoce en el primer lote; después el registro debe verificar.
+            acknowledged = changes.acknowledged_break if first else ""
             if broken is not None and not acknowledged:
                 raise IntegrityError(
                     "el registro de cambios vigente no coincide con la revisión: no se escribió "
@@ -221,13 +249,9 @@ class FirestoreProvisioningRepository(ProvisioningRepository):
                     "no hay ninguna ruptura del registro que reconocer",
                     field="acknowledge_chain_break",
                 )
-            if not changes.changes:
+            if not batch:
                 return revision
-            writes = [self._write_for(db, tx, change) for change in rest]
-            writes += [
-                _coverage_write(db, tx, capability, provider_id, rows)
-                for (capability, provider_id), rows in coverage.items()
-            ]
+            writes = [self._write_for(db, tx, change) for change in batch]
             record: dict[str, Any] = {
                 "revision": following,
                 # Declarativo: la identidad real es la de quien ejecuta (Cloud Audit Logs).
@@ -235,7 +259,7 @@ class FirestoreProvisioningRepository(ProvisioningRepository):
                 "plan_hash": changes.plan_hash,
                 "previous_hash": previous_hash,
                 "occurred_at": datetime.now(UTC).isoformat(),
-                "changes": json.dumps([_summary(c) for c in changes.changes], sort_keys=True),
+                "changes": json.dumps([_summary(c) for c in batch], sort_keys=True),
             }
             if broken is not None:
                 record["chain_break"] = json.dumps(
@@ -285,8 +309,8 @@ class FirestoreProvisioningRepository(ProvisioningRepository):
                     "state": "PUBLISHED",
                 },
             )
-        if isinstance(change, CoverageChange):  # pragma: no cover - se escribe aparte
-            raise ValidationError("el catálogo se escribe por proveedor", field="changes")
+        if isinstance(change, CoverageChange):
+            return self._coverage_write(tx, change)
         tenant_id = TenantId(change.tenant_id)
         if isinstance(change, TenantRegistration):
             reference = db.collection(_DIRECTORY).document(tenant_id.value)
@@ -309,6 +333,30 @@ class FirestoreProvisioningRepository(ProvisioningRepository):
             "set",
             reference,
             {"primary": change.after.primary, "fallbacks": list(change.after.fallbacks)},
+        )
+
+    def _coverage_write(self, tx: Any, change: CoverageChange) -> _Write:
+        """Fila nueva, o cambio de `active` en una existente (el resto se conserva)."""
+        row = change.after
+        reference = self._catalog.catalog_rows(row.capability).document(
+            self._catalog.row_id(row.country, row.document_type, row.version, row.provider_id)
+        )
+        snapshot = reference.get(transaction=tx)
+        stored: dict[str, Any] = (snapshot.to_dict() or {}) if snapshot.exists else {}
+        _expect(_row(row.capability, stored) if snapshot.exists else None, change.before)
+        if snapshot.exists:
+            return "set", reference, {**stored, "active": row.active}
+        return (
+            "create",
+            reference,
+            {
+                "provider_id": row.provider_id,
+                "version": row.version,
+                "country": row.country,
+                "document_type": row.document_type,
+                "active": row.active,
+                "metadata": {},
+            },
         )
 
 
@@ -427,80 +475,15 @@ def _tenant(db: Any, tenant_id: TenantId, registered: bool) -> TenantRecord:
     )
 
 
-def _providers(db: Any, capability: Capability) -> Any:
-    return db.collection("catalog").document(str(capability)).collection("providers")
-
-
-def _rows(
-    capability: Capability, provider_id: str, data: Mapping[str, Any]
-) -> dict[tuple[str, str], CoverageRow]:
-    """Filas que concede un documento del catálogo: países por tipos de documento."""
-    version = str(data.get("version", "unknown"))
-    active = data.get("active") is True
-    return {
-        (str(country), str(document_type)): CoverageRow(
-            capability, provider_id, version, str(country), str(document_type), active
-        )
-        for country in data.get("countries", [])
-        for document_type in data.get("document_types", [])
-    }
-
-
-def _coverage_write(
-    db: Any,
-    tx: Any,
-    capability: Capability,
-    provider_id: str,
-    changes: Sequence[CoverageChange],
-) -> _Write:
-    """Combina las filas pedidas con el documento del proveedor, sin conceder de más."""
-    reference = _providers(db, capability).document(provider_id)
-    snapshot = reference.get(transaction=tx)
-    stored: dict[str, Any] = (snapshot.to_dict() or {}) if snapshot.exists else {}
-    current = _rows(capability, provider_id, stored)
-    rows = dict(current)
-    for change in changes:
-        row = change.after
-        found = current.get((row.country, row.document_type))
-        if found is not None and found.version != row.version:
-            found = None
-        _expect(found, change.before)
-        rows[row.country, row.document_type] = row
-    countries = list(
-        dict.fromkeys([*stored.get("countries", []), *(c.after.country for c in changes)])
+def _row(capability: Capability, data: Mapping[str, Any]) -> CoverageRow:
+    return CoverageRow(
+        capability=capability,
+        provider_id=str(data["provider_id"]),
+        version=str(data["version"]),
+        country=str(data["country"]),
+        document_type=str(data["document_type"]),
+        active=bool(data.get("active", True)),
     )
-    document_types = list(
-        dict.fromkeys(
-            [*stored.get("document_types", []), *(c.after.document_type for c in changes)]
-        )
-    )
-    versions = {row.version for row in rows.values()}
-    versions.update(change.after.version for change in changes)
-    if snapshot.exists:
-        versions.add(str(stored.get("version", "unknown")))
-    states = {row.active for row in rows.values()}
-    # `*` cubre cualquier valor: cada par que se va a conceder tiene que estar pedido.
-    exact = all(
-        any((c, d) in rows for c in (country, "*") for d in (document_type, "*"))
-        for country in countries
-        for document_type in document_types
-    )
-    if len(versions) != 1 or len(states) != 1 or not exact:
-        raise ValidationError(
-            f"el catálogo de Google no puede expresar esas filas de {provider_id} para "
-            f"{capability} sin conceder de más: cada proveedor admite una sola versión, un solo "
-            "estado y todos sus países con todos sus tipos de documento. No se escribió nada",
-            field="providers",
-        )
-    data = {
-        "metadata": {},
-        **stored,
-        "version": versions.pop(),
-        "countries": countries,
-        "document_types": document_types,
-        "active": states.pop(),
-    }
-    return "set", reference, data
 
 
 __all__ = ["TRANSACTION_LIMIT", "FirestoreProvisioningRepository"]

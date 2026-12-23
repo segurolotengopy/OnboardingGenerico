@@ -14,8 +14,11 @@ from typing import Any
 
 import pytest
 from gcp_provisioning_fake import CutError, ProvisioningFirestore
+from provisioning_aws_fake import install as install_aws
 from provisioning_support import PROVIDERS, spec_document
 
+from onboarding_generico.adapters.aws.persistence import DynamoDbCapabilityRegistry
+from onboarding_generico.adapters.aws.provisioning import DynamoDbProvisioningRepository
 from onboarding_generico.adapters.gcp import persistence, provisioning, tenant_config
 from onboarding_generico.adapters.gcp.identity import GoogleTokenVerifier
 from onboarding_generico.application.provision_tenant import (
@@ -347,55 +350,114 @@ def test_no_accepted_plan_worsens_another_tenant(monkeypatch: pytest.MonkeyPatch
     assert accepted > 20
 
 
-# -- Catálogo: nunca conceder de más ---------------------------------------------
+# -- Catálogo: mismas filas y mismas lecturas que en AWS -------------------------
+
+_GRID_COUNTRIES = (None, "BO", "MX", "PY", "*")
+_GRID_DOCUMENTS = (None, "PASSPORT", "NATIONAL_ID", "*")
 
 
-def _rejected(plan: ProvisioningPlan, db: ProvisioningFirestore) -> None:
-    before = copy.deepcopy(db.docs)
-    with pytest.raises(ValidationError, match="sin conceder de más"):
+def _resolutions(registry: Any) -> dict[tuple[Any, ...], Any]:
+    return {
+        (capability, country, document_type, only_active): registry.list_providers(
+            capability, country=country, document_type=document_type, only_active=only_active
+        )
+        for capability in PROVIDERS
+        for country in _GRID_COUNTRIES
+        for document_type in _GRID_DOCUMENTS
+        for only_active in (True, False)
+    }
+
+
+def _scattered_rows(run: Any, deactivate: Any) -> None:
+    """Filas sueltas: un solo país, versiones mezcladas y reactivación parcial."""
+    run("acme", providers=_providers(("BO",), ("PASSPORT",)))
+    run("globex", providers=_providers(("MX",), ("NATIONAL_ID",)))
+    run("initech", providers=_providers(("PY",), version="2.0.0"))
+    run("acme", providers=_providers(("*",), ("NATIONAL_ID",), version="3.0.0"))
+    deactivate()
+    run("acme", providers=_providers(("BO",), ("PASSPORT",)), reactivate_provider=True)
+
+
+def test_scattered_rows_apply_and_read_like_on_aws(monkeypatch: pytest.MonkeyPatch) -> None:
+    db = _install(monkeypatch)
+    aws = install_aws(monkeypatch)
+    for tenant in TENANTS:
+        aws.bind_client(f"{tenant}-req", tenant)
+        aws.bind_client(f"{tenant}-rev", tenant)
+    aws_settings = Settings(specs_bucket="specs")
+    results = []
+    for repository, registry in (
+        (_repository(), persistence.FirestoreCapabilityRegistry(SETTINGS)),
+        (
+            DynamoDbProvisioningRepository(aws_settings),
+            DynamoDbCapabilityRegistry(aws_settings),
+        ),
+    ):
+
+        def run(tenant: str, repository: Any = repository, **overrides: Any) -> None:
+            command = _command(tenant, spec_document=None, **overrides)
+            plan = PlanTenantOnboarding(repository).execute(command)
+            assert plan.accepted, plan.blockers
+            ApplyProvisioningPlan(repository).execute(
+                plan, confirmed_hash=plan.plan_hash, actor="op"
+            )
+
+        def deactivate(repository: Any = repository) -> None:
+            if isinstance(repository, DynamoDbProvisioningRepository):
+                rows: Any = aws.tables["og-dev-capability-registry"].values()
+            else:
+                rows = [data for path, data in db.docs.items() if path.startswith("catalog/")]
+            for row in rows:
+                row["active"] = False
+
+        _scattered_rows(run, deactivate)
+        results.append((_resolutions(registry), set(repository.snapshot().coverage)))
+
+    assert results[0] == results[1]
+    reads, coverage = results[0]
+    ocr = Capability.OCR_DOCUMENT
+    assert [p.version for p in reads[ocr, "BO", "PASSPORT", True]] == ["1.0.0"]
+    assert reads[ocr, "MX", "PASSPORT", False] == ()
+    assert reads[ocr, "MX", "NATIONAL_ID", True] == ()
+    assert [p.version for p in reads[ocr, "MX", "NATIONAL_ID", False]] == ["1.0.0"]
+    assert {row.active for row in coverage} == {True, False}
+
+
+def test_a_catalog_larger_than_a_transaction_is_batched_and_survives_a_cut(
+    db: ProvisioningFirestore,
+) -> None:
+    countries = tuple(f"{a}{b}" for a in "BCD" for b in "ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+    plan = _plan(providers=_providers((*countries, "*"), ("PASSPORT", "NATIONAL_ID")))
+    assert len(plan.changes) > 500
+    db.cut_after_commit = True
+    with pytest.raises(CutError):
         _apply(plan)
-    assert db.docs == before
+    db.cut_after_commit = False
+    assert not tenant_config.FirestoreConfigProvider(SETTINGS).is_tenant_active(ACME)
+    retry = _onboard(providers=_providers((*countries, "*"), ("PASSPORT", "NATIONAL_ID")))
+    assert 0 < len(retry.changes) < len(plan.changes)
+    assert len(db.commits) > 2
+    assert _repository().verify_history().problems == ()
 
 
-def test_rows_that_would_grant_more_are_rejected(db: ProvisioningFirestore) -> None:
-    _onboard(providers=_providers(("BO",), ("PASSPORT",)), spec_document=None)
-    plan = _plan("globex", providers=_providers(("MX",), ("NATIONAL_ID",)), spec_document=None)
-    _rejected(plan, db)
+def test_a_stale_value_stops_a_batched_change_before_the_catalog(
+    db: ProvisioningFirestore,
+) -> None:
+    countries = tuple(f"{a}{b}" for a in "BCD" for b in "ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+    plan = _plan(providers=_providers((*countries, "*"), ("PASSPORT", "NATIONAL_ID")))
+    db.docs["platform_tenants/acme"] = {"tenant_id": "acme"}
+    with pytest.raises(ConcurrencyError):
+        _apply(plan)
+    assert not db.commits
 
 
-def test_two_versions_of_a_provider_are_rejected(db: ProvisioningFirestore) -> None:
+def test_the_metadata_of_a_catalog_row_is_kept(db: ProvisioningFirestore) -> None:
     _onboard(providers=_providers(("BO",)), spec_document=None)
-    plan = _plan("globex", providers=_providers(("MX",), version="2.0.0"), spec_document=None)
-    _rejected(plan, db)
-
-
-def test_reactivating_only_part_of_a_provider_is_rejected(db: ProvisioningFirestore) -> None:
-    _onboard(providers=_providers(("BO", "MX")), spec_document=None)
-    for path, data in db.docs.items():
-        if path.startswith("catalog/"):
-            data["active"] = False
-    partial = _plan(providers=_providers(("BO",)), spec_document=None, reactivate_provider=True)
-    _rejected(partial, db)
-    _onboard(providers=_providers(("BO", "MX")), spec_document=None, reactivate_provider=True)
-    assert persistence.FirestoreCapabilityRegistry(SETTINGS).is_active(
-        Capability.OCR_DOCUMENT, "textract_ocr"
-    )
-
-
-def test_a_row_already_covered_by_a_wildcard_is_accepted(db: ProvisioningFirestore) -> None:
-    _onboard(spec_document=None)
-    narrow = _providers(("BO",), ("PASSPORT",))
-    _onboard("globex", providers=narrow, spec_document=None)
-    assert not _onboard("globex", providers=narrow, spec_document=None).changes
-
-
-def test_the_metadata_of_a_catalog_document_is_kept(db: ProvisioningFirestore) -> None:
-    _onboard(providers=_providers(("BO",)), spec_document=None)
-    path = "catalog/ocr.document.v1/providers/textract_ocr"
-    db.docs[path]["metadata"] = {"note": "x"}
-    _onboard("globex", providers=_providers(("MX",)), spec_document=None)
+    path = "catalog/ocr.document.v1/providers/BO#*#1.0.0#textract_ocr"
+    db.docs[path].update(metadata={"note": "x"}, active=False)
+    _onboard(providers=_providers(("BO",)), spec_document=None, reactivate_provider=True)
     assert db.docs[path]["metadata"] == {"note": "x"}
-    assert db.docs[path]["countries"] == ["BO", "MX"]
+    assert db.docs[path]["active"] is True
 
 
 # -- Cadena de cambios -----------------------------------------------------------

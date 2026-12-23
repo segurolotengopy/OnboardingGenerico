@@ -672,3 +672,36 @@ def test_review_the_queue_goes_by_priority_and_counts_by_state(review: HumanRevi
     assert dict(review.pending_count(_ACME)) == {"PENDING_REVIEW": 1, "IN_REVIEW": 1}
     with pytest.raises(ValidationError):
         _open(review, priority=-1)
+
+
+def test_the_catalog_contract_holds_for_every_registry(
+    registry: CapabilityRegistryRepository, tenant: TenantId
+) -> None:
+    from onboarding_generico.domain.enums import Capability
+    from onboarding_generico.domain.value_objects import ProviderRef
+
+    ocr = Capability.OCR_DOCUMENT
+    registry.register_provider(
+        ocr, ProviderRef("primary_ocr", "1.0.0"), countries=["MX", "PY"], document_types=["*"]
+    )
+    registry.register_provider(
+        ocr, ProviderRef("off_ocr", "1.0.0"), countries=["*"], document_types=["*"], active=False
+    )
+    assert registry.is_registered(ocr, "off_ocr")
+    assert not registry.is_active(ocr, "off_ocr")
+    registry.bind_tenant(tenant, ocr, primary="off_ocr", fallbacks=["primary_ocr"])
+
+    def chain(country: str) -> list[tuple[str, str]]:
+        resolved = registry.resolve_provider(tenant, ocr, country=country, document_type="PASSPORT")
+        return [(p.provider_id, p.version) for p in resolved]
+
+    assert chain("MX") == [("primary_ocr", "1.0.0")]
+    assert chain("BO") == []
+    # Registrar de nuevo reemplaza la versión y la cobertura anteriores.
+    registry.register_provider(
+        ocr, ProviderRef("primary_ocr", "2.0.0"), countries=["BO"], document_types=["PASSPORT"]
+    )
+    assert chain("BO") == [("primary_ocr", "2.0.0")]
+    assert chain("MX") == []
+    listed = registry.list_providers(ocr, country="BO", document_type="INE_2019")
+    assert listed == ()

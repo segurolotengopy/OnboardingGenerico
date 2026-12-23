@@ -34,6 +34,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import UTC, datetime
 from functools import partial
 from typing import Any, Final
+from urllib.parse import quote
 
 from ...config import Settings
 from ...domain.enums import ArtifactSlot, Capability, SessionState
@@ -319,7 +320,18 @@ class FirestoreSessionRepository(SessionRepository):
 
 
 class FirestoreCapabilityRegistry(CapabilityRegistryRepository):
-    """Catálogo en `catalog/{capability}/providers/{provider}` y vínculos por tenant."""
+    """Catálogo en `catalog/{capability}/providers/{fila}` y vínculos por tenant.
+
+    Como en AWS, hay **una fila por combinación** de proveedor, país, tipo de documento y
+    versión, cada una con su estado. El identificador del documento es
+    ``<país>#<tipo>#<versión>#<proveedor>``, con cada parte codificada como en una URL (se
+    conservan letras, dígitos y ``_.-*~``): es determinista y nunca contiene ``/``. Cada fila
+    tiene `provider_id`, `version`, `country`, `document_type`, `active` y `metadata`; `*` en
+    país o tipo cubre cualquier valor.
+
+    Las consultas leen todas las filas de la capacidad y filtran en memoria: no usan índices
+    compuestos.
+    """
 
     __slots__ = ("_settings",)
 
@@ -328,6 +340,29 @@ class FirestoreCapabilityRegistry(CapabilityRegistryRepository):
 
     def _db(self) -> Any:
         return _firestore(self._settings)
+
+    def catalog_rows(self, capability: Capability) -> Any:
+        """Colección de filas del catálogo de una capacidad."""
+        return self._db().collection("catalog").document(str(capability)).collection("providers")
+
+    @staticmethod
+    def row_id(country: str, document_type: str, version: str, provider_id: str) -> str:
+        parts = (country, document_type, version, provider_id)
+        return "#".join(quote(part, safe="*") for part in parts)
+
+    def _stored_rows(self, capability: Capability) -> list[Mapping[str, Any]]:
+        """Filas en el mismo orden que la clave de ordenación de AWS.
+
+        El orden decide qué versión se informa cuando varias filas de un proveedor coinciden.
+        """
+        rows = [snapshot.to_dict() or {} for snapshot in self.catalog_rows(capability).stream()]
+        rows.sort(
+            key=lambda row: (
+                f"COUNTRY#{row['country']}#DOCTYPE#{row['document_type']}"
+                f"#V{row['version']}#P{row['provider_id']}"
+            )
+        )
+        return rows
 
     def register_provider(
         self,
@@ -339,22 +374,30 @@ class FirestoreCapabilityRegistry(CapabilityRegistryRepository):
         active: bool = True,
         metadata: Mapping[str, Any] | None = None,
     ) -> None:
-        (
-            self._db()
-            .collection("catalog")
-            .document(str(capability))
-            .collection("providers")
-            .document(provider.provider_id)
-            .set(
-                {
-                    "version": provider.version,
-                    "countries": list(countries),
-                    "document_types": list(document_types),
-                    "active": active,
-                    "metadata": dict(metadata or {}),
-                }
-            )
-        )
+        """Alta o actualización: el último registro de un proveedor reemplaza al anterior."""
+        collection = self.catalog_rows(capability)
+        written: set[str] = set()
+        for country in countries:
+            for document_type in document_types:
+                document_id = self.row_id(
+                    country, document_type, provider.version, provider.provider_id
+                )
+                collection.document(document_id).set(
+                    {
+                        "provider_id": provider.provider_id,
+                        "version": provider.version,
+                        "country": country,
+                        "document_type": document_type,
+                        "active": active,
+                        "metadata": dict(metadata or {}),
+                    }
+                )
+                written.add(document_id)
+        # Se borra después de escribir: un fallo a mitad no deja al proveedor sin cobertura.
+        for snapshot in list(collection.stream()):
+            data = snapshot.to_dict() or {}
+            if data.get("provider_id") == provider.provider_id and snapshot.id not in written:
+                collection.document(snapshot.id).delete()
 
     def list_providers(
         self,
@@ -364,45 +407,26 @@ class FirestoreCapabilityRegistry(CapabilityRegistryRepository):
         document_type: str | None = None,
         only_active: bool = True,
     ) -> tuple[ProviderRef, ...]:
-        query = self._db().collection("catalog").document(str(capability)).collection("providers")
-        if only_active:
-            query = query.where("active", "==", True)
-        results = []
-        for document in query.stream():
-            data = document.to_dict() or {}
-            # La cobertura se filtra en memoria: `*` cubre todo, como en AWS.
-            declared_countries = data.get("countries", [])
-            if country and country not in declared_countries and "*" not in declared_countries:
+        """Proveedores que cubren país y documento (`*` cubre todo), sin repetir."""
+        found: dict[str, ProviderRef] = {}
+        for row in self._stored_rows(capability):
+            if only_active and not row.get("active", True):
                 continue
-            declared_types = data.get("document_types", [])
-            if document_type and document_type not in declared_types and "*" not in declared_types:
+            if country is not None and row["country"] not in {country, "*"}:
                 continue
-            results.append(ProviderRef(document.id, str(data.get("version", "unknown"))))
-        return tuple(results)
+            if document_type is not None and row["document_type"] not in {document_type, "*"}:
+                continue
+            provider_id = str(row["provider_id"])
+            found[provider_id] = ProviderRef(provider_id, str(row["version"]))
+        return tuple(found.values())
 
     def is_registered(self, capability: Capability, provider_id: str) -> bool:
-        # `.exists` llega sin tipar desde el SDK de Firestore: se estrecha a
-        # bool aquí para no propagar `Any` fuera del adaptador.
-        snapshot = (
-            self._db()
-            .collection("catalog")
-            .document(str(capability))
-            .collection("providers")
-            .document(provider_id)
-            .get()
+        return any(
+            p.provider_id == provider_id for p in self.list_providers(capability, only_active=False)
         )
-        return bool(snapshot.exists)
 
     def is_active(self, capability: Capability, provider_id: str) -> bool:
-        snapshot = (
-            self._db()
-            .collection("catalog")
-            .document(str(capability))
-            .collection("providers")
-            .document(provider_id)
-            .get()
-        )
-        return bool(snapshot.exists and (snapshot.to_dict() or {}).get("active", False))
+        return any(p.provider_id == provider_id for p in self.list_providers(capability))
 
     def bind_tenant(
         self,
