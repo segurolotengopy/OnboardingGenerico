@@ -1,4 +1,4 @@
-"""Adaptadores de GCP: Firestore, GCS, Tink y Secret Manager.
+"""Adaptadores de GCP: Firestore, GCS y Secret Manager.
 
 La diferencia estructural con AWS, que no es cosmética:
 
@@ -36,7 +36,6 @@ from functools import partial
 from typing import Any, Final
 
 from ...config import Settings
-from ...crypto.envelope import escape_component
 from ...domain.enums import ArtifactSlot, Capability, SessionState
 from ...domain.events import AuditEvent
 from ...domain.session import OnboardingSession
@@ -45,13 +44,11 @@ from ...errors import (
     AuditSequenceConflictError,
     ConcurrencyError,
     ConfigurationError,
-    DecryptionError,
     LockAcquisitionError,
     OnboardingError,
     TenantIsolationError,
     ValidationError,
 )
-from ...ports.crypto import FieldCipher, KeyProvider
 from ...ports.object_storage import ObjectStorage, PresignedUpload
 from ...ports.provisioning import PublishedSpec
 from ...ports.repository import (
@@ -72,7 +69,6 @@ from ..session_codec import (
 from ._client import (
     firestore_client,
     firestore_transactional,
-    kms_client,
     secret_manager_client,
     signing_access_token,
     storage_client,
@@ -909,167 +905,6 @@ class GcsObjectStorage(ObjectStorage):
         return deleted, failed
 
 
-#: Valores de `CryptoKeyVersionState` que importan aquí, por si llega el entero sin nombre.
-_KMS_STATES: Final[Mapping[int, str]] = {
-    1: "ENABLED",
-    2: "DISABLED",
-    3: "DESTROYED",
-    4: "DESTROY_SCHEDULED",
-}
-#: Estados en los que el material ya no existe o tiene la destrucción programada.
-_KMS_GONE: Final[frozenset[str]] = frozenset({"DESTROYED", "DESTROY_SCHEDULED"})
-
-
-def _kms_state(state: Any) -> str:
-    """Nombre del estado de una versión, venga como enum, entero o texto."""
-    name = getattr(state, "name", None)
-    if name is not None:
-        return str(name)
-    if isinstance(state, int):
-        return _KMS_STATES.get(state, "UNKNOWN")
-    return str(state)
-
-
-def _kms_aad(tenant_id: TenantId, purpose: str) -> bytes:
-    """AAD de Cloud KMS; cifrar y descifrar usan esta misma función."""
-    return (
-        f"tenant={escape_component(tenant_id.value)}|purpose={escape_component(purpose)}"
-    ).encode()
-
-
-class TinkKeyProvider(KeyProvider):
-    """Material de clave con Tink sobre Cloud KMS.
-
-    Limitaciones documentadas que este adaptador **no** puede resolver solo:
-
-    - Tink no trae caché de material criptográfico; sin ella la latencia de
-      KMS por operación hace inviable el sistema. Por eso el contenedor lo
-      envuelve en `CachedKeyProvider`.
-    - Cloud KMS **no permite destrucción inmediata**: el valor por defecto son
-      30 días y es configurable, pero el mínimo configurable no está
-      documentado. Verificarlo antes de comprometer un SLA de borrado.
-    """
-
-    __slots__ = ("_settings",)
-
-    def __init__(self, settings: Settings) -> None:
-        self._settings = settings
-
-    def _key_name(self, tenant_id: TenantId) -> str:
-        return f"{self._settings.kms_key_alias}/cryptoKeys/tenant-{tenant_id.value}"
-
-    def data_key_for(self, tenant_id: TenantId, *, purpose: str = "field") -> tuple[bytes, bytes]:
-        import os
-
-        plaintext = os.urandom(32)
-        # El AAD de Cloud KMS: el tenant va aquí, igual que en el
-        # EncryptionContext de AWS KMS.
-        aad = _kms_aad(tenant_id, purpose)
-        response = kms_client().encrypt(
-            request={
-                "name": self._key_name(tenant_id),
-                "plaintext": plaintext,
-                "additional_authenticated_data": aad,
-            }
-        )
-        return plaintext, bytes(response.ciphertext)
-
-    def unwrap(self, tenant_id: TenantId, wrapped_key: bytes, *, purpose: str = "field") -> bytes:
-        try:
-            response = kms_client().decrypt(
-                request={
-                    "name": self._key_name(tenant_id),
-                    "ciphertext": wrapped_key,
-                    "additional_authenticated_data": _kms_aad(tenant_id, purpose),
-                }
-            )
-        except Exception as exc:
-            raise DecryptionError(
-                "no se pudo desenvolver la clave para este tenant", tenant_id=tenant_id.value
-            ) from exc
-        return bytes(response.plaintext)
-
-    def derive_key(self, tenant_id: TenantId, *, purpose: str, length: int = 32) -> bytes:
-        raise NotImplementedError(
-            "Cloud KMS no expone derivación de clave determinista. Falta decidir de dónde sale el "
-            "material estable para firma y beacons: (a) un secreto por tenant en Secret Manager, "
-            "que añade una dependencia de disponibilidad al camino de lectura; (b) una clave "
-            "envuelta persistida junto al tenant y desenvuelta al arrancar. La segunda es más "
-            "barata pero exige decidir qué pasa cuando se rota."
-        )
-
-    def rotate(self, tenant_id: TenantId) -> str:
-        response = kms_client().create_crypto_key_version(
-            request={"parent": self._key_name(tenant_id)}
-        )
-        return str(response.name).rsplit("/", 1)[-1]
-
-    def shred_tenant_key(self, tenant_id: TenantId) -> bool:
-        """Programa la destrucción. **No es inmediata**: 30 días por defecto."""
-        client = kms_client()
-        versions = client.list_crypto_key_versions(request={"parent": self._key_name(tenant_id)})
-        destroyed = 0
-        for version in versions:
-            # Una versión deshabilitada se puede volver a habilitar: también se destruye.
-            if _kms_state(version.state) in {"ENABLED", "DISABLED"}:
-                client.destroy_crypto_key_version(request={"name": version.name})
-                destroyed += 1
-        return destroyed > 0
-
-    def is_shredded(self, tenant_id: TenantId) -> bool:
-        client = kms_client()
-        versions = list(
-            client.list_crypto_key_versions(request={"parent": self._key_name(tenant_id)})
-        )
-        # Sin versiones no hubo destrucción que comprobar.
-        return bool(versions) and all(_kms_state(v.state) in _KMS_GONE for v in versions)
-
-
-class TinkFieldCipher(FieldCipher):
-    """Cifrado por atributo con Tink.
-
-    **No hay equivalente del AWS Database Encryption SDK.** Tink cubre el
-    cifrado de sobre y el AAD, pero no la firma del registro completo, ni los
-    atributos firmados-pero-no-cifrados, ni los *searchable encryption
-    beacons*. Los beacons se reimplementan como HMAC determinista con clave
-    por tenant, asumiendo el análisis de fuga de frecuencia.
-    """
-
-    __slots__ = ("_keys", "_settings")
-
-    def __init__(self, settings: Settings, key_provider: KeyProvider) -> None:
-        self._settings = settings
-        self._keys = key_provider
-
-    def encrypt_item(
-        self, tenant_id: TenantId, item: Mapping[str, Any], *, record_id: str | None = None
-    ) -> dict[str, Any]:
-        raise NotImplementedError(
-            "Falta decidir cómo se firma el registro completo, que Tink no cubre. Las opciones "
-            "son: (a) firmar el documento entero con una clave MAC por tenant, lo que obliga a "
-            "reescribir la firma en cada actualización parcial; (b) firmar por campo, que "
-            "multiplica el tamaño del documento. La primera opción choca con las escrituras "
-            "parciales de Firestore, que son el patrón normal aquí."
-        )
-
-    def decrypt_item(
-        self, tenant_id: TenantId, item: Mapping[str, Any], *, record_id: str | None = None
-    ) -> dict[str, Any]:
-        raise NotImplementedError(
-            "Simétrico a encrypt_item: depende de la misma decisión sobre la firma del registro."
-        )
-
-    def beacon(self, tenant_id: TenantId, field_name: str, value: str) -> str:
-        import hashlib
-        import hmac
-
-        key = self._keys.derive_key(tenant_id, purpose="beacon")
-        # Igual que en `EnvelopeFieldCipher.beacon`: solo se escapa el nombre.
-        message = f"{escape_component(field_name)}={value}"
-        digest = hmac.new(key, message.encode(), hashlib.sha256).hexdigest()
-        return f"{tenant_id.value}#{digest[:32]}"
-
-
 class SecretManagerProvider(SecretsProvider):
     """Secretos en GCP Secret Manager.
 
@@ -1119,6 +954,4 @@ __all__ = [
     "FirestoreSessionRepository",
     "GcsObjectStorage",
     "SecretManagerProvider",
-    "TinkFieldCipher",
-    "TinkKeyProvider",
 ]

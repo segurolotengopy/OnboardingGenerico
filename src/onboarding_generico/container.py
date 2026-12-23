@@ -18,6 +18,7 @@ from typing import Any
 
 from .composer.compiler import FlowCompiler
 from .composer.registry import FlowSpecRegistry
+from .composer.spec_loading import load_published_specs
 from .composer.validator import CapabilityCatalog, FlowSpecValidator
 from .config import Settings, load_settings
 from .crypto.envelope import EnvelopeCipher, EnvelopeFieldCipher, LocalKeyProvider, SystemRandom
@@ -318,7 +319,10 @@ def build_gcp_container(settings: Settings) -> Container:
       existe equivalente de `dynamodb:LeadingKeys`.
     - La saga usa el patrón de persistir y relanzar para las esperas largas.
     """
+    from .adapters.aead import AesGcmFieldCipher
     from .adapters.gcp.ai import ClaudeOnVertexLlm, DocumentAiOcr
+    from .adapters.gcp.field_crypto import FirestoreKeyProvider
+    from .adapters.gcp.human_review import FirestoreHumanReview
     from .adapters.gcp.orchestration import CloudWorkflowsSaga, PubSubBus
     from .adapters.gcp.persistence import (
         FirestoreCapabilityRegistry,
@@ -328,15 +332,12 @@ def build_gcp_container(settings: Settings) -> Container:
         FirestoreSessionRepository,
         GcsObjectStorage,
         SecretManagerProvider,
-        TinkFieldCipher,
-        TinkKeyProvider,
     )
-    from .adapters.inmemory import (
-        InMemoryAuthorizationProvider,
-        InMemoryConfigProvider,
-        InMemoryHumanReview,
-        InMemoryTelemetry,
+    from .adapters.gcp.tenant_config import (
+        FirestoreAuthorizationProvider,
+        FirestoreConfigProvider,
     )
+    from .adapters.inmemory import InMemoryTelemetry
     from .adapters.providers.cv_providers import InsightFaceMatch, OpenCvAlignment, TruForForgery
     from .adapters.providers.local_mrz import LocalMrzReader
     from .adapters.providers.saas_liveness_client import SaasLivenessClient
@@ -345,36 +346,41 @@ def build_gcp_container(settings: Settings) -> Container:
         ttl_seconds=float(settings.key_cache_ttl_seconds),
         max_entries=settings.key_cache_max_entries,
     )
-    keys: Any = CachedKeyProvider(TinkKeyProvider(settings), key_cache)
+    config = FirestoreConfigProvider(settings)
+    # Sin `CachedKeyProvider`: el proveedor usa esta misma caché, la que la purga invalida.
+    keys: Any = FirestoreKeyProvider(settings, key_cache, config)
+    field_policy = default_policy()
+    ocr = DocumentAiOcr(settings)
+    flow_specs = FirestoreFlowSpecRepository(settings)
 
     return Container(
         settings=settings,
         logger=get_logger("container", redact_pii=settings.redact_pii),
         sessions=FirestoreSessionRepository(settings),
         capabilities=FirestoreCapabilityRegistry(settings),
-        flow_specs=FirestoreFlowSpecRepository(settings),
+        flow_specs=flow_specs,
         locks=FirestoreMutexLock(settings),
         idempotency=FirestoreIdempotencyStore(settings),
         storage=GcsObjectStorage(settings),
         keys=keys,
-        cipher=TinkFieldCipher(settings, keys),
-        field_policy=default_policy(),
+        cipher=AesGcmFieldCipher(keys, field_policy),
+        field_policy=field_policy,
         key_cache=key_cache,
-        config=InMemoryConfigProvider(),
+        config=config,
         secrets=SecretManagerProvider(settings),
-        authorization=InMemoryAuthorizationProvider(),
-        ocr=DocumentAiOcr(settings),
-        mrz=LocalMrzReader(),
+        authorization=FirestoreAuthorizationProvider(settings),
+        ocr=ocr,
+        mrz=LocalMrzReader(ocr),
         alignment=OpenCvAlignment(),
         forgery=TruForForgery(),
         face_match=InsightFaceMatch(),
         liveness=SaasLivenessClient(settings),
         llm=ClaudeOnVertexLlm(settings),
         saga=CloudWorkflowsSaga(settings),
-        human_review=InMemoryHumanReview(),
+        human_review=FirestoreHumanReview(settings),
         events=PubSubBus(settings),
         telemetry=InMemoryTelemetry(),
-        spec_registry=FlowSpecRegistry(),
+        spec_registry=load_published_specs(flow_specs.published()),
         validator=FlowSpecValidator(CapabilityCatalog()),
         compiler=FlowCompiler(),
     )

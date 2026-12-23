@@ -22,9 +22,9 @@ class KeyProvider(abc.ABC):
     """Proveedor de material de clave por tenant.
 
     En AWS lo implementa el *hierarchical keyring* con su tabla de branch
-    keys; en GCP, Cloud KMS con Tink. En ambos casos el material derivado se
-    cachea en proceso (ver `crypto.material_cache`), porque una llamada a KMS
-    por operación hace inviable la latencia del sistema.
+    keys; en GCP, claves en Firestore envueltas por Cloud KMS. En ambos casos el
+    material derivado se cachea en proceso (ver `crypto.material_cache`), porque
+    una llamada a KMS por operación hace inviable la latencia del sistema.
     """
 
     @abc.abstractmethod

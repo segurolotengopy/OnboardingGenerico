@@ -323,8 +323,9 @@ def test_gcp_point_in_time_recovery_is_disabled_everywhere() -> None:
 
 
 def test_gcp_resource_names_are_the_ones_the_code_builds() -> None:
-    persistence = _read(_GCP_ADAPTERS / "persistence.py")
-    assert 'f"{self._settings.kms_key_alias}/cryptoKeys/tenant-{tenant_id.value}"' in persistence
+    field_crypto = _read(_GCP_ADAPTERS / "field_crypto.py")
+    assert "ring = self._settings.kms_key_alias" in field_crypto
+    assert 'f"{ring}/cryptoKeys/tenant-{tenant_id.value}"' in field_crypto
     tenant_key = _block(_gcp("kms"), 'resource "google_kms_crypto_key" "tenant"')
     assert _attribute(tenant_key, "name") == '"tenant-${each.key}"'
     compute = _gcp("compute")
