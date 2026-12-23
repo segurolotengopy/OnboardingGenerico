@@ -98,6 +98,18 @@ locals {
     cost_center         = var.cost_center
   }
 
+  # Funciones de los pasos de la saga. Sus manejadores aun no existen: con la saga
+  # encendida y sin declararlas se usa el ARN que les corresponderia por nombre.
+  aws_saga_function_arns = {
+    for name in [
+      "plan-resolver", "preprocess", "ocr", "field-extraction", "face-match", "liveness",
+      "risk-scoring", "human-review-dispatch", "decision-recorder",
+      ] : name => try(
+      module.aws_compute[0].function_arns[name],
+      "arn:aws:lambda:${var.aws_region}:${data.aws_caller_identity.current.account_id}:function:og-${var.env}-${name}",
+    )
+  }
+
   # ARN construido a mano para romper la dependencia circular entre
   # observability (que lo vigila) y orchestration (que publica en el bus).
   parent_state_machine_arn = "arn:aws:states:${var.aws_region}:${data.aws_caller_identity.current.account_id}:stateMachine:og-${var.env}-onboarding-saga"
@@ -188,7 +200,8 @@ module "aws_identity" {
   env        = var.env
   aws_region = var.aws_region
 
-  pre_token_generation_lambda_arn = try(module.aws_compute[0].function_arns["pre-token-generation"], null)
+  pre_token_generation_lambda_arn = module.aws_compute[0].identity_trigger_function_arns["pre-token-generation"]
+  tenant_ids                      = toset(keys(var.tenants))
 
   tenant_table_arns  = [module.aws_data[0].core_table_arn]
   tenant_bucket_arns = module.aws_storage[0].tenant_scoped_bucket_arns
@@ -226,8 +239,20 @@ module "aws_compute" {
   documents_bucket_arn   = module.aws_storage[0].documents_bucket_arn
   biometrics_bucket_name = module.aws_storage[0].biometrics_bucket_name
   biometrics_bucket_arn  = module.aws_storage[0].biometrics_bucket_arn
-  staging_bucket_arn     = module.aws_storage[0].staging_bucket_arn
-  evidence_bucket_arn    = module.aws_storage[0].evidence_bucket_arn
+  specs_bucket_name      = module.aws_storage[0].specs_bucket_name
+  specs_bucket_arn       = module.aws_storage[0].specs_bucket_arn
+
+  cognito_user_pool_id       = module.aws_identity[0].user_pool_id
+  cognito_allowed_client_ids = values(module.aws_identity[0].tenant_client_ids)
+
+  event_bus_name = module.aws_observability[0].event_bus_name
+  event_bus_arn  = module.aws_observability[0].event_bus_arn
+
+  tenant_ids                = keys(var.tenants)
+  dedicated_tenant_key_arns = module.aws_kms[0].tenant_key_arns
+
+  enable_saga       = var.aws_enable_saga
+  state_machine_arn = var.aws_enable_saga ? local.parent_state_machine_arn : null
 
   platform_kms_key_arn = module.aws_kms[0].platform_key_arn
 }
@@ -237,7 +262,8 @@ module "aws_observability" {
   source = "../../modules/aws/observability"
 
   env                      = var.env
-  parent_state_machine_arn = local.parent_state_machine_arn
+  enable_saga              = var.aws_enable_saga
+  parent_state_machine_arn = var.aws_enable_saga ? local.parent_state_machine_arn : null
   core_table_name          = module.aws_data[0].core_table_name
   api_name                 = "og-${var.env}-api"
   api_stage_name           = "v1"
@@ -249,22 +275,23 @@ module "aws_observability" {
 }
 
 module "aws_orchestration" {
-  count  = local.deploy_aws ? 1 : 0
+  # Primer despliegue sin orquestador.
+  count  = local.deploy_aws && var.aws_enable_saga ? 1 : 0
   source = "../../modules/aws/orchestration"
 
   env = var.env
 
-  plan_resolver_function_arn         = module.aws_compute[0].function_arns["plan-resolver"]
-  preprocess_function_arn            = module.aws_compute[0].function_arns["preprocess"]
-  ocr_function_arn                   = module.aws_compute[0].function_arns["ocr"]
-  field_extraction_function_arn      = module.aws_compute[0].function_arns["field-extraction"]
-  face_match_function_arn            = module.aws_compute[0].function_arns["face-match"]
-  liveness_function_arn              = module.aws_compute[0].function_arns["liveness"]
-  risk_scoring_function_arn          = module.aws_compute[0].function_arns["risk-scoring"]
-  human_review_dispatch_function_arn = module.aws_compute[0].function_arns["human-review-dispatch"]
-  decision_recorder_function_arn     = module.aws_compute[0].function_arns["decision-recorder"]
+  plan_resolver_function_arn         = local.aws_saga_function_arns["plan-resolver"]
+  preprocess_function_arn            = local.aws_saga_function_arns["preprocess"]
+  ocr_function_arn                   = local.aws_saga_function_arns["ocr"]
+  field_extraction_function_arn      = local.aws_saga_function_arns["field-extraction"]
+  face_match_function_arn            = local.aws_saga_function_arns["face-match"]
+  liveness_function_arn              = local.aws_saga_function_arns["liveness"]
+  risk_scoring_function_arn          = local.aws_saga_function_arns["risk-scoring"]
+  human_review_dispatch_function_arn = local.aws_saga_function_arns["human-review-dispatch"]
+  decision_recorder_function_arn     = local.aws_saga_function_arns["decision-recorder"]
 
-  invokable_function_arns = values(module.aws_compute[0].function_arns)
+  invokable_function_arns = values(local.aws_saga_function_arns)
   event_bus_arn           = module.aws_observability[0].event_bus_arn
   event_bus_name          = module.aws_observability[0].event_bus_name
 
@@ -287,13 +314,8 @@ module "aws_api" {
   api_function_arn        = module.aws_compute[0].function_arns["api"]
   api_function_invoke_arn = module.aws_compute[0].function_invoke_arns["api"]
 
-  start_execution_role_arn         = module.aws_orchestration[0].apigw_start_execution_role_arn
-  start_execution_request_template = module.aws_orchestration[0].start_execution_request_template
-
-  tenant_usage_plans = var.aws_tenant_usage_plans
-  # Cache corta: ahorra invocaciones sin retrasar demasiado la revocacion de un
-  # token comprometido.
-  authorizer_cache_ttl_seconds = 60
+  tenant_usage_plans           = var.aws_tenant_usage_plans
+  authorizer_cache_ttl_seconds = 0 # sin cache: la revocacion rige en la peticion siguiente
   enable_waf                   = true
   log_retention_days           = 400
 }
@@ -308,13 +330,15 @@ module "aws_gdpr" {
 
   purge_function_arn       = module.aws_compute[0].function_arns["gdpr-purge"]
   purge_function_name      = module.aws_compute[0].function_names["gdpr-purge"]
-  purge_function_role_name = module.aws_compute[0].execution_role_name
+  purge_function_role_name = module.aws_compute[0].execution_role_names["gdpr-purge"]
 
-  erasable_bucket_arns = module.aws_storage[0].tenant_scoped_bucket_arns
-  evidence_bucket_arn  = module.aws_storage[0].evidence_bucket_arn
-  tenant_kms_key_arns  = values(module.aws_kms[0].tenant_key_arns)
+  erasable_bucket_arns = [
+    module.aws_storage[0].documents_bucket_arn,
+    module.aws_storage[0].biometrics_bucket_arn,
+  ]
+  keystore_table_arn  = module.aws_data[0].keystore_table_arn
+  tenant_kms_key_arns = values(module.aws_kms[0].tenant_key_arns)
 
-  event_bus_arn    = module.aws_observability[0].event_bus_arn
   alarms_topic_arn = module.aws_observability[0].alarms_topic_arn
   kms_key_arn      = module.aws_kms[0].platform_key_arn
 

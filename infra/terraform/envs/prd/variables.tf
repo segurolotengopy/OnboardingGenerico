@@ -51,6 +51,12 @@ variable "alarm_email_subscriptions" {
 # AWS
 # ---------------------------------------------------------------------------
 
+variable "aws_enable_saga" {
+  description = "Crea el orquestador de AWS (Step Functions). Apagado: el primer despliegue va sin el."
+  type        = bool
+  default     = false
+}
+
 variable "aws_region" {
   description = "Region de AWS del entorno."
   type        = string

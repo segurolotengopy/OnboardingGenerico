@@ -4,8 +4,15 @@ variable "env" {
 }
 
 variable "parent_state_machine_arn" {
-  description = "ARN de la maquina de estado Standard que orquesta la saga, para las alarmas y el panel."
+  description = "ARN de la maquina de estado Standard que orquesta la saga, para las alarmas y el panel. Solo se usa con enable_saga."
   type        = string
+  default     = null
+}
+
+variable "enable_saga" {
+  description = "Crea las alarmas y el grafico de la saga."
+  type        = bool
+  default     = false
 }
 
 variable "core_table_name" {

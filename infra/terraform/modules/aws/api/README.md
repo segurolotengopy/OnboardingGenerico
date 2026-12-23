@@ -5,12 +5,11 @@
 - **API REST** `og-{env}-api` con endpoint regional.
 - **Lambda Authorizer** de tipo `REQUEST` sobre la cabecera `Authorization`, con TTL de cache
   parametrizable.
-- **`POST /v1/onboarding/cases`** con integracion **directa** a `states:action/StartExecution` mediante
-  plantilla VTL. Sin Lambda intermedia.
-- **`ANY /v1/{proxy+}`** con integracion `AWS_PROXY` hacia la funcion de consulta y administracion.
-- **Validador de peticion** y modelo JSON Schema que **rechaza `additionalProperties`**, de modo que
-  nadie pueda colar un `tenantId` en el cuerpo.
-- **Etapa** con logs de acceso en formato JSON que incluyen `tenantId`, y `method_settings` con
+- **Las rutas de `api/openapi.yaml`**, todas con `AWS_PROXY` hacia `api_sessions`: `POST /sessions`,
+  `POST /sessions/{sessionId}/{artifacts,liveness,selfie,decision}`, `POST /reviews:next` y
+  `POST /reviews:resolve`, con autorizador y clave de API; `GET /healthz` sin ninguno de los dos. La
+  etapa se llama `v1`, asi que la ruta publica es `/v1/sessions`.
+- **Etapa** con logs de acceso en formato JSON que incluyen `tenant_id`, y `method_settings` con
   throttling.
 - **Un plan de uso y una clave de API por tenant**, con cuota y throttling por tier.
 - **WAFv2 opcional** con el conjunto de reglas comunes de AWS y limite de tasa por IP.
@@ -26,8 +25,6 @@ module "api" {
   api_function_arn        = module.compute.function_arns["api"]
   api_function_invoke_arn = module.compute.function_invoke_arns["api"]
 
-  start_execution_role_arn         = module.orchestration.apigw_start_execution_role_arn
-  start_execution_request_template = module.orchestration.start_execution_request_template
 
   tenant_usage_plans = {
     "acme"   = { tier = "premium",  rate_limit = 100, burst_limit = 200, quota_limit = 500000 }
@@ -40,11 +37,10 @@ module "api" {
 
 ## Advertencias
 
-- 🔴 **El tenant jamas se toma del cuerpo de la peticion.** Sale de `$context.authorizer.tenantId`. El
-  modelo de entrada declara `additionalProperties: false` precisamente para que un `tenantId` enviado
-  por el cliente sea rechazado, no ignorado.
-- **La cache del autorizador retrasa la revocacion.** Un token revocado sigue siendo aceptado hasta que
-  expira la entrada de cache. En eKYC, prefiera un TTL bajo o cero y absorba el coste de invocacion.
+- 🔴 **El tenant jamas se toma del cuerpo de la peticion.** Sale del contexto del autorizador
+  (`tenant_id`). La validacion del cuerpo la hace la aplicacion.
+- **La cache del autorizador esta apagada** (TTL 0): la revocacion rige en la peticion siguiente, a
+  cambio de una invocacion del autorizador por peticion.
 - **Mantenga el autorizador delgado.** GCP API Gateway solo admite autenticacion declarativa (claves de
   API, JWT contra emisores configurados, cuentas de servicio); **no ejecuta codigo arbitrario por
   peticion**. Si la logica de autorizacion se cablea en este Lambda, no habra adaptador equivalente en

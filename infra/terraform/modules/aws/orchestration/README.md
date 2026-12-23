@@ -1,5 +1,8 @@
 # Modulo `aws/orchestration`
 
+**Apagada por defecto** (`aws_enable_saga = false` en los entornos): el primer despliegue va sin
+orquestador. Faltan los manejadores de sus pasos en `handlers/aws/lambda_handlers.py`.
+
 ## Que crea
 
 - **`og-{env}-onboarding-saga`** — maquina de estado **Standard** (padre). Resuelve el plan de pasos
@@ -8,8 +11,8 @@
 - **`og-{env}-extraction-express`** — hijo **Express**: preprocesado, OCR generico y extraccion de
   campos con modelo multimodal.
 - **`og-{env}-biometrics-express`** — hijo **Express**: comparacion facial y vivacidad en paralelo.
-- Log groups con retencion parametrizada, roles de ejecucion de menor privilegio y el rol que usa
-  API Gateway para llamar a `StartExecution` sin Lambda intermedia.
+- Log groups con retencion parametrizada y roles de ejecucion de menor privilegio. No hay ruta directa
+  desde API Gateway: la saga la arranca la aplicacion.
 
 Las definiciones ASL se generan con `jsonencode()` sobre estructuras HCL: quedan versionadas junto al
 resto de la configuracion y se pueden componer con variables.
@@ -65,6 +68,3 @@ module "orchestration" {
   de EventBridge. Si faltan, el estado se queda esperando indefinidamente sin un error claro.
 - **No cite porcentajes de ahorro genericos.** El ahorro del patron anidado depende del numero de
   transiciones del padre y de la duracion media de los hijos. Calculelo con sus propios numeros.
-- El nombre de ejecucion se deriva de `$context.requestId` en la plantilla VTL: es unico y da
-  idempotencia natural ante reintentos del cliente, ya que `StartExecution` con el mismo nombre y la
-  misma entrada no crea una segunda ejecucion.

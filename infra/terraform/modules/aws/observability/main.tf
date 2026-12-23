@@ -87,6 +87,8 @@ resource "aws_sns_topic_subscription" "alarms" {
 # ---------------------------------------------------------------------------
 
 resource "aws_cloudwatch_metric_alarm" "saga_failures" {
+  count = var.enable_saga ? 1 : 0
+
   alarm_name          = "${local.name}-saga-executions-failed"
   alarm_description   = "Ejecuciones fallidas de la saga de onboarding. Cada fallo es un caso de cliente que no avanzo."
   namespace           = "AWS/States"
@@ -109,6 +111,8 @@ resource "aws_cloudwatch_metric_alarm" "saga_failures" {
 }
 
 resource "aws_cloudwatch_metric_alarm" "saga_timeouts" {
+  count = var.enable_saga ? 1 : 0
+
   alarm_name          = "${local.name}-saga-executions-timed-out"
   alarm_description   = "Ejecuciones de la saga que agotaron su tiempo. Suele indicar revisiones manuales sin atender."
   namespace           = "AWS/States"
@@ -268,7 +272,7 @@ resource "aws_cloudwatch_dashboard" "main" {
   dashboard_name = "${local.name}-onboarding"
 
   dashboard_body = jsonencode({
-    widgets = [
+    widgets = concat(var.enable_saga ? [
       {
         type   = "metric"
         x      = 0
@@ -288,7 +292,8 @@ resource "aws_cloudwatch_dashboard" "main" {
             [".", "ExecutionsTimedOut", ".", "."],
           ]
         }
-      },
+      }
+      ] : [], [
       {
         type   = "metric"
         x      = 12
@@ -344,6 +349,6 @@ resource "aws_cloudwatch_dashboard" "main" {
           ]
         }
       },
-    ]
+    ])
   })
 }

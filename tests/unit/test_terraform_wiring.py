@@ -439,3 +439,338 @@ def test_gcp_purge_key_grants_have_keys_known_at_plan_time() -> None:
     for env in _ENVS:
         passed = _attribute(_env_module(env, "gcp_gdpr"), "tenant_key_ids")
         assert passed == "module.gcp_kms[0].tenant_key_ids", env
+
+
+# ---------------------------------------------------------------------------
+# AWS: despliegue sin orquestador
+# ---------------------------------------------------------------------------
+
+_AWS = _TERRAFORM / "modules" / "aws"
+_SRC = _ROOT / "src" / "onboarding_generico"
+_HANDLERS = _SRC / "handlers" / "aws" / "lambda_handlers.py"
+_HANDLER_PREFIX = "onboarding_generico.handlers.aws.lambda_handlers."
+
+_COMMON_AWS_VARIABLES = frozenset(
+    f"OG_{name}"
+    for name in (
+        "ENVIRONMENT",
+        "CLOUD_PROVIDER",
+        "REGION",
+        "LOG_LEVEL",
+        "SERVICE_NAME",
+        "ARTIFACT_BUCKET",
+        "BIOMETRICS_BUCKET",
+        "STORAGE_KMS_KEY_ARN",
+    )
+)
+#: Lo que cada función recibe además de lo común.
+_AWS_FUNCTION_VARIABLES = {
+    "authorizer": {"OG_COGNITO_USER_POOL_ID", "OG_COGNITO_ALLOWED_CLIENT_IDS"},
+    "api": {
+        "OG_SPECS_BUCKET",
+        "OG_EVENT_BUS_NAME",
+        "OG_DEDICATED_KEY_TENANTS",
+        "OG_STATE_MACHINE_ARN",
+    },
+    "gdpr-purge": {"OG_TENANT_IDS", "OG_DEDICATED_KEY_TENANTS"},
+}
+
+
+def _aws(module: str, name: str = "main.tf") -> str:
+    return _read(_AWS / module / name)
+
+
+def _handler_variables() -> set[str]:
+    """Variables que los manejadores leen directamente del entorno."""
+    return set(re.findall(r'os\.environ\.get\("(OG_[A-Z_]+)"', _read(_HANDLERS)))
+
+
+def _function_environment() -> dict[str, set[str]]:
+    block = _block(_aws("compute"), "function_environment =")
+    found: dict[str, set[str]] = {}
+    matches = list(re.finditer(r'(?m)^\s*"([a-z-]+)" = ', block))
+    for index, match in enumerate(matches):
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(block)
+        found[match.group(1)] = set(re.findall(r"\b(OG_[A-Z_]+)\s*=", block[match.end() : end]))
+    return found
+
+
+def _policy_actions(module: str, document: str) -> set[str]:
+    body = _block(_aws(module), f'data "aws_iam_policy_document" "{document}"')
+    lists = re.findall(r"(?m)^\s*actions\s*=\s*\[([^\]]*)\]", body)
+    return {action for chunk in lists for action in re.findall(r'"([\w-]+:[\w*]+)"', chunk)}
+
+
+def test_aws_each_function_receives_exactly_its_variables() -> None:
+    assert set(_common_environment_keys()) == _COMMON_AWS_VARIABLES
+    assert _function_environment() == _AWS_FUNCTION_VARIABLES
+    passed = _COMMON_AWS_VARIABLES.union(*_AWS_FUNCTION_VARIABLES.values())
+    unknown = passed - _config_variables() - _handler_variables()
+    assert unknown == set(), f"Terraform pasa variables que el código no lee: {unknown}"
+    zip_function = _block(_aws("compute"), 'resource "aws_lambda_function" "zip"')
+    assert "local.function_environment[each.key]" in zip_function
+    trigger = _block(_aws("compute"), 'resource "aws_lambda_function" "identity_trigger"')
+    assert "function_environment" not in trigger
+
+
+@pytest.mark.parametrize("env", _ENVS)
+def test_aws_declared_handlers_exist(env: str) -> None:
+    example = _read(_TERRAFORM / "envs" / env / "terraform.tfvars.example")
+    functions = _block(example, "aws_zip_functions =")
+    declared = dict(re.findall(r'"([a-z-]+)" = \{[^}]*?handler\s*=\s*"([^"]+)"', functions))
+    assert set(declared) == {"pre-token-generation", "authorizer", "api", "gdpr-purge"}
+    defined = set(re.findall(r"(?m)^def (\w+)\(event", _read(_HANDLERS)))
+    for name, handler in declared.items():
+        assert handler.startswith(_HANDLER_PREFIX), (env, name)
+        assert handler.removeprefix(_HANDLER_PREFIX) in defined, (env, name)
+    assert re.search(r"(?m)^aws_container_functions = \{\}", example), env
+
+
+def test_aws_authorizer_context_is_tenant_id() -> None:
+    assert '{"tenant_id": identity.tenant_id.value' in _read(_HANDLERS)
+    everything = "".join(_read(path) for path in sorted(_AWS.rglob("*.tf")))
+    assert set(re.findall(r"\$context\.authorizer\.(\w+)", everything)) == {"tenant_id"}
+
+
+def test_aws_routes_are_the_ones_of_the_contract() -> None:
+    contract = (_ROOT / "api" / "openapi.yaml").read_text(encoding="utf-8")
+    paths = set(re.findall(r"(?m)^  (/\S+):$", contract))
+    api = _aws("api")
+    roots = re.findall(r'"([^"]+)"', _block(api, 'resource "aws_api_gateway_resource" "root"'))
+    actions = re.findall(r'"(\w+)"', re.search(r"session_actions = toset\((.*)\)", api)[1])
+    declared = {f"/{root}" for root in roots} | {f"/sessions/{{sessionId}}/{a}" for a in actions}
+    assert declared == paths
+    assert "onboarding" not in _block(api, 'resource "aws_api_gateway_resource" "root"')
+    assert "{proxy+}" not in api and 'path_part   = "v1"' not in api
+    post = _block(api, 'resource "aws_api_gateway_method" "post"')
+    assert _attribute(post, "authorization") == '"CUSTOM"'
+    health = _block(api, 'resource "aws_api_gateway_method" "health"')
+    assert _attribute(health, "authorization") == '"NONE"'
+    assert _attribute(health, "http_method") == '"GET"'
+    assert 'root["healthz"]' in _attribute(health, "resource_id")
+    # Ningún otro método queda sin autorizador.
+    assert api.count('"NONE"') == 1
+
+
+def test_aws_authorizer_cache_is_disabled() -> None:
+    variable = _block(_aws("api", "variables.tf"), 'variable "authorizer_cache_ttl_seconds"')
+    assert _attribute(variable, "default") == "0"
+    for env in _ENVS:
+        value = _attribute(_env_module(env, "aws_api"), "authorizer_cache_ttl_seconds")
+        assert value.split()[0] == "0", env
+
+
+def test_aws_machine_to_machine_identity() -> None:
+    identity = _aws("identity")
+    client = _block(identity, 'resource "aws_cognito_user_pool_client" "tenant"')
+    assert _attribute(client, "for_each") == "var.tenant_ids"
+    assert _attribute(client, "allowed_oauth_flows") == '["client_credentials"]'
+    assert 'resource "aws_cognito_user_pool_domain"' in identity
+    assert 'resource "aws_cognito_resource_server"' in identity
+    pool = _block(identity, 'resource "aws_cognito_user_pool" "this"')
+    trigger = _block(pool, "pre_token_generation_config")
+    assert _attribute(trigger, "lambda_version") == '"V3_0"'
+    for env in _ENVS:
+        body = _env_module(env, "aws_identity")
+        assert _attribute(body, "pre_token_generation_lambda_arn") == (
+            'module.aws_compute[0].identity_trigger_function_arns["pre-token-generation"]'
+        )
+        compute = _env_module(env, "aws_compute")
+        assert _attribute(compute, "cognito_allowed_client_ids") == (
+            "values(module.aws_identity[0].tenant_client_ids)"
+        )
+
+
+def test_aws_keystore_has_no_point_in_time_recovery() -> None:
+    keystore = _block(_aws("data"), 'resource "aws_dynamodb_table" "keystore"')
+    assert _attribute(_block(keystore, "point_in_time_recovery"), "enabled") == "false"
+
+
+def test_aws_grants_use_the_encryption_context_subset() -> None:
+    everything = "".join(_read(path) for path in sorted(_AWS.rglob("*.tf")))
+    assert "encryption_context_equals" not in everything
+    grant = _block(_aws("kms"), 'resource "aws_kms_grant" "tenant_data_access"')
+    assert "encryption_context_subset" in grant
+
+
+def test_aws_only_dedicated_tenants_get_a_key() -> None:
+    kms = _aws("kms")
+    tiers = re.search(r"contains\(\[([^\]]*)\], lower\(v\.tier\)\)", kms)
+    assert tiers
+    code = _read(_SRC / "adapters" / "aws" / "tenant_config.py")
+    expected = re.search(r"DEDICATED_TIERS.*?frozenset\(\{([^}]*)\}\)", code)
+    assert expected
+    assert set(re.findall(r'"(\w+)"', tiers[1])) == set(re.findall(r'"(\w+)"', expected[1]))
+    for header in (
+        'data "aws_iam_policy_document" "tenant_key"',
+        'resource "aws_kms_key" "tenant"',
+        'resource "aws_kms_alias" "tenant"',
+    ):
+        assert _attribute(_block(kms, header), "for_each") == "local.dedicated_tenants", header
+    grant = _block(kms, 'resource "aws_kms_grant" "tenant_data_access"')
+    assert "in local.dedicated_tenants" in _attribute(grant, "for_each")
+    alias = _block(kms, 'resource "aws_kms_alias" "tenant"')
+    assert _attribute(alias, "name") == '"alias/${local.name}-tenant-${each.key}"'
+
+
+@pytest.mark.parametrize(
+    ("module", "document", "actions"),
+    [
+        ("compute", "base", {"kms:Decrypt"}),
+        ("compute", "pre_token_generation", {"dynamodb:GetItem"}),
+        ("compute", "authorizer", {"dynamodb:GetItem"}),
+        (
+            "compute",
+            "gdpr_purge",
+            {"dynamodb:PutItem", "dynamodb:DeleteItem", "kms:GenerateDataKey", "kms:DescribeKey"},
+        ),
+        (
+            "compute",
+            "api",
+            {
+                "dynamodb:GetItem",
+                "dynamodb:PutItem",
+                "dynamodb:UpdateItem",
+                "dynamodb:Query",
+                "dynamodb:ConditionCheckItem",
+                "kms:Decrypt",
+                "kms:GenerateDataKey",
+                "kms:DescribeKey",
+                "s3:GetObject",
+                "s3:GetObjectVersion",
+                "s3:PutObject",
+                "s3:DeleteObject",
+                "s3:DeleteObjectVersion",
+                "s3:ListBucket",
+                "s3:ListBucketVersions",
+                "events:PutEvents",
+                "textract:DetectDocumentText",
+                "rekognition:CompareFaces",
+                "rekognition:CreateFaceLivenessSession",
+                "rekognition:GetFaceLivenessSessionResults",
+                "bedrock:InvokeModel",
+                "states:SendTaskSuccess",
+            },
+        ),
+        (
+            "gdpr",
+            "purge",
+            {
+                "dynamodb:DescribeStream",
+                "dynamodb:GetRecords",
+                "dynamodb:GetShardIterator",
+                "dynamodb:ListStreams",
+                "dynamodb:GetItem",
+                "dynamodb:Query",
+                "dynamodb:PutItem",
+                "dynamodb:UpdateItem",
+                "dynamodb:DeleteItem",
+                "s3:DeleteObjectVersion",
+                "s3:ListBucketVersions",
+                "kms:ScheduleKeyDeletion",
+                "kms:DescribeKey",
+                "sqs:SendMessage",
+            },
+        ),
+    ],
+)
+def test_aws_each_policy_grants_exactly_what_the_code_calls(
+    module: str, document: str, actions: set[str]
+) -> None:
+    assert _policy_actions(module, document) == actions
+
+
+def test_aws_each_function_has_its_own_role_and_policy() -> None:
+    compute = _aws("compute")
+    policies = _block(compute, "function_policies =")
+    assert dict(re.findall(r'"([a-z-]+)"\s+= data\.aws_iam_policy_document\.(\w+)', policies)) == {
+        "pre-token-generation": "pre_token_generation",
+        "authorizer": "authorizer",
+        "api": "api",
+        "gdpr-purge": "gdpr_purge",
+    }
+    role = _block(compute, 'resource "aws_iam_role" "execution"')
+    assert _attribute(role, "for_each") == "local.function_keys"
+    for env in _ENVS:
+        passed = _attribute(_env_module(env, "aws_gdpr"), "purge_function_role_name")
+        assert passed == 'module.aws_compute[0].execution_role_names["gdpr-purge"]', env
+
+
+def test_aws_only_the_purge_can_destroy_dedicated_keys() -> None:
+    holders = [
+        path.parent.name
+        for path in sorted(_AWS.rglob("main.tf"))
+        if path.parent.name != "kms" and "kms:ScheduleKeyDeletion" in _read(path)
+    ]
+    assert holders == ["gdpr"]
+    purge = _block(_aws("gdpr"), 'data "aws_iam_policy_document" "purge"')
+    statement = purge[purge.index('"ScheduleTenantKeyDestruction"') :]
+    assert _attribute(statement, "resources") == "var.tenant_kms_key_arns"
+    for env in _ENVS:
+        passed = _attribute(_env_module(env, "aws_gdpr"), "tenant_kms_key_arns")
+        assert passed == "values(module.aws_kms[0].tenant_key_arns)", env
+
+
+def test_aws_dedicated_key_use_is_bound_to_its_tenant() -> None:
+    api = _block(_aws("compute"), 'data "aws_iam_policy_document" "api"')
+    condition = api[api.index("for_each = var.dedicated_tenant_key_arns") :]
+    assert _attribute(condition, "variable") == '"kms:EncryptionContext:tenant"'
+    assert _attribute(condition, "values") == "[statement.key]"
+
+
+def test_aws_model_permission_names_the_model_the_code_calls() -> None:
+    model = _attribute(_aws("compute"), "bedrock_model_id").strip('"')
+    assert f'model_id or "{model}"' in _read(_SRC / "adapters" / "aws" / "ai.py")
+
+
+def test_aws_saga_is_off_and_creates_nothing() -> None:
+    for module in ("compute", "observability"):
+        variable = _block(_aws(module, "variables.tf"), 'variable "enable_saga"')
+        assert _attribute(variable, "default") == "false", module
+    for env in _ENVS:
+        variables = _read(_TERRAFORM / "envs" / env / "variables.tf")
+        assert _attribute(_block(variables, 'variable "aws_enable_saga"'), "default") == "false"
+        example = _read(_TERRAFORM / "envs" / env / "terraform.tfvars.example")
+        assert "aws_enable_saga" not in example
+        orchestration = _env_module(env, "aws_orchestration")
+        assert _attribute(orchestration, "count") == (
+            "local.deploy_aws && var.aws_enable_saga ? 1 : 0"
+        )
+        for module in ("aws_compute", "aws_observability"):
+            assert _attribute(_env_module(env, module), "enable_saga") == "var.aws_enable_saga"
+    # Step Functions solo se declara en el módulo que se apaga entero.
+    for path in sorted(_AWS.rglob("*.tf")):
+        if path.parent.name != "orchestration":
+            assert 'resource "aws_sfn_' not in _read(path), path
+    for name in ("saga_failures", "saga_timeouts"):
+        alarm = _block(_aws("observability"), f'resource "aws_cloudwatch_metric_alarm" "{name}"')
+        assert _attribute(alarm, "count") == "var.enable_saga ? 1 : 0"
+    compute = _aws("compute")
+    assert "var.enable_saga ? { OG_STATE_MACHINE_ARN = var.state_machine_arn } : {}" in compute
+    resume = compute[: compute.index('"ResumeSaga"')]
+    assert resume.rstrip().splitlines()[-3].strip() == "for_each = var.enable_saga ? [1] : []"
+
+
+def test_aws_every_zip_function_is_code_signed() -> None:
+    for name in ("zip", "identity_trigger"):
+        body = _block(_aws("compute"), f'resource "aws_lambda_function" "{name}"')
+        assert _attribute(body, "code_signing_config_arn") == (
+            "aws_lambda_code_signing_config.this.arn"
+        )
+    for env in _ENVS:
+        assert _attribute(_env_module(env, "aws_compute"), "code_signing_policy").startswith(
+            '"Enforce"'
+        )
+
+
+def test_aws_client_uploads_are_write_once() -> None:
+    storage = _aws("storage")
+    assert _attribute(storage, "write_once_buckets") == '["documents", "biometrics"]'
+    policy = _block(storage, 'data "aws_iam_policy_document" "baseline"')
+    statement = policy[policy.index('"DenyPresignedOverwrite"') :]
+    conditions = set(re.findall(r'variable = "(s3:[\w-]+)"\s+values\s+= \["([^"]+)"\]', statement))
+    # Solo la firma en la consulta (URL prefirmada): el servidor sí sobrescribe.
+    assert conditions == {("s3:authType", "REST-QUERY-STRING"), ("s3:if-none-match", "true")}
+    for name in ("documents", "biometrics"):
+        bucket = _block(storage, f"{name} =")
+        assert _attribute(bucket, "versioning") == "true", name

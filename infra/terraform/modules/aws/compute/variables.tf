@@ -81,12 +81,12 @@ variable "vpc_config" {
 }
 
 variable "core_table_arn" {
-  description = "ARN de la tabla single-table del dominio. El rol de ejecucion la usa con GetItem, PutItem, UpdateItem, DeleteItem y Query (tambien sobre sus indices)."
+  description = "ARN de la tabla single-table del dominio."
   type        = string
 }
 
 variable "capabilities_table_arn" {
-  description = "ARN de la tabla del Registro de Capacidades. El rol de ejecucion la lee sin scoping de tenant porque es catalogo de plataforma."
+  description = "ARN de la tabla del Registro de Capacidades. La API la lee sin scoping de tenant porque es catalogo de plataforma."
   type        = string
 }
 
@@ -96,9 +96,8 @@ variable "locks_table_arn" {
 }
 
 variable "keystore_table_arn" {
-  description = "ARN de la tabla de branch keys, o nulo si no se usa."
+  description = "ARN de la tabla de claves por inquilino (ADR-0019)."
   type        = string
-  default     = null
 }
 
 variable "documents_bucket_name" {
@@ -121,31 +120,9 @@ variable "biometrics_bucket_name" {
   type        = string
 }
 
-variable "staging_bucket_arn" {
-  description = "ARN del bucket de artefactos intermedios."
-  type        = string
-}
-
-variable "evidence_bucket_arn" {
-  description = "ARN del bucket WORM de evidencia."
-  type        = string
-}
-
 variable "platform_kms_key_arn" {
-  description = "ARN de la llave KMS de plataforma. Cifra las variables de entorno, las imagenes de ECR y los objetos de trabajo."
+  description = "ARN de la llave KMS de plataforma. Cifra las variables de entorno, las imagenes de ECR, las tablas y los depositos."
   type        = string
-}
-
-variable "tenant_scoped_role_arn" {
-  description = "ARN del rol tenant-scoped que las funciones asumen por peticion. Es la unica via por la que el codigo accede a datos de tenant."
-  type        = string
-  default     = null
-}
-
-variable "readable_secret_arns" {
-  description = "ARNs de los secretos de Secrets Manager que las funciones pueden leer (credenciales de proveedores externos)."
-  type        = list(string)
-  default     = []
 }
 
 variable "extra_environment" {
@@ -199,4 +176,58 @@ variable "code_signing_policy" {
     condition     = contains(["Warn", "Enforce"], var.code_signing_policy)
     error_message = "code_signing_policy debe ser Warn o Enforce."
   }
+}
+
+variable "cognito_user_pool_id" {
+  description = "Identificador del user pool cuyos tokens verifica el autorizador."
+  type        = string
+}
+
+variable "cognito_allowed_client_ids" {
+  description = "Clientes de aplicacion que admite el autorizador. Vacia, el codigo admite cualquiera del user pool."
+  type        = list(string)
+}
+
+variable "specs_bucket_name" {
+  description = "Nombre del deposito de especificaciones de flujo publicadas."
+  type        = string
+}
+
+variable "specs_bucket_arn" {
+  description = "ARN del deposito de especificaciones de flujo publicadas."
+  type        = string
+}
+
+variable "event_bus_name" {
+  description = "Nombre del bus de eventos de integracion."
+  type        = string
+}
+
+variable "event_bus_arn" {
+  description = "ARN del bus de eventos de integracion."
+  type        = string
+}
+
+variable "tenant_ids" {
+  description = "Inquilinos del entorno. Los recorre el barrido de purga."
+  type        = list(string)
+  default     = []
+}
+
+variable "dedicated_tenant_key_arns" {
+  description = "Mapa de tenant_id a ARN de su CMK, solo para inquilinos del plan dedicado."
+  type        = map(string)
+  default     = {}
+}
+
+variable "enable_saga" {
+  description = "Hay orquestador: se pasa OG_STATE_MACHINE_ARN y se permite reanudar la saga."
+  type        = bool
+  default     = false
+}
+
+variable "state_machine_arn" {
+  description = "ARN de la maquina de estados. Solo se usa con enable_saga."
+  type        = string
+  default     = null
 }

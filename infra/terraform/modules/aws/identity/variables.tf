@@ -9,9 +9,8 @@ variable "aws_region" {
 }
 
 variable "pre_token_generation_lambda_arn" {
-  description = "ARN de la funcion Lambda del trigger de generacion de token (evento V2.0) que inyecta principal_tags. Si es nulo, el trigger no se configura y el ABAC no funcionara."
+  description = "ARN de la funcion del disparador de generacion de token (evento V3_0), que agrega tenant_id al token de acceso."
   type        = string
-  default     = null
 }
 
 variable "tenant_table_arns" {
@@ -95,4 +94,16 @@ variable "tags" {
   description = "Etiquetas adicionales especificas de este modulo."
   type        = map(string)
   default     = {}
+}
+
+variable "tenant_ids" {
+  description = "Inquilinos que reciben un cliente client_credentials."
+  type        = set(string)
+  default     = []
+}
+
+variable "domain_prefix" {
+  description = "Prefijo del dominio de Cognito, unico en la region. Vacio: og-{env}-{cuenta}."
+  type        = string
+  default     = ""
 }

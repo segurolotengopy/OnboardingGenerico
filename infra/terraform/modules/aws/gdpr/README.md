@@ -6,8 +6,9 @@
   `entity_type = ERASURE_REQUEST`, lotes pequenos, biseccion ante error, limite de reintentos y destino
   de fallo.
 - **Cola SQS de mensajes fallidos** cifrada, con retencion maxima y denegacion de transporte inseguro.
-- **Politica de borrado** adjunta al rol de la funcion de purga: son los **unicos** permisos de borrado
-  de todo el sistema.
+- **Politica de supresion** adjunta al rol propio de la funcion de purga: borrado en `core`,
+  destruccion de claves en `keystore`, todas las versiones de los objetos y, solo para las CMK
+  dedicadas, `kms:ScheduleKeyDeletion`. La clave de plataforma nunca queda incluida.
 - **Barrido programado** con EventBridge Scheduler para reintentos y expiraciones de retencion.
 - **Tres alarmas de cumplimiento**: cola de fallos no vacia, errores de la funcion, y retraso del
   consumo del stream.
@@ -24,13 +25,12 @@ module "gdpr" {
 
   purge_function_arn       = module.compute.function_arns["gdpr-purge"]
   purge_function_name      = module.compute.function_names["gdpr-purge"]
-  purge_function_role_name = module.compute.execution_role_name
+  purge_function_role_name = module.compute.execution_role_names["gdpr-purge"]
 
-  erasable_bucket_arns = module.storage.tenant_scoped_bucket_arns
-  evidence_bucket_arn  = module.storage.evidence_bucket_arn
+  erasable_bucket_arns = [module.storage.documents_bucket_arn, module.storage.biometrics_bucket_arn]
+  keystore_table_arn   = module.data.keystore_table_arn
   tenant_kms_key_arns  = values(module.kms.tenant_key_arns)
 
-  event_bus_arn    = module.observability.event_bus_arn
   alarms_topic_arn = module.observability.alarms_topic_arn
   kms_key_arn      = module.kms.platform_key_arn
 }

@@ -7,8 +7,7 @@
 #   2. capabilities - Registro de Capacidades: que proveedor cubre que paso,
 #                     para que pais y para que tipo de documento
 #   3. locks        - mutex distribuido con TTL y fencing token
-#   4. keystore     - branch keys del hierarchical keyring (AWS Database
-#                     Encryption SDK). Ver advertencias del README.
+#   4. keystore     - claves por inquilino del cifrado de campos (ADR-0019).
 #
 # Convencion de claves de la tabla core (fijada el dia uno; `LeadingKeys` no es
 # retrofitable sin migracion de datos):
@@ -323,19 +322,15 @@ resource "aws_dynamodb_table" "locks" {
 }
 
 # ---------------------------------------------------------------------------
-# Keystore de branch keys (hierarchical keyring)
+# Claves por inquilino (ADR-0019)
 #
-# El AWS Database Encryption SDK exige una tabla dedicada con PK
-# `branch-key-id` y SK `version`. El esquema lo fija la libreria, no nosotros.
-# La creacion de branch keys se hace con la API del SDK (`keystore.CreateKey`),
-# no con Terraform: aqui solo se aprovisiona la tabla.
+# `branch-key-id` es el tenant y `version` la version de la clave o la lapida de su
+# destruccion (`adapters/aws/field_crypto.py`). Las claves las crea la aplicacion.
 # ---------------------------------------------------------------------------
 
 resource "aws_dynamodb_table" "keystore" {
-  # checkov:skip=CKV_AWS_28:PITR se gobierna con var.enable_point_in_time_recovery,
-  # que vale true en stg y prd y false en dev por costo, segun se documenta en la
-  # propia variable. Checkov no puede evaluar el valor de una variable, asi que
-  # marca el recurso aunque la recuperacion si este activa donde importa.
+  # checkov:skip=CKV_AWS_28:Apagada a proposito en todos los entornos (ADR-0019): con
+  # recuperacion a un punto en el tiempo, una clave destruida podria restaurarse.
   count = var.create_keystore_table ? 1 : 0
 
   name         = "${local.name}-keystore"
@@ -356,7 +351,7 @@ resource "aws_dynamodb_table" "keystore" {
   }
 
   point_in_time_recovery {
-    enabled = var.enable_point_in_time_recovery
+    enabled = false
   }
 
   server_side_encryption {

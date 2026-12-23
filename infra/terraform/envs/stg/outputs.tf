@@ -28,6 +28,11 @@ output "aws_user_pool_client_secret" {
   sensitive   = true
 }
 
+output "aws_tenant_client_ids" {
+  description = "Mapa de tenant_id a su cliente client_credentials, para darlo de alta en la configuracion de plataforma."
+  value       = try(module.aws_identity[0].tenant_client_ids, {})
+}
+
 output "aws_tenant_scoped_role_arn" {
   description = "ARN del rol que asume cada sesion de tenant con session tags."
   value       = try(module.aws_identity[0].tenant_scoped_role_arn, null)

@@ -47,85 +47,37 @@ aws_artifacts_bucket_name = "REEMPLAZAR-og-artifacts-stg"
 # Con la politica `Enforce`, un zip sin firma valida hace fallar el despliegue.
 aws_zip_functions = {
   "pre-token-generation" = {
-    description = "Inyecta el tenant como principal tag. Falla cerrado si no hay tenant."
-    handler     = "onboarding_generico.adapters.aws.pre_token_generation.handler"
-    s3_key      = "lambdas/pre-token-generation-v1.zip"
-    memory_mb   = 256
+    description     = "Agrega tenant_id al token de acceso. Falla cerrado si no hay inquilino."
+    handler         = "onboarding_generico.handlers.aws.lambda_handlers.pre_token_generation"
+    s3_key          = "lambdas/pre-token-generation-v1.zip"
+    memory_mb       = 256
     timeout_seconds = 5
   }
   "authorizer" = {
-    description = "Autorizador delgado que delega en la logica del nucleo."
-    handler     = "onboarding_generico.adapters.aws.authorizer.handler"
-    s3_key      = "lambdas/authorizer-v1.zip"
-    memory_mb   = 512
+    description     = "Autorizador delgado que delega en la logica del nucleo."
+    handler         = "onboarding_generico.handlers.aws.lambda_handlers.lambda_authorizer"
+    s3_key          = "lambdas/authorizer-v1.zip"
+    memory_mb       = 512
     timeout_seconds = 10
   }
   "api" = {
-    description = "API de consulta y administracion."
-    handler     = "onboarding_generico.adapters.aws.api.handler"
+    description = "API de sesiones, artefactos, decision y revision."
+    handler     = "onboarding_generico.handlers.aws.lambda_handlers.api_sessions"
     s3_key      = "lambdas/api-v1.zip"
     memory_mb   = 1024
   }
-  "plan-resolver" = {
-    description = "Resuelve el plan de pasos contra el Registro de Capacidades."
-    handler     = "onboarding_generico.adapters.aws.plan_resolver.handler"
-    s3_key      = "lambdas/plan-resolver-v1.zip"
-  }
-  "risk-scoring" = {
-    description = "Calcula el puntaje de riesgo y propone decision."
-    handler     = "onboarding_generico.adapters.aws.risk_scoring.handler"
-    s3_key      = "lambdas/risk-scoring-v1.zip"
-  }
-  "human-review-dispatch" = {
-    description = "Publica el caso en la cola de revision con el task token."
-    handler     = "onboarding_generico.adapters.aws.human_review.handler"
-    s3_key      = "lambdas/human-review-dispatch-v1.zip"
-  }
-  "decision-recorder" = {
-    description = "Persiste la decision y escribe la evidencia WORM."
-    handler     = "onboarding_generico.adapters.aws.decision_recorder.handler"
-    s3_key      = "lambdas/decision-recorder-v1.zip"
-  }
   "gdpr-purge" = {
-    description = "Purga de datos personales sobre el stream de la tabla core."
-    handler     = "onboarding_generico.adapters.aws.gdpr_purge.handler"
-    s3_key      = "lambdas/gdpr-purge-v1.zip"
-    memory_mb   = 1024
+    description     = "Purga de datos personales sobre el stream de la tabla core."
+    handler         = "onboarding_generico.handlers.aws.lambda_handlers.gdpr_purge"
+    s3_key          = "lambdas/gdpr-purge-v1.zip"
+    memory_mb       = 1024
     timeout_seconds = 900
-  }
-  "liveness" = {
-    description = "Consulta el resultado de la sesion de vivacidad del proveedor."
-    handler     = "onboarding_generico.adapters.aws.liveness.handler"
-    s3_key      = "lambdas/liveness-v1.zip"
-    timeout_seconds = 60
   }
 }
 
-aws_container_functions = {
-  "preprocess" = {
-    description     = "Normalizacion de imagen: recorte, perspectiva y control de calidad."
-    image_tag       = "v1"
-    architecture    = "x86_64" # requiere AVX2 en las dependencias nativas
-    timeout_seconds = 120
-  }
-  "ocr" = {
-    description     = "OCR generico del documento."
-    image_tag       = "v1"
-    timeout_seconds = 180
-  }
-  "field-extraction" = {
-    description     = "Extraccion estructurada de campos con modelo multimodal, por pais y tipo de documento."
-    image_tag       = "v1"
-    timeout_seconds = 240
-  }
-  "face-match" = {
-    description     = "Embeddings faciales y similitud coseno con ONNX Runtime."
-    image_tag       = "v1"
-    architecture    = "x86_64"
-    timeout_seconds = 60
-    # memory_mb se deja nulo para heredar inference_memory_mb del entorno.
-  }
-}
+# Sin orquestador (`aws_enable_saga = false`) no hay funciones de imagen: las de la saga
+# se declaran cuando existan sus manejadores.
+aws_container_functions = {}
 
 aws_tenant_usage_plans = {
   "acme" = {

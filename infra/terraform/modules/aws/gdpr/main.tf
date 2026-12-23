@@ -16,11 +16,10 @@
 # ARQUITECTURA
 # ------------
 #   1. Un item de solicitud de supresion se escribe en la tabla core.
-#   2. El stream dispara la Lambda de purga con la imagen previa y la posterior.
-#   3. La Lambda borra objetos de S3 (todas las versiones), atributos cifrados
-#      de DynamoDB, y registra el resultado como evidencia inmutable.
-#   4. Lo que no puede borrarse se marca para crypto-shredding.
-#   5. Un barrido programado reintenta lo pendiente y verifica la consistencia.
+#   2. El stream dispara la Lambda de purga.
+#   3. La Lambda borra objetos de S3 (todas las versiones) y datos de DynamoDB.
+#   4. Lo que no puede borrarse se deja ilegible destruyendo la clave del tenant.
+#   5. Un barrido programado reintenta lo pendiente.
 #
 # Cualquier fallo va a una cola de mensajes fallidos con alarma: una purga que
 # falla en silencio es un incumplimiento normativo, no un incidente operativo
@@ -117,9 +116,9 @@ resource "aws_lambda_event_source_mapping" "purge" {
 # ---------------------------------------------------------------------------
 # Permisos adicionales de la funcion de purga
 #
-# Se adjuntan al rol de ejecucion compartido. Son los unicos permisos de borrado
-# de todo el sistema: ninguna otra funcion puede borrar objetos de documentos ni
-# de biometria.
+# Se adjuntan al rol de la funcion de purga. Solo ella destruye claves y borra
+# datos de las tablas del dominio; la API solo borra versiones de objetos al
+# descartar una captura.
 # ---------------------------------------------------------------------------
 
 data "aws_iam_policy_document" "purge" {
@@ -135,51 +134,65 @@ data "aws_iam_policy_document" "purge" {
     resources = [var.core_table_stream_arn]
   }
 
+  # Listar y borrar sesiones, auditar, borrar casos de revision y vaciar los datos derivados.
   statement {
     sid    = "EraseTenantData"
     effect = "Allow"
     actions = [
       "dynamodb:GetItem",
       "dynamodb:Query",
+      "dynamodb:PutItem",
       "dynamodb:UpdateItem",
       "dynamodb:DeleteItem",
     ]
     resources = [var.core_table_arn, "${var.core_table_arn}/index/*"]
   }
 
+  # Destruccion de la clave del inquilino: lapida y borrado de sus versiones.
+  statement {
+    sid    = "DestroyTenantBranchKeys"
+    effect = "Allow"
+    actions = [
+      "dynamodb:GetItem",
+      "dynamodb:Query",
+      "dynamodb:PutItem",
+      "dynamodb:DeleteItem",
+    ]
+    resources = [var.keystore_table_arn]
+  }
+
   # Con versionado activo, un borrado ordinario solo crea un marcador. Para
   # suprimir de verdad hay que borrar TODAS las versiones de cada objeto.
   statement {
-    sid    = "EraseObjectVersions"
-    effect = "Allow"
-    actions = [
-      "s3:DeleteObject",
-      "s3:DeleteObjectVersion",
-      "s3:ListBucketVersions",
-      "s3:GetObject",
-      "s3:GetObjectVersion",
-    ]
-    resources = concat(
-      var.erasable_bucket_arns,
-      [for arn in var.erasable_bucket_arns : "${arn}/*"],
-    )
+    sid       = "EraseObjectVersions"
+    effect    = "Allow"
+    actions   = ["s3:DeleteObjectVersion"]
+    resources = [for arn in var.erasable_bucket_arns : "${arn}/tenants/*"]
   }
 
-  # La evidencia de la propia purga tambien es evidencia: se escribe en el
-  # bucket WORM y no se borra jamas.
   statement {
-    sid       = "WritePurgeEvidence"
+    sid       = "ListObjectVersions"
     effect    = "Allow"
-    actions   = ["s3:PutObject", "s3:PutObjectRetention"]
-    resources = ["${var.evidence_bucket_arn}/*"]
+    actions   = ["s3:ListBucketVersions"]
+    resources = var.erasable_bucket_arns
+
+    condition {
+      test     = "StringLike"
+      variable = "s3:prefix"
+      values   = ["tenants/*"]
+    }
   }
 
-  # Crypto-shredding de lo que no puede borrarse fisicamente.
-  statement {
-    sid       = "ScheduleTenantKeyDestruction"
-    effect    = "Allow"
-    actions   = ["kms:ScheduleKeyDeletion", "kms:DescribeKey"]
-    resources = var.tenant_kms_key_arns
+  # Solo las CMK dedicadas, listadas una a una: la de plataforma nunca se programa para
+  # borrado. Sin inquilinos dedicados no hay sentencia.
+  dynamic "statement" {
+    for_each = length(var.tenant_kms_key_arns) > 0 ? [1] : []
+    content {
+      sid       = "ScheduleTenantKeyDestruction"
+      effect    = "Allow"
+      actions   = ["kms:ScheduleKeyDeletion", "kms:DescribeKey"]
+      resources = var.tenant_kms_key_arns
+    }
   }
 
   statement {
@@ -187,13 +200,6 @@ data "aws_iam_policy_document" "purge" {
     effect    = "Allow"
     actions   = ["sqs:SendMessage"]
     resources = [aws_sqs_queue.purge_dlq.arn]
-  }
-
-  statement {
-    sid       = "PublishErasureEvents"
-    effect    = "Allow"
-    actions   = ["events:PutEvents"]
-    resources = [var.event_bus_arn]
   }
 }
 

@@ -51,6 +51,42 @@ locals {
     },
     var.extra_environment,
   )
+
+  # Variables propias de cada funcion: cada una recibe solo las que su manejador lee. El
+  # disparador de Cognito no aparece: sus variables no pueden depender de la identidad.
+  function_environment = {
+    "authorizer" = {
+      OG_COGNITO_USER_POOL_ID       = var.cognito_user_pool_id
+      OG_COGNITO_ALLOWED_CLIENT_IDS = join(",", var.cognito_allowed_client_ids)
+    }
+    "api" = merge(
+      {
+        OG_SPECS_BUCKET          = var.specs_bucket_name
+        OG_EVENT_BUS_NAME        = var.event_bus_name
+        OG_DEDICATED_KEY_TENANTS = join(",", sort(keys(var.dedicated_tenant_key_arns)))
+      },
+      var.enable_saga ? { OG_STATE_MACHINE_ARN = var.state_machine_arn } : {},
+    )
+    "gdpr-purge" = {
+      OG_TENANT_IDS            = join(",", sort(var.tenant_ids))
+      OG_DEDICATED_KEY_TENANTS = join(",", sort(keys(var.dedicated_tenant_key_arns)))
+    }
+  }
+
+  # Funciones que invoca el proveedor de identidad. Van en un recurso aparte: el user pool
+  # necesita su ARN y las demas funciones necesitan el identificador del user pool.
+  identity_trigger_keys = ["pre-token-generation"]
+
+  function_keys = toset(concat(keys(var.zip_functions), keys(var.container_functions)))
+
+  # Identificador del modelo que usa `BedrockLlm` cuando no se le indica otro. Por
+  # confirmar con una cuenta real (acceso al modelo y perfil de inferencia).
+  bedrock_model_id = "anthropic.claude-sonnet-4-5-v1:0"
+
+  tenant_object_arns = [
+    "${var.documents_bucket_arn}/tenants/*",
+    "${var.biometrics_bucket_arn}/tenants/*",
+  ]
 }
 
 # ---------------------------------------------------------------------------
@@ -153,7 +189,10 @@ resource "aws_lambda_layer_version" "shared" {
 }
 
 # ---------------------------------------------------------------------------
-# Rol de ejecucion compartido
+# Un rol de ejecucion por funcion, con solo lo que su manejador llama
+#
+# Los permisos salen de `handlers/aws/lambda_handlers.py` y `adapters/aws/*.py`. Los
+# permisos de borrado de la funcion de purga los adjunta el modulo `aws/gdpr`.
 # ---------------------------------------------------------------------------
 
 data "aws_iam_policy_document" "lambda_assume" {
@@ -169,126 +208,99 @@ data "aws_iam_policy_document" "lambda_assume" {
 }
 
 resource "aws_iam_role" "execution" {
-  name               = "${local.name}-lambda-execution"
-  description        = "Rol de ejecucion de las funciones del middleware. NO lleva scoping de tenant: el aislamiento lo aplica el rol tenant-scoped que la funcion asume por peticion."
+  for_each = local.function_keys
+
+  name               = "${local.name}-${each.key}-execution"
+  description        = "Rol de ejecucion de la funcion ${local.name}-${each.key}."
   assume_role_policy = data.aws_iam_policy_document.lambda_assume.json
   tags               = var.tags
 }
 
 resource "aws_iam_role_policy_attachment" "basic" {
-  role       = aws_iam_role.execution.name
+  for_each = aws_iam_role.execution
+
+  role       = each.value.name
   policy_arn = "arn:${local.partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
 }
 
 resource "aws_iam_role_policy_attachment" "vpc" {
-  count = var.vpc_config == null ? 0 : 1
+  for_each = var.vpc_config == null ? toset([]) : local.function_keys
 
-  role       = aws_iam_role.execution.name
+  role       = aws_iam_role.execution[each.key].name
   policy_arn = "arn:${local.partition}:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole"
 }
 
 resource "aws_iam_role_policy_attachment" "xray" {
-  role       = aws_iam_role.execution.name
+  for_each = aws_iam_role.execution
+
+  role       = each.value.name
   policy_arn = "arn:${local.partition}:iam::aws:policy/AWSXRayDaemonWriteAccess"
 }
 
-data "aws_iam_policy_document" "execution" {
-  # La funcion no lee datos de tenant con su propio rol: asume el rol
-  # tenant-scoped por peticion. Esta sentencia es la unica puerta a ese rol.
-  dynamic "statement" {
-    for_each = var.tenant_scoped_role_arn == null ? [] : [1]
-    content {
-      sid       = "AssumeTenantScopedRole"
-      effect    = "Allow"
-      actions   = ["sts:AssumeRole", "sts:TagSession"]
-      resources = [var.tenant_scoped_role_arn]
+# Comun a todas: las tablas y las variables de entorno van cifradas con la clave de plataforma.
+data "aws_iam_policy_document" "base" {
+  statement {
+    sid       = "PlatformKeyDecrypt"
+    effect    = "Allow"
+    actions   = ["kms:Decrypt"]
+    resources = [var.platform_kms_key_arn]
+  }
+}
+
+# `pre_token_generation`: lee el mapa cliente->inquilino de la configuracion de plataforma.
+data "aws_iam_policy_document" "pre_token_generation" {
+  source_policy_documents = [data.aws_iam_policy_document.base.json]
+
+  statement {
+    sid       = "ReadClientTenantMap"
+    effect    = "Allow"
+    actions   = ["dynamodb:GetItem"]
+    resources = [var.core_table_arn]
+
+    condition {
+      test     = "ForAllValues:StringEquals"
+      variable = "dynamodb:LeadingKeys"
+      values   = ["PLATFORM#CONFIG"]
     }
   }
+}
+
+# `lambda_authorizer`: lee la concesion del principal.
+data "aws_iam_policy_document" "authorizer" {
+  source_policy_documents = [data.aws_iam_policy_document.base.json]
 
   statement {
-    sid    = "PlatformCatalogAccess"
-    effect = "Allow"
-    actions = [
-      "dynamodb:GetItem",
-      "dynamodb:Query",
-    ]
-    resources = [
-      var.capabilities_table_arn,
-      "${var.capabilities_table_arn}/index/*",
-    ]
+    sid       = "ReadGrants"
+    effect    = "Allow"
+    actions   = ["dynamodb:GetItem"]
+    resources = [var.core_table_arn]
   }
+}
+
+# `gdpr_purge`: cerrojo de la purga y escritura en la cola de fallos (cifrada). El resto, en
+# el modulo `aws/gdpr`.
+data "aws_iam_policy_document" "gdpr_purge" {
+  source_policy_documents = [data.aws_iam_policy_document.base.json]
 
   statement {
-    sid    = "DistributedLock"
-    effect = "Allow"
-    actions = [
-      "dynamodb:PutItem",
-      "dynamodb:GetItem",
-      "dynamodb:UpdateItem",
-      "dynamodb:DeleteItem",
-    ]
+    sid       = "PurgeLock"
+    effect    = "Allow"
+    actions   = ["dynamodb:PutItem", "dynamodb:DeleteItem"]
     resources = [var.locks_table_arn]
   }
 
-  dynamic "statement" {
-    for_each = var.keystore_table_arn == null ? [] : [1]
-    content {
-      sid    = "HierarchicalKeyringBranchKeys"
-      effect = "Allow"
-      actions = [
-        "dynamodb:GetItem",
-        "dynamodb:Query",
-        "dynamodb:PutItem",
-      ]
-      resources = [var.keystore_table_arn]
-    }
-  }
-
   statement {
-    sid       = "ReportTaskOutcome"
+    sid       = "PlatformKeyForFailureQueue"
     effect    = "Allow"
-    actions   = ["states:SendTaskSuccess", "states:SendTaskFailure", "states:SendTaskHeartbeat"]
-    resources = ["*"] # las acciones de task token no admiten ARN de recurso
-  }
-
-  # Rekognition Face Liveness (excepcion temporal al ADR-0009, ver ADR-0017). Solo las dos
-  # acciones que usa el adaptador. Estas acciones no admiten ARN de recurso: "*" es lo unico
-  # valido.
-  statement {
-    sid       = "RekognitionFaceLiveness"
-    effect    = "Allow"
-    actions   = ["rekognition:CreateFaceLivenessSession", "rekognition:GetFaceLivenessSessionResults"]
-    resources = ["*"]
-  }
-
-  statement {
-    sid       = "ReadSecrets"
-    effect    = "Allow"
-    actions   = ["secretsmanager:GetSecretValue"]
-    resources = var.readable_secret_arns
-  }
-
-  statement {
-    sid       = "PlatformKeyUsage"
-    effect    = "Allow"
-    actions   = ["kms:Decrypt", "kms:GenerateDataKey", "kms:DescribeKey"]
+    actions   = ["kms:GenerateDataKey", "kms:DescribeKey"]
     resources = [var.platform_kms_key_arn]
   }
+}
 
-  statement {
-    sid    = "StagingObjects"
-    effect = "Allow"
-    actions = [
-      "s3:GetObject",
-      "s3:PutObject",
-      "s3:DeleteObject",
-    ]
-    resources = ["${var.staging_bucket_arn}/*"]
-  }
+# `api_sessions`: sesiones, artefactos, prueba de vida, decision y revision humana.
+data "aws_iam_policy_document" "api" {
+  source_policy_documents = [data.aws_iam_policy_document.base.json]
 
-  # Tabla `core`: sesiones, auditoria, idempotencia y specs publicadas. El codigo usa GetItem,
-  # PutItem, DeleteItem, UpdateItem (registro del resultado idempotente) y Query (tambien por
-  # los indices GSI). No usa Scan.
   statement {
     sid    = "CoreTableAccess"
     effect = "Allow"
@@ -296,7 +308,6 @@ data "aws_iam_policy_document" "execution" {
       "dynamodb:GetItem",
       "dynamodb:PutItem",
       "dynamodb:UpdateItem",
-      "dynamodb:DeleteItem",
       "dynamodb:Query",
     ]
     resources = [
@@ -305,21 +316,73 @@ data "aws_iam_policy_document" "execution" {
     ]
   }
 
+  statement {
+    sid       = "PlatformCatalogRead"
+    effect    = "Allow"
+    actions   = ["dynamodb:Query"]
+    resources = [var.capabilities_table_arn]
+  }
+
+  # Claves por inquilino (ADR-0019): leer y crear la primera version. Nunca borrar.
+  statement {
+    sid    = "TenantBranchKeys"
+    effect = "Allow"
+    actions = [
+      "dynamodb:GetItem",
+      "dynamodb:Query",
+      "dynamodb:PutItem",
+      "dynamodb:ConditionCheckItem",
+    ]
+    resources = [var.keystore_table_arn]
+  }
+
+  statement {
+    sid       = "PlatformKeyUsage"
+    effect    = "Allow"
+    actions   = ["kms:GenerateDataKey", "kms:DescribeKey"]
+    resources = [var.platform_kms_key_arn]
+  }
+
+  # Cada CMK dedicada solo sirve para su inquilino: el contexto de cifrado debe nombrarlo.
+  dynamic "statement" {
+    for_each = var.dedicated_tenant_key_arns
+    content {
+      effect    = "Allow"
+      actions   = ["kms:Decrypt", "kms:GenerateDataKey"]
+      resources = [statement.value]
+
+      condition {
+        test     = "StringEquals"
+        variable = "kms:EncryptionContext:tenant"
+        values   = [statement.key]
+      }
+    }
+  }
+
+  dynamic "statement" {
+    for_each = length(var.dedicated_tenant_key_arns) > 0 ? [1] : []
+    content {
+      sid       = "DescribeDedicatedKeys"
+      effect    = "Allow"
+      actions   = ["kms:DescribeKey"]
+      resources = values(var.dedicated_tenant_key_arns)
+    }
+  }
+
   # Depositos de documentos y de biometria. El codigo escribe bajo `tenants/<tenant>/`.
+  # La comparacion facial fija la version que lee (`s3:GetObjectVersion`) y el descarte de
+  # una captura borra todas sus versiones.
   statement {
     sid    = "TenantObjects"
     effect = "Allow"
     actions = [
       "s3:GetObject",
+      "s3:GetObjectVersion",
       "s3:PutObject",
       "s3:DeleteObject",
-      # La purga borra todas las versiones de cada objeto, no solo la vigente.
       "s3:DeleteObjectVersion",
     ]
-    resources = [
-      "${var.documents_bucket_arn}/tenants/*",
-      "${var.biometrics_bucket_arn}/tenants/*",
-    ]
+    resources = local.tenant_object_arns
   }
 
   statement {
@@ -360,19 +423,78 @@ data "aws_iam_policy_document" "execution" {
     }
   }
 
-  # La evidencia se escribe una vez y no se borra: WORM. Sin DeleteObject.
+  # Especificaciones publicadas: la API solo las lee. Publicar es del aprovisionamiento.
   statement {
-    sid       = "WriteAuditEvidence"
+    sid       = "ReadFlowSpecs"
     effect    = "Allow"
-    actions   = ["s3:PutObject", "s3:PutObjectRetention", "s3:GetObject"]
-    resources = ["${var.evidence_bucket_arn}/*"]
+    actions   = ["s3:GetObject"]
+    resources = ["${var.specs_bucket_arn}/*"]
+  }
+
+  statement {
+    sid       = "ListFlowSpecs"
+    effect    = "Allow"
+    actions   = ["s3:ListBucket"]
+    resources = [var.specs_bucket_arn]
+  }
+
+  statement {
+    sid       = "PublishIntegrationEvents"
+    effect    = "Allow"
+    actions   = ["events:PutEvents"]
+    resources = [var.event_bus_arn]
+  }
+
+  # Textract, la comparacion facial y la prueba de vida (ADR-0017) no admiten ARN de
+  # recurso: "*" es lo unico valido.
+  statement {
+    sid    = "DocumentAndFaceAnalysis"
+    effect = "Allow"
+    actions = [
+      "textract:DetectDocumentText",
+      "rekognition:CompareFaces",
+      "rekognition:CreateFaceLivenessSession",
+      "rekognition:GetFaceLivenessSessionResults",
+    ]
+    resources = ["*"]
+  }
+
+  statement {
+    sid       = "InvokeExtractionModel"
+    effect    = "Allow"
+    actions   = ["bedrock:InvokeModel"]
+    resources = ["arn:${local.partition}:bedrock:${data.aws_region.current.region}::foundation-model/${local.bedrock_model_id}"]
+  }
+
+  # Solo con orquestador: la resolucion de una revision reanuda la saga. Las acciones de
+  # task token no admiten ARN de recurso.
+  dynamic "statement" {
+    for_each = var.enable_saga ? [1] : []
+    content {
+      sid       = "ResumeSaga"
+      effect    = "Allow"
+      actions   = ["states:SendTaskSuccess"]
+      resources = ["*"]
+    }
   }
 }
 
+locals {
+  function_policies = {
+    "pre-token-generation" = data.aws_iam_policy_document.pre_token_generation.json
+    "authorizer"           = data.aws_iam_policy_document.authorizer.json
+    "api"                  = data.aws_iam_policy_document.api.json
+    "gdpr-purge"           = data.aws_iam_policy_document.gdpr_purge.json
+  }
+}
+
+# Una funcion que no figura en el mapa (p. ej. las de la saga) solo recibe lo comun.
 resource "aws_iam_role_policy" "execution" {
-  name   = "${local.name}-lambda-execution-policy"
-  role   = aws_iam_role.execution.id
-  policy = data.aws_iam_policy_document.execution.json
+  for_each = aws_iam_role.execution
+
+  name   = "${each.value.name}-policy"
+  role   = each.value.id
+  policy = lookup(local.function_policies, each.key, data.aws_iam_policy_document.base.json)
 }
 
 # ---------------------------------------------------------------------------
@@ -399,11 +521,81 @@ resource "aws_lambda_function" "zip" {
   # integracion de API Gateway y desde `arn:aws:states:::lambda:invoke`.
   # `dead_letter_config` solo actua en invocaciones asincronas, asi que la cola
   # nunca recibiria nada; los fallos los maneja el `Catch` de la maquina de estados.
-  for_each = var.zip_functions
+  for_each = { for k, v in var.zip_functions : k => v if !contains(local.identity_trigger_keys, k) }
 
   function_name = "${local.name}-${each.key}"
   description   = each.value.description
-  role          = aws_iam_role.execution.arn
+  role          = aws_iam_role.execution[each.key].arn
+
+  s3_bucket = var.artifacts_bucket_name
+  s3_key    = each.value.s3_key
+
+  # El objeto de s3_key debe ser el artefacto FIRMADO por el perfil de este
+  # entorno; con `Enforce`, un zip sin firma valida se rechaza al desplegar.
+  code_signing_config_arn = aws_lambda_code_signing_config.this.arn
+
+  handler       = each.value.handler
+  runtime       = var.python_runtime
+  architectures = [var.zip_architecture]
+
+  # Publicar version es requisito de los alias y de la concurrencia
+  # aprovisionada: no se puede fijar sobre $LATEST.
+  publish = true
+
+  memory_size = each.value.memory_mb
+  timeout     = each.value.timeout_seconds
+
+  # Concurrencia reservada: acota el gasto de una funcion y, mas importante,
+  # impide que un pico en un paso agote la concurrencia de toda la cuenta.
+  # -1 significa sin reserva.
+  reserved_concurrent_executions = each.value.reserved_concurrency
+
+  layers = var.shared_layer_s3_key == null ? [] : [aws_lambda_layer_version.shared[0].arn]
+
+  environment {
+    variables = merge(
+      local.common_environment,
+      try(local.function_environment[each.key], {}),
+      each.value.environment,
+    )
+  }
+
+  dynamic "vpc_config" {
+    for_each = each.value.in_vpc && var.vpc_config != null ? [var.vpc_config] : []
+    content {
+      subnet_ids         = vpc_config.value.subnet_ids
+      security_group_ids = vpc_config.value.security_group_ids
+    }
+  }
+
+  tracing_config {
+    mode = var.enable_xray ? "Active" : "PassThrough"
+  }
+
+  kms_key_arn = var.platform_kms_key_arn
+
+  tags = var.tags
+
+  depends_on = [aws_cloudwatch_log_group.functions, aws_iam_role_policy.execution]
+}
+
+# ---------------------------------------------------------------------------
+# Disparadores de identidad (zip, mismos controles que las demas funciones)
+#
+# Recurso aparte para evitar un ciclo: el user pool necesita este ARN. Sus variables no
+# pueden salir del modulo de identidad.
+# ---------------------------------------------------------------------------
+
+resource "aws_lambda_function" "identity_trigger" {
+  # checkov:skip=CKV_AWS_116:Estas funciones se invocan de forma sincrona, desde la
+  # integracion de API Gateway y desde `arn:aws:states:::lambda:invoke`.
+  # `dead_letter_config` solo actua en invocaciones asincronas, asi que la cola
+  # nunca recibiria nada; los fallos los maneja el `Catch` de la maquina de estados.
+  for_each = { for k, v in var.zip_functions : k => v if contains(local.identity_trigger_keys, k) }
+
+  function_name = "${local.name}-${each.key}"
+  description   = each.value.description
+  role          = aws_iam_role.execution[each.key].arn
 
   s3_bucket = var.artifacts_bucket_name
   s3_key    = each.value.s3_key
@@ -450,7 +642,7 @@ resource "aws_lambda_function" "zip" {
 
   tags = var.tags
 
-  depends_on = [aws_cloudwatch_log_group.functions]
+  depends_on = [aws_cloudwatch_log_group.functions, aws_iam_role_policy.execution]
 }
 
 # ---------------------------------------------------------------------------
@@ -469,7 +661,7 @@ resource "aws_lambda_function" "container" {
 
   function_name = "${local.name}-${each.key}"
   description   = each.value.description
-  role          = aws_iam_role.execution.arn
+  role          = aws_iam_role.execution[each.key].arn
 
   package_type = "Image"
   image_uri    = "${aws_ecr_repository.this[each.key].repository_url}:${each.value.image_tag}"
@@ -512,7 +704,7 @@ resource "aws_lambda_function" "container" {
 
   tags = var.tags
 
-  depends_on = [aws_cloudwatch_log_group.functions]
+  depends_on = [aws_cloudwatch_log_group.functions, aws_iam_role_policy.execution]
 }
 
 # ---------------------------------------------------------------------------
@@ -529,9 +721,17 @@ resource "aws_lambda_alias" "live" {
     { for k, v in var.container_functions : k => v if v.provisioned_concurrency > 0 },
   )
 
-  name             = "live"
-  function_name    = try(aws_lambda_function.zip[each.key].function_name, aws_lambda_function.container[each.key].function_name)
-  function_version = try(aws_lambda_function.zip[each.key].version, aws_lambda_function.container[each.key].version)
+  name = "live"
+  function_name = try(
+    aws_lambda_function.zip[each.key].function_name,
+    aws_lambda_function.identity_trigger[each.key].function_name,
+    aws_lambda_function.container[each.key].function_name,
+  )
+  function_version = try(
+    aws_lambda_function.zip[each.key].version,
+    aws_lambda_function.identity_trigger[each.key].version,
+    aws_lambda_function.container[each.key].version,
+  )
 }
 
 resource "aws_lambda_provisioned_concurrency_config" "live" {

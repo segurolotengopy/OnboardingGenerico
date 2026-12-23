@@ -2,6 +2,7 @@ output "function_arns" {
   description = "Mapa de nombre logico a ARN de la funcion, tanto zip como contenedor."
   value = merge(
     { for k, v in aws_lambda_function.zip : k => v.arn },
+    { for k, v in aws_lambda_function.identity_trigger : k => v.arn },
     { for k, v in aws_lambda_function.container : k => v.arn },
   )
 }
@@ -10,6 +11,7 @@ output "function_names" {
   description = "Mapa de nombre logico a nombre completo de la funcion."
   value = merge(
     { for k, v in aws_lambda_function.zip : k => v.function_name },
+    { for k, v in aws_lambda_function.identity_trigger : k => v.function_name },
     { for k, v in aws_lambda_function.container : k => v.function_name },
   )
 }
@@ -18,18 +20,24 @@ output "function_invoke_arns" {
   description = "Mapa de nombre logico a invoke ARN. Es el valor que espera la integracion AWS_PROXY de API Gateway."
   value = merge(
     { for k, v in aws_lambda_function.zip : k => v.invoke_arn },
+    { for k, v in aws_lambda_function.identity_trigger : k => v.invoke_arn },
     { for k, v in aws_lambda_function.container : k => v.invoke_arn },
   )
 }
 
-output "execution_role_arn" {
-  description = "ARN del rol de ejecucion compartido de las funciones."
-  value       = aws_iam_role.execution.arn
+output "identity_trigger_function_arns" {
+  description = "ARN de los disparadores de identidad. Salida aparte: `function_arns` depende del user pool y usarla desde el modulo de identidad crearia un ciclo."
+  value       = { for k, v in aws_lambda_function.identity_trigger : k => v.arn }
 }
 
-output "execution_role_name" {
-  description = "Nombre del rol de ejecucion, util para adjuntar politicas adicionales desde otros modulos."
-  value       = aws_iam_role.execution.name
+output "execution_role_arns" {
+  description = "Mapa de nombre logico a ARN del rol de ejecucion de la funcion."
+  value       = { for k, v in aws_iam_role.execution : k => v.arn }
+}
+
+output "execution_role_names" {
+  description = "Mapa de nombre logico a nombre del rol de ejecucion, para adjuntar politicas desde otros modulos."
+  value       = { for k, v in aws_iam_role.execution : k => v.name }
 }
 
 output "ecr_repository_urls" {

@@ -13,16 +13,23 @@
   configuracion de firma de codigo asociada a todas las funciones zip. Con `code_signing_policy =
   "Enforce"` (valor por defecto) Lambda rechaza al desplegar un zip sin firma valida de ese perfil.
   Las funciones de imagen de contenedor no admiten firma de codigo y llevan una excepcion escrita.
-- **Rol de ejecucion compartido** de menor privilegio. Ademas de poder `sts:AssumeRole` +
-  `sts:TagSession` sobre el rol tenant-scoped, el codigo de la aplicacion opera con este rol sobre la
-  tabla `core` (`GetItem`, `PutItem`, `UpdateItem`, `DeleteItem`, `Query`) y sobre los depositos de
-  documentos y biometria, siempre bajo el prefijo `tenants/*` (objetos, `ListBucket` con
-  `s3:prefix`, y `ListBucketVersions`/`DeleteObjectVersion` para la purga). Niega `PutObject`
-  sin la clave KMS de plataforma. El aislamiento por tenant lo aporta el cifrado (`tenant_id` como
-  Associated Data), no este rol.
-- **Variables de entorno** comunes, todas con prefijo `OG_` y todas leidas por `config.py`:
-  `OG_ENVIRONMENT`, `OG_CLOUD_PROVIDER`, `OG_REGION`, `OG_LOG_LEVEL`, `OG_SERVICE_NAME`,
-  `OG_ARTIFACT_BUCKET` (documentos), `OG_BIOMETRICS_BUCKET` (biometria) y `OG_STORAGE_KMS_KEY_ARN`.
+- **Un rol de ejecucion por funcion**, con solo lo que su manejador llama:
+
+  | Funcion | Permisos |
+  |---|---|
+  | `pre-token-generation` | `GetItem` en `core`, limitado a `PLATFORM#CONFIG` |
+  | `authorizer` | `GetItem` en `core` |
+  | `api` | `core`, registro de capacidades (lectura), claves por inquilino sin borrado, KMS, depositos de documentos y biometria bajo `tenants/*`, especificaciones (lectura), eventos, Textract, Bedrock y Rekognition |
+  | `gdpr-purge` | cerrojo y cola de fallos; el borrado lo adjunta `aws/gdpr` |
+
+  Todas suman descifrado con la clave de plataforma, logs y X-Ray. El aislamiento por inquilino lo
+  aporta el cifrado (`tenant_id` como Associated Data y contexto de cifrado de las CMK dedicadas).
+- **Variables de entorno** con prefijo `OG_`. Comunes: `OG_ENVIRONMENT`, `OG_CLOUD_PROVIDER`,
+  `OG_REGION`, `OG_LOG_LEVEL`, `OG_SERVICE_NAME`, `OG_ARTIFACT_BUCKET` (documentos),
+  `OG_BIOMETRICS_BUCKET` (biometria) y `OG_STORAGE_KMS_KEY_ARN`. Ademas: `authorizer` recibe
+  `OG_COGNITO_USER_POOL_ID` y `OG_COGNITO_ALLOWED_CLIENT_IDS`; `api`, `OG_SPECS_BUCKET`,
+  `OG_EVENT_BUS_NAME`, `OG_DEDICATED_KEY_TENANTS` y, solo con saga, `OG_STATE_MACHINE_ARN`;
+  `gdpr-purge`, `OG_TENANT_IDS` y `OG_DEDICATED_KEY_TENANTS`.
 - **Log groups explicitos** con retencion y cifrado controlados.
 - **Alias `live` y concurrencia aprovisionada** para las funciones que lo declaren.
 
@@ -34,11 +41,11 @@ module "compute" {
   env    = var.env
 
   zip_functions = {
-    "plan-resolver" = {
-      description = "Resuelve el plan de pasos contra el Registro de Capacidades"
-      handler     = "onboarding_generico.adapters.aws.plan_resolver.handler"
-      s3_key      = "lambdas/plan-resolver-v1.zip"
-      memory_mb   = 512
+    "api" = {
+      description = "API de sesiones"
+      handler     = "onboarding_generico.handlers.aws.lambda_handlers.api_sessions"
+      s3_key      = "lambdas/api-v1.zip"
+      memory_mb   = 1024
     }
   }
 

@@ -18,16 +18,6 @@ output "biometrics_express_state_machine_arn" {
   value       = aws_sfn_state_machine.biometrics_express.arn
 }
 
-output "apigw_start_execution_role_arn" {
-  description = "ARN del rol que asume API Gateway para llamar a StartExecution sin Lambda intermedia."
-  value       = aws_iam_role.apigw_start_execution.arn
-}
-
-output "start_execution_request_template" {
-  description = "Plantilla VTL de la integracion directa API Gateway a StartExecution. El tenant se toma del contexto del autorizador, nunca del cuerpo de la peticion."
-  value       = local.start_execution_request_template
-}
-
 output "log_group_names" {
   description = "Nombres de los log groups de las tres maquinas de estado."
   value = {

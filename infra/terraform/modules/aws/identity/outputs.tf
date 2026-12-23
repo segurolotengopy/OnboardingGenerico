@@ -43,3 +43,8 @@ output "platform_role_arn" {
   description = "ARN del rol de plataforma sin scoping de tenant, o nulo si no se creo."
   value       = try(aws_iam_role.platform[0].arn, null)
 }
+
+output "tenant_client_ids" {
+  description = "Mapa de tenant_id a identificador de su cliente client_credentials."
+  value       = { for k, v in aws_cognito_user_pool_client.tenant : k => v.id }
+}
