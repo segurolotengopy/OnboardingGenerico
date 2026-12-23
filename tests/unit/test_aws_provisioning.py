@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import random
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -541,3 +542,14 @@ def test_after_a_cut_a_new_simulation_shows_only_what_is_missing(aws: Aws) -> No
     retry = _onboard()
     assert 0 < len(retry.changes) < len(plan.changes)
     assert DynamoDbConfigProvider(SETTINGS).is_tenant_active(TenantId("acme"))
+
+
+def test_the_destination_name_is_shown_and_changes_the_hash(aws: Aws) -> None:
+    def plan(name: str) -> ProvisioningPlan:
+        settings = replace(SETTINGS, destination_name=name)
+        repository = DynamoDbProvisioningRepository(settings)
+        return PlanTenantOnboarding(repository).execute(_command())
+
+    one, other = plan("cliente-a"), plan("cliente-b")
+    assert one.destination.endswith(":cliente-a")
+    assert one.plan_hash != other.plan_hash

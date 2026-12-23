@@ -373,6 +373,27 @@ def test_a_null_or_mistyped_configuration_value_is_invalid_input(name: str, valu
         _plan(_state(), config={name: value})
 
 
+@pytest.mark.parametrize(
+    "retention",
+    [
+        {"contacto": "Persona Ficticia"},
+        {"Persona Ficticia": 1},
+        {"inherits_from": "Persona Ficticia"},
+        {"min_years": "5"},
+        {"min_years": True},
+        {"min_years": 12_345_678},
+    ],
+)
+def test_retention_cannot_carry_free_text(retention: dict[str, Any]) -> None:
+    with pytest.raises(ValidationError) as failure:
+        _plan(_state(), config={"retention": retention})
+    assert "Ficticia" not in str(failure.value)
+
+
+def test_the_default_retention_is_accepted_as_input() -> None:
+    assert _plan(_state(), config={"retention": DEFAULT_TENANT_CONFIG["retention"]}).accepted
+
+
 def test_two_versions_of_a_provider_in_one_request_are_rejected() -> None:
     ocr = Capability.OCR_DOCUMENT
     twice = tuple(

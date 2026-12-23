@@ -147,3 +147,17 @@ def test_verify_chain_only_reads_and_the_acknowledgement_needs_apply(
     assert "El registro de cambios verifica." in capsys.readouterr().out
     assert repository.log == []
     assert script.main([*onboard, "--acknowledge-chain-break", "motivo"]) == 2
+
+
+def test_apply_on_aws_needs_a_declared_destination_name(
+    script: ModuleType,
+    onboard: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("OG_CLOUD_PROVIDER", "aws")
+    monkeypatch.delenv("OG_DESTINATION_NAME", raising=False)
+    assert script.main([*onboard, "--apply", "--plan", "0" * 64, "--actor", "op"]) == 2
+    assert "OG_DESTINATION_NAME" in capsys.readouterr().err
+    monkeypatch.setenv("OG_DESTINATION_NAME", "123456789012")
+    assert script.main(onboard) == 2

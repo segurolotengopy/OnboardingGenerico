@@ -308,6 +308,12 @@ def _run(args: argparse.Namespace) -> int:
             "(o use --allow-inmemory solo para pruebas)",
             field="apply",
         )
+    if args.apply and settings.cloud_provider == "aws" and not settings.destination_name:
+        raise ValidationError(
+            "--apply exige OG_DESTINATION_NAME: el nombre que distingue este destino de otra "
+            "cuenta con el mismo entorno",
+            field="apply",
+        )
     repository = build_provisioning(settings)
     plan = _plan(args, repository)
     print(render(plan))

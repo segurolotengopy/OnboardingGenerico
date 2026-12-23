@@ -244,7 +244,10 @@ class DynamoDbProvisioningRepository(ProvisioningRepository):
         return revision
 
     def _destination(self) -> str:
-        return f"aws:{self._settings.region}:{self._settings.resource_name('core')}"
+        parts = ["aws", self._settings.region, self._settings.resource_name("core")]
+        if self._settings.destination_name:
+            parts.append(self._settings.destination_name)
+        return ":".join(parts)
 
     def _check_last_record(self, revision: int, head: str) -> tuple[int, dict[str, str] | None]:
         """Número del registro siguiente y, si el último no verifica, en qué no coincide.

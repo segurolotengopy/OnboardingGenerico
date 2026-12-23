@@ -505,12 +505,14 @@ El alta es una operación del paquete ([ADR-0020](adr/0020-alta-de-inquilinos-co
 }
 ```
 
-`config` admite `jurisdiction`, `decision_issuer`, `thresholds`, `retention` y `tier`; los umbrales parciales se combinan con los predeterminados. El orden de `providers` define la cadena de cada capacidad. El ejemplo muestra una sola capacidad: declare una por cada paso de la especificación.
+`config` admite `jurisdiction`, `decision_issuer`, `thresholds`, `retention` y `tier`; los umbrales parciales se combinan con los predeterminados. `retention` solo admite `inherits_from` (`jurisdiction`, `tenant` o `flow`), `min_years`, `session_ttl_seconds`, `kyc_file_retention_days` y `biometric_retention_days`. El orden de `providers` define la cadena de cada capacidad. El ejemplo muestra una sola capacidad: declare una por cada paso de la especificación.
 
 ### 5.2 Simular y aplicar
 
 ```bash
 export OG_CLOUD_PROVIDER=aws OG_ENVIRONMENT="$OG_ENV" OG_SPECS_BUCKET="<depósito de especificaciones>"
+# Nombre que el operador da a este destino (no el número de cuenta); --apply lo exige.
+export OG_DESTINATION_NAME="<cliente>-$OG_ENV"
 
 # Simula: muestra cambios, efecto en todos los inquilinos, umbrales efectivos y la huella.
 python scripts/provision.py onboard --request alta.json --spec flujo.json \
@@ -524,7 +526,7 @@ python scripts/provision.py onboard --request alta.json --spec flujo.json \
 
 Códigos de salida: 0 correcto, 1 bloqueado, 2 entrada inválida, 3 error de AWS.
 
-La salida y la huella incluyen el destino (nube, región y tabla), de modo que una huella de `dev` no sirve en `prd`. Sin `OG_CLOUD_PROVIDER`, `--apply` se niega a ejecutar. `--actor` es declarativo: la identidad real es la del rol que ejecuta, que queda en CloudTrail. Antes de escribir se verifica el último registro de cambios. La cadena completa se comprueba con `python scripts/provision.py verify-chain` (código 1 si algo no verifica). Si la aplicación se rechaza por el último registro, siga el procedimiento del [ADR-0020](adr/0020-alta-de-inquilinos-como-operacion-del-paquete.md) antes de usar `--acknowledge-chain-break "<motivo>"`.
+La salida y la huella incluyen el destino (nube, región, tabla y `OG_DESTINATION_NAME`), de modo que una huella de `dev` no sirve en `prd` ni en otra cuenta con el mismo entorno y otro nombre declarado. Sin `OG_CLOUD_PROVIDER`, `--apply` se niega a ejecutar. `--actor` es declarativo: la identidad real es la del rol que ejecuta, que queda en CloudTrail. Antes de escribir se verifica el último registro de cambios. La cadena completa se comprueba con `python scripts/provision.py verify-chain` (código 1 si algo no verifica). Si la aplicación se rechaza por el último registro, siga el procedimiento del [ADR-0020](adr/0020-alta-de-inquilinos-como-operacion-del-paquete.md) antes de usar `--acknowledge-chain-break "<motivo>"`.
 
 - **Bloquea** solo lo que empeora: una sesión que deja de poder crearse, una ambigüedad nueva, capacidades faltantes adicionales, un cliente ajeno o ausente del mapa, o una especificación pedida que no sería ejecutable.
 - **Nunca** borra, ni reactiva un inquilino o un proveedor sin `--reactivate` o `--reactivate-provider`.

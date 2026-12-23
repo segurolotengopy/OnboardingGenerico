@@ -60,6 +60,13 @@ ACCESS_WARNING = "ATENCIÓN: "
 #: Prefijo de los incumplimientos de la regla de Bolivia que ya existían antes del plan.
 DELEGATION_WARNING = "ATENCIÓN Bolivia: "
 _MAX_REASON = 500
+_RETENTION_SOURCES = frozenset({"jurisdiction", "tenant", "flow"})
+_RETENTION_RANGES = {
+    "min_years": (0, 100),
+    "session_ttl_seconds": (300, 86_400),
+    "kyc_file_retention_days": (1, 36_500),
+    "biometric_retention_days": (0, 36_500),
+}
 _PROVIDER_TOKEN = re.compile(r"[A-Za-z0-9_.\-]{1,64}")
 _COUNTRY = re.compile(r"[A-Z]{2}|\*")
 _DOCUMENT_TYPES = frozenset(str(member) for member in DocumentType) | {"*"}
@@ -344,8 +351,28 @@ def _check_config_input(config: Mapping[str, Any]) -> None:
         raise ValidationError(
             "los umbrales deben ser números entre 0 y 1", field="config.thresholds"
         )
-    if not isinstance(config.get("retention", {}), Mapping):
+    _check_retention(config.get("retention", {}))
+
+
+def _check_retention(retention: Any) -> None:
+    """Lista cerrada: la retención queda íntegra en el registro y no puede llevar texto libre."""
+    if not isinstance(retention, Mapping):
         raise ValidationError("'retention' debe ser un objeto", field="config.retention")
+    for name, value in retention.items():
+        if name == "inherits_from":
+            valid = isinstance(value, str) and value in _RETENTION_SOURCES
+        elif name in _RETENTION_RANGES:
+            low, high = _RETENTION_RANGES[name]
+            valid = isinstance(value, int) and not isinstance(value, bool) and low <= value <= high
+        else:
+            # Sin repetir la clave: podría ser el dato que se quiere dejar fuera.
+            raise ValidationError(
+                "'retention' trae un campo desconocido; se admiten "
+                f"{', '.join(['inherits_from', *_RETENTION_RANGES])}",
+                field="config.retention",
+            )
+        if not valid:
+            raise ValidationError(f"valor inválido en 'retention.{name}'", field="config.retention")
 
 
 def _check_single_version(providers: Sequence[ProviderRequest]) -> None:
