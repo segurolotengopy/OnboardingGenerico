@@ -93,6 +93,9 @@ _DECIDED_STATES: tuple[SessionState, ...] = (
 #: Motivo, sin datos personales, de un expediente cuyo plazo no se pudo evaluar.
 RETENTION_UNEVALUATED_CODE: str = "OG_RETENTION_UNEVALUATED"
 
+#: Motivo, sin datos personales, de un pedido omitido por la limitación del tratamiento.
+RESTRICTED_CODE: str = "OG_PROCESSING_RESTRICTED"
+
 #: Recurso del mutex distribuido de la purga.
 PURGE_LOCK_RESOURCE: str = "gdpr-purge"
 
@@ -199,6 +202,8 @@ class PurgeTenantData:
             ):
                 # Limitación del tratamiento (art. 18 GDPR): no se borra.
                 blocked.append(session.session_id.value)
+                if requested and not command.dry_run:
+                    self._record_skipped_request(tenant_id, session.session_id, command.principal)
                 continue
             if session.state is SessionState.PURGED:
                 # Ya es la marca de purga: no hay nada que auditar. Se vuelven a borrar los
@@ -412,6 +417,18 @@ class PurgeTenantData:
             if not fresh or command.dry_run or not command.shred_tenant_key:
                 return
 
+    def _record_skipped_request(
+        self, tenant_id: TenantId, session_id: SessionId, actor: str
+    ) -> None:
+        """Constancia, sin datos personales, de que el pedido de borrado no tocó el expediente."""
+        audit = PendingAudit(self._c.sessions, tenant_id, session_id)
+        audit.append(
+            EventType.PURGE_REQUESTED,
+            actor=actor,
+            attributes={"outcome": "skipped", "code": RESTRICTED_CODE},
+        )
+        audit.flush()
+
     def _seal(
         self, tenant_id: TenantId, session: OnboardingSession, command: PurgeCommand
     ) -> OnboardingSession:
@@ -540,6 +557,7 @@ __all__ = [
     "CLAIMS_SCOPE",
     "INCOMPLETE_STATES",
     "PURGE_LOCK_RESOURCE",
+    "RESTRICTED_CODE",
     "RETENTION_ACTIVE_CODE",
     "RETENTION_UNEVALUATED_CODE",
     "PurgeCommand",

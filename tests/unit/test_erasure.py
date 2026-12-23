@@ -656,3 +656,38 @@ def test_an_exempt_merchant_keeps_neither_files_nor_key_after_offboarding(
     assert result.sessions_purged == (approved.session_id,)
     assert result.key_withheld is False and result.key_shredded is True
     assert approved.c.storage.object_count(approved.tenant) == 0
+
+
+@pytest.mark.parametrize("by_tenant", [False, True])
+def test_a_request_skipped_by_a_limitation_leaves_a_record(
+    approved: _Client, by_tenant: bool
+) -> None:
+    session = approved.session()
+    approved.c.sessions.save(session.block(), expected_version=session.version)
+    before = approved.session()
+    sid = SessionId(approved.session_id)
+    events = len(approved.c.sessions.audit_trail(approved.tenant, sid))
+
+    result = _offboard(approved) if by_tenant else _purge(approved)
+
+    assert result.skipped_blocked == (approved.session_id,)
+    assert approved.session() == before
+    trail = approved.c.sessions.audit_trail(approved.tenant, sid)
+    assert len(trail) == events + 1
+    assert dict(trail[-1].attributes) == {"outcome": "skipped", "code": "OG_PROCESSING_RESTRICTED"}
+    AuditChain(approved.tenant.value, approved.session_id, trail).verify()
+
+
+def test_an_unsealed_decision_keeps_no_biometrics_after_a_request(approved: _Client) -> None:
+    _force(approved, SessionState.DECIDED)
+    before = approved.session()
+
+    assert [r["session_id"] for r in _purge(approved, dry_run=True).retained] == [
+        approved.session_id
+    ]
+    assert approved.session() == before
+
+    result = _purge(approved)
+
+    assert result.failed == () and result.sessions_purged == ()
+    _assert_minimized(approved)
