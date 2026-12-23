@@ -26,6 +26,7 @@ from ...domain.tenancy import (
     KNOWN_TIERS,
     prohibits_delegation,
     require_known_tier,
+    require_valid_jurisdiction,
 )
 from ...domain.value_objects import TenantId
 from ...errors import AuthorizationError, ConfigurationError, TenantIsolationError
@@ -104,7 +105,9 @@ class DynamoDbConfigProvider(_CoreTable, ConfigProvider):
         if stored is None:
             raise ConfigurationError("el tenant no está configurado", tenant_id=tenant_id.value)
         require_known_tier(tenant_id, stored)
-        return {**DEFAULT_TENANT_CONFIG, **stored}
+        merged = {**DEFAULT_TENANT_CONFIG, **stored}
+        require_valid_jurisdiction(tenant_id, merged)
+        return merged
 
     def get_thresholds(self, tenant_id: TenantId) -> Mapping[str, float]:
         thresholds = self.get_tenant_config(tenant_id).get("thresholds", {})

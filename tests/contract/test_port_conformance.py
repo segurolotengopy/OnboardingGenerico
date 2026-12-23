@@ -41,8 +41,10 @@ import onboarding_generico  # noqa: E402
 from onboarding_generico.adapters import inmemory  # noqa: E402
 from onboarding_generico.adapters.aws import human_review as dynamo_review  # noqa: E402
 from onboarding_generico.adapters.aws import persistence as dynamo_persistence  # noqa: E402
+from onboarding_generico.adapters.aws import tenant_config as dynamo_config  # noqa: E402
 from onboarding_generico.adapters.gcp import human_review as gcp_review  # noqa: E402
 from onboarding_generico.adapters.gcp import persistence as gcp_persistence  # noqa: E402
+from onboarding_generico.adapters.gcp import tenant_config as gcp_config  # noqa: E402
 from onboarding_generico.adapters.inmemory.provisioning import (  # noqa: E402
     InMemoryProvisioningRepository,
 )
@@ -457,6 +459,62 @@ def test_config_provider_enforces_bolivian_rule(tenant: TenantId) -> None:
     config.register_tenant(tenant, {"jurisdiction": "BO", "decision_issuer": "MIDDLEWARE"})
     with pytest.raises(ConfigurationError):
         config.get_decision_issuer(tenant)
+
+
+@pytest.fixture(params=["memoria", "dynamodb", "firestore"])
+def tenant_provider(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> Any:
+    """El proveedor de configuración y la forma de darle de alta un inquilino."""
+    if request.param == "memoria":
+        memory = inmemory.InMemoryConfigProvider()
+        return memory, memory.register_tenant
+    if request.param == "dynamodb":
+        table = _Resource()
+        monkeypatch.setattr(dynamo_config, "resource", lambda service, region: table)
+        dynamo = dynamo_config.DynamoDbConfigProvider(Settings())
+        return dynamo, dynamo.put_tenant_config
+    fake = FakeFirestore()
+    monkeypatch.setattr(gcp_config, "firestore_client", lambda *a: fake)
+    firestore = gcp_config.FirestoreConfigProvider(Settings())
+    return firestore, firestore.put_tenant_config
+
+
+@pytest.mark.parametrize(
+    "jurisdiction",
+    ["\uff22\uff2f", "\u0412\u041e", "B\u200bO", "BO\u200b", "B0", "BOL", "", None, 591],
+    ids=[
+        "ancho-completo",
+        "cirilico",
+        "cero-dentro",
+        "cero-final",
+        "cifra",
+        "tres",
+        "vacia",
+        "nula",
+        "numero",
+    ],
+)
+def test_config_provider_rejects_a_jurisdiction_that_is_not_two_ascii_letters(
+    tenant_provider: Any, tenant: TenantId, jurisdiction: object
+) -> None:
+    from onboarding_generico.errors import ConfigurationError
+
+    provider, register = tenant_provider
+    register(tenant, {"jurisdiction": jurisdiction, "decision_issuer": "MIDDLEWARE"})
+
+    with pytest.raises(ConfigurationError):
+        provider.get_tenant_config(tenant)
+    with pytest.raises(ConfigurationError):
+        provider.get_decision_issuer(tenant)
+
+
+@pytest.mark.parametrize("jurisdiction", ["MX", " py ", "Mx"])
+def test_config_provider_accepts_two_ascii_letters_with_spaces_and_any_case(
+    tenant_provider: Any, tenant: TenantId, jurisdiction: str
+) -> None:
+    provider, register = tenant_provider
+    register(tenant, {"jurisdiction": jurisdiction})
+
+    assert provider.get_tenant_config(tenant)["jurisdiction"] == jurisdiction
 
 
 def test_secrets_provider_never_returns_a_silent_default() -> None:

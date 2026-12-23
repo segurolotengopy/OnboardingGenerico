@@ -6,6 +6,7 @@ Las comparten los adaptadores y el alta de inquilinos; no dependen de ningún pr
 from __future__ import annotations
 
 import copy
+import re
 from collections.abc import Mapping
 from typing import Any, Final
 
@@ -45,6 +46,16 @@ def prohibits_delegation(jurisdiction: object) -> bool:
         isinstance(jurisdiction, str)
         and jurisdiction.strip().upper() in DELEGATION_PROHIBITED_JURISDICTIONS
     )
+
+
+def require_valid_jurisdiction(tenant_id: TenantId, config: Mapping[str, Any]) -> None:
+    """Rechaza una jurisdicción que no sean dos letras ASCII, sin contar los espacios.
+
+    Con letras de otro alfabeto o caracteres invisibles, `BO` pasaría por «otro país».
+    """
+    jurisdiction = config.get("jurisdiction")
+    if not isinstance(jurisdiction, str) or not re.fullmatch(r"[A-Za-z]{2}", jurisdiction.strip()):
+        raise ConfigurationError("jurisdicción del inquilino inválida", tenant_id=tenant_id.value)
 
 
 #: Campos de la configuración que no son secretos: se muestran y quedan en el registro.
@@ -111,4 +122,5 @@ __all__ = [
     "merge_tenant_config",
     "prohibits_delegation",
     "require_known_tier",
+    "require_valid_jurisdiction",
 ]
