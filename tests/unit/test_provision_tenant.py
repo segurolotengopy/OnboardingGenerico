@@ -1,0 +1,268 @@
+"""Alta de inquilino y publicación global: qué se bloquea y qué se informa."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from typing import Any
+
+import pytest
+from provisioning_support import (
+    PROVIDERS,
+    rows,
+    snapshot,
+    spec_document,
+    tenant_record,
+)
+
+from onboarding_generico.application.provision_tenant import (
+    ApplyProvisioningPlan,
+    OnboardingCommand,
+    PlanGlobalPublication,
+    PlanTenantOnboarding,
+    ProviderRequest,
+    ProvisioningPlan,
+    parse_providers,
+)
+from onboarding_generico.domain.enums import Capability
+from onboarding_generico.domain.tenancy import (
+    DEFAULT_TENANT_CONFIG,
+    REQUESTER_ACTIONS,
+    REVIEWER_ACTIONS,
+)
+from onboarding_generico.errors import (
+    ConcurrencyError,
+    DomainError,
+    SpecValidationError,
+    ValidationError,
+)
+from onboarding_generico.ports.provisioning import (
+    BindingChange,
+    CoverageChange,
+    GrantChange,
+    ProvisioningChangeSet,
+    ProvisioningRepository,
+    ProvisioningSnapshot,
+    SpecPublication,
+    TenantConfigChange,
+    TenantRegistration,
+)
+
+CLIENTS = {"req": "acme", "rev": "acme", "ajeno": "globex"}
+
+
+class _Stub(ProvisioningRepository):
+    def __init__(self, state: ProvisioningSnapshot) -> None:
+        self.state = state
+        self.applied: list[tuple[ProvisioningChangeSet, int]] = []
+
+    def snapshot(self) -> ProvisioningSnapshot:
+        return self.state
+
+    def apply(self, changes: ProvisioningChangeSet, *, expected_revision: int) -> int:
+        self.applied.append((changes, expected_revision))
+        return expected_revision + 1
+
+
+def _providers(**countries: list[str]) -> tuple[ProviderRequest, ...]:
+    return tuple(
+        ProviderRequest(c, p, "1.0.0", tuple(countries.get("only", ["*"])), ("*",))
+        for c, p in PROVIDERS.items()
+    )
+
+
+def _command(**overrides: Any) -> OnboardingCommand:
+    values: dict[str, Any] = {
+        "tenant_id": "acme",
+        "requester_client": "req",
+        "reviewer_client": "rev",
+        "providers": _providers(),
+        "spec_document": spec_document(name="Acme"),
+    }
+    return OnboardingCommand(**{**values, **overrides})
+
+
+def _state(*tenants: Any, specs: Any = (), coverage: Any = ()) -> ProvisioningSnapshot:
+    return replace(snapshot(*tenants, specs=specs, coverage=coverage), client_tenants=CLIENTS)
+
+
+def _plan(state: ProvisioningSnapshot, **overrides: Any) -> ProvisioningPlan:
+    return PlanTenantOnboarding(_Stub(state)).execute(_command(**overrides))
+
+
+def _kinds(plan: ProvisioningPlan) -> set[type]:
+    return {type(change) for change in plan.changes}
+
+
+def test_a_new_tenant_gets_everything_and_planning_writes_nothing() -> None:
+    repository = _Stub(_state())
+    plan = PlanTenantOnboarding(repository).execute(_command())
+    assert plan.accepted, plan.blockers
+    assert not repository.applied
+    assert _kinds(plan) == {
+        TenantConfigChange,
+        TenantRegistration,
+        GrantChange,
+        BindingChange,
+        CoverageChange,
+        SpecPublication,
+    }
+    grants = {c.principal: set(c.after) for c in plan.changes if isinstance(c, GrantChange)}
+    assert grants == {
+        "req": REQUESTER_ACTIONS,
+        "rev": REVIEWER_ACTIONS,
+        "svc-gdpr": {"tenant:purge"},
+    }
+    (publication,) = [c for c in plan.changes if isinstance(c, SpecPublication)]
+    assert publication.key == "acme:Acme"
+    assert any("GLOBAL -> acme" in note for note in plan.notes)
+    assert plan.effective_thresholds == DEFAULT_TENANT_CONFIG["thresholds"]
+
+
+def test_an_unknown_or_foreign_client_blocks() -> None:
+    assert not _plan(_state(), requester_client="nadie").accepted
+    assert not _plan(_state(), reviewer_client="ajeno").accepted
+
+
+def test_one_client_for_both_roles_needs_the_explicit_option() -> None:
+    assert not _plan(_state(), reviewer_client="req").accepted
+    plan = _plan(_state(), reviewer_client="req", allow_dual_role=True)
+    assert plan.accepted, plan.blockers
+    (grant,) = [c for c in plan.changes if isinstance(c, GrantChange) and c.principal == "req"]
+    assert set(grant.after) == REQUESTER_ACTIONS | REVIEWER_ACTIONS
+
+
+def test_a_suspended_tenant_stays_suspended_unless_reactivated() -> None:
+    state = _state(tenant_record("acme", active=False))
+    kept = _plan(state, providers=(), spec_document=None)
+    assert kept.accepted
+    assert TenantConfigChange not in _kinds(kept)
+    assert any("suspendido" in note for note in kept.notes)
+    woken = _plan(state, providers=(), spec_document=None, reactivate=True)
+    assert woken.accepted, woken.blockers
+    (change,) = [c for c in woken.changes if isinstance(c, TenantConfigChange)]
+    assert change.after["active"] is True
+
+
+def test_changing_a_stored_value_needs_overwrite() -> None:
+    state = _state(tenant_record("acme"))
+    config = {"thresholds": {"liveness_min": 0.95}}
+    plan = _plan(state, config=config)
+    assert not plan.accepted
+    assert plan.effective_thresholds["liveness_min"] == 0.95
+    assert plan.effective_thresholds["face_match_min"] == 0.82
+    assert _plan(state, config=config, overwrite=True).accepted
+
+
+def test_an_inactive_provider_is_not_reactivated_without_the_option() -> None:
+    ocr = Capability.OCR_DOCUMENT
+    coverage = rows(active=False, providers={ocr: PROVIDERS[ocr]})
+    plan = _plan(_state(coverage=coverage))
+    assert not plan.accepted
+    woken = _plan(_state(coverage=coverage), reactivate_provider=True)
+    assert woken.accepted, woken.blockers
+    assert any(
+        isinstance(c, CoverageChange) and c.before is not None and c.after.active
+        for c in woken.changes
+    )
+
+
+def test_bindings_are_additive_and_replacing_one_is_checked_in_every_country() -> None:
+    ocr = Capability.OCR_DOCUMENT
+    other = rows(providers={ocr: "tesseract_ocr"}, countries=("MX",))
+    state = _state(
+        tenant_record("acme"),
+        specs=(spec_document(),),
+        coverage=rows() + other,
+    )
+    extra = (ProviderRequest(ocr, "tesseract_ocr", "1.0.0", ("MX",), ("*",)),)
+    added = _plan(state, providers=extra, spec_document=None)
+    assert added.accepted, added.blockers
+    (binding,) = [c for c in added.changes if isinstance(c, BindingChange)]
+    assert binding.after.chain == ("textract_ocr", "tesseract_ocr")
+    replaced = _plan(state, providers=extra, spec_document=None, replace_bindings=frozenset({ocr}))
+    assert not replaced.accepted
+    assert any(reason.startswith("acme BO/") for reason in replaced.blockers)
+    assert not any(reason.startswith("acme MX/") for reason in replaced.blockers)
+
+
+def test_the_requested_spec_must_be_executable() -> None:
+    plan = _plan(_state(), providers=())
+    assert not plan.accepted
+    assert any("no es ejecutable" in reason for reason in plan.blockers)
+
+
+def test_bolivia_never_delegates_the_decision() -> None:
+    plan = _plan(_state(), config={"decision_issuer": "MIDDLEWARE"})
+    assert any("Bolivia" in reason for reason in plan.blockers)
+
+
+def test_invalid_input_is_rejected() -> None:
+    for config in ({"active": False}, {"tier": "oro"}, {"thresholds": {"liveness_min": "1"}}):
+        with pytest.raises(ValidationError):
+            _plan(_state(), config=config)
+    with pytest.raises(ValidationError):
+        _plan(_state(), spec_document=spec_document(tenant="globex"))
+    with pytest.raises(SpecValidationError):
+        _plan(_state(), spec_document={"metadata": {}})
+    with pytest.raises(ValidationError):
+        parse_providers([{"capability": "ocr.document.v1", "provider_id": "a#b"}])
+
+
+def test_a_published_version_is_immutable() -> None:
+    state = _state(specs=(spec_document(name="Acme", tenant="acme"),))
+    same = _plan(state)
+    assert same.accepted, same.blockers
+    assert SpecPublication not in _kinds(same)
+    changed = spec_document(name="Acme", priority=7)
+    assert not _plan(state, spec_document=changed).accepted
+
+
+def test_the_hash_is_stable_and_apply_requires_it() -> None:
+    repository = _Stub(_state())
+    planner = PlanTenantOnboarding(repository)
+    plan = planner.execute(_command())
+    assert planner.execute(_command()).plan_hash == plan.plan_hash
+    apply = ApplyProvisioningPlan(repository)
+    with pytest.raises(ConcurrencyError):
+        apply.execute(plan, confirmed_hash="0" * 64, actor="operador")
+    with pytest.raises(ValidationError):
+        apply.execute(plan, confirmed_hash=plan.plan_hash, actor=" ")
+    repository.state = replace(repository.state, revision=1)
+    with pytest.raises(ConcurrencyError):
+        apply.execute(planner.execute(_command()), confirmed_hash=plan.plan_hash, actor="op")
+    blocked = planner.execute(_command(requester_client="nadie"))
+    with pytest.raises(DomainError):
+        apply.execute(blocked, confirmed_hash=blocked.plan_hash, actor="op")
+    assert not repository.applied
+
+
+def test_a_global_publication_shows_the_change_for_another_tenant() -> None:
+    state = _state(tenant_record("globex"), specs=(spec_document(),), coverage=rows())
+    plan = PlanGlobalPublication(_Stub(state)).execute(spec_document(version="1.1.0"))
+    assert plan.accepted, plan.blockers
+    changed = [i for i in plan.impacts if i.tenant_id == "globex"]
+    assert changed
+    assert {(i.before.spec_version, i.after.spec_version) for i in changed} == {("1.0.0", "1.1.0")}
+
+
+def test_a_global_publication_that_breaks_an_unlisted_tenant_blocks() -> None:
+    unlisted = tenant_record("globex", registered=False)
+    state = _state(unlisted, specs=(spec_document(),), coverage=rows())
+    tied = PlanGlobalPublication(_Stub(state)).execute(spec_document(name="Tied"))
+    assert not tied.accepted
+    stronger = spec_document(name="Signals", priority=200)
+    stronger["steps"].append(
+        {
+            "id": "forgery",
+            "capability": "forgery.detection.v1",
+            "provider": "trufor_forgery",
+            "depends_on": ["document_alignment"],
+        }
+    )
+    missing = PlanGlobalPublication(_Stub(state)).execute(stronger)
+    assert any(reason.startswith("globex ") for reason in missing.blockers)
+
+
+def test_only_a_global_document_can_be_published_globally() -> None:
+    with pytest.raises(ValidationError):
+        PlanGlobalPublication(_Stub(_state())).execute(spec_document(tenant="acme"))
