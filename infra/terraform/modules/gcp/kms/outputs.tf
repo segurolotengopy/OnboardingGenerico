@@ -6,6 +6,12 @@ output "key_ring_id" {
 output "platform_key_id" {
   description = "Identificador completo de la llave de plataforma. Es el valor que espera default_kms_key_name de los buckets y kms_key_name de Firestore."
   value       = google_kms_crypto_key.platform.id
+
+  # Quien use la llave como CMEK espera a que los agentes de servicio tengan permiso.
+  depends_on = [
+    google_kms_crypto_key_iam_member.platform_required_agents,
+    google_kms_crypto_key_iam_member.platform_service_agents,
+  ]
 }
 
 output "tenant_key_ids" {

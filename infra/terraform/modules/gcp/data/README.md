@@ -2,12 +2,15 @@
 
 ## Que crea
 
-- **Base de datos Firestore compartida** (modo Native) con concurrencia optimista, PITR y proteccion de
-  borrado parametrizables, y CMEK explicita.
+- **Base de datos Firestore compartida** (modo Native) con concurrencia optimista, proteccion de borrado
+  parametrizable y CMEK explicita. La recuperacion a un punto en el tiempo queda apagada en todos los
+  entornos (decision del titular, 23/12/2026): lo purgado debe desaparecer de inmediato.
 - **Una base de datos dedicada por tenant premium**, con binding de IAM condicionado al recurso
   `database`. Es el unico aislamiento **real** de plano de datos disponible en GCP.
-- **Politicas de TTL** sobre `expires_at` (coleccion efimera) y `lock_expires_at` (mutex).
-- **Indices compuestos** para casos por estado, cola de revision y Registro de Capacidades.
+- **Politica de TTL** solo sobre `idempotency.expires_at`.
+- **Indices compuestos** `sessions (state, created_at)` y `audit (session_id, sequence)`, de ambito
+  `COLLECTION`, y exencion de indexacion del campo `sessions.aggregate`.
+- **`roles/datastore.user`** para el runtime, condicionado a la base compartida.
 
 ## Advertencias
 

@@ -144,3 +144,14 @@ variable "labels" {
   type        = map(string)
   default     = {}
 }
+
+variable "enable_saga" {
+  description = "Crea el workflow, la suscripcion push y el trigger de Eventarc. Apagado: cada alta se procesa directamente, sin orquestador."
+  type        = bool
+  default     = false
+}
+
+variable "runtime_service_account_email" {
+  description = "Cuenta de servicio del runtime: publica eventos y, con la saga activa, inicia ejecuciones."
+  type        = string
+}

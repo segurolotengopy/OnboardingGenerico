@@ -151,6 +151,13 @@ Mismo orden que en AWS, con estas diferencias:
 | `gcp_observability` | 🔴 **Habilitación explícita de la auditoría del plano de datos** |
 | `gcp_gdpr` | Purga, barrido programado y alarmas de cumplimiento |
 
+**Estado del primer despliegue** (decisiones del titular del 23/12/2026):
+
+- Todo en una sola región, `us-central1`: llavero, Firestore y buckets.
+- Sin orquestador: `enable_saga = false`; no se crean el workflow, la suscripción push ni los disparadores.
+- La recuperación a un punto en el tiempo de Firestore está apagada en los tres entornos: lo purgado desaparece de inmediato.
+- El barrido programado y el trigger de la purga están apagados: el job todavía no tiene punto de entrada.
+
 ### 4.1 `gcp_kms` — claves
 
 > **Decisión requerida: `destroy_scheduled_duration`.**

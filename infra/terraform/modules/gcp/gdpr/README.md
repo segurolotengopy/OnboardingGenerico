@@ -9,6 +9,10 @@
 - **Trigger de Eventarc** sobre la coleccion de solicitudes de supresion, con topico de mensajes
   fallidos como transporte.
 - **Barrido programado** con Cloud Scheduler.
+
+El trigger y el barrido estan **apagados por defecto** (`enable_eventarc_trigger`,
+`enable_retention_sweep`): el job de purga todavia no tiene punto de entrada en el codigo. El job recibe
+las mismas variables `OG_*` que Cloud Run (`environment`) y usa la cuenta `og-{env}-purge`.
 - **Metrica y dos politicas de alerta** de cumplimiento.
 
 ## Advertencias

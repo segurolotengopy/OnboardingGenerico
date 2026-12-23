@@ -89,6 +89,33 @@ resource "google_service_account" "runtime" {
   description  = "Identidad del computo. No debe recibir roles de proyecto amplios: el alcance de tenant lo aplica el codigo, no IAM."
 }
 
+# Permisos del runtime que no pertenecen a ningun recurso de otro modulo:
+# Document AI (OCR) y Vertex AI (modelo de lenguaje) solo se conceden por proyecto.
+resource "google_project_iam_member" "runtime_ai" {
+  for_each = toset(["roles/documentai.apiUser", "roles/aiplatform.user"])
+
+  project = var.project_id
+  role    = each.value
+  member  = "serviceAccount:${google_service_account.runtime.email}"
+}
+
+# En Cloud Run no hay llave privada local: las URL firmadas se firman con la API
+# de credenciales de IAM. El rol se concede SOLO sobre la propia cuenta.
+resource "google_service_account_iam_member" "runtime_self_signer" {
+  service_account_id = google_service_account.runtime.name
+  role               = "roles/iam.serviceAccountTokenCreator"
+  member             = "serviceAccount:${google_service_account.runtime.email}"
+}
+
+# Cuenta propia de la purga. Los permisos de borrado los concede gcp/gdpr: el
+# runtime no los tiene.
+resource "google_service_account" "purge" {
+  project      = var.project_id
+  account_id   = "${local.name}-purge"
+  display_name = "Purga de datos personales (${var.env})"
+  description  = "Identidad del job de purga. Unica con permisos de borrado y de destruccion de llaves de tenant."
+}
+
 # Cuenta por tenant premium. Habilita el patron de base de datos Firestore
 # dedicada con IAM real sobre el recurso, que es lo mas cercano a un aislamiento
 # de plano de datos que ofrece GCP.
@@ -181,7 +208,7 @@ resource "google_storage_bucket_iam_member" "tenant_prefix" {
   condition {
     title       = "solo-prefijo-del-tenant"
     description = "Restringe el acceso a los objetos bajo el prefijo del tenant ${each.value.tenant}."
-    expression  = "resource.name.startsWith('projects/_/buckets/${each.value.bucket}/objects/${each.value.tenant}/')"
+    expression  = "resource.name.startsWith('projects/_/buckets/${each.value.bucket}/objects/tenants/${each.value.tenant}/')"
   }
 }
 

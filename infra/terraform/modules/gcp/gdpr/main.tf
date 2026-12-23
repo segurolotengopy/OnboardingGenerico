@@ -22,6 +22,10 @@ locals {
 
 # ---------------------------------------------------------------------------
 # Job de purga
+#
+# El job todavia no tiene punto de entrada en el codigo: por eso el barrido
+# programado y el trigger de Eventarc quedan apagados por defecto. No los active
+# hasta que la imagen de purga sepa ejecutarse como proceso por lotes.
 # ---------------------------------------------------------------------------
 
 resource "google_cloud_run_v2_job" "purge" {
@@ -53,29 +57,12 @@ resource "google_cloud_run_v2_job" "purge" {
           }
         }
 
-        env {
-          name  = "ENV"
-          value = var.env
-        }
-
-        env {
-          name  = "FIRESTORE_DATABASE"
-          value = var.firestore_database_name
-        }
-
-        env {
-          name  = "ERASABLE_BUCKETS"
-          value = join(",", var.erasable_bucket_names)
-        }
-
-        env {
-          name  = "EVIDENCE_BUCKET"
-          value = var.evidence_bucket_name
-        }
-
-        env {
-          name  = "MODE"
-          value = "ERASURE"
+        dynamic "env" {
+          for_each = var.environment
+          content {
+            name  = env.key
+            value = env.value
+          }
         }
       }
     }
@@ -109,6 +96,12 @@ resource "google_project_iam_member" "purge_firestore" {
   project = var.project_id
   role    = "roles/datastore.user"
   member  = "serviceAccount:${var.purge_service_account_email}"
+
+  condition {
+    title       = "solo-base-compartida"
+    description = "Limita la purga a la base de datos compartida."
+    expression  = "resource.name == 'projects/${var.project_id}/databases/${var.firestore_database_name}'"
+  }
 }
 
 # El crypto-shredding es la ultima linea: destruir la llave del tenant deja
@@ -181,6 +174,16 @@ resource "google_eventarc_trigger" "erasure_requested" {
 # No es un extra: al no haber reproduccion del stream, es el mecanismo que
 # garantiza que ninguna solicitud se pierda.
 # ---------------------------------------------------------------------------
+
+resource "google_cloud_run_v2_job_iam_member" "scheduler_invoker" {
+  count = var.enable_retention_sweep ? 1 : 0
+
+  project  = var.project_id
+  location = var.region
+  name     = google_cloud_run_v2_job.purge.name
+  role     = "roles/run.invoker"
+  member   = "serviceAccount:${var.scheduler_service_account_email}"
+}
 
 resource "google_cloud_scheduler_job" "retention_sweep" {
   count = var.enable_retention_sweep ? 1 : 0

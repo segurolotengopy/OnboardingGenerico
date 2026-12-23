@@ -116,6 +116,19 @@ resource "google_project_iam_member" "tenant_database_access" {
   }
 }
 
+# Lectura y escritura del runtime, limitadas a la base compartida.
+resource "google_project_iam_member" "runtime_database_access" {
+  project = var.project_id
+  role    = "roles/datastore.user"
+  member  = "serviceAccount:${var.runtime_service_account_email}"
+
+  condition {
+    title       = "solo-base-compartida"
+    description = "Limita el acceso del runtime a la base de datos compartida."
+    expression  = "resource.name == 'projects/${var.project_id}/databases/${google_firestore_database.shared.name}'"
+  }
+}
+
 # ---------------------------------------------------------------------------
 # Politica de TTL
 #
@@ -128,120 +141,71 @@ resource "google_project_iam_member" "tenant_database_access" {
 # identificadores compuestos, no jerarquico.
 # ---------------------------------------------------------------------------
 
-resource "google_firestore_field" "ephemeral_ttl" {
+# Solo las claves de idempotencia caducan: el codigo escribe `expires_at` como
+# marca de tiempo. Los expedientes nunca llevan caducidad. El mutex (`locks`)
+# guarda `expires_at` como entero, que el TTL no admite.
+resource "google_firestore_field" "idempotency_ttl" {
   project    = var.project_id
   database   = google_firestore_database.shared.name
-  collection = var.ephemeral_collection
+  collection = "idempotency"
   field      = "expires_at"
 
   ttl_config {}
 
-  # Los campos de trabajo efimeros no se consultan: desactivar su indexacion
-  # ahorra entradas de indice y evita acercarse al limite de 40.000 por
-  # documento.
+  # El campo no se consulta: sin indices.
   index_config {}
 }
 
 # ---------------------------------------------------------------------------
-# Indices compuestos
+# Indices
+#
+# Solo los que exigen las consultas de adapters/gcp/persistence.py. Las
+# colecciones cuelgan de `tenants/{tenant}/`, por eso el ambito es COLLECTION.
 # ---------------------------------------------------------------------------
 
-# Casos por tenant y estado, ordenados por fecha de creacion.
-resource "google_firestore_index" "cases_by_status" {
-  project    = var.project_id
-  database   = google_firestore_database.shared.name
-  collection = var.cases_collection
+# list_by_state: `state ==`, `created_at <` y orden por `created_at`.
+resource "google_firestore_index" "sessions_by_state" {
+  project     = var.project_id
+  database    = google_firestore_database.shared.name
+  collection  = "sessions"
+  query_scope = "COLLECTION"
 
   fields {
-    field_path = "tenant_id"
-    order      = "ASCENDING"
-  }
-
-  fields {
-    field_path = "status"
+    field_path = "state"
     order      = "ASCENDING"
   }
 
   fields {
     field_path = "created_at"
-    order      = "DESCENDING"
-  }
-}
-
-# Cola de revision manual: por tenant, prioridad y antiguedad.
-resource "google_firestore_index" "review_queue" {
-  project    = var.project_id
-  database   = google_firestore_database.shared.name
-  collection = var.reviews_collection
-
-  fields {
-    field_path = "tenant_id"
-    order      = "ASCENDING"
-  }
-
-  fields {
-    field_path = "priority"
-    order      = "DESCENDING"
-  }
-
-  fields {
-    field_path = "queued_at"
     order      = "ASCENDING"
   }
 }
 
-# ---------------------------------------------------------------------------
-# Registro de Capacidades
-#
-# Equivalente de la tabla de capacidades de DynamoDB. Coleccion plana con
-# identificadores compuestos:
-#
-#   <capabilityId>#<countryCode>#<documentType>#v<n>
-#
-# Indice para la consulta inversa: dado un pais y un tipo de documento, que
-# capacidades existen y en que version.
-# ---------------------------------------------------------------------------
-
-resource "google_firestore_index" "capabilities_by_country" {
-  project    = var.project_id
-  database   = google_firestore_database.shared.name
-  collection = var.capabilities_collection
+# audit_trail: `session_id ==` y orden por `sequence`.
+resource "google_firestore_index" "audit_by_session" {
+  project     = var.project_id
+  database    = google_firestore_database.shared.name
+  collection  = "audit"
+  query_scope = "COLLECTION"
 
   fields {
-    field_path = "country_code"
+    field_path = "session_id"
     order      = "ASCENDING"
   }
 
   fields {
-    field_path = "document_type"
+    field_path = "sequence"
     order      = "ASCENDING"
-  }
-
-  fields {
-    field_path = "enabled"
-    order      = "ASCENDING"
-  }
-
-  fields {
-    field_path = "version"
-    order      = "DESCENDING"
   }
 }
 
-# ---------------------------------------------------------------------------
-# Mutex distribuido
-#
-# Firestore no tiene escrituras condicionales al estilo de DynamoDB, pero si
-# transacciones optimistas con precondiciones sobre el documento. El indice
-# permite localizar rapidamente los bloqueos vencidos para el proceso de
-# recuperacion.
-# ---------------------------------------------------------------------------
-
-resource "google_firestore_field" "lock_ttl" {
+# El agregado completo de la sesion no se consulta: indexarlo gasta entradas de
+# indice (tope de 40.000 por documento).
+resource "google_firestore_field" "session_aggregate_exemption" {
   project    = var.project_id
   database   = google_firestore_database.shared.name
-  collection = var.locks_collection
-  field      = "lock_expires_at"
+  collection = "sessions"
+  field      = "aggregate"
 
-  ttl_config {}
+  index_config {}
 }
