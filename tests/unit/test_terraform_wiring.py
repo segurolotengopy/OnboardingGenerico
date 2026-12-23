@@ -13,6 +13,7 @@ tópico y flujo, orquestador apagado y quién puede invocar Cloud Run.
 
 from __future__ import annotations
 
+import ast
 import re
 from pathlib import Path
 
@@ -903,6 +904,55 @@ def test_aws_every_zip_function_is_code_signed() -> None:
         assert _attribute(_env_module(env, "aws_compute"), "code_signing_policy").startswith(
             '"Enforce"'
         )
+
+
+def _handlers_that_align() -> set[str]:
+    """Manejadores que llegan a `alignment.align`, derivados del código.
+
+    Parte de las clases de `application` que llaman al puerto y sigue, dentro de
+    `lambda_handlers`, las llamadas entre funciones del módulo.
+    """
+    classes: set[str] = set()
+    for path in sorted((_SRC / "application").glob("*.py")):
+        for node in ast.parse(path.read_text(encoding="utf-8")).body:
+            if isinstance(node, ast.ClassDef) and any(
+                isinstance(call, ast.Call) and ast.unparse(call.func).endswith("alignment.align")
+                for call in ast.walk(node)
+            ):
+                classes.add(node.name)
+    assert classes, "ningún caso de uso llama a alignment.align"
+    functions = {
+        node.name: {n.id for n in ast.walk(node) if isinstance(n, ast.Name)}
+        for node in ast.parse(_HANDLERS.read_text(encoding="utf-8")).body
+        if isinstance(node, ast.FunctionDef)
+    }
+    reaching = {name for name, used in functions.items() if used & classes}
+    while True:
+        more = {name for name, used in functions.items() if used & reaching} - reaching
+        if not more:
+            return reaching
+        reaching |= more
+
+
+def test_aws_the_functions_that_align_use_the_vision_artifact() -> None:
+    compute = _aws("compute")
+    declared = set(re.findall(r'"(\w+)"', _attribute(compute, "vision_handlers")))
+    assert declared == _handlers_that_align()
+    function = _block(compute, 'resource "aws_lambda_function" "zip"')
+    assert _attribute(function, "s3_key") == (
+        "contains(local.vision_functions, each.key) ? var.vision_zip_s3_key : each.value.s3_key"
+    )
+    for env in _ENVS:
+        passed = _attribute(_env_module(env, "aws_compute"), "vision_zip_s3_key")
+        assert passed == "var.aws_vision_zip_s3_key", env
+        example = _read(_TERRAFORM / "envs" / env / "terraform.tfvars.example")
+        assert _attribute(example, "aws_vision_zip_s3_key").endswith('.zip"'), env
+        functions = _block(example, "aws_zip_functions =")
+        for name, body in re.findall(r'"([a-z-]+)" = \{([^}]*)\}', functions):
+            handler = re.search(r'handler\s*=\s*"([^"]+)"', body)
+            assert handler, (env, name)
+            aligns = handler[1].removeprefix(_HANDLER_PREFIX) in declared
+            assert ("s3_key" in body) is not aligns, (env, name)
 
 
 def test_aws_client_uploads_are_write_once() -> None:
