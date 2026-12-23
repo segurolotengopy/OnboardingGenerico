@@ -2283,3 +2283,35 @@ def test_a_document_without_mrz_closes_cross_field_as_skipped(
     stored = container.sessions.get(tenant, SessionId(session_id))
     assert stored.step("mrz_parse").state is StepState.SKIPPED
     assert stored.step("cross_field_validation").state is StepState.SKIPPED
+
+
+def test_a_repeated_purge_erases_claims_written_by_a_document_in_flight(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    session_id = _start(container).session_id
+    command = PurgeCommand(tenant_id=tenant.value, principal=TEST_PRINCIPAL, session_id=session_id)
+    real = container.cipher
+
+    class _PurgedMidway:
+        fired = False
+
+        def encrypt_item(self, *args: Any, **kwargs: Any) -> Any:
+            if not self.fired:
+                self.fired = True
+                current = container.sessions.get(tenant, SessionId(session_id))
+                container.sessions.save(current.transition_to(SessionState.EXPIRED))
+                PurgeTenantData(container).execute(command)
+            return real.encrypt_item(*args, **kwargs)
+
+    object.__setattr__(container, "cipher", _PurgedMidway())
+    try:
+        with pytest.raises(ConcurrencyError):
+            _submit_document(container, tenant, upload, session_id)
+    finally:
+        object.__setattr__(container, "cipher", real)
+    stored = container.idempotency.result_for(tenant, "claims", session_id)
+    assert stored is not None and stored["encrypted"] is not None  # la carrera ocurrió
+
+    again = PurgeTenantData(container).execute(command)
+    assert again.skipped_purged == (session_id,)
+    assert container.idempotency.result_for(tenant, "claims", session_id) == {"encrypted": None}

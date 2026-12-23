@@ -142,8 +142,11 @@ class PurgeTenantData:
                 blocked.append(session.session_id.value)
                 continue
             if session.state is SessionState.PURGED:
-                # Ya es la marca de purga: no hay nada que borrar ni que auditar.
+                # Ya es la marca de purga: no hay nada que auditar. Se vuelven a borrar los
+                # datos derivados, porque un documento en vuelo pudo escribirlos después.
                 already_purged.append(session.session_id.value)
+                if not command.dry_run:
+                    self._erase_derived_data(tenant_id, session.session_id)
                 continue
             # La transición se valida antes de borrar nada: una sesión activa no se purga.
             marker = session.purge()
@@ -164,12 +167,8 @@ class PurgeTenantData:
                     tenant_id, f"sessions/{session.session_id.value}/"
                 )
                 objects_deleted += deleted
-                # El puerto no borra entradas: se sobrescriben los atributos cifrados. Va antes
-                # de la marca, así un fallo deja la sesión sin marcar y la purga se repite.
-                self._c.idempotency.record_result(
-                    tenant_id, CLAIMS_SCOPE, session.session_id.value, {"encrypted": None}
-                )
-                self._c.human_review.discard_session_cases(tenant_id, session.session_id)
+                # Va antes de la marca: un fallo deja la sesión sin marcar y se repite.
+                self._erase_derived_data(tenant_id, session.session_id)
                 # La marca reemplaza al expediente con el guardado normal, junto con el último
                 # evento: sin la constancia la marca no se guarda y la purga se puede repetir.
                 audit.append(
@@ -213,6 +212,14 @@ class PurgeTenantData:
             skipped_purged=tuple(already_purged),
             failed=tuple(failed),
         )
+
+    def _erase_derived_data(self, tenant_id: TenantId, session_id: SessionId) -> None:
+        """Atributos cifrados de idempotencia y casos de revisión de una sesión. Repetible."""
+        # El puerto de idempotencia no borra entradas: se sobrescriben los atributos.
+        self._c.idempotency.record_result(
+            tenant_id, CLAIMS_SCOPE, session_id.value, {"encrypted": None}
+        )
+        self._c.human_review.discard_session_cases(tenant_id, session_id)
 
     def _candidates(self, tenant_id: TenantId, command: PurgeCommand, now: datetime) -> list[Any]:
         if command.session_id:
