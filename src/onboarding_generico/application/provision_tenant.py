@@ -612,7 +612,8 @@ def _check_delegation(
 
     Bloquea lo que el plan introduce o empeora: un inquilino `MIDDLEWARE` que gana una clave
     ejecutable en Bolivia (porque cambia el flujo, el catálogo o su emisor, o porque se reactiva).
-    Lo que ya estaba así antes del plan se avisa en cada simulación y no bloquea.
+    Lo que ya estaba así antes del plan se avisa sin bloquear solo si el pedido no toca a ese
+    inquilino: el alta de `onboarded` no se acepta mientras lo deje en esa situación.
     """
     delegating = [name for name, record in sorted(after.tenants.items()) if _delegates(record)]
     if not delegating:
@@ -637,14 +638,10 @@ def _check_delegation(
         executable = {key for key in keys if new[name, key].kind is OutcomeKind.EXECUTABLE}
         already = {key for key in keys if existed and old[name, key].kind is OutcomeKind.EXECUTABLE}
         declared = config.get("jurisdiction") == _DELEGATION_PROHIBITED
-        already_declared = (
-            existed
-            and previous is not None
-            and (previous.config or {}).get("jurisdiction") == _DELEGATION_PROHIBITED
-        )
-        if executable - already or (name == onboarded and declared and not already_declared):
+        if executable - already or (name == onboarded and (executable or declared)):
             blockers.append(f"Bolivia no admite 'MIDDLEWARE' como emisor del veredicto: {name}")
         elif executable or declared:
+            # Un inquilino ajeno al pedido: no lo bloquea, pero queda a la vista.
             notes.append(
                 f"{DELEGATION_WARNING}'{name}' ya tenía 'MIDDLEWARE' como emisor del veredicto "
                 "en Bolivia; este plan no lo introduce ni lo empeora y hay que corregirlo"

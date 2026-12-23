@@ -53,6 +53,7 @@ from onboarding_generico.errors import (
     ValidationError,
 )
 from onboarding_generico.ports.provisioning import (
+    CoverageChange,
     GrantChange,
     ProvisioningChangeSet,
     TenantConfigChange,
@@ -626,4 +627,30 @@ def test_changing_the_issuer_first_allows_bolivia_with_any_cut(aws: Aws, cut: in
     with contextlib.suppress(CutError):
         ApplyProvisioningPlan(repository).execute(plan, confirmed_hash=plan.plan_hash, actor="op")
     aws.cut_at = None
+    assert not _delegates_in_bolivia()
+
+
+def test_a_state_left_by_a_cut_is_not_consolidated_by_the_next_request(aws: Aws) -> None:
+    _delegating_acme()
+    repository = _repository()
+    plan = PlanTenantOnboarding(repository).execute(
+        _bolivia_command(decision_issuer="SIGNALS_ONLY")
+    )
+    # Lo que dejaba el corte: el catálogo escrito y el emisor sin cambiar.
+    coverage = tuple(c for c in plan.changes if isinstance(c, CoverageChange))
+    repository.apply(
+        ProvisioningChangeSet("op", plan.plan_hash, coverage), expected_revision=plan.revision
+    )
+    assert _delegates_in_bolivia()
+
+    again = PlanTenantOnboarding(repository).execute(_bolivia_command())
+    assert any(reason.startswith("Bolivia") for reason in again.blockers)
+    unrelated = PlanTenantOnboarding(repository).execute(_command("globex"))
+    assert unrelated.accepted, unrelated.blockers
+    _onboard(
+        config={"decision_issuer": "SIGNALS_ONLY"},
+        providers=(),
+        spec_document=None,
+        overwrite=True,
+    )
     assert not _delegates_in_bolivia()

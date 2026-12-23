@@ -315,9 +315,29 @@ def test_reactivating_a_tenant_that_delegates_in_bolivia_is_blocked() -> None:
     config = {**(record.config or {}), "decision_issuer": "MIDDLEWARE", "active": False}
     state = _state(replace(record, config=config), specs=(spec_document(),), coverage=rows())
     assert _bolivia(_plan(state, providers=(), spec_document=None, reactivate=True))
-    untouched = _plan(state, providers=(), spec_document=None)
-    assert not _bolivia(untouched)
-    assert _warned(untouched, "acme")
+    unrelated = PlanGlobalPublication(_Stub(state)).execute(spec_document(version="1.1.0"))
+    assert not _bolivia(unrelated)
+    assert _warned(unrelated, "acme")
+
+
+@pytest.mark.parametrize(
+    "request_",
+    [
+        {"providers": (), "spec_document": None},
+        {"spec_document": None},
+        {"providers": ()},
+    ],
+    ids=["only-clients", "coverage-and-bindings", "spec"],
+)
+def test_a_request_for_a_tenant_in_the_prohibited_state_must_resolve_it(
+    request_: dict[str, Any],
+) -> None:
+    record = tenant_record("acme")
+    config = {**(record.config or {}), "decision_issuer": "MIDDLEWARE"}
+    state = _state(replace(record, config=config), specs=(spec_document(),), coverage=rows())
+    assert _bolivia(_plan(state, **request_))
+    resolved = _plan(state, config={"decision_issuer": "SIGNALS_ONLY"}, overwrite=True, **request_)
+    assert not _bolivia(resolved)
 
 
 def test_widening_an_existing_delegation_to_more_keys_is_blocked() -> None:
