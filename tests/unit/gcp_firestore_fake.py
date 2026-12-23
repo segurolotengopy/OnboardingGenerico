@@ -42,6 +42,10 @@ class InvalidArgument(Exception):  # noqa: N818 - imita el nombre de google.api_
     pass
 
 
+class PermissionDenied(Exception):  # noqa: N818 - imita el nombre de google.api_core
+    pass
+
+
 def _size(value: Any, depth: int) -> int:
     """Tamaño aproximado de un valor; rechaza las formas que Firestore no admite."""
     if depth > _MAX_DEPTH:
@@ -93,17 +97,20 @@ class Ref:
         return Snapshot(self, self._db.docs.get(self.path))
 
     def create(self, data: dict[str, Any]) -> None:
+        self._db.require_writable()
         check_document(data)
         if self.path in self._db.docs:
             raise AlreadyExists(self.path)
         self._db.docs[self.path] = copy.deepcopy(data)
 
     def set(self, data: dict[str, Any], merge: bool = False) -> None:
+        self._db.require_writable()
         previous = self._db.docs.get(self.path, {}) if merge else {}
         check_document({**previous, **data})
         self._db.docs[self.path] = {**previous, **copy.deepcopy(data)}
 
     def delete(self) -> None:
+        self._db.require_writable()
         self._db.docs.pop(self.path, None)
 
 
@@ -214,6 +221,12 @@ class FakeFirestore:
         self.abort_times = 0
         self.always_abort = False
         self.before_commit: Callable[[], None] | None = None
+        #: Imita una identidad con solo lectura sobre esta base (IAM): toda escritura falla.
+        self.read_only = False
+
+    def require_writable(self) -> None:
+        if self.read_only:
+            raise PermissionDenied("la identidad solo puede leer esta base")
 
     def collection(self, name: str) -> Collection:
         return Collection(self, name)
@@ -223,6 +236,7 @@ class FakeFirestore:
 
     def run(self, fn: Callable[[Any], Any], tx: FakeTransaction) -> Any:
         """Imita `firestore.transactional`: reejecuta ante conflicto y aplica al final."""
+        self.require_writable()
         for _ in range(_MAX_ATTEMPTS):
             self.runs += 1
             tx.reset()

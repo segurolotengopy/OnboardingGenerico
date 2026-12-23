@@ -201,13 +201,25 @@ def test_every_store_uses_the_configured_database(monkeypatch: pytest.MonkeyPatc
         return fake
 
     monkeypatch.setattr(persistence, "firestore_client", client)
-    settings = Settings(gcp_project="proj", firestore_database="og-db")
+    settings = Settings(
+        gcp_project="proj",
+        firestore_database="og-db",
+        firestore_platform_database="og-plataforma",
+    )
     FirestoreSessionRepository(settings).find(ACME, SessionId(SID))
     persistence.FirestoreCapabilityRegistry(settings).tenant_capabilities(ACME)
     persistence.FirestoreMutexLock(settings).is_held(ACME, "r")
     persistence.FirestoreIdempotencyStore(settings).result_for(ACME, "s", "k")
     persistence.FirestoreFlowSpecRepository(settings).get_version("acme:flujo", "1.0.0")
-    assert calls == [("proj", "og-db")] * 5
+    # Sesiones, mutex e idempotencia van a la base de operación; catálogo y specs, a la de
+    # plataforma.
+    assert calls == [
+        ("proj", "og-db"),
+        ("proj", "og-plataforma"),
+        ("proj", "og-db"),
+        ("proj", "og-db"),
+        ("proj", "og-plataforma"),
+    ]
 
 
 # ----------------------------------------------------------------------------

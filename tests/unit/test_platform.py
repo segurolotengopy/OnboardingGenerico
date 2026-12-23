@@ -85,6 +85,19 @@ def test_resource_naming_convention() -> None:
         {"OG_REDACT_PII": "quizas"},
         {"OG_FACE_MATCH_MIN_SIMILARITY": "0.60", "OG_FACE_MATCH_GREY_BAND_LOW": "0.80"},
         {"OG_CLOUD_PROVIDER": "gcp"},
+        {"OG_CLOUD_PROVIDER": "gcp", "OG_GCP_PROJECT": "p"},
+        {
+            "OG_CLOUD_PROVIDER": "gcp",
+            "OG_GCP_PROJECT": "p",
+            "OG_FIRESTORE_DATABASE": "og-db",
+            "OG_FIRESTORE_PLATFORM_DATABASE": "og-db",
+        },
+        # La base de operación por defecto es `(default)`: tampoco puede repetirse.
+        {
+            "OG_CLOUD_PROVIDER": "gcp",
+            "OG_GCP_PROJECT": "p",
+            "OG_FIRESTORE_PLATFORM_DATABASE": "(default)",
+        },
     ],
 )
 def test_invalid_configuration_fails_at_startup(env: dict[str, str]) -> None:
@@ -94,8 +107,15 @@ def test_invalid_configuration_fails_at_startup(env: dict[str, str]) -> None:
 
 
 def test_gcp_requires_project() -> None:
-    settings = load_settings({"OG_CLOUD_PROVIDER": "gcp", "OG_GCP_PROJECT": "og-prod"})
+    settings = load_settings(
+        {
+            "OG_CLOUD_PROVIDER": "gcp",
+            "OG_GCP_PROJECT": "og-prod",
+            "OG_FIRESTORE_PLATFORM_DATABASE": "og-plataforma",
+        }
+    )
     assert settings.gcp_project == "og-prod"
+    assert settings.firestore_platform_database == "og-plataforma"
 
 
 def test_supported_providers_are_the_three_expected() -> None:

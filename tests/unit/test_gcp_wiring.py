@@ -26,7 +26,7 @@ pytest.importorskip("fastapi")
 
 from cryptography.hazmat.primitives.asymmetric import rsa  # noqa: E402
 from gcp_field_crypto_fake import RING, FakeKms, State  # noqa: E402
-from gcp_firestore_fake import FakeFirestore  # noqa: E402
+from gcp_firestore_fake import FakeFirestore, PermissionDenied  # noqa: E402
 from gcp_firestore_review_fake import ReviewFirestore  # noqa: E402
 from test_gcp_ai import _document, _FakeAnthropic, _FakeDocumentAi, _tool  # noqa: E402
 from test_gcp_persistence import _Gcs  # noqa: E402
@@ -96,6 +96,8 @@ IMAGE = b"\xff\xd8\xff" + b"imagen-frontal"
 ENV = {
     "OG_CLOUD_PROVIDER": "gcp",
     "OG_GCP_PROJECT": "p",
+    "OG_FIRESTORE_DATABASE": "operacion",
+    "OG_FIRESTORE_PLATFORM_DATABASE": "plataforma",
     "OG_REGION": "us-central1",
     "OG_LOG_LEVEL": "CRITICAL",
     "OG_ARTIFACT_BUCKET": "docs",
@@ -124,6 +126,8 @@ class _Publisher:
 class _Cloud:
     def __init__(self) -> None:
         self.db = FakeFirestore()
+        #: La base de plataforma: el runtime solo puede leerla.
+        self.platform = FakeFirestore()
         # La cola de revisión necesita consultas ordenadas: otra vista de los mismos documentos.
         self.reviews = ReviewFirestore()
         self.reviews.docs = self.db.docs
@@ -138,8 +142,13 @@ class _Cloud:
 def cloud(monkeypatch: pytest.MonkeyPatch) -> Iterator[_Cloud]:
     fake = _Cloud()
     db = fake.db
+    databases = {"operacion": db, "plataforma": fake.platform}
+
+    def client(project: str, database: str = "(default)") -> FakeFirestore:
+        return databases[database]
+
     for module in (persistence, tenant_config, field_crypto):
-        monkeypatch.setattr(module, "firestore_client", lambda *a: db)
+        monkeypatch.setattr(module, "firestore_client", client)
     for module in (persistence, field_crypto):
         monkeypatch.setattr(module, "firestore_transactional", lambda fn: lambda tx: db.run(fn, tx))
     monkeypatch.setattr(human_review, "firestore_client", lambda *a: fake.reviews)
@@ -173,8 +182,11 @@ def _document_only(spec: Mapping[str, Any]) -> dict[str, Any]:
     return document
 
 
-def _seed(flow_spec: Mapping[str, Any], *, document_only: bool = True) -> None:
-    """Lo que escribiría el alta de inquilinos, con los propios adaptadores de Google."""
+def _seed(cloud: _Cloud, flow_spec: Mapping[str, Any], *, document_only: bool = True) -> None:
+    """Lo que escribiría el alta de inquilinos, con los propios adaptadores de Google.
+
+    Al terminar, la base de plataforma queda en solo lectura, como la ven la API y la purga.
+    """
     settings = load_settings()
     config = tenant_config.FirestoreConfigProvider(settings)
     authorization = tenant_config.FirestoreAuthorizationProvider(settings)
@@ -212,8 +224,11 @@ def _seed(flow_spec: Mapping[str, Any], *, document_only: bool = True) -> None:
     )
     for subject in (REQUESTER, REVIEWER):
         document_id = tenant_config.platform_document_id(f"google/clients/{subject}/tenant_id")
-        settings_db = persistence.firestore_client(settings.gcp_project, "(default)")
-        settings_db.collection("platform_config").document(document_id).set({"value": "acme"})
+        platform = persistence.firestore_client(
+            settings.gcp_project, settings.firestore_platform_database
+        )
+        platform.collection("platform_config").document(document_id).set({"value": "acme"})
+    cloud.platform.read_only = True
 
 
 def _with_local_providers(container: Container) -> Container:
@@ -281,7 +296,7 @@ def _post(app: Any, path: str, body: Mapping[str, Any], subject: str) -> tuple[i
 def test_the_container_is_wired_with_the_google_adapters(
     cloud: _Cloud, flow_spec_document: dict[str, Any]
 ) -> None:
-    _seed(flow_spec_document)
+    _seed(cloud, flow_spec_document)
     container = build_container()
     described = container.describe()
     expected = {
@@ -311,10 +326,34 @@ def test_the_container_is_wired_with_the_google_adapters(
     assert resolved.spec.name == "Standard-eKYC-Latam"
 
 
+def test_the_runtime_reads_the_platform_database_and_cannot_write_it(
+    cloud: _Cloud, flow_spec_document: dict[str, Any]
+) -> None:
+    _seed(cloud, flow_spec_document)
+    container = build_container()
+    collections = {path.split("/")[0] for path in cloud.platform.docs}
+    assert collections == {"tenants", "catalog", "flow_specs", "platform_config"}
+    assert not cloud.db.docs
+    before = copy.deepcopy(cloud.platform.docs)
+
+    authorization = tenant_config.FirestoreAuthorizationProvider(container.settings)
+    with pytest.raises(PermissionDenied):
+        authorization.put_grant(REQUESTER, GLOBEX, ["tenant:purge"])
+    with pytest.raises(PermissionDenied):
+        persistence.FirestoreCapabilityRegistry(container.settings).bind_tenant(
+            ACME, Capability.MRZ_PARSE, primary="otro"
+        )
+    other = _document_only(flow_spec_document)
+    other["version"] = "9.9.9"
+    with pytest.raises(PermissionDenied):
+        persistence.FirestoreFlowSpecRepository(container.settings).publish(other)
+    assert cloud.platform.docs == before
+
+
 def test_every_tenant_has_its_own_kms_key_whatever_its_tier(
     cloud: _Cloud, flow_spec_document: dict[str, Any]
 ) -> None:
-    _seed(flow_spec_document)
+    _seed(cloud, flow_spec_document)
     container = build_container()
     for tenant in (ACME, GLOBEX):
         container.cipher.encrypt_item(tenant, {"first_name": "ANNA"}, record_id="r")
@@ -376,7 +415,7 @@ def _post_front(container: Container, app: Any) -> tuple[str, int, dict[str, Any
 def test_a_document_only_onboarding_from_start_to_purge(
     cloud: _Cloud, flow_spec_document: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _seed(flow_spec_document)
+    _seed(cloud, flow_spec_document)
     container, app = _serve()
     # Una fecha distinta de la impresa y de la de la MRZ: el cruce falla y se pide revisión.
     cloud.vertex.content = _tool({**CLAIMS, "birth_date": "1980-01-01"})
@@ -442,7 +481,7 @@ def test_a_document_only_onboarding_from_start_to_purge(
 def test_an_invented_field_never_approves_on_its_own(
     cloud: _Cloud, flow_spec_document: dict[str, Any], unread: str, outcome: str
 ) -> None:
-    _seed(flow_spec_document)
+    _seed(cloud, flow_spec_document)
     container, app = _serve()
     # El modelo afirma el dato aunque el OCR no lo haya leído.
     cloud.documentai.document = _document([(line, []) for line in OCR_LINES if line != unread])
@@ -465,7 +504,7 @@ def test_without_a_model_the_jobs_and_the_erasure_request_still_work(
 ) -> None:
     monkeypatch.delenv("OG_VERTEX_MODEL_ID")
     monkeypatch.setenv("OG_VERTEX_LOCATION", "mal formada")
-    _seed(flow_spec_document)
+    _seed(cloud, flow_spec_document)
     container = build_container()
     gcp.reset_container(container)
     session_id = _open_session(container)
@@ -481,7 +520,7 @@ def test_without_a_model_an_onboarding_fails_and_approves_nothing(
     cloud: _Cloud, flow_spec_document: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.delenv("OG_VERTEX_MODEL_ID")
-    _seed(flow_spec_document)
+    _seed(cloud, flow_spec_document)
     container, app = _serve()
 
     session_id, status, body = _post_front(container, app)
@@ -494,7 +533,7 @@ def test_without_a_model_an_onboarding_fails_and_approves_nothing(
 def test_a_flow_that_requires_a_face_is_never_approved_on_google(
     cloud: _Cloud, flow_spec_document: dict[str, Any]
 ) -> None:
-    _seed(flow_spec_document, document_only=False)
+    _seed(cloud, flow_spec_document, document_only=False)
     container, app = _serve()
     session_id, _ = _send_front(container, app)
 
@@ -528,7 +567,7 @@ def _open_session(container: Container) -> SessionId:
 def test_the_batch_jobs_purge_an_abandoned_session(
     cloud: _Cloud, flow_spec_document: dict[str, Any]
 ) -> None:
-    _seed(flow_spec_document)
+    _seed(cloud, flow_spec_document)
     container = build_container()
     gcp.reset_container(container)
     session_id = _open_session(container)

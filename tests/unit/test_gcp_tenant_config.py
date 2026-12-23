@@ -29,7 +29,11 @@ TENANT = TenantId("acme")
 OTHER = TenantId("otro")
 CONFIG_PATH = "tenants/acme/meta/config"
 GRANT_PATH = "tenants/acme/grants/svc"
-SETTINGS = Settings(gcp_project="proyecto-de-prueba", firestore_database="base-de-prueba")
+SETTINGS = Settings(
+    gcp_project="proyecto-de-prueba",
+    firestore_database="base-de-prueba",
+    firestore_platform_database="plataforma-de-prueba",
+)
 
 
 class _Ref(Ref):
@@ -61,7 +65,8 @@ def db(monkeypatch: pytest.MonkeyPatch) -> _Firestore:
     fake = _Firestore()
 
     def client(project: str, database: str = "(default)") -> _Firestore:
-        assert (project, database) == ("proyecto-de-prueba", "base-de-prueba")
+        # La configuración y las concesiones viven en la base de plataforma, nunca en la otra.
+        assert (project, database) == ("proyecto-de-prueba", "plataforma-de-prueba")
         return fake
 
     monkeypatch.setattr(tenant_config, "firestore_client", client)

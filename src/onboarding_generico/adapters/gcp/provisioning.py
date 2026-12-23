@@ -24,8 +24,10 @@ Diferencias con el adaptador de AWS:
   escritor cambia una, Firestore la reejecuta y la revisión ya no coincide.
 - El catálogo guarda una fila por combinación, como en AWS
   (`persistence.FirestoreCapabilityRegistry` documenta el esquema).
-- Firestore no tiene IAM por documento: a diferencia de AWS, la negación de escritura de
-  plataforma para la identidad de la API no puede aplicarse sobre estas colecciones.
+- Firestore no tiene IAM por colección ni por documento. En lugar de la negación de AWS, todo
+  lo que esta operación escribe vive en una base de datos aparte, la de plataforma, sobre la que
+  la API y la purga solo tienen un rol de lectura (ADR-0023). Aquí no se toca la base de
+  operación.
 """
 
 from __future__ import annotations
@@ -99,7 +101,10 @@ class FirestoreProvisioningRepository(ProvisioningRepository):
         self._catalog = FirestoreCapabilityRegistry(settings)
 
     def _db(self) -> Any:
-        return firestore_client(self._settings.gcp_project, self._settings.firestore_database)
+        """Base de plataforma: el alta no toca la de operación."""
+        return firestore_client(
+            self._settings.gcp_project, self._settings.firestore_platform_database
+        )
 
     # -- Lectura ------------------------------------------------------------
 
@@ -134,7 +139,7 @@ class FirestoreProvisioningRepository(ProvisioningRepository):
         coverage = tuple(
             _row(capability, document.to_dict() or {})
             for capability in Capability
-            for document in self._catalog.catalog_rows(capability).stream()
+            for document in self._catalog.catalog_rows(db, capability).stream()
         )
         return ProvisioningSnapshot(
             revision=revision,
@@ -147,7 +152,7 @@ class FirestoreProvisioningRepository(ProvisioningRepository):
         )
 
     def _destination(self) -> str:
-        parts = ["gcp", self._settings.gcp_project, self._settings.firestore_database]
+        parts = ["gcp", self._settings.gcp_project, self._settings.firestore_platform_database]
         if self._settings.destination_name:
             parts.append(self._settings.destination_name)
         return ":".join(parts)
@@ -180,8 +185,8 @@ class FirestoreProvisioningRepository(ProvisioningRepository):
             destination=self._destination(),
             revision=revision,
             records=len(records),
-            acknowledged=tuple(acknowledged),
-            problems=tuple(problems),
+            acknowledged=acknowledged,
+            problems=problems,
         )
 
     # -- Escritura ----------------------------------------------------------
@@ -302,7 +307,7 @@ class FirestoreProvisioningRepository(ProvisioningRepository):
             _expect(reference.get(transaction=tx).exists, False)
             return "create", reference, self._specs.stored_fields(change.document)
         if isinstance(change, CoverageChange):
-            return self._coverage_write(tx, change)
+            return self._coverage_write(db, tx, change)
         tenant_id = TenantId(change.tenant_id)
         if isinstance(change, TenantRegistration):
             reference = db.collection(_DIRECTORY).document(tenant_id.value)
@@ -327,10 +332,10 @@ class FirestoreProvisioningRepository(ProvisioningRepository):
             {"primary": change.after.primary, "fallbacks": list(change.after.fallbacks)},
         )
 
-    def _coverage_write(self, tx: Any, change: CoverageChange) -> _Write:
+    def _coverage_write(self, db: Any, tx: Any, change: CoverageChange) -> _Write:
         """Fila nueva, o cambio de `active` en una existente (el resto se conserva)."""
         row = change.after
-        reference = self._catalog.catalog_rows(row.capability).document(
+        reference = self._catalog.catalog_rows(db, row.capability).document(
             self._catalog.row_id(row.country, row.document_type, row.version, row.provider_id)
         )
         snapshot = reference.get(transaction=tx)

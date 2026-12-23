@@ -107,6 +107,21 @@ def _firestore(settings: Settings) -> Any:
     return firestore_client(settings.gcp_project, settings.firestore_database)
 
 
+def _platform_reader(settings: Settings) -> Any:
+    """Cliente de la base de plataforma para leer: es todo lo que el runtime puede hacer en ella."""
+    return firestore_client(settings.gcp_project, settings.firestore_platform_database)
+
+
+def _platform_writer(settings: Settings) -> Any:
+    """Cliente de la base de plataforma para escribir.
+
+    Solo para el alta: con la identidad de la API o de la purga, IAM rechaza la escritura
+    (ADR-0023). El cliente es el mismo que el de lectura; el nombre permite que una prueba de
+    arquitectura fije quién escribe.
+    """
+    return firestore_client(settings.gcp_project, settings.firestore_platform_database)
+
+
 def _tenant_root(db: Any, tenant_id: TenantId) -> Any:
     """Documento raíz del tenant. **Todo** acceso pasa por aquí."""
     return db.collection("tenants").document(tenant_id.value)
@@ -340,12 +355,10 @@ class FirestoreCapabilityRegistry(CapabilityRegistryRepository):
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
 
-    def _db(self) -> Any:
-        return _firestore(self._settings)
-
-    def catalog_rows(self, capability: Capability) -> Any:
+    @staticmethod
+    def catalog_rows(db: Any, capability: Capability) -> Any:
         """Colección de filas del catálogo de una capacidad."""
-        return self._db().collection("catalog").document(str(capability)).collection("providers")
+        return db.collection("catalog").document(str(capability)).collection("providers")
 
     @staticmethod
     def row_id(country: str, document_type: str, version: str, provider_id: str) -> str:
@@ -357,7 +370,8 @@ class FirestoreCapabilityRegistry(CapabilityRegistryRepository):
 
         El orden decide qué versión se informa cuando varias filas de un proveedor coinciden.
         """
-        rows = [snapshot.to_dict() or {} for snapshot in self.catalog_rows(capability).stream()]
+        collection = self.catalog_rows(_platform_reader(self._settings), capability)
+        rows = [snapshot.to_dict() or {} for snapshot in collection.stream()]
         rows.sort(
             key=lambda row: (
                 f"COUNTRY#{row['country']}#DOCTYPE#{row['document_type']}"
@@ -377,7 +391,7 @@ class FirestoreCapabilityRegistry(CapabilityRegistryRepository):
         metadata: Mapping[str, Any] | None = None,
     ) -> None:
         """Alta o actualización: el último registro de un proveedor reemplaza al anterior."""
-        collection = self.catalog_rows(capability)
+        collection = self.catalog_rows(_platform_writer(self._settings), capability)
         written: set[str] = set()
         for country in countries:
             for document_type in document_types:
@@ -438,7 +452,7 @@ class FirestoreCapabilityRegistry(CapabilityRegistryRepository):
         primary: str,
         fallbacks: Sequence[str] = (),
     ) -> None:
-        db = self._db()
+        db = _platform_writer(self._settings)
         _tenant_root(db, tenant_id).collection("capabilities").document(str(capability)).set(
             {"primary": primary, "fallbacks": list(fallbacks)}
         )
@@ -446,7 +460,7 @@ class FirestoreCapabilityRegistry(CapabilityRegistryRepository):
     def resolve_provider(
         self, tenant_id: TenantId, capability: Capability, *, country: str, document_type: str
     ) -> tuple[ProviderRef, ...]:
-        db = self._db()
+        db = _platform_reader(self._settings)
         snapshot = (
             _tenant_root(db, tenant_id).collection("capabilities").document(str(capability)).get()
         )
@@ -461,7 +475,7 @@ class FirestoreCapabilityRegistry(CapabilityRegistryRepository):
         return tuple(available[pid] for pid in chain if pid in available)
 
     def tenant_capabilities(self, tenant_id: TenantId) -> tuple[Capability, ...]:
-        db = self._db()
+        db = _platform_reader(self._settings)
         return tuple(
             Capability(document.id)
             for document in _tenant_root(db, tenant_id).collection("capabilities").stream()
@@ -643,7 +657,7 @@ class FirestoreFlowSpecRepository(FlowSpecRepository):
         from ...composer.spec import FlowSpec
 
         spec = FlowSpec.parse(document)
-        db = _firestore(self._settings)
+        db = _platform_writer(self._settings)
         db.collection("flow_specs").document(f"{spec.key}--{spec.version}").create(
             self.stored_fields(document)
         )
@@ -676,7 +690,7 @@ class FirestoreFlowSpecRepository(FlowSpecRepository):
         from ...composer.spec import FlowSpec
         from ...errors import IntegrityError
 
-        db = _firestore(self._settings)
+        db = _platform_reader(self._settings)
         snapshot = db.collection("flow_specs").document(f"{key}--{version}").get()
         if not snapshot.exists:
             return None
@@ -690,7 +704,7 @@ class FirestoreFlowSpecRepository(FlowSpecRepository):
 
     def published(self) -> Iterator[PublishedSpec]:
         """Specs publicadas; `load` lee cada documento y comprueba su hash."""
-        db = _firestore(self._settings)
+        db = _platform_reader(self._settings)
         for snapshot in db.collection("flow_specs").stream():
             data = snapshot.to_dict() or {}
             key = str(data.get("key", ""))
@@ -720,7 +734,7 @@ class FirestoreFlowSpecRepository(FlowSpecRepository):
     def list_versions(self, key: str) -> tuple[str, ...]:
         from ...composer.registry import parse_semver
 
-        db = _firestore(self._settings)
+        db = _platform_reader(self._settings)
         versions = [
             str((snapshot.to_dict() or {}).get("version", "0.0.0"))
             for snapshot in db.collection("flow_specs").where("key", "==", key).stream()
