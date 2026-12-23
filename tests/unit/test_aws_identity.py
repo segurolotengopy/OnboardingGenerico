@@ -12,6 +12,8 @@ import json
 import logging
 import time
 from collections.abc import Iterator, Mapping
+from dataclasses import replace
+from functools import partial
 from typing import Any
 
 import pytest
@@ -329,6 +331,27 @@ def test_an_unconfigured_authorizer_denies() -> None:
 def test_a_client_list_without_elements_is_a_configuration_error(value: str) -> None:
     with pytest.raises(ConfigurationError):
         load_settings({"OG_COGNITO_ALLOWED_CLIENT_IDS": value})
+
+
+@pytest.mark.parametrize(("clients", "effect"), [(" , ", "Deny"), ("", "Allow")])
+def test_an_empty_client_list_through_the_authorizer(
+    monkeypatch: pytest.MonkeyPatch, container: Container, clients: str, effect: str
+) -> None:
+    """Definida sin elementos deniega; ausente admite cualquier cliente del grupo."""
+    monkeypatch.setenv("OG_COGNITO_USER_POOL_ID", POOL)
+    monkeypatch.setenv("OG_REGION", REGION)
+    monkeypatch.setenv("OG_COGNITO_ALLOWED_CLIENT_IDS", clients)
+    monkeypatch.setattr(
+        aws, "CognitoTokenVerifier", partial(CognitoTokenVerifier, fetch_jwks=_Jwks())
+    )
+
+    def build() -> Container:
+        settings = load_settings()
+        return replace(container, settings=settings)
+
+    monkeypatch.setattr(aws, "build_container", build)
+    aws.reset_container(None)
+    assert _effect(_authorize({"Authorization": f"Bearer {_token()}"})) == effect
 
 
 def test_settings_read_the_pool_and_the_client_list() -> None:

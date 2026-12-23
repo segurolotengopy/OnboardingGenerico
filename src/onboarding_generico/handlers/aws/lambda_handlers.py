@@ -251,7 +251,7 @@ def gdpr_purge(event: Mapping[str, Any], context: Any) -> dict[str, Any]:
       para que Lambda reintente lo que no se purgó y, agotados los intentos, lo
       derive a la cola de fallos.
     - ``{"mode": "RETENTION_SWEEP"}``: barrido programado de los inquilinos de
-      `OG_TENANT_IDS`.
+      `OG_TENANT_IDS`. Si algo queda sin purgar, lanza al terminar.
     - ``{"tenant_id": ...}``: invocación directa sobre un inquilino.
     """
     with correlation_scope(correlation_id=_correlation_id(event)):
@@ -261,17 +261,35 @@ def gdpr_purge(event: Mapping[str, Any], context: Any) -> dict[str, Any]:
             return _ok(_purge_sweep())
         if not event.get("tenant_id"):
             raise ValidationError("evento de purga no reconocido", field="tenant_id")
+        session_id = event.get("session_id")
+        # Un identificador vacío no debe convertirse en un barrido de todo el inquilino.
+        if "session_id" in event and (not isinstance(session_id, str) or not session_id):
+            raise ValidationError("session_id debe ser un texto no vacío", field="session_id")
         return _ok(
             _purge(
                 PurgeCommand(
                     tenant_id=str(event["tenant_id"]),
                     principal=str(event.get("principal", "svc-gdpr")),
-                    session_id=event.get("session_id"),
-                    shred_tenant_key=bool(event.get("shred_tenant_key", False)),
-                    dry_run=bool(event.get("dry_run", False)),
+                    session_id=session_id,
+                    shred_tenant_key=_flag(event, "shred_tenant_key"),
+                    dry_run=_flag(event, "dry_run"),
                 )
             )
         )
+
+
+class PurgeIncompleteError(OnboardingError):
+    """Quedó algo sin purgar. Lambda debe contarlo como error."""
+
+    code = "OG_PURGE_INCOMPLETE"
+
+
+def _flag(event: Mapping[str, Any], name: str) -> bool:
+    """Bandera booleana real: un texto como ``"false"`` no puede activar nada."""
+    value = event.get(name, False)
+    if not isinstance(value, bool):
+        raise ValidationError(f"{name} debe ser un booleano", field=name)
+    return value
 
 
 def _purge(command: PurgeCommand) -> dict[str, Any]:
@@ -315,6 +333,14 @@ def _purge_records(records: Any) -> dict[str, Any]:
         failed.append({"item": sequence, "code": code})
         if sequence:
             batch_failures.append({"itemIdentifier": sequence})
+    # La fuente admite fallos parciales (`ReportBatchItemFailures`), pero un registro
+    # sin número de secuencia no se puede señalar: falla el lote entero.
+    unreportable = len(failed) - len(batch_failures)
+    if unreportable:
+        raise PurgeIncompleteError(
+            f"lote de purga incompleto: {len(failed)} registros fallidos, "
+            f"{unreportable} sin número de secuencia"
+        )
     return {"batchItemFailures": batch_failures, "results": results, "failed": failed}
 
 
@@ -327,6 +353,7 @@ def _purge_sweep() -> dict[str, Any]:
         raise ConfigurationError("OG_TENANT_IDS está vacía", variable="OG_TENANT_IDS")
     results: list[dict[str, Any]] = []
     failed: list[dict[str, str]] = []
+    sessions_failed = 0
     for tenant in tenants:
         try:
             outcome = _purge(PurgeCommand(tenant_id=tenant))
@@ -336,9 +363,16 @@ def _purge_sweep() -> dict[str, Any]:
             results.append(outcome)
             if not outcome["failed"]:
                 continue
+            sessions_failed += len(outcome["failed"])
             code = "OG_PURGE_INCOMPLETE"
         _logger.error("barrido de purga sin completar", code=code, tenant=tenant)
         failed.append({"tenant_id": tenant, "code": code})
+    if failed:
+        # Se lanza después de recorrer a todos, para que actúen reintento y alarma.
+        raise PurgeIncompleteError(
+            f"barrido de purga incompleto: {len(failed)} de {len(tenants)} inquilinos, "
+            f"{sessions_failed} sesiones sin purgar"
+        )
     return {"mode": "RETENTION_SWEEP", "results": results, "failed": failed}
 
 
@@ -348,7 +382,7 @@ def _purge_sweep() -> dict[str, Any]:
 
 
 class TenantNotAssignedError(Exception):
-    """El cliente de aplicación no tiene inquilino: Cognito no debe emitir el token."""
+    """No se puede asignar un inquilino: Cognito no debe emitir el token."""
 
 
 #: Recibe el `clientId` y devuelve su inquilino, o `None` si no tiene.
@@ -376,6 +410,12 @@ def pre_token_generation(event: dict[str, Any], context: Any) -> dict[str, Any]:
     Cognito no emite token. No se usa nada que venga en `request`, que el cliente
     puede influir (`clientMetadata`, `scopes`).
     """
+    # Solo clientes máquina a máquina. La resolución por usuario de `docs/05` §3.1
+    # no está implementada: asignar a una persona el inquilino del cliente sería
+    # incorrecto, así que cualquier otro origen no obtiene token.
+    if event.get("triggerSource") != "TokenGeneration_ClientCredentials":
+        _logger.warning("token no emitido: origen no admitido")
+        raise TenantNotAssignedError("origen de token no admitido")
     client_id = str((event.get("callerContext") or {}).get("clientId") or "")
     tenant = _tenant_of_client(client_id) if client_id else None
     try:
@@ -576,6 +616,7 @@ def _error_response(
 
 
 __all__ = [
+    "PurgeIncompleteError",
     "TenantNotAssignedError",
     "api_sessions",
     "composer",

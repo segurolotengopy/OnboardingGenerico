@@ -12,7 +12,11 @@ from onboarding_generico.application import StartSession, StartSessionCommand
 from onboarding_generico.container import Container, provision_demo_tenant
 from onboarding_generico.domain.enums import SessionState
 from onboarding_generico.domain.value_objects import SessionId, TenantId
-from onboarding_generico.errors import ConfigurationError, ValidationError
+from onboarding_generico.errors import (
+    AuthorizationError,
+    ConfigurationError,
+    ValidationError,
+)
 from onboarding_generico.handlers.aws import lambda_handlers as aws
 
 
@@ -74,7 +78,6 @@ def test_a_bad_record_does_not_stop_the_batch(container: Container, tenant: Tena
             "Records": [
                 _record("1", tenant.value, first),
                 _record("2", tenant.value, None),
-                {"basura": True},
                 _record("4", "MAL", second),
                 _record("5", tenant.value, second),
             ]
@@ -82,9 +85,20 @@ def test_a_bad_record_does_not_stop_the_batch(container: Container, tenant: Tena
         None,
     )
     assert response["batchItemFailures"] == [{"itemIdentifier": "2"}, {"itemIdentifier": "4"}]
-    assert [f["item"] for f in response["failed"]] == ["2", "", "4"]
+    assert [f["item"] for f in response["failed"]] == ["2", "4"]
     assert [r["sessions_purged"] for r in response["results"]] == [[first], [second]]
     assert "subj-secreto" not in json.dumps(response)
+
+
+def test_a_record_without_sequence_fails_the_batch_after_the_others(
+    container: Container, tenant: TenantId
+) -> None:
+    session_id = _session(container, tenant)
+    records = [{"basura": True}, _record("5", tenant.value, session_id)]
+    with pytest.raises(aws.PurgeIncompleteError):
+        aws.gdpr_purge({"Records": records}, None)
+    session = container.sessions.find(tenant, SessionId(session_id))
+    assert session is None or session.state is SessionState.PURGED
 
 
 def test_an_incomplete_purge_is_returned_for_retry(
@@ -98,11 +112,35 @@ def test_an_incomplete_purge_is_returned_for_retry(
 def test_the_sweep_walks_the_configured_tenants(
     monkeypatch: pytest.MonkeyPatch, tenant: TenantId
 ) -> None:
-    monkeypatch.setenv("OG_TENANT_IDS", f" {tenant.value}, MAL ")
+    monkeypatch.setenv("OG_TENANT_IDS", f" {tenant.value} ")
     response = aws.gdpr_purge({"mode": "RETENTION_SWEEP", "source": "scheduler"}, None)
     body = json.loads(response["body"])
     assert [r["tenant_id"] for r in body["results"]] == [tenant.value]
-    assert [f["tenant_id"] for f in body["failed"]] == ["MAL"]
+    assert body["failed"] == []
+
+
+@pytest.mark.parametrize("sessions", [[], ["sesion-secreta"]])
+def test_the_sweep_raises_after_walking_every_tenant(
+    monkeypatch: pytest.MonkeyPatch, sessions: list[str]
+) -> None:
+    seen: list[str] = []
+
+    def purge(command: Any) -> dict[str, Any]:
+        seen.append(command.tenant_id)
+        if command.tenant_id == "uno":
+            if not sessions:
+                raise RuntimeError("detalle-secreto")
+            return {"failed": sessions}
+        return {"failed": []}
+
+    monkeypatch.setattr(aws, "_purge", purge)
+    monkeypatch.setenv("OG_TENANT_IDS", "uno,dos")
+    with pytest.raises(aws.PurgeIncompleteError) as caught:
+        aws.gdpr_purge({"mode": "RETENTION_SWEEP"}, None)
+    assert seen == ["uno", "dos"]
+    assert "1 de 2 inquilinos" in str(caught.value)
+    assert f"{len(sessions)} sesiones" in str(caught.value)
+    assert "secret" not in str(caught.value.to_dict())
 
 
 def test_a_sweep_without_tenants_fails(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -118,6 +156,35 @@ def test_the_direct_form_still_works_and_reports_failed(tenant: TenantId) -> Non
     assert body["failed"] == []
     with pytest.raises(ValidationError):
         aws.gdpr_purge({}, None)
+
+
+@pytest.mark.parametrize("name", ["shred_tenant_key", "dry_run"])
+@pytest.mark.parametrize("value", ["false", "true", "", 0, 1, None, []])
+def test_direct_flags_must_be_real_booleans(
+    monkeypatch: pytest.MonkeyPatch, tenant: TenantId, name: str, value: Any
+) -> None:
+    monkeypatch.setattr(aws, "_purge", lambda command: pytest.fail("no debe purgar"))
+    with pytest.raises(ValidationError):
+        aws.gdpr_purge({"tenant_id": tenant.value, name: value}, None)
+
+
+@pytest.mark.parametrize("value", ["", None, 0, False])
+def test_an_empty_session_id_is_not_a_tenant_sweep(
+    monkeypatch: pytest.MonkeyPatch, tenant: TenantId, value: Any
+) -> None:
+    monkeypatch.setattr(aws, "_purge", lambda command: pytest.fail("no debe purgar"))
+    with pytest.raises(ValidationError):
+        aws.gdpr_purge({"tenant_id": tenant.value, "session_id": value}, None)
+
+
+def test_a_purge_without_the_permission_is_rejected(container: Container, tenant: TenantId) -> None:
+    session_id = _session(container, tenant)
+    with pytest.raises(AuthorizationError):
+        aws.gdpr_purge(
+            {"tenant_id": tenant.value, "session_id": session_id, "principal": "intruso"}, None
+        )
+    session = container.sessions.get(tenant, SessionId(session_id))
+    assert session.state is SessionState.CANCELLED
 
 
 def _token_event(client_id: str) -> dict[str, Any]:
@@ -142,6 +209,23 @@ def test_the_trigger_issues_no_token_without_a_tenant(client_id: str) -> None:
     aws.set_tenant_of_client({"client-roto": "NO VALIDO"}.get)
     with pytest.raises(aws.TenantNotAssignedError):
         aws.pre_token_generation(_token_event(client_id), None)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "TokenGeneration_Authentication",
+        "TokenGeneration_HostedAuth",
+        "TokenGeneration_RefreshTokens",
+        "",
+        None,
+    ],
+)
+def test_only_client_credentials_gets_the_tenant_of_the_client(source: str | None) -> None:
+    aws.set_tenant_of_client({"client-acme": "acme"}.get)
+    event = {**_token_event("client-acme"), "triggerSource": source}
+    with pytest.raises(aws.TenantNotAssignedError):
+        aws.pre_token_generation(event, None)
 
 
 def test_the_default_source_is_the_platform_configuration(container: Container) -> None:
