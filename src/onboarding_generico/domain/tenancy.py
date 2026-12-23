@@ -9,7 +9,9 @@ import copy
 from collections.abc import Mapping
 from typing import Any, Final
 
+from ..errors import ConfigurationError
 from .enums import DecisionIssuer
+from .value_objects import TenantId
 
 #: Configuración por defecto de un tenant nuevo. Deliberadamente conservadora:
 #: `SIGNALS_ONLY` es el único emisor compatible con todas las jurisdicciones.
@@ -75,6 +77,13 @@ PURGE_PRINCIPAL: Final[str] = "svc-gdpr"
 PURGE_ACTIONS: Final[frozenset[str]] = frozenset({"tenant:purge"})
 
 
+def require_known_tier(tenant_id: TenantId, config: Mapping[str, Any]) -> None:
+    """Rechaza un `tier` mal escrito, para que no pase por plan compartido."""
+    tier = config.get("tier")
+    if tier is not None and (not isinstance(tier, str) or tier.lower() not in KNOWN_TIERS):
+        raise ConfigurationError("plan del inquilino desconocido", tenant_id=tenant_id.value)
+
+
 def merge_tenant_config(*layers: Mapping[str, Any]) -> dict[str, Any]:
     """Combina la configuración por defecto con las capas dadas, de menor a mayor prioridad.
 
@@ -101,4 +110,5 @@ __all__ = [
     "TENANT_ACTIONS",
     "merge_tenant_config",
     "prohibits_delegation",
+    "require_known_tier",
 ]

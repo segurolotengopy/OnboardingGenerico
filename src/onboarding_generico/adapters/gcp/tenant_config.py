@@ -36,20 +36,14 @@ from ...config import Settings
 from ...domain.enums import DecisionIssuer
 from ...domain.tenancy import (
     DEFAULT_TENANT_CONFIG,
-    KNOWN_TIERS,
     TENANT_ACTIONS,
     prohibits_delegation,
+    require_known_tier,
 )
 from ...domain.value_objects import TenantId
 from ...errors import AuthorizationError, ConfigurationError, TenantIsolationError
 from ...ports.config_port import AuthorizationProvider, ConfigProvider
 from ._client import firestore_client
-
-
-def require_known_tier(tenant_id: TenantId, config: Mapping[str, Any]) -> None:
-    tier = config.get("tier")
-    if tier is not None and (not isinstance(tier, str) or tier.lower() not in KNOWN_TIERS):
-        raise ConfigurationError("plan del inquilino desconocido", tenant_id=tenant_id.value)
 
 
 def _is_document_id(value: str) -> bool:
@@ -217,6 +211,5 @@ __all__ = [
     "FirestoreConfigProvider",
     "grant_document",
     "platform_document_id",
-    "require_known_tier",
     "tenant_config_document",
 ]

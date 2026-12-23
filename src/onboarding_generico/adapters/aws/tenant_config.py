@@ -25,6 +25,7 @@ from ...domain.tenancy import (
     DEFAULT_TENANT_CONFIG,
     KNOWN_TIERS,
     prohibits_delegation,
+    require_known_tier,
 )
 from ...domain.value_objects import TenantId
 from ...errors import AuthorizationError, ConfigurationError, TenantIsolationError
@@ -32,12 +33,6 @@ from ...ports.config_port import AuthorizationProvider, ConfigProvider
 from ..inmemory.security import InMemoryAuthorizationProvider
 from ._client import resource
 from .persistence import _pk
-
-
-def require_known_tier(tenant_id: TenantId, config: Mapping[str, Any]) -> None:
-    tier = config.get("tier")
-    if tier is not None and (not isinstance(tier, str) or tier.lower() not in KNOWN_TIERS):
-        raise ConfigurationError("plan del inquilino desconocido", tenant_id=tenant_id.value)
 
 
 def tenant_config_item(tenant_id: TenantId, config: Mapping[str, Any]) -> dict[str, Any]:
@@ -182,4 +177,5 @@ __all__ = [
     "KNOWN_TIERS",
     "DynamoDbAuthorizationProvider",
     "DynamoDbConfigProvider",
+    "require_known_tier",
 ]

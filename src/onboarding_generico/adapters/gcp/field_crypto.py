@@ -25,7 +25,7 @@ from typing import Any, Final
 from ...config import KEY_CACHE_MAX_TTL_SECONDS, Settings
 from ...crypto.envelope import build_aad, escape_component, hkdf_sha256
 from ...crypto.material_cache import AtomicMaterialCache, tenant_cache_key, tenant_cache_prefix
-from ...domain.tenancy import DEDICATED_TIERS, KNOWN_TIERS
+from ...domain.tenancy import DEDICATED_TIERS, require_known_tier
 from ...domain.value_objects import TenantId
 from ...errors import ConcurrencyError, ConfigurationError, DecryptionError, KeyDestroyedError
 from ...ports.config_port import ConfigProvider
@@ -363,9 +363,9 @@ class FirestoreKeyProvider(KeyProvider):
 
     def _plan_key(self, tenant_id: TenantId) -> str:
         """Llave de KMS del inquilino, con su plan actual validado."""
-        tier = self._config.get_tenant_config(tenant_id).get("tier")
-        if tier is not None and (not isinstance(tier, str) or tier.lower() not in KNOWN_TIERS):
-            raise ConfigurationError("plan del inquilino desconocido", tenant_id=tenant_id.value)
+        config = self._config.get_tenant_config(tenant_id)
+        require_known_tier(tenant_id, config)
+        tier = config.get("tier")
         if not self._is_dedicated(tenant_id) and str(tier or "").lower() in DEDICATED_TIERS:
             raise ConfigurationError(
                 "el inquilino es de plan dedicado y falta en OG_DEDICATED_KEY_TENANTS",
