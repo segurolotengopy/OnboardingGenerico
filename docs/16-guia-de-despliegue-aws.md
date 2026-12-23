@@ -383,7 +383,7 @@ Si esa verificación no pasa, **no continúe**. Un token sin tenant es una crede
 terraform apply -target=module.aws_compute
 ```
 
-El primer despliegue lleva cinco funciones zip (`pre-token-generation`, `authorizer`, `api`, `expire-sessions` y `gdpr-purge`, con manejadores en `onboarding_generico.handlers.aws.lambda_handlers`) y ninguna de imagen; cada una con su rol. Las de la tabla siguiente corresponden al diseño con saga.
+El primer despliegue lleva cinco funciones zip (`pre-token-generation`, `authorizer`, `api`, `expire-sessions` y `gdpr-purge`, con manejadores en `onboarding_generico.handlers.aws.lambda_handlers`) y ninguna de imagen; cada una con su rol. Hay dos zips (`scripts/build_lambda_zip.py`, variantes `base` y `vision`): `api` mide la calidad de la foto del documento con OpenCV y usa el de `vision` (variable `aws_vision_zip_s3_key`, sin `s3_key` propio); las otras cuatro usan el `base` en su `s3_key`. Las de la tabla siguiente corresponden al diseño con saga.
 
 > **Decisión requerida: dimensionado de memoria de las funciones.**
 >
@@ -408,6 +408,13 @@ El primer despliegue lleva cinco funciones zip (`pre-token-generation`, `authori
 > Reduce el arranque en frío en la ruta síncrona a costa de un pago fijo. **Recomendación: sí para `api-service` y `token-hook`** en producción, dimensionada al p50 de concurrencia. Para el resto, no.
 
 ### 4.5.1 Firma de los paquetes zip (ADR-0018)
+
+Se arman y firman dos paquetes, con el mismo perfil:
+
+```bash
+python scripts/build_lambda_zip.py --output api-v1.zip                          # base
+python scripts/build_lambda_zip.py --variant vision --output api-vision-v1.zip  # con OpenCV
+```
 
 Las funciones zip solo se despliegan si su paquete está firmado por el perfil de AWS Signer del entorno (`code_signing_policy = "Enforce"`). El depósito de artefactos debe tener versionado habilitado. Como el perfil lo crea este mismo módulo, se aplica primero solo el perfil:
 
@@ -441,7 +448,7 @@ aws signer describe-signing-job --profile "$OG_ENV_PROFILE" --job-id "$JOB" \
   --query signedObject.s3.key --output text
 ```
 
-Ponga esa clave firmada en el `s3_key` de la función en `terraform.tfvars` y aplique. Un zip sin firma válida hace fallar el despliegue; solo se bloquean despliegues nuevos, no el código ya desplegado. Las funciones de imagen de contenedor no admiten esta firma (ver el ADR-0018 y la compensación allí descrita). El flujo automático de publicación queda para el primer despliegue, porque exige un rol OIDC y una cuenta.
+Repita los pasos 1 a 4 con el zip con visión (`--key unsigned/api-vision-v1.zip`). Ponga la clave firmada del zip `base` en el `s3_key` de cada función que lo usa y la del zip con visión en `aws_vision_zip_s3_key` (la función `api` no declara `s3_key`), todo en `terraform.tfvars`, y aplique. Un zip sin firma válida hace fallar el despliegue; solo se bloquean despliegues nuevos, no el código ya desplegado. Las funciones de imagen de contenedor no admiten esta firma (ver el ADR-0018 y la compensación allí descrita). El flujo automático de publicación queda para el primer despliegue, porque exige un rol OIDC y una cuenta.
 
 **Capa compartida.** Si define `shared_layer_s3_key`, la capa también debe estar firmada por el mismo perfil, o Lambda rechaza la función. Repita los pasos 1 a 4 con el zip de la capa (por ejemplo `--key unsigned/shared-layer-v1.zip`, y `prefix=layers/` en el destino) y ponga la clave firmada que devuelve el paso 4 en `shared_layer_s3_key`, no la del zip sin firmar.
 
