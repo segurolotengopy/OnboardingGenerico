@@ -61,14 +61,24 @@ ALLOWED_TRANSITIONS: dict[SessionState, frozenset[SessionState]] = {
             SessionState.PENDING_REVIEW,
             SessionState.DECIDED,
             SessionState.FAILED,
+            SessionState.CANCELLED,
         }
     ),
-    SessionState.AWAITING_SUBJECT: frozenset({SessionState.PROCESSING, SessionState.EXPIRED}),
-    SessionState.PENDING_REVIEW: frozenset({SessionState.IN_REVIEW}),
-    SessionState.IN_REVIEW: frozenset(
-        {SessionState.PENDING_REVIEW, SessionState.PROCESSING, SessionState.DECIDED}
+    SessionState.AWAITING_SUBJECT: frozenset(
+        {SessionState.PROCESSING, SessionState.EXPIRED, SessionState.CANCELLED}
     ),
-    SessionState.FAILED: frozenset({SessionState.PROCESSING, SessionState.DECIDED}),
+    SessionState.PENDING_REVIEW: frozenset({SessionState.IN_REVIEW, SessionState.CANCELLED}),
+    SessionState.IN_REVIEW: frozenset(
+        {
+            SessionState.PENDING_REVIEW,
+            SessionState.PROCESSING,
+            SessionState.DECIDED,
+            SessionState.CANCELLED,
+        }
+    ),
+    SessionState.FAILED: frozenset(
+        {SessionState.PROCESSING, SessionState.DECIDED, SessionState.CANCELLED}
+    ),
     SessionState.DECIDED: frozenset({SessionState.RETAINED}),
     SessionState.RETAINED: frozenset({SessionState.BLOCKED, SessionState.PURGED}),
     SessionState.BLOCKED: frozenset({SessionState.RETAINED, SessionState.PURGED}),
@@ -89,6 +99,17 @@ TERMINAL_STATES: frozenset[SessionState] = frozenset(
         SessionState.CANCELLED,
         SessionState.PURGED,
     }
+)
+
+#: Estados sin decisión: una solicitud de supresión los cancela y los purga.
+UNDECIDED_STATES: tuple[SessionState, ...] = (
+    SessionState.CREATED,
+    SessionState.COLLECTING,
+    SessionState.PROCESSING,
+    SessionState.AWAITING_SUBJECT,
+    SessionState.PENDING_REVIEW,
+    SessionState.IN_REVIEW,
+    SessionState.FAILED,
 )
 
 #: Estados desde los que una sesión vence (doc 03 §3): captura sin terminar ni decidir.
