@@ -24,6 +24,7 @@ from onboarding_generico.application import (
 )
 from onboarding_generico.composer.spec import FlowSpec
 from onboarding_generico.composer.validator import FlowSpecValidator
+from onboarding_generico.config import Settings
 from onboarding_generico.container import Container
 from onboarding_generico.domain.enums import (
     ArtifactSlot,
@@ -36,6 +37,12 @@ from onboarding_generico.domain.session import MAX_UPLOAD_REQUESTS
 from onboarding_generico.domain.value_objects import TenantId
 from onboarding_generico.errors import DomainError, ProviderError, ValidationError
 from onboarding_generico.handlers.aws import lambda_handlers as aws
+
+
+@pytest.fixture()
+def settings(settings: Settings) -> Settings:
+    """Con la aprobación automática encendida: se esperan cotejos que aprueban."""
+    return replace(settings, document_face_auto_match=True)
 
 
 @pytest.fixture
@@ -88,7 +95,10 @@ def test_a_provider_that_always_fails_has_a_way_out(two_face: _Client, slot: str
         two_face.document("DOC_BACK")
     two_face.selfie()
 
-    assert two_face.session().step(FACE).state is StepState.SUCCEEDED
+    # En este flujo la extracción espera al dorso: al aceptar el anverso no hay zona del
+    # documento y el cotejo lo confirma una persona (ADR-0021).
+    assert two_face.session().document_text_area is None
+    assert two_face.session().step(FACE).state is StepState.INCONCLUSIVE
 
 
 def test_the_selfie_gets_a_new_target_after_a_provider_failure(client: _Client) -> None:
@@ -311,7 +321,10 @@ def test_a_cross_check_without_data_is_never_a_pass(
 
     cross = [e for e in client.session().evidences if e.kind is EvidenceKind.CROSS_FIELD]
     assert [e.verdict for e in cross] == [Verdict.INCONCLUSIVE]
-    assert client.session().step(FACE).state is StepState.SUCCEEDED
+    # En este flujo la extracción espera al dorso: al aceptar el anverso no hay zona del
+    # documento y el cotejo lo confirma una persona (ADR-0021).
+    assert client.session().document_text_area is None
+    assert client.session().step(FACE).state is StepState.INCONCLUSIVE
     assert result.review_case_id is not None
 
 

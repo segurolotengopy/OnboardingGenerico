@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 from collections.abc import Callable
 from typing import Any
 
@@ -17,6 +18,7 @@ from onboarding_generico.application import (
     ResolveCaseCommand,
 )
 from onboarding_generico.composer.spec import FlowSpec
+from onboarding_generico.config import Settings
 from onboarding_generico.container import Container
 from onboarding_generico.domain.enums import SessionState
 from onboarding_generico.domain.value_objects import SessionId, TenantId
@@ -31,6 +33,12 @@ POINTS = (
     ("human_review", "discard_session_cases", 1),
     ("sessions", "save_with_audit", 2),
 )
+
+
+@pytest.fixture()
+def settings(settings: Settings) -> Settings:
+    """Con la aprobación automática encendida: se esperan cotejos que aprueban."""
+    return dataclasses.replace(settings, document_face_auto_match=True)
 
 
 @pytest.fixture

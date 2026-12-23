@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 from io import BytesIO
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -106,3 +110,32 @@ def test_specs_use_the_configured_bucket(aws: _Fake) -> None:
 def test_specs_without_bucket_are_an_error_not_a_miss(aws: _Fake) -> None:
     with pytest.raises(ConfigurationError, match="OG_SPECS_BUCKET"):
         DynamoDbFlowSpecRepository(Settings()).get_version("k", "1.0.0")
+
+
+def test_the_aws_container_wires_face_match_and_alignment_without_loading_sdks() -> None:
+    """En un proceso aparte: ni el módulo ni el armado cargan SDK de nube ni OpenCV."""
+    script = """
+import sys
+from onboarding_generico import container
+from onboarding_generico.config import Settings
+
+def heavy():
+    return [name for name in ("boto3", "botocore", "cv2", "numpy") if name in sys.modules]
+
+assert heavy() == [], heavy()
+arn = "arn:aws:kms:us-east-1:111122223333:key/11111111-2222-3333-4444-555555555555"
+built = container.build_aws_container(Settings(cloud_provider="aws", storage_kms_key_arn=arn))
+assert type(built.face_match).__name__ == "RekognitionFaceMatch"
+assert type(built.alignment).__name__ == "OpenCvAlignment"
+assert built.alignment._storage is built.storage
+assert heavy() == [], heavy()
+"""
+    source = str(Path(__file__).resolve().parents[2] / "src")
+    done = subprocess.run(  # noqa: S603 - intérprete propio y guion literal
+        [sys.executable, "-c", script],
+        env={**os.environ, "PYTHONPATH": source},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr

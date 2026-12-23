@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 
 from onboarding_generico.adapters.aws import ai
-from onboarding_generico.adapters.aws.ai import DocumentFace, RekognitionFaceMatch
+from onboarding_generico.adapters.aws.ai import RekognitionFaceMatch
 from onboarding_generico.config import Settings
 from onboarding_generico.domain.value_objects import ObjectRef, TenantId
 from onboarding_generico.errors import (
@@ -23,6 +23,7 @@ from onboarding_generico.errors import (
     TenantIsolationError,
     ValidationError,
 )
+from onboarding_generico.ports.face_match import DocumentFace
 from onboarding_generico.ports.ocr import BoundingBox
 
 TENANT = TenantId("acme")
@@ -215,7 +216,6 @@ def test_a_malformed_response_breaks_the_contract(
 @pytest.mark.parametrize(
     ("failure", "expected"),
     [
-        (_ServiceError("InvalidParameterException"), ProviderUnavailableError),
         (_ServiceError("InternalServerError"), ProviderUnavailableError),
         (_ServiceError("InvalidS3ObjectException"), ProviderUnavailableError),
         (RuntimeError("sin red"), ProviderUnavailableError),
@@ -229,6 +229,15 @@ def test_service_errors(
     _install(monkeypatch, failure)
     with pytest.raises(expected):
         _compare()
+
+
+def test_an_invalid_parameter_reports_no_faces_and_never_matches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install(monkeypatch, _ServiceError("InvalidParameterException"))
+    result = _compare()
+    assert result.matched is False and result.partial_match is False
+    assert result.similarity == 0.0 and result.target_faces == ()
 
 
 def test_another_tenants_object_is_rejected_before_calling(monkeypatch: pytest.MonkeyPatch) -> None:
