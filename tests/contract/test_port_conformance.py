@@ -31,13 +31,16 @@ if str(_UNIT) not in sys.path:
     sys.path.insert(0, str(_UNIT))
 
 from gcp_firestore_fake import FakeFirestore  # noqa: E402
+from gcp_firestore_review_fake import install as install_firestore_review  # noqa: E402
 from test_aws_capability_registry import _Resource as _RegistryResource  # noqa: E402
 from test_aws_tenant_state import _Resource  # noqa: E402
+from test_gcp_persistence import _Gcs  # noqa: E402
 
 import onboarding_generico  # noqa: E402
 from onboarding_generico.adapters import inmemory  # noqa: E402
 from onboarding_generico.adapters.aws import human_review as dynamo_review  # noqa: E402
 from onboarding_generico.adapters.aws import persistence as dynamo_persistence  # noqa: E402
+from onboarding_generico.adapters.gcp import human_review as gcp_review  # noqa: E402
 from onboarding_generico.adapters.gcp import persistence as gcp_persistence  # noqa: E402
 from onboarding_generico.adapters.inmemory.provisioning import (  # noqa: E402
     InMemoryProvisioningRepository,
@@ -55,7 +58,12 @@ from onboarding_generico.domain.value_objects import ObjectRef, SessionId, Tenan
 from onboarding_generico.errors import DomainError, ValidationError  # noqa: E402
 from onboarding_generico.ports import ALL_PORTS  # noqa: E402
 from onboarding_generico.ports.human_review import HumanReviewPort  # noqa: E402
-from onboarding_generico.ports.repository import CapabilityRegistryRepository  # noqa: E402
+from onboarding_generico.ports.object_storage import ObjectStorage  # noqa: E402
+from onboarding_generico.ports.repository import (  # noqa: E402
+    CapabilityRegistryRepository,
+    IdempotencyStore,
+    MutexLock,
+)
 
 _KEYS = LocalKeyProvider(b"clave-raiz-de-prueba-32-bytes-xx")
 
@@ -158,14 +166,51 @@ def test_session_repository_contract(tenant: TenantId) -> None:
         repository.get(tenant, missing)
 
 
-def test_object_storage_contract(tenant: TenantId, other_tenant: TenantId) -> None:
+@pytest.fixture(params=["memoria", "gcs"])
+def storage(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> ObjectStorage:
+    if request.param == "memoria":
+        return inmemory.InMemoryObjectStorage(bucket="og-test-artifacts")
+    fake = _Gcs()
+    monkeypatch.setattr(gcp_persistence, "storage_client", lambda project: fake)
+    return gcp_persistence.GcsObjectStorage(Settings(artifact_bucket="og-test-artifacts"))
+
+
+def _firestore(monkeypatch: pytest.MonkeyPatch) -> FakeFirestore:
+    fake = FakeFirestore()
+    monkeypatch.setattr(gcp_persistence, "firestore_client", lambda *a: fake)
+    monkeypatch.setattr(
+        gcp_persistence, "firestore_transactional", lambda fn: lambda tx: fake.run(fn, tx)
+    )
+    return fake
+
+
+@pytest.fixture(params=["memoria", "firestore"])
+def lock(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> MutexLock:
+    if request.param == "memoria":
+        return inmemory.InMemoryMutexLock()
+    _firestore(monkeypatch)
+    return gcp_persistence.FirestoreMutexLock(Settings())
+
+
+@pytest.fixture(params=["memoria", "firestore"])
+def idempotency(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> IdempotencyStore:
+    if request.param == "memoria":
+        return inmemory.InMemoryIdempotencyStore()
+    _firestore(monkeypatch)
+    return gcp_persistence.FirestoreIdempotencyStore(Settings())
+
+
+def test_object_storage_contract(
+    storage: ObjectStorage, tenant: TenantId, other_tenant: TenantId
+) -> None:
     from onboarding_generico.errors import (
         IntegrityError,
         ObjectNotFoundError,
         TenantIsolationError,
     )
 
-    storage = inmemory.InMemoryObjectStorage(bucket="og-test-artifacts")
     ref = storage.put(tenant, "docs/1", b"contenido", content_type="image/jpeg")
 
     # El adaptador prefija con el tenant: el llamador no puede escaparse.
@@ -202,10 +247,9 @@ def test_object_storage_presign_roundtrip(tenant: TenantId) -> None:
     assert storage.resolve_presigned("mem://b/k?token=falso") is None
 
 
-def test_mutex_lock_contract(tenant: TenantId) -> None:
+def test_mutex_lock_contract(lock: MutexLock, tenant: TenantId) -> None:
     from onboarding_generico.errors import LockAcquisitionError
 
-    lock = inmemory.InMemoryMutexLock()
     token = lock.acquire(tenant, "purge", ttl_seconds=60)
     assert lock.is_held(tenant, "purge") is True
     with pytest.raises(LockAcquisitionError):
@@ -225,8 +269,8 @@ def test_mutex_lock_expires(tenant: TenantId) -> None:
     assert lock.acquire(tenant, "purge")
 
 
-def test_idempotency_store_contract(tenant: TenantId) -> None:
-    store = inmemory.InMemoryIdempotencyStore()
+def test_idempotency_store_contract(idempotency: IdempotencyStore, tenant: TenantId) -> None:
+    store = idempotency
     assert store.reserve(tenant, "session", "k1") is True
     assert store.reserve(tenant, "session", "k1") is False
     assert store.result_for(tenant, "session", "k1") is None
@@ -449,13 +493,7 @@ def test_repository_port_exposes_no_dynamodb_primitives() -> None:
     docstrings sí nombran esas primitivas, precisamente para advertir de que
     no deben aparecer aquí.
     """
-    from onboarding_generico.ports.repository import (
-        CapabilityRegistryRepository,
-        FlowSpecRepository,
-        IdempotencyStore,
-        MutexLock,
-        SessionRepository,
-    )
+    from onboarding_generico.ports.repository import FlowSpecRepository, SessionRepository
 
     forbidden = (
         "begins_with",
@@ -521,11 +559,14 @@ _ACME, _OTHER = TenantId("acme"), TenantId("otro")
 _SESSION, _SESSION_2 = SessionId("a" * 32), SessionId("b" * 32)
 
 
-@pytest.fixture(params=["memoria", "dynamodb"])
+@pytest.fixture(params=["memoria", "dynamodb", "firestore"])
 def review(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> HumanReviewPort:
-    """Google usa el adaptador de memoria; AWS, el de DynamoDB sobre la tabla de prueba."""
+    """Memoria, DynamoDB sobre la tabla de prueba y Firestore sobre su doble."""
     if request.param == "memoria":
         return inmemory.InMemoryHumanReview()
+    if request.param == "firestore":
+        install_firestore_review(monkeypatch, gcp_review)
+        return gcp_review.FirestoreHumanReview(Settings())
     fake = _Resource()
     monkeypatch.setattr(dynamo_review, "resource", lambda service, region: fake)
     return dynamo_review.DynamoDbHumanReview(Settings())

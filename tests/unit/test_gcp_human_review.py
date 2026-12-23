@@ -1,32 +1,14 @@
-"""Cola de revisión en Firestore: los casos comunes y lo propio de las transacciones."""
+"""Cola de revisión en Firestore: lo propio de las transacciones (lo común está en la batería)."""
 
 from __future__ import annotations
 
-import sys
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from typing import Any
 
 import pytest
 from gcp_firestore_review_fake import ReviewFirestore, install
 from test_flow_variants import PRINCIPAL, _Client
-
-# La batería de revisión humana vive con las pruebas de contrato: se ejecuta aquí, sin copiarla,
-# con la fixture `review` de este módulo.
-sys.path.append(str(Path(__file__).resolve().parents[1] / "contract"))
-
-from test_port_conformance import (
-    test_review_a_case_is_resolved_once,
-    test_review_a_released_case_changes_hands,
-    test_review_an_assigned_case_is_not_handed_out_again,
-    test_review_an_unassigned_case_cannot_be_resolved,
-    test_review_an_unknown_case_is_rejected,
-    test_review_another_tenant_cannot_see_or_touch_a_case,
-    test_review_discarding_is_by_identifier_and_repeatable,
-    test_review_only_the_assignee_resolves,
-    test_review_the_queue_goes_by_priority_and_counts_by_state,
-)
 
 from onboarding_generico.adapters.gcp import human_review as gcp_review
 from onboarding_generico.application import PurgeCommand, PurgeTenantData
@@ -40,18 +22,6 @@ from onboarding_generico.errors import (
     DomainError,
     TenantIsolationError,
 )
-
-__all__ = [
-    "test_review_a_case_is_resolved_once",
-    "test_review_a_released_case_changes_hands",
-    "test_review_an_assigned_case_is_not_handed_out_again",
-    "test_review_an_unassigned_case_cannot_be_resolved",
-    "test_review_an_unknown_case_is_rejected",
-    "test_review_another_tenant_cannot_see_or_touch_a_case",
-    "test_review_discarding_is_by_identifier_and_repeatable",
-    "test_review_only_the_assignee_resolves",
-    "test_review_the_queue_goes_by_priority_and_counts_by_state",
-]
 
 _ACME, _OTHER = TenantId("acme"), TenantId("otro")
 _SESSION = SessionId("a" * 32)
