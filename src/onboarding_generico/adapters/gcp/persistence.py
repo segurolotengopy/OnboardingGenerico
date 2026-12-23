@@ -370,13 +370,13 @@ class FirestoreCapabilityRegistry(CapabilityRegistryRepository):
         query = self._db().collection("catalog").document(str(capability)).collection("providers")
         if only_active:
             query = query.where("active", "==", True)
-        if country:
-            # `array_contains` no admite dos cláusulas en la misma consulta,
-            # así que el filtro por documento se aplica en memoria.
-            query = query.where("countries", "array_contains", country)
         results = []
         for document in query.stream():
             data = document.to_dict() or {}
+            # La cobertura se filtra en memoria: `*` cubre todo, como en AWS.
+            declared_countries = data.get("countries", [])
+            if country and country not in declared_countries and "*" not in declared_countries:
+                continue
             declared_types = data.get("document_types", [])
             if document_type and document_type not in declared_types and "*" not in declared_types:
                 continue

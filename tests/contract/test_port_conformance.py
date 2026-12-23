@@ -30,11 +30,15 @@ _UNIT = Path(__file__).resolve().parents[1] / "unit"
 if str(_UNIT) not in sys.path:
     sys.path.insert(0, str(_UNIT))
 
+from gcp_firestore_fake import FakeFirestore  # noqa: E402
+from test_aws_capability_registry import _Resource as _RegistryResource  # noqa: E402
 from test_aws_tenant_state import _Resource  # noqa: E402
 
 import onboarding_generico  # noqa: E402
 from onboarding_generico.adapters import inmemory  # noqa: E402
 from onboarding_generico.adapters.aws import human_review as dynamo_review  # noqa: E402
+from onboarding_generico.adapters.aws import persistence as dynamo_persistence  # noqa: E402
+from onboarding_generico.adapters.gcp import persistence as gcp_persistence  # noqa: E402
 from onboarding_generico.adapters.inmemory.provisioning import (  # noqa: E402
     InMemoryProvisioningRepository,
 )
@@ -51,6 +55,7 @@ from onboarding_generico.domain.value_objects import ObjectRef, SessionId, Tenan
 from onboarding_generico.errors import DomainError, ValidationError  # noqa: E402
 from onboarding_generico.ports import ALL_PORTS  # noqa: E402
 from onboarding_generico.ports.human_review import HumanReviewPort  # noqa: E402
+from onboarding_generico.ports.repository import CapabilityRegistryRepository  # noqa: E402
 
 _KEYS = LocalKeyProvider(b"clave-raiz-de-prueba-32-bytes-xx")
 
@@ -276,6 +281,40 @@ def test_capability_registry_contract(tenant: TenantId) -> None:
         == ()
     )
     assert Capability.OCR_DOCUMENT in registry.tenant_capabilities(tenant)
+
+
+@pytest.fixture(params=["memoria", "dynamodb", "firestore"])
+def registry(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> CapabilityRegistryRepository:
+    if request.param == "memoria":
+        return inmemory.InMemoryCapabilityRegistry()
+    if request.param == "dynamodb":
+        table = _RegistryResource()
+        monkeypatch.setattr(dynamo_persistence, "resource", lambda service, region: table)
+        return dynamo_persistence.DynamoDbCapabilityRegistry(Settings())
+    fake = FakeFirestore()
+    monkeypatch.setattr(gcp_persistence, "firestore_client", lambda *a: fake)
+    return gcp_persistence.FirestoreCapabilityRegistry(Settings())
+
+
+def test_an_active_wildcard_provider_covers_every_country(
+    registry: CapabilityRegistryRepository, tenant: TenantId
+) -> None:
+    from onboarding_generico.domain.enums import Capability
+    from onboarding_generico.domain.value_objects import ProviderRef
+
+    registry.register_provider(
+        Capability.OCR_DOCUMENT,
+        ProviderRef("global_ocr", "1.0.0"),
+        countries=["*"],
+        document_types=["*"],
+    )
+    registry.bind_tenant(tenant, Capability.OCR_DOCUMENT, primary="global_ocr")
+    chain = registry.resolve_provider(
+        tenant, Capability.OCR_DOCUMENT, country="FR", document_type="PASSPORT"
+    )
+    assert [p.provider_id for p in chain] == ["global_ocr"]
 
 
 def test_saga_resume_is_idempotent(tenant: TenantId) -> None:

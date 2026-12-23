@@ -57,6 +57,10 @@ class Ref:
             raise AlreadyExists(self.path)
         self._db.docs[self.path] = copy.deepcopy(data)
 
+    def set(self, data: dict[str, Any], merge: bool = False) -> None:
+        previous = self._db.docs.get(self.path, {}) if merge else {}
+        self._db.docs[self.path] = {**previous, **copy.deepcopy(data)}
+
     def delete(self) -> None:
         self._db.docs.pop(self.path, None)
 
