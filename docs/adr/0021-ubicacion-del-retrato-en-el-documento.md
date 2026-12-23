@@ -54,7 +54,7 @@ Se adopta la opción A como **filtro**, con revisión humana.
 - Todos los rostros deben caer, al menos en un 95 % de su superficie, en la región ampliada en 0,6 veces su tamaño por cada lado, y el mayor debe ocupar entre el 1 % y el 25 % de esa región ampliada. Son constantes de plataforma **por calibrar con fotos reales**: ningún inquilino puede aflojarlas.
 - La regla la aplica el caso de uso, igual para todas las nubes.
 - Una coincidencia parcial, un documento sin rostro y una coincidencia sin ubicación confirmada quedan como inconclusas y las decide una persona. La razón dice por qué: `FACE_PORTRAIT_OUTSIDE` (algún rostro fuera de la zona), `FACE_PORTRAIT_NOT_FOUND` (el documento no muestra rostro), `FACE_PORTRAIT_NO_GEOMETRY` (sin región o sin cajas), `FACE_PORTRAIT_IMPLAUSIBLE_SIZE`, `FACE_PARTIAL_MATCH` (algún rostro del documento no coincide; se suma a la anterior si además el control no dio dentro) y `FACE_PORTRAIT_UNCONFIRMED` (dentro de la zona, pendiente de confirmación). La evidencia guarda el resultado del control como un código numérico, sin coordenadas.
-- `OG_DOCUMENT_FACE_AUTO_MATCH` nace apagado (decisión del titular del 23/12/2026, opción «filtro y revisión humana»): con él apagado **toda** coincidencia va a revisión humana. Encenderlo aprueba las que superan el filtro y acepta los ataques que se listan abajo. El interruptor se consulta al comparar y otra vez al decidir: apagarlo envía a revisión también las altas abiertas que ya habían superado el cotejo.
+- `OG_DOCUMENT_FACE_AUTO_MATCH` nace apagado (decisión del titular del 23/12/2026, opción «filtro y revisión humana»): con él apagado **toda** coincidencia va a revisión humana. Encenderlo aprueba sin persona solo un cotejo superado, sin coincidencia parcial y con el control exactamente dentro de la zona; una evidencia sin ese resultado, o con uno desconocido, va a revisión. Aprueba las que superan el filtro y acepta los ataques que se listan abajo. El interruptor se consulta al comparar y otra vez al decidir: apagarlo envía a revisión también las altas abiertas que ya habían superado el cotejo.
 
 Este control **no** acredita que el documento sea auténtico.
 
@@ -75,6 +75,7 @@ Este control **no** acredita que el documento sea auténtico.
 ### Negativas
 
 - Una foto propia pegada sobre el retrato pasa el filtro, y también una cara pequeña o lejana junto al borde de la región.
+- Con el interruptor encendido también aprueban: el número de documento impreso con espacios en el documento y escrito junto a la cara sin ellos; un nombre partido en dos líneas en el documento y escrito entero junto a la cara; y todos los campos impresos junto a la cara cuando los del documento no se leen o no se reconocen.
 - Un anverso que trae los nombres también en la zona de lectura mecánica (MRZ) no ancla los nombres, porque aparecen en más de un bloque: esas altas van **siempre** a revisión.
 - Texto impreso junto a una cara externa puede desplazar la región: si el documento trae un dato en un formato que no se reconoce (una fecha con el mes en letras) o no lo trae legible (la caducidad), el mismo dato impreso junto a la cara ancla el campo, y el filtro la da por buena mientras la envolvente siga bajo los topes.
 - Más revisiones legítimas: fechas con el mes en letras, nombres repartidos en varias líneas.

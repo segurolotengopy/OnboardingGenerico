@@ -510,6 +510,10 @@ def _audit_chain() -> None:
     raises(AuditChainError, lambda: verify_chain(reordered), "eventos reordenados")
 
 
+#: Señal «rostro dentro de la zona del documento» de la evidencia facial (ADR-0021).
+_INSIDE = 5.0
+
+
 @check("Dominio - motor de decisión con razones auditables")
 def _decision_engine() -> None:
     def evidence(kind: EvidenceKind, **scores: float) -> Evidence:
@@ -526,12 +530,14 @@ def _decision_engine() -> None:
     clean = engine.evaluate(
         [
             evidence(EvidenceKind.LIVENESS, liveness_score=0.97),
-            evidence(EvidenceKind.FACE_MATCH, similarity=0.93),
+            evidence(EvidenceKind.FACE_MATCH, similarity=0.93, document_face_check=_INSIDE),
         ]
     )
     assert clean.outcome is DecisionOutcome.APPROVED
 
-    grey = engine.evaluate([evidence(EvidenceKind.FACE_MATCH, similarity=0.78)])
+    grey = engine.evaluate(
+        [evidence(EvidenceKind.FACE_MATCH, similarity=0.78, document_face_check=_INSIDE)]
+    )
     assert grey.outcome is DecisionOutcome.MANUAL_REVIEW
     reason = grey.reasons[0]
     assert reason.observed is not None and reason.threshold is not None, (

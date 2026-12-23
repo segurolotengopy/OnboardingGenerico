@@ -20,6 +20,7 @@ import pytest
 from onboarding_generico.application import StartSession, StartSessionCommand
 from onboarding_generico.config import Settings
 from onboarding_generico.container import Container, provision_demo_tenant
+from onboarding_generico.domain.enums import SessionState
 from onboarding_generico.domain.value_objects import SessionId, TenantId
 from onboarding_generico.handlers.aws import lambda_handlers as aws
 from onboarding_generico.handlers.gcp import entrypoints as gcp
@@ -305,3 +306,18 @@ def test_decision_with_open_steps_is_a_409_with_the_error_envelope(
     assert status == 409, payload
     assert _error_code(payload) == "OG_DOMAIN"
     assert {"code", "message", "details"} <= set(payload["error"])
+
+
+@CALLS
+def test_deciding_a_session_in_review_is_a_conflict(
+    call: Any, container: Container, tenant: TenantId
+) -> None:
+    session_id = _new_session(container, tenant)
+    _submit_document(call, container, tenant, session_id)
+    session = container.sessions.get(tenant, SessionId(session_id))
+    waiting = session.transition_to(SessionState.PROCESSING).transition_to(
+        SessionState.PENDING_REVIEW
+    )
+    container.sessions.save(waiting, expected_version=session.version)
+    status, body = call(f"/v1/sessions/{session_id}/decision", tenant.value, body={})
+    assert status == 409 and _error_code(body) == "OG_DOMAIN"
