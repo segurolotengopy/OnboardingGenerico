@@ -107,6 +107,16 @@ resource "google_service_account_iam_member" "runtime_self_signer" {
   member             = "serviceAccount:${google_service_account.runtime.email}"
 }
 
+# Cuenta propia de API Gateway: su unico permiso es invocar el servicio expuesto
+# (lo concede gcp/compute). Separada del runtime para que la pasarela no herede
+# el acceso a datos ni a llaves.
+resource "google_service_account" "gateway" {
+  project      = var.project_id
+  account_id   = "${local.name}-gateway"
+  display_name = "API Gateway (${var.env})"
+  description  = "Identidad con la que la pasarela invoca Cloud Run. No recibe otros permisos."
+}
+
 # Cuenta propia de la purga; sus permisos los concede gcp/gdpr. No es la unica
 # que puede borrar: el runtime tiene `roles/storage.objectUser` y
 # `roles/datastore.user`, que incluyen borrar objetos y documentos. Lo que el

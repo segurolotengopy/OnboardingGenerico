@@ -461,7 +461,7 @@ module "gcp_compute" {
   dedicated_tenant_ids    = module.gcp_kms[0].dedicated_tenant_ids
 
   # La misma cuenta que recibe el modulo gcp/api.
-  gateway_service_account_email = module.gcp_identity[0].runtime_service_account_email
+  gateway_service_account_email = module.gcp_identity[0].gateway_service_account_email
 
   log_level                  = "INFO"
   enable_deletion_protection = true
@@ -504,7 +504,7 @@ module "gcp_api" {
   region     = var.gcp_region
 
   composer_service_url          = module.gcp_compute[0].service_urls["composer"]
-  gateway_service_account_email = module.gcp_identity[0].runtime_service_account_email
+  gateway_service_account_email = module.gcp_identity[0].gateway_service_account_email
 
   jwt_issuer   = var.gcp_oidc_issuer_uri
   jwt_jwks_uri = var.gcp_jwks_uri

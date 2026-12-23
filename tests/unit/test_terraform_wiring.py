@@ -388,6 +388,12 @@ def test_gcp_cloud_run_is_reachable_by_the_gateway_and_never_public() -> None:
         passed = _attribute(_env_module(env, "gcp_compute"), "gateway_service_account_email")
         gateway = _attribute(_env_module(env, "gcp_api"), "gateway_service_account_email")
         assert passed == gateway, env
+        assert gateway == "module.gcp_identity[0].gateway_service_account_email", env
+    identity = _gcp("identity")
+    account = _block(identity, 'resource "google_service_account" "gateway"')
+    assert _attribute(account, "account_id") == '"${local.name}-gateway"'
+    # Su único permiso se concede sobre el servicio, en gcp/compute.
+    assert "google_service_account.gateway.email}" not in identity
     for path in _terraform_files():
         text = _read(path)
         assert not re.search(r'"all(Authenticated)?Users"', text), path
