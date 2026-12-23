@@ -276,7 +276,8 @@ class OnboardingSession:
         area = self.attributes.get("document_text_area")
         if not isinstance(area, list | tuple) or len(area) != 4:
             return None
-        if not all(type(side) is int for side in area):
+        # Acotado antes de dividir: un entero enorme haría fallar la conversión a flotante.
+        if not all(type(side) is int and abs(side) <= 2 * _AREA_SCALE for side in area):
             return None
         return BoundingBox(*(side / _AREA_SCALE for side in area))
 

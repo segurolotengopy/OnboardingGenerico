@@ -163,7 +163,7 @@ def test_the_session_keeps_the_area_as_four_integers() -> None:
     assert _bound(None).document_text_area is None
 
 
-@pytest.mark.parametrize("stored", [None, "1,2,3,4", [1, 2, 3], [1, 2, 3, "4"], [1, 2, 3, True]])
+@pytest.mark.parametrize("stored", [None, "1,2,3,4", [1, 2, 3], [1, 2, 3, "4"], [1, 2, 3, True], [10**400, 1, 2, 3]])
 def test_a_malformed_stored_area_is_ignored(stored: object) -> None:
     session = replace(_bound(None), attributes={"document_text_area": stored})
     assert session.document_text_area is None
