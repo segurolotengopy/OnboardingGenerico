@@ -45,6 +45,12 @@ gcp = [
   "google-cloud-documentai>=2.26",
   "google-cloud-secret-manager>=2.20",
   "tink>=1.10",
+  "google-cloud-pubsub",
+  "anthropic[vertex]",
+  # Verificacion de los tokens OIDC de los comercios (RS256).
+  "PyJWT[crypto]>=2.10.1",
+  # Cifrado de campos (AES-256-GCM).
+  "cryptography>=51,<52",
 ]
 api = [
   "fastapi>=0.110",
