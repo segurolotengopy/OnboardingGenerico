@@ -749,6 +749,16 @@ def test_signed_urls_use_the_configured_signer_without_a_local_key(gcs: _Gcs) ->
         assert kwargs["version"] == "v4"
 
 
+def test_the_upload_url_signs_the_size_limit(gcs: _Gcs) -> None:
+    store = _store()
+    upload = store.presign_put(ACME, "sessions/s1/SELFIE", max_bytes=1024)
+    assert upload.required_headers["x-goog-content-length-range"] == "0,1024"
+    signed = gcs.signed[-1][2]["headers"]
+    assert signed == {"x-goog-if-generation-match": "0", "x-goog-content-length-range": "0,1024"}
+    unlimited = store.presign_put(ACME, "sessions/s1/DOC_FRONT")
+    assert "x-goog-content-length-range" not in unlimited.required_headers
+
+
 def test_signing_without_a_signer_fails(gcs: _Gcs) -> None:
     store = _store()
     ref = store.put(ACME, "sessions/s1/DOC_FRONT", b"x")

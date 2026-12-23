@@ -790,17 +790,20 @@ class GcsObjectStorage(ObjectStorage):
         from datetime import timedelta
 
         # Una sola escritura (generación 0: el objeto no existe). Queda firmada.
-        precondition = {"x-goog-if-generation-match": "0"}
+        required = {"x-goog-if-generation-match": "0"}
+        if max_bytes is not None:
+            # Cloud Storage rechaza (400) el PUT cuyo cuerpo quede fuera del rango, inclusive.
+            required["x-goog-content-length-range"] = f"0,{max_bytes}"
 
         url: str = self._blob(self._scoped(tenant_id, key)).generate_signed_url(
             version="v4",
             expiration=timedelta(seconds=ttl_seconds),
             method="PUT",
             content_type=content_type,
-            headers=dict(precondition),
+            headers=dict(required),
             **self._signing_identity(),
         )
-        return PresignedUpload(url, {"Content-Type": content_type, **precondition})
+        return PresignedUpload(url, {"Content-Type": content_type, **required})
 
     def presign_get(self, tenant_id: TenantId, ref: ObjectRef, *, ttl_seconds: int = 900) -> str:
         from datetime import timedelta
