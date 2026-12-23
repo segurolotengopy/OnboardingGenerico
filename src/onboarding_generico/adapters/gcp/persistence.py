@@ -97,6 +97,11 @@ def _has_class_name(exc: BaseException | None, name: str) -> bool:
     return False
 
 
+def _firestore(settings: Settings) -> Any:
+    """Cliente de la base de datos de Firestore configurada."""
+    return firestore_client(settings.gcp_project, settings.firestore_database)
+
+
 def _tenant_root(db: Any, tenant_id: TenantId) -> Any:
     """Documento raíz del tenant. **Todo** acceso pasa por aquí."""
     return db.collection("tenants").document(tenant_id.value)
@@ -115,7 +120,7 @@ class FirestoreSessionRepository(SessionRepository):
         self._settings = settings
 
     def _db(self) -> Any:
-        return firestore_client(self._settings.gcp_project)
+        return _firestore(self._settings)
 
     def get(self, tenant_id: TenantId, session_id: SessionId) -> OnboardingSession:
         session = self.find(tenant_id, session_id)
@@ -320,7 +325,7 @@ class FirestoreCapabilityRegistry(CapabilityRegistryRepository):
         self._settings = settings
 
     def _db(self) -> Any:
-        return firestore_client(self._settings.gcp_project)
+        return _firestore(self._settings)
 
     def register_provider(
         self,
@@ -449,7 +454,7 @@ class FirestoreMutexLock(MutexLock):
         self._settings = settings
 
     def _document(self, tenant_id: TenantId, resource: str) -> Any:
-        db = firestore_client(self._settings.gcp_project)
+        db = _firestore(self._settings)
         return _tenant_root(db, tenant_id).collection("locks").document(resource)
 
     def acquire(self, tenant_id: TenantId, resource: str, *, ttl_seconds: int = 60) -> str:
@@ -499,7 +504,7 @@ class FirestoreIdempotencyStore(IdempotencyStore):
         self._settings = settings
 
     def _document(self, tenant_id: TenantId, scope: str, key: str) -> Any:
-        db = firestore_client(self._settings.gcp_project)
+        db = _firestore(self._settings)
         return _tenant_root(db, tenant_id).collection("idempotency").document(f"{scope}--{key}")
 
     def reserve(
@@ -541,7 +546,7 @@ class FirestoreFlowSpecRepository(FlowSpecRepository):
         from ...composer.spec import FlowSpec
 
         spec = FlowSpec.parse(document)
-        db = firestore_client(self._settings.gcp_project)
+        db = _firestore(self._settings)
         db.collection("flow_specs").document(f"{spec.key}--{spec.version}").create(
             {
                 "key": spec.key,
@@ -554,7 +559,7 @@ class FirestoreFlowSpecRepository(FlowSpecRepository):
         return spec.content_hash
 
     def get_version(self, key: str, version: str) -> Mapping[str, Any] | None:
-        db = firestore_client(self._settings.gcp_project)
+        db = _firestore(self._settings)
         snapshot = db.collection("flow_specs").document(f"{key}--{version}").get()
         if not snapshot.exists:
             return None
@@ -562,7 +567,7 @@ class FirestoreFlowSpecRepository(FlowSpecRepository):
         return dict(document) if isinstance(document, dict) else None
 
     def list_all(self) -> tuple[Mapping[str, Any], ...]:
-        db = firestore_client(self._settings.gcp_project)
+        db = _firestore(self._settings)
         return tuple(
             dict((snapshot.to_dict() or {}).get("document", {}))
             for snapshot in db.collection("flow_specs").stream()
@@ -571,7 +576,7 @@ class FirestoreFlowSpecRepository(FlowSpecRepository):
     def list_versions(self, key: str) -> tuple[str, ...]:
         from ...composer.registry import parse_semver
 
-        db = firestore_client(self._settings.gcp_project)
+        db = _firestore(self._settings)
         versions = [
             str((snapshot.to_dict() or {}).get("version", "0.0.0"))
             for snapshot in db.collection("flow_specs").where("key", "==", key).stream()

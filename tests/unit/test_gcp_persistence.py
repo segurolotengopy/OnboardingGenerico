@@ -186,6 +186,24 @@ def test_list_by_state_orders_filters_and_limits(repo: FirestoreSessionRepositor
     assert repo.find_by_external_ref(ACME, "inexistente") is None
 
 
+def test_every_store_uses_the_configured_database(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, str]] = []
+    fake = _FakeFirestore()
+
+    def client(project: str, database: str = "(default)") -> _FakeFirestore:
+        calls.append((project, database))
+        return fake
+
+    monkeypatch.setattr(persistence, "firestore_client", client)
+    settings = Settings(gcp_project="proj", firestore_database="og-db")
+    FirestoreSessionRepository(settings).find(ACME, SessionId(SID))
+    persistence.FirestoreCapabilityRegistry(settings).tenant_capabilities(ACME)
+    persistence.FirestoreMutexLock(settings).is_held(ACME, "r")
+    persistence.FirestoreIdempotencyStore(settings).result_for(ACME, "s", "k")
+    persistence.FirestoreFlowSpecRepository(settings).get_version("acme:flujo", "1.0.0")
+    assert calls == [("proj", "og-db")] * 5
+
+
 # ----------------------------------------------------------------------------
 # Auditoría
 # ----------------------------------------------------------------------------
