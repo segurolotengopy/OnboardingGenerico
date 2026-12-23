@@ -12,7 +12,11 @@ Tres realidades legales que este caso de uso codifica:
    tratamiento queda restringido a cumplir la obligación legal.
 3. **Una sesión sin decisión se cancela y se purga en el mismo acto** cuando se pide su
    supresión, por identificador o en la baja del inquilino (`shred_tenant_key`). El barrido
-   programado de retención no toca las sesiones en curso. Los expedientes decididos no cambian.
+   programado de retención no toca las sesiones en curso. Un expediente decidido solo se purga
+   entero cuando venció su plazo de retención (`domain.retention`) o el comercio no está obligado
+   ni declaró un plazo propio;
+   antes, un pedido de borrado solo elimina la biometría y lo deja `BLOCKED`. Los plazos no están
+   verificados con asesoría legal.
 4. **La constancia de que la sesión existió sobrevive.** El log de auditoría
    no se borra: se conserva sin PII. Borrarlo destruiría la prueba de que la
    supresión se ejecutó. La sesión misma queda como una marca mínima (`PURGED`,
@@ -27,16 +31,23 @@ está documentado; verificarlo antes de comprometer un SLA de borrado.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from ..crypto.material_cache import tenant_cache_prefix
-from ..domain.enums import EventType, SessionState
-from ..domain.session import UNDECIDED_STATES
+from ..domain.enums import ArtifactSlot, EventType, SessionState
+from ..domain.retention import RetentionPolicy
+from ..domain.session import UNDECIDED_STATES, OnboardingSession
 from ..domain.value_objects import SessionId, TenantId, utc_now
-from ..errors import ConcurrencyError, LockAcquisitionError, ValidationError
+from ..errors import (
+    ConcurrencyError,
+    ConfigurationError,
+    LockAcquisitionError,
+    OnboardingError,
+    ValidationError,
+)
 from ..observability import correlation_scope, get_logger
 from ..ports.repository import CLAIMS_SCOPE
 from .pending_audit import PendingAudit
@@ -52,6 +63,43 @@ INCOMPLETE_STATES: tuple[SessionState, ...] = (
     SessionState.ABANDONED,
     SessionState.CANCELLED,
 )
+
+#: Código con que se informa un expediente que la retención legal no deja purgar entero.
+RETENTION_ACTIVE_CODE: str = "OG_RETENTION_ACTIVE"
+
+#: Ranuras cuyo contenido es biométrico y se borra aunque el expediente esté bajo retención.
+BIOMETRIC_SLOTS: tuple[ArtifactSlot, ...] = (
+    ArtifactSlot.SELFIE,
+    ArtifactSlot.LIVENESS_VIDEO,
+    ArtifactSlot.LIVENESS_REFERENCE,
+)
+
+#: Ranuras biométricas que el cliente sube y cuyas claves se sellan. Las del documento no se
+#: sellan nunca: sellar borra su contenido.
+_SEALED_BIOMETRIC_SLOTS: tuple[ArtifactSlot, ...] = (
+    ArtifactSlot.SELFIE,
+    ArtifactSlot.LIVENESS_VIDEO,
+)
+
+#: Límite que pide todas las sesiones de un estado: el puerto no tiene cursor.
+_UNBOUNDED: int = 2**31 - 1
+
+#: Estados con decisión: mientras quede un expediente en ellos, la clave no se destruye.
+_DECIDED_STATES: tuple[SessionState, ...] = (
+    SessionState.DECIDED,
+    SessionState.RETAINED,
+    SessionState.BLOCKED,
+)
+
+#: Motivo, sin datos personales, de un expediente cuyo plazo no se pudo evaluar.
+RETENTION_UNEVALUATED_CODE: str = "OG_RETENTION_UNEVALUATED"
+
+#: Motivo, sin datos personales, de un pedido omitido por la limitación del tratamiento.
+RESTRICTED_CODE: str = "OG_PROCESSING_RESTRICTED"
+
+#: Ámbito del almacén de idempotencia donde consta una baja con la clave retenida. Los
+#: resultados sin reserva no llevan caducidad en DynamoDB.
+OFFBOARDING_SCOPE: str = "offboarding"
 
 #: Recurso del mutex distribuido de la purga.
 PURGE_LOCK_RESOURCE: str = "gdpr-purge"
@@ -88,6 +136,12 @@ class PurgeResult:
     skipped_purged: tuple[str, ...] = ()
     #: Sesiones con un conflicto de escritura que quedaron sin purgar; hay que repetir la purga.
     failed: tuple[str, ...] = ()
+    #: Expedientes bajo retención legal (`session_id`, `code`, `purgeable_from`). No son fallos.
+    retained: tuple[Mapping[str, str | None], ...] = ()
+    #: `True` si la baja no destruye la clave porque quedan expedientes decididos.
+    key_withheld: bool = False
+    #: Motivo (`session_id`, `code`) de los expedientes de `failed` cuyo plazo no se entendió.
+    failure_reasons: tuple[Mapping[str, str], ...] = ()
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -100,6 +154,9 @@ class PurgeResult:
             "dry_run": self.dry_run,
             "skipped_purged": list(self.skipped_purged),
             "failed": list(self.failed),
+            "retained": [dict(entry) for entry in self.retained],
+            "key_withheld": self.key_withheld,
+            "failure_reasons": [dict(entry) for entry in self.failure_reasons],
         }
 
 
@@ -115,6 +172,9 @@ class PurgeTenantData:
         tenant_id = TenantId(command.tenant_id)
         with correlation_scope(correlation_id=command.correlation_id, tenant_id=tenant_id.value):
             self._c.authorization.assert_authorized(command.principal, tenant_id, "tenant:purge")
+            # Un identificador vacío contaría como pedido de borrado y recorrería todo el comercio.
+            if command.session_id is not None and not command.session_id.strip():
+                raise ValidationError("identificador de sesión vacío", field="session_id")
 
             try:
                 token = self._c.locks.acquire(tenant_id, PURGE_LOCK_RESOURCE, ttl_seconds=300)
@@ -131,16 +191,34 @@ class PurgeTenantData:
 
     def _run(self, tenant_id: TenantId, command: PurgeCommand) -> PurgeResult:
         now = utc_now()
+        offboarding = command.shred_tenant_key
+        # Hay pedido de borrado sobre los expedientes: por sesión o por baja del inquilino.
+        requested = command.session_id is not None or offboarding
         purged: list[str] = []
         blocked: list[str] = []
         already_purged: list[str] = []
         failed: list[str] = []
+        retained: list[Mapping[str, str | None]] = []
+        failure_reasons: list[Mapping[str, str]] = []
         objects_deleted = 0
         records_deleted = 0
 
         for session in self._sessions_to_purge(tenant_id, command, now):
-            if session.state is SessionState.BLOCKED:
+            if (
+                session.state is SessionState.BLOCKED
+                and "erasure_requested_at" not in session.attributes
+            ):
                 # Limitación del tratamiento (art. 18 GDPR): no se borra.
+                if requested and not command.dry_run:
+                    try:
+                        self._record_skipped_request(
+                            tenant_id, session.session_id, command.principal
+                        )
+                    except ConcurrencyError:
+                        # Sin constancia va a `failed`; los demás expedientes siguen.
+                        _logger.warning("conflicto de auditoría al registrar el pedido omitido")
+                        failed.append(session.session_id.value)
+                        continue
                 blocked.append(session.session_id.value)
                 continue
             if session.state is SessionState.PURGED:
@@ -150,6 +228,81 @@ class PurgeTenantData:
                 if not command.dry_run:
                     self._erase_derived_data(tenant_id, session.session_id)
                 continue
+            if session.state is SessionState.DECIDED and requested:
+                # Sin sellar no conserva biometría: se sella y sigue como los demás.
+                try:
+                    session = self._seal(tenant_id, session, command)
+                except ConcurrencyError:
+                    _logger.warning("conflicto de escritura al sellar el expediente")
+                    failed.append(session.session_id.value)
+                    continue
+            if session.state in {SessionState.RETAINED, SessionState.BLOCKED}:
+                # Se evalúa antes de reservar la purga. Ante cualquier duda sobre el plazo se
+                # conserva el expediente, pero la biometría se borra igual.
+                policy, deadline, unevaluated = None, None, False
+                try:
+                    policy = RetentionPolicy.from_config(
+                        self._c.config.get_tenant_config(tenant_id)
+                    )
+                    deadline = policy.purgeable_from(
+                        session.created_at, session.relationship_ended_at
+                    )
+                except (ConfigurationError, ValidationError) as exc:
+                    _logger.warning(
+                        "retención sin evaluar: el expediente no se borra", code=exc.code
+                    )
+                    policy, unevaluated = None, True
+                expired = deadline is not None and deadline <= now
+                # Un comercio no obligado y sin plazo propio borra todo ante un pedido; el
+                # barrido no basta. Con plazo propio, conserva como los demás.
+                exempt = (
+                    policy is not None and not policy.regulated and not policy.days and requested
+                )
+                if not (expired or exempt):
+                    # Un pedido (también la baja) borra la biometría; el barrido solo retoma un
+                    # borrado ya pedido que quedó a medias.
+                    interrupted = (
+                        session.state is SessionState.BLOCKED
+                        and "biometrics_erased_at" not in session.attributes
+                    )
+                    if not command.dry_run and (requested or interrupted):
+                        try:
+                            deleted, complete = self._minimize(
+                                tenant_id,
+                                session,
+                                command.principal,
+                                now,
+                                deadline,
+                                RETENTION_UNEVALUATED_CODE
+                                if unevaluated
+                                else RETENTION_ACTIVE_CODE,
+                            )
+                        except OnboardingError as exc:
+                            # Conflicto de versión o almacén: sin constancia de borrado.
+                            _logger.warning("la biometría quedó sin borrar", code=exc.code)
+                            failed.append(session.session_id.value)
+                            continue
+                        objects_deleted += deleted
+                        if not complete:
+                            failed.append(session.session_id.value)
+                            continue
+                    if unevaluated:
+                        failed.append(session.session_id.value)
+                        failure_reasons.append(
+                            {
+                                "session_id": session.session_id.value,
+                                "code": RETENTION_UNEVALUATED_CODE,
+                            }
+                        )
+                        continue
+                    retained.append(
+                        {
+                            "session_id": session.session_id.value,
+                            "code": RETENTION_ACTIVE_CODE,
+                            "purgeable_from": deadline.isoformat() if deadline else None,
+                        }
+                    )
+                    continue
             # Las transiciones se validan antes de borrar nada: un expediente decidido y sin
             # sellar no se purga. Sin decisión, primero se cancela.
             cancelled = session.state in UNDECIDED_STATES
@@ -205,7 +358,11 @@ class PurgeTenantData:
                 if current is not None and current.state is SessionState.PURGED:
                     # Otra purga cerró la misma sesión mientras esta borraba los objetos.
                     already_purged.append(session.session_id.value)
-                elif current is not None and current.state is SessionState.BLOCKED:
+                elif (
+                    current is not None
+                    and current.state is SessionState.BLOCKED
+                    and session.state is not SessionState.BLOCKED
+                ):
                     blocked.append(session.session_id.value)
                 else:
                     # Se sigue con las demás y se informa: no se pierde el resultado parcial.
@@ -216,14 +373,22 @@ class PurgeTenantData:
             purged.append(session.session_id.value)
 
         key_shredded = False
-        # Destruir la clave con sesiones sin purgar dejaría datos cifrados a medio borrar.
-        if command.shred_tenant_key and not command.dry_run and not failed:
-            key_shredded = self._c.keys.shred_tenant_key(tenant_id)
-            self._c.key_cache.invalidate_prefix(tenant_cache_prefix(tenant_id.value))
+        # Sin la clave, un expediente que se debe conservar quedaría ilegible.
+        key_withheld = command.shred_tenant_key and (
+            bool(retained) or self._has_decided_files(tenant_id, purged, command.dry_run)
+        )
+        if key_withheld:
             _logger.warning(
-                "material de clave del tenant destruido: los datos cifrados son irrecuperables",
-                key_shredded=key_shredded,
+                "la clave del tenant no se destruye: quedan expedientes decididos",
+                retained_sessions=len(retained),
             )
+        # Destruir la clave con sesiones sin purgar dejaría datos cifrados a medio borrar.
+        if offboarding and not command.dry_run and not failed and not key_withheld:
+            key_shredded = self._shred_key(tenant_id)
+            if self._pending_offboarding(tenant_id) is not None:
+                self._record_offboarding(tenant_id, "completed")
+        elif key_withheld and not command.dry_run:
+            self._record_withheld_key(tenant_id, now, retained)
 
         self._c.telemetry.increment("sessions_purged", value=len(purged))
         return PurgeResult(
@@ -236,6 +401,19 @@ class PurgeTenantData:
             dry_run=command.dry_run,
             skipped_purged=tuple(already_purged),
             failed=tuple(failed),
+            retained=tuple(retained),
+            key_withheld=key_withheld,
+            failure_reasons=tuple(failure_reasons),
+        )
+
+    def _has_decided_files(self, tenant_id: TenantId, purged: list[str], dry_run: bool) -> bool:
+        """`True` si queda algún expediente decidido (en un simulacro, sin contar los purgables)."""
+        # El simulacro no borra nada: hay que descartar los que la purga habría eliminado.
+        limit = _UNBOUNDED if dry_run else 1
+        return any(
+            session.session_id.value not in purged
+            for state in _DECIDED_STATES
+            for session in self._c.sessions.list_by_state(tenant_id, state, limit=limit)
         )
 
     def _sessions_to_purge(
@@ -243,7 +421,7 @@ class PurgeTenantData:
     ) -> Iterator[Any]:
         """Candidatas de la purga. En la baja se repite hasta que no quede ninguna nueva.
 
-        El puerto lista como máximo 500 sesiones por estado.
+        Sin decisión, el puerto lista como máximo 500 sesiones por estado.
         """
         seen: set[str] = set()
         while True:
@@ -257,10 +435,133 @@ class PurgeTenantData:
             if not fresh or command.dry_run or not command.shred_tenant_key:
                 return
 
-    def _seal_uploads(self, tenant_id: TenantId, session: Any) -> bool:
-        """Sella todas las claves entregadas; `False` si alguna quedó sin sellar."""
+    def _shred_key(self, tenant_id: TenantId) -> bool:
+        shredded = self._c.keys.shred_tenant_key(tenant_id)
+        self._c.key_cache.invalidate_prefix(tenant_cache_prefix(tenant_id.value))
+        _logger.warning(
+            "material de clave del tenant destruido: los datos cifrados son irrecuperables",
+            key_shredded=shredded,
+        )
+        return shredded
+
+    def _pending_offboarding(self, tenant_id: TenantId) -> Mapping[str, Any] | None:
+        record = self._c.idempotency.result_for(tenant_id, OFFBOARDING_SCOPE, tenant_id.value)
+        return record if record and record.get("status") == "pending" else None
+
+    def _record_offboarding(self, tenant_id: TenantId, status: str, **details: str | None) -> None:
+        self._c.idempotency.record_result(
+            tenant_id, OFFBOARDING_SCOPE, tenant_id.value, {"status": status, **details}
+        )
+
+    def _record_withheld_key(
+        self, tenant_id: TenantId, now: datetime, retained: list[Mapping[str, str | None]]
+    ) -> None:
+        """Constancia persistente, sin datos personales, de una baja con la clave retenida.
+
+        Es solo información para quien opera: nada actúa sobre ella. La clave se destruye
+        únicamente repitiendo la baja; el barrido periódico nunca destruye claves.
+        """
+        deadlines = [entry["purgeable_from"] for entry in retained]
+        known = [datetime.fromisoformat(d) for d in deadlines if d is not None]
+        previous = self._pending_offboarding(tenant_id)
+        self._record_offboarding(
+            tenant_id,
+            "pending",
+            reason=RETENTION_ACTIVE_CODE,
+            requested_at=previous["requested_at"] if previous else now.isoformat(),
+            # Sin fecha si algún expediente no la tiene: no hay estimación que dar.
+            purgeable_from=max(known).isoformat()
+            if known and len(known) == len(deadlines)
+            else None,
+        )
+
+    def _record_skipped_request(
+        self, tenant_id: TenantId, session_id: SessionId, actor: str
+    ) -> None:
+        """Constancia, sin datos personales, de que el pedido de borrado no tocó el expediente."""
+        audit = PendingAudit(self._c.sessions, tenant_id, session_id)
+        audit.append(
+            EventType.PURGE_REQUESTED,
+            actor=actor,
+            attributes={"outcome": "skipped", "code": RESTRICTED_CODE},
+        )
+        audit.flush()
+
+    def _seal(
+        self, tenant_id: TenantId, session: OnboardingSession, command: PurgeCommand
+    ) -> OnboardingSession:
+        """`DECIDED -> RETAINED` con su evento; en un simulacro no escribe."""
+        sealed = session.seal()
+        if command.dry_run:
+            return sealed
+        audit = PendingAudit(self._c.sessions, tenant_id, session.session_id)
+        audit.append(
+            EventType.RETENTION_APPLIED,
+            actor=command.principal,
+            attributes={"retention_state": str(SessionState.RETAINED)},
+        )
+        audit.commit(sealed, expected_version=session.version)
+        return sealed
+
+    def _minimize(
+        self,
+        tenant_id: TenantId,
+        session: OnboardingSession,
+        actor: str,
+        now: datetime,
+        purgeable_from: datetime | None,
+        code: str,
+    ) -> tuple[int, bool]:
+        """Restringe el expediente bajo retención y borra solo su biometría. Repetible.
+
+        Devuelve cuántos objetos se borraron y si el borrado quedó completo. El documento, los
+        datos cifrados y las evidencias no se tocan.
+        """
+        audit = PendingAudit(self._c.sessions, tenant_id, session.session_id)
+        if session.state is not SessionState.BLOCKED:
+            blocked = session.restrict_for_erasure(now)
+            audit.append(
+                EventType.PURGE_REQUESTED,
+                actor=actor,
+                attributes={"previous_state": str(session.state)},
+            )
+            audit.append(
+                EventType.RETENTION_APPLIED,
+                actor=actor,
+                attributes={
+                    "code": code,
+                    "purgeable_from": purgeable_from.isoformat() if purgeable_from else None,
+                },
+            )
+            # Primero el guardado con versión: desde aquí nadie decide ni reabre el expediente.
+            audit.commit(blocked, expected_version=session.version)
+            session = blocked
+        # Si el borrado falla, lanza: la constancia de abajo solo se escribe si ocurrió.
+        deleted = sum(
+            self._c.storage.delete_session_slot(tenant_id, session.session_id, slot)
+            for slot in BIOMETRIC_SLOTS
+        )
+        if not self._seal_uploads(tenant_id, session, _SEALED_BIOMETRIC_SLOTS):
+            return deleted, False
+        if "biometrics_erased_at" not in session.attributes:
+            audit.append(
+                EventType.SESSION_STATE_CHANGED,
+                actor=actor,
+                attributes={
+                    "previous_state": str(session.state),
+                    "state": str(session.state),
+                    "reason": "biometrics_erased",
+                },
+            )
+            audit.commit(session.without_biometrics(now), expected_version=session.version)
+        return deleted, True
+
+    def _seal_uploads(
+        self, tenant_id: TenantId, session: Any, slots: tuple[ArtifactSlot, ...] | None = None
+    ) -> bool:
+        """Sella las claves entregadas (o las de `slots`); `False` si alguna quedó sin sellar."""
         sealed = True
-        for key in session.upload_keys_to_seal():
+        for key in session.upload_keys_to_seal(slots):
             try:
                 self._c.storage.seal_upload(tenant_id, key)
             except Exception as exc:
@@ -297,21 +598,27 @@ class PurgeTenantData:
             candidates.extend(
                 self._c.sessions.list_by_state(tenant_id, state, limit=500, older_than=cutoff)
             )
-        # `RETAINED` solo entra si el requirente ya notificó el fin de la
-        # relación comercial; ese evento externo se refleja como atributo.
-        for session in self._c.sessions.list_by_state(tenant_id, SessionState.RETAINED, limit=500):
-            if session.attributes.get("relationship_ended_at"):
-                candidates.append(session)
-        candidates.extend(
-            self._c.sessions.list_by_state(tenant_id, SessionState.BLOCKED, limit=500)
-        )
+        # Sin tope: los que no se purgan (limitados o bajo retención) no deben ocupar el cupo de
+        # los vencidos ni quedar fuera del informe.
+        for state in (SessionState.RETAINED, SessionState.BLOCKED):
+            candidates.extend(self._c.sessions.list_by_state(tenant_id, state, limit=_UNBOUNDED))
+        if offboarding:
+            # En la baja también los decididos sin sellar pierden la biometría.
+            candidates.extend(
+                self._c.sessions.list_by_state(tenant_id, SessionState.DECIDED, limit=_UNBOUNDED)
+            )
         return candidates
 
 
 __all__ = [
+    "BIOMETRIC_SLOTS",
     "CLAIMS_SCOPE",
     "INCOMPLETE_STATES",
+    "OFFBOARDING_SCOPE",
     "PURGE_LOCK_RESOURCE",
+    "RESTRICTED_CODE",
+    "RETENTION_ACTIVE_CODE",
+    "RETENTION_UNEVALUATED_CODE",
     "PurgeCommand",
     "PurgeResult",
     "PurgeTenantData",

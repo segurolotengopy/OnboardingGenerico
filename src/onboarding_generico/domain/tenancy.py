@@ -40,11 +40,16 @@ KNOWN_TIERS: Final[frozenset[str]] = DEDICATED_TIERS | {"standard", "regulado", 
 DELEGATION_PROHIBITED_JURISDICTIONS: Final[frozenset[str]] = frozenset({"BO"})
 
 
+def normalize_jurisdiction(jurisdiction: str) -> str:
+    """Forma canónica: las reglas por país no dependen de espacios ni de mayúsculas."""
+    return jurisdiction.strip().upper()
+
+
 def prohibits_delegation(jurisdiction: object) -> bool:
     """`True` si la jurisdicción no admite `MIDDLEWARE`, sin importar espacios ni mayúsculas."""
     return (
         isinstance(jurisdiction, str)
-        and jurisdiction.strip().upper() in DELEGATION_PROHIBITED_JURISDICTIONS
+        and normalize_jurisdiction(jurisdiction) in DELEGATION_PROHIBITED_JURISDICTIONS
     )
 
 
@@ -120,6 +125,7 @@ __all__ = [
     "REVIEWER_ACTIONS",
     "TENANT_ACTIONS",
     "merge_tenant_config",
+    "normalize_jurisdiction",
     "prohibits_delegation",
     "require_known_tier",
     "require_valid_jurisdiction",

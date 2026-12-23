@@ -282,6 +282,25 @@ class OnboardingSession:
         return BoundingBox(*(side / _AREA_SCALE for side in area))
 
     @property
+    def relationship_ended_at(self) -> datetime | None:
+        """Fin de la relación comercial (ISO 8601 con zona); `None` si no está registrado.
+
+        Hoy ningún caso de uso lo registra: sin él, el plazo de retención no vence.
+        """
+        raw = self.attributes.get("relationship_ended_at")
+        if raw is None:
+            return None
+        try:
+            moment = datetime.fromisoformat(raw)
+        except (TypeError, ValueError):
+            moment = None
+        if moment is None or moment.tzinfo is None:
+            raise ValidationError(
+                "fecha de fin de relación inválida", field="relationship_ended_at"
+            )
+        return moment
+
+    @property
     def back_steps(self) -> frozenset[str]:
         """Pasos de lectura que se hacen sobre el dorso, según el flujo."""
         return frozenset(self.attributes.get("back_steps", ()))
@@ -308,20 +327,26 @@ class OnboardingSession:
         first = f"sessions/{self.session_id.value}/{slot}"
         return key == first or key in self.attributes.get("upload_keys", {}).get(str(slot), ())
 
-    def upload_keys_to_seal(self) -> tuple[str, ...]:
+    def upload_keys_to_seal(self, slots: tuple[ArtifactSlot, ...] | None = None) -> tuple[str, ...]:
         """Todas las claves de subida entregadas para la sesión, usadas o no.
 
         Una sesión sin registro de ranuras (anterior a él) sella las claves iniciales de las
-        ranuras que un cliente puede cargar.
+        ranuras que un cliente puede cargar. Con `slots`, solo las claves de esas ranuras.
         """
-        slots = self.attributes.get("upload_slots") or (
+        declared = self.attributes.get("upload_slots") or (
             ArtifactSlot.DOC_FRONT,
             ArtifactSlot.DOC_BACK,
             ArtifactSlot.SELFIE,
         )
-        keys = [f"sessions/{self.session_id.value}/{slot}" for slot in slots]
-        for issued in self.attributes.get("upload_keys", {}).values():
-            keys.extend(issued)
+        wanted = None if slots is None else {str(slot) for slot in slots}
+        keys = [
+            f"sessions/{self.session_id.value}/{slot}"
+            for slot in declared
+            if wanted is None or str(slot) in wanted
+        ]
+        for name, issued in self.attributes.get("upload_keys", {}).items():
+            if wanted is None or name in wanted:
+                keys.extend(issued)
         return tuple(keys)
 
     def uploads_exhausted(self, slot: ArtifactSlot) -> bool:
@@ -730,6 +755,27 @@ class OnboardingSession:
     def block(self) -> OnboardingSession:
         """Limitación del tratamiento (art. 18 GDPR). **No es un borrado.**"""
         return self.transition_to(SessionState.BLOCKED)
+
+    def restrict_for_erasure(self, now: datetime) -> OnboardingSession:
+        """`RETAINED -> BLOCKED` ante un pedido de borrado con la retención vigente."""
+        blocked = self.transition_to(SessionState.BLOCKED)
+        return replace(
+            blocked,
+            attributes={**self.attributes, "erasure_requested_at": now.isoformat()},
+        )
+
+    def without_biometrics(self, now: datetime) -> OnboardingSession:
+        """Quita la biometría de un expediente bloqueado; el documento y la evidencia quedan."""
+        if self.state is not SessionState.BLOCKED:
+            raise DomainError("solo se minimiza un expediente bloqueado", state=str(self.state))
+        attributes = {k: v for k, v in self.attributes.items() if k != "liveness"}
+        attributes["biometrics_erased_at"] = now.isoformat()
+        return replace(
+            self,
+            artifacts=tuple(a for a in self.artifacts if a.data_class is not DataClass.BIOMETRIC),
+            attributes=attributes,
+            version=self.version + 1,
+        )
 
     def claim_for_review(self) -> OnboardingSession:
         """Cada asignación avanza la versión, también si la sesión ya estaba en revisión.

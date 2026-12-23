@@ -560,7 +560,7 @@ El alta es una operación del paquete ([ADR-0020](adr/0020-alta-de-inquilinos-co
 }
 ```
 
-`config` admite `jurisdiction`, `decision_issuer`, `thresholds`, `retention` y `tier`; los umbrales parciales se combinan con los predeterminados. `retention` solo admite `inherits_from` (`jurisdiction`, `tenant` o `flow`), `min_years`, `session_ttl_seconds`, `kyc_file_retention_days` y `biometric_retention_days`. El orden de `providers` define la cadena de cada capacidad. El ejemplo muestra una sola capacidad: declare una por cada paso de la especificación.
+`config` admite `jurisdiction`, `decision_issuer`, `thresholds`, `retention` y `tier`; los umbrales parciales se combinan con los predeterminados. `retention` solo admite `inherits_from` (`jurisdiction`, `tenant` o `flow`), `min_years` (solo su valor por defecto, 5), `session_ttl_seconds`, `kyc_file_retention_days`, `biometric_retention_days` y `regulated_entity` (booleano). El plazo del expediente es el mayor entre el de la jurisdicción y `kyc_file_retention_days`; una jurisdicción sin ninguno de los dos se rechaza, y `regulated_entity: false` exige instrucción escrita del responsable ([12 §5.3](12-retencion-y-borrado.md); plazos sin verificar con asesoría legal). El orden de `providers` define la cadena de cada capacidad. El ejemplo muestra una sola capacidad: declare una por cada paso de la especificación.
 
 ### 5.2 Simular y aplicar
 

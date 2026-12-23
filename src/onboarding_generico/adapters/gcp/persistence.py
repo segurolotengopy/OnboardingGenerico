@@ -914,6 +914,31 @@ class GcsObjectStorage(ObjectStorage):
             )
         return deleted
 
+    def delete_session_slot(
+        self, tenant_id: TenantId, session_id: SessionId, slot: ArtifactSlot
+    ) -> int:
+        """Borra todas las generaciones de la ranura y de sus variantes en los dos depósitos.
+
+        Si queda algún error de borrado lanza `OnboardingError`: no informa borrado lo que no se
+        borró.
+        """
+        base = self._scoped(tenant_id, f"sessions/{session_id.value}/{slot}")
+        deleted = 0
+        failed = 0
+        for name in self._all_buckets():
+            done, errors = self._purge_generations(
+                self._bucket(name), base, lambda key: key == base or key.startswith(f"{base}-")
+            )
+            deleted += done
+            failed += errors
+        if failed:
+            raise OnboardingError(
+                "no se pudieron borrar todos los objetos de la ranura",
+                tenant_id=tenant_id.value,
+                failed=failed,
+            )
+        return deleted
+
     def seal_upload(self, tenant_id: TenantId, key: str) -> None:
         """Escribe una marca vacía y borra todas las generaciones con contenido de la clave.
 

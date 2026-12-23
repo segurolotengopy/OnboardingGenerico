@@ -1128,6 +1128,28 @@ class S3ObjectStorage(ObjectStorage):
             done += 0 if failed else 1
         return done
 
+    def delete_session_slot(
+        self, tenant_id: TenantId, session_id: SessionId, slot: ArtifactSlot
+    ) -> int:
+        """Borra versiones y marcadores de la ranura y de sus variantes en los dos depósitos."""
+        base = self._scoped(tenant_id, f"sessions/{session_id.value}/{slot}")
+        s3 = client("s3", self._settings.region)
+        deleted = 0
+        failed = 0
+        for bucket in self._all_buckets():
+            done, errors = self._purge_versions(
+                s3, bucket, base, lambda key: key == base or key.startswith(f"{base}-")
+            )
+            deleted += done
+            failed += errors
+        if failed:
+            raise OnboardingError(
+                "no se pudieron borrar todos los objetos de la ranura",
+                tenant_id=tenant_id.value,
+                failed=failed,
+            )
+        return deleted
+
     def seal_upload(self, tenant_id: TenantId, key: str) -> None:
         """Escribe una marca vacía y borra todas las versiones con contenido de la clave.
 

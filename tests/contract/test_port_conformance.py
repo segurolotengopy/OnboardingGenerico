@@ -48,7 +48,7 @@ from onboarding_generico.adapters.gcp import tenant_config as gcp_config  # noqa
 from onboarding_generico.adapters.inmemory.provisioning import (  # noqa: E402
     InMemoryProvisioningRepository,
 )
-from onboarding_generico.config import Settings  # noqa: E402
+from onboarding_generico.config import Settings, load_settings  # noqa: E402
 from onboarding_generico.crypto.envelope import (  # noqa: E402
     EnvelopeCipher,
     EnvelopeFieldCipher,
@@ -56,7 +56,7 @@ from onboarding_generico.crypto.envelope import (  # noqa: E402
     SystemRandom,
 )
 from onboarding_generico.crypto.material_cache import AtomicMaterialCache  # noqa: E402
-from onboarding_generico.domain.enums import DecisionOutcome  # noqa: E402
+from onboarding_generico.domain.enums import ArtifactSlot, DecisionOutcome  # noqa: E402
 from onboarding_generico.domain.value_objects import ObjectRef, SessionId, TenantId  # noqa: E402
 from onboarding_generico.errors import DomainError, ValidationError  # noqa: E402
 from onboarding_generico.ports import ALL_PORTS  # noqa: E402
@@ -793,3 +793,44 @@ def test_the_catalog_contract_holds_for_every_registry(
     assert chain("MX") == []
     listed = registry.list_providers(ocr, country="BO", document_type="INE_2019")
     assert listed == ()
+
+
+@pytest.fixture(params=["memoria", "s3", "gcs"])
+def slot_storage(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> Any:
+    """Los tres almacenes; los de nube, con dos depósitos."""
+    if request.param == "memoria":
+        return inmemory.InMemoryObjectStorage()
+    if request.param == "gcs":
+        gcs = _Gcs()
+        monkeypatch.setattr(gcp_persistence, "storage_client", lambda project: gcs)
+        return gcp_persistence.GcsObjectStorage(
+            Settings(artifact_bucket=DOCS, biometrics_bucket=BIO)
+        )
+    fake = _FakeS3()
+    monkeypatch.setattr(dynamo_persistence, "client", lambda service, region: fake)
+    return dynamo_persistence.S3ObjectStorage(
+        load_settings(
+            {
+                "OG_ARTIFACT_BUCKET": DOCS,
+                "OG_BIOMETRICS_BUCKET": BIO,
+                "OG_STORAGE_KMS_KEY_ARN": KMS_ARN,
+            }
+        )
+    )
+
+
+def test_deleting_a_slot_takes_all_its_keys_and_no_other(slot_storage: Any) -> None:
+    base = f"sessions/{_SESSION.value}"
+    gone = ("SELFIE", "SELFIE-1a2b")
+    kept = ("DOC_FRONT", "SELFIEX", "LIVENESS_REFERENCE-1")
+    refs = {
+        name: slot_storage.put(_ACME, f"{base}/{name}", name.encode()) for name in (*gone, *kept)
+    }
+    other = slot_storage.put(_OTHER, f"{base}/SELFIE", b"otro")
+
+    assert slot_storage.delete_session_slot(_ACME, _SESSION, ArtifactSlot.SELFIE) == 2
+
+    assert [slot_storage.exists(_ACME, refs[name]) for name in gone] == [False, False]
+    assert all(slot_storage.exists(_ACME, refs[name]) for name in kept)
+    assert slot_storage.exists(_OTHER, other)
+    assert slot_storage.delete_session_slot(_ACME, _SESSION, ArtifactSlot.SELFIE) == 0
