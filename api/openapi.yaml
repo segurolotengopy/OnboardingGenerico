@@ -32,9 +32,12 @@ info:
 
     ## Autenticación
 
-    - **AWS:** un autorizador de API Gateway (`lambda_authorizer`) lee las cabeceras
-      `x-og-principal` y `x-og-tenant`, consulta al núcleo y pasa `tenant_id` y `principal` al
-      manejador por el contexto. Si el contexto no los trae, el manejador responde `401`.
+    - **AWS:** la petición lleva un token de acceso JWT de Cognito en `Authorization: Bearer`,
+      con el claim `tenant_id`. El autorizador de API Gateway (`lambda_authorizer`) verifica firma
+      (RS256), emisor, vigencia, `token_use=access` y `client_id`, consulta al núcleo y pasa
+      `tenant_id` y `principal` (el `client_id`) al manejador por el contexto. Sin la cabecera
+      `Authorization` el gateway responde `401`; con un token no válido o sin permiso, `403`.
+      Las cabeceras `x-og-*` no tienen ningún efecto.
     - **GCP:** un middleware de la aplicación lee las mismas cabeceras y responde `401` si faltan.
       La aplicación **no verifica un token**: confía en que lo que está delante (API Gateway o un
       proxy) las fije y las sobrescriba, y en que el servicio no sea accesible directamente.
@@ -85,6 +88,7 @@ servers:
     description: Entorno local con adaptadores en memoria.
 
 security:
+  - cognitoBearer: []
   - principalHeader: []
     tenantHeader: []
 
@@ -408,13 +412,18 @@ paths:
 components:
 
   securitySchemes:
+    cognitoBearer:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Token de acceso de Cognito con el claim `tenant_id` (solo AWS).
     principalHeader:
       type: apiKey
       in: header
       name: x-og-principal
       description: |
-        Principal que invoca. En AWS lo valida el autorizador; en GCP lo fija el gateway o proxy
-        que está delante de la aplicación, que no verifica un token por sí misma.
+        Principal que invoca (solo GCP). Lo fija el gateway o proxy que está delante de la
+        aplicación, que no verifica un token por sí misma.
     tenantHeader:
       type: apiKey
       in: header

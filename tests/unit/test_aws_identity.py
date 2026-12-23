@@ -228,6 +228,10 @@ _BAD_TOKENS = {
     "kid desconocido": (lambda: _token(kid="otra"), "unknown_key"),
     "sin kid": (lambda: _token(kid=None), "unknown_key"),
     "no es un JWT": (lambda: "basura", "invalid"),
+    "exp como texto": (lambda: _token(exp=str(int(time.time()) + 600)), "time_claim"),
+    "nbf como texto": (lambda: _token(nbf=str(int(time.time()))), "time_claim"),
+    "iat como texto": (lambda: _token(iat=str(int(time.time()))), "time_claim"),
+    "demasiado grande": (lambda: _token(relleno="x" * 9000), "size"),
 }
 
 
@@ -321,6 +325,12 @@ def test_an_unconfigured_authorizer_denies() -> None:
     assert _effect(_authorize({"Authorization": f"Bearer {_token()}"})) == "Deny"
 
 
+@pytest.mark.parametrize("value", [" , ", ",", "   "])
+def test_a_client_list_without_elements_is_a_configuration_error(value: str) -> None:
+    with pytest.raises(ConfigurationError):
+        load_settings({"OG_COGNITO_ALLOWED_CLIENT_IDS": value})
+
+
 def test_settings_read_the_pool_and_the_client_list() -> None:
     settings = load_settings(
         {"OG_COGNITO_USER_POOL_ID": POOL, "OG_COGNITO_ALLOWED_CLIENT_IDS": " a, b ,,"}
@@ -328,3 +338,4 @@ def test_settings_read_the_pool_and_the_client_list() -> None:
     assert settings.cognito_user_pool_id == POOL
     assert settings.cognito_allowed_client_ids == ("a", "b")
     assert load_settings({}).cognito_allowed_client_ids == ()
+    assert load_settings({"OG_COGNITO_ALLOWED_CLIENT_IDS": ""}).cognito_allowed_client_ids == ()

@@ -49,6 +49,8 @@ JWKS_TIMEOUT_SECONDS: Final[float] = 3.0
 _JWKS_MAX_BYTES: Final[int] = 64 * 1024
 #: Tolerancia de reloj para `exp`, `nbf` e `iat`.
 LEEWAY_SECONDS: Final[int] = 30
+#: Tamaño máximo del token; más allá no se decodifica.
+MAX_TOKEN_LENGTH: Final[int] = 8 * 1024
 
 #: Recibe la URL del JWKS y devuelve el documento ya decodificado.
 JwksFetcher = Callable[[str], Mapping[str, Any]]
@@ -166,6 +168,8 @@ class CognitoTokenVerifier:
         raise AuthenticationError() from None
 
     def _verify(self, jwt: Any, token: str) -> VerifiedIdentity:
+        if len(token) > MAX_TOKEN_LENGTH:
+            raise _RejectedError("size")
         header = jwt.get_unverified_header(token)
         if header.get("alg") != _ALGORITHM:
             raise _RejectedError("algorithm")
@@ -177,6 +181,10 @@ class CognitoTokenVerifier:
             leeway=LEEWAY_SECONDS,
             options={"require": ["exp", "iss"], "verify_aud": False},
         )
+        # PyJWT convierte con `int()` y admitiría una fecha escrita como texto.
+        for name in ("exp", "nbf", "iat"):
+            if name in claims and type(claims[name]) not in (int, float):
+                raise _RejectedError("time_claim")
         # Explícito: no todas las versiones de PyJWT rechazan un `iat` futuro.
         if "iat" in claims and int(claims["iat"]) > time.time() + LEEWAY_SECONDS:
             raise _RejectedError("issued_in_the_future")
@@ -188,8 +196,7 @@ class CognitoTokenVerifier:
         if self._allowed_client_ids and client_id not in self._allowed_client_ids:
             raise _RejectedError("client_id")
         tenant = claims.get("tenant_id")
-        # `TenantId` admite un salto de línea final; aquí no se acepta.
-        if not isinstance(tenant, str) or tenant != tenant.strip():
+        if not isinstance(tenant, str):
             raise _RejectedError("tenant_claim")
         try:
             tenant_id = TenantId(tenant)
