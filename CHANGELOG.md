@@ -106,7 +106,7 @@ Este proyecto sigue [Versionado Semántico](https://semver.org/lang/es/).
 
 - Las sesiones creadas antes del registro de ranuras no aceptan envíos y salen solo por vencimiento.
 - Nada de este cambio se ejecutó contra AWS ni Google: las pruebas usan dobles en memoria.
-- **Retención legal incompleta** (responsable: sesión principal de OnboardingGenerico): la purga ya respeta el plazo ([`docs/12`](docs/12-retencion-y-borrado.md) §5.3), pero falta registrar el fin de la relación y definir el techo sin aviso, los plazos no están verificados con asesoría legal, el ciclo de vida del almacén cuenta desde la carga y Google no borra por ranura. No debe usarse con expedientes reales.
+- **Retención legal incompleta** (responsable: sesión principal de OnboardingGenerico): la purga ya respeta el plazo ([`docs/12`](docs/12-retencion-y-borrado.md) §5.3), pero falta registrar el fin de la relación y definir el techo sin aviso, los plazos no están verificados con asesoría legal y el ciclo de vida del almacén cuenta desde la carga. No debe usarse con expedientes reales.
 
 ## [0.1.0] — 2026-08-21
 
