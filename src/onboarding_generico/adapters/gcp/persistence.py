@@ -51,6 +51,7 @@ from ...errors import (
 from ...ports.crypto import FieldCipher, KeyProvider
 from ...ports.object_storage import ObjectStorage
 from ...ports.repository import (
+    CLAIMS_SCOPE,
     CapabilityRegistryRepository,
     FlowSpecRepository,
     IdempotencyStore,
@@ -149,7 +150,7 @@ class FirestoreSessionRepository(SessionRepository):
     def save(
         self, session: OnboardingSession, *, expected_version: int | None = None
     ) -> OnboardingSession:
-        return self._write(session, (), expected_version)
+        return self._write(session, (), expected_version, None)
 
     def save_with_audit(
         self,
@@ -157,15 +158,17 @@ class FirestoreSessionRepository(SessionRepository):
         events: Sequence[AuditEvent],
         *,
         expected_version: int | None = None,
+        session_data: Mapping[str, Any] | None = None,
     ) -> OnboardingSession:
-        """Guarda la sesión y sus eventos en una sola transacción (todo o nada)."""
-        return self._write(session, tuple(events), expected_version)
+        """Guarda la sesión, sus eventos y sus datos en una sola transacción (todo o nada)."""
+        return self._write(session, tuple(events), expected_version, session_data)
 
     def _write(
         self,
         session: OnboardingSession,
         events: Sequence[AuditEvent],
         expected_version: int | None,
+        session_data: Mapping[str, Any] | None,
     ) -> OnboardingSession:
         db = self._db()
         root = _tenant_root(db, session.tenant_id)
@@ -206,6 +209,11 @@ class FirestoreSessionRepository(SessionRepository):
                 if reference.get(transaction=tx).exists:
                     raise _sequence_conflict(event.session_id, event.sequence)
             tx.set(document, payload)
+            if session_data is not None:
+                claims = f"{CLAIMS_SCOPE}--{session.session_id.value}"
+                tx.set(
+                    root.collection("idempotency").document(claims), {"result": dict(session_data)}
+                )
             for event, reference in references:
                 tx.create(reference, audit_event_to_document(event))
 

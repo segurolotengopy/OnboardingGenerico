@@ -324,7 +324,7 @@ class SubmitDocument:
             self._audit_step(audit, command, step_id, evidence)
 
         # El texto del OCR es PII: se guarda cifrado y no se registra.
-        self._store_claims(tenant_id, session.session_id, {"raw_text": ocr_result.text})
+        self._store_claims(audit, tenant_id, session.session_id, {"raw_text": ocr_result.text})
         return ocr_result.text, session
 
     def _run_extraction(
@@ -378,7 +378,7 @@ class SubmitDocument:
         steps[step_id] = str(state)
         evidences.append(evidence)
         self._audit_step(audit, command, step_id, evidence, extra=result.audit_summary())
-        self._store_claims(tenant_id, session.session_id, claims.as_dict())
+        self._store_claims(audit, tenant_id, session.session_id, claims.as_dict())
         return claims, session
 
     def _run_mrz(
@@ -422,7 +422,7 @@ class SubmitDocument:
         evidences.append(evidence)
         self._audit_step(audit, command, step_id, evidence, extra=record.audit_summary())
 
-        self._store_claims(tenant_id, session.session_id, record.to_claims().as_dict())
+        self._store_claims(audit, tenant_id, session.session_id, record.to_claims().as_dict())
         return result, session
 
     def _run_cross_field(
@@ -519,13 +519,19 @@ class SubmitDocument:
         audit.append(EventType.STEP_COMPLETED, actor=command.principal, attributes=attributes)
 
     def _store_claims(
-        self, tenant_id: TenantId, session_id: SessionId, data: Mapping[str, Any]
+        self,
+        audit: PendingAudit,
+        tenant_id: TenantId,
+        session_id: SessionId,
+        data: Mapping[str, Any],
     ) -> None:
-        """Persiste atributos de identidad **cifrados** con el AAD del tenant."""
+        """Cifra los atributos de identidad con el AAD del tenant.
+
+        Se escriben en `_persist`, en el mismo acto que la sesión: si una purga se
+        confirmó antes, el guardado falla por versión y no queda dato alguno.
+        """
         encrypted = self._c.cipher.encrypt_item(tenant_id, dict(data), record_id=session_id.value)
-        self._c.idempotency.record_result(
-            tenant_id, "claims", session_id.value, {"encrypted": encrypted}
-        )
+        audit.stage_session_data({"encrypted": encrypted})
 
     @staticmethod
     def _find_step(session: OnboardingSession, capability: Capability) -> str | None:

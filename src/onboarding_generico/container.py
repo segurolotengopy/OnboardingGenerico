@@ -186,14 +186,16 @@ def build_inmemory_container(settings: Settings) -> Container:
     keys: Any = CachedKeyProvider(base_keys, key_cache)
     cipher = EnvelopeFieldCipher(EnvelopeCipher(keys, random_source=SystemRandom()), keys)
 
+    idempotency = InMemoryIdempotencyStore()
+
     return Container(
         settings=settings,
         logger=get_logger("container", redact_pii=settings.redact_pii),
-        sessions=InMemorySessionRepository(),
+        sessions=InMemorySessionRepository(idempotency),
         capabilities=InMemoryCapabilityRegistry(),
         flow_specs=InMemoryFlowSpecRepository(),
         locks=InMemoryMutexLock(),
-        idempotency=InMemoryIdempotencyStore(),
+        idempotency=idempotency,
         storage=InMemoryObjectStorage(bucket=settings.artifact_bucket),
         keys=keys,
         cipher=cipher,

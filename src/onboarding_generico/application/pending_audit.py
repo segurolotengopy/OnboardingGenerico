@@ -31,7 +31,7 @@ class PendingAudit:
     un número de secuencia y la cadena quedaría rota.
     """
 
-    __slots__ = ("_pending", "_session_id", "_sessions", "_tenant_id")
+    __slots__ = ("_pending", "_session_data", "_session_id", "_sessions", "_tenant_id")
 
     def __init__(
         self, sessions: SessionRepository, tenant_id: TenantId, session_id: SessionId
@@ -40,9 +40,14 @@ class PendingAudit:
         self._tenant_id = tenant_id
         self._session_id = session_id
         self._pending: list[tuple[EventType, str, Mapping[str, Any]]] = []
+        self._session_data: Mapping[str, Any] | None = None
 
     def append(self, event_type: EventType, *, actor: str, attributes: Mapping[str, Any]) -> None:
         self._pending.append((event_type, actor, attributes))
+
+    def stage_session_data(self, data: Mapping[str, Any]) -> None:
+        """Datos cifrados que `commit` guardará junto con la sesión. El último gana."""
+        self._session_data = data
 
     def commit(self, session: OnboardingSession, *, expected_version: int | None) -> AuditChain:
         """Guarda la sesión y escribe lo acumulado como un solo acto (todo o nada).
@@ -59,7 +64,12 @@ class PendingAudit:
                 for event_type, actor, attributes in self._pending
             ]
             try:
-                self._sessions.save_with_audit(session, events, expected_version=expected_version)
+                self._sessions.save_with_audit(
+                    session,
+                    events,
+                    expected_version=expected_version,
+                    session_data=self._session_data,
+                )
             except AuditSequenceConflictError:
                 if attempt == MAX_SEQUENCE_ATTEMPTS:
                     raise

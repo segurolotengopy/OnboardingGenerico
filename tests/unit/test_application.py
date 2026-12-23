@@ -2285,7 +2285,7 @@ def test_a_document_without_mrz_closes_cross_field_as_skipped(
     assert stored.step("cross_field_validation").state is StepState.SKIPPED
 
 
-def test_a_repeated_purge_erases_claims_written_by_a_document_in_flight(
+def test_a_purge_during_a_document_leaves_no_claims_behind(
     container: Container, tenant: TenantId, upload: Any
 ) -> None:
     session_id = _start(container).session_id
@@ -2309,8 +2309,9 @@ def test_a_repeated_purge_erases_claims_written_by_a_document_in_flight(
             _submit_document(container, tenant, upload, session_id)
     finally:
         object.__setattr__(container, "cipher", real)
-    stored = container.idempotency.result_for(tenant, "claims", session_id)
-    assert stored is not None and stored["encrypted"] is not None  # la carrera ocurrió
+    # La carrera ocurrió y no quedó nada, sin necesidad de repetir la purga.
+    assert container.sessions.get(tenant, SessionId(session_id)).state is SessionState.PURGED
+    assert container.idempotency.result_for(tenant, "claims", session_id) == {"encrypted": None}
 
     again = PurgeTenantData(container).execute(command)
     assert again.skipped_purged == (session_id,)

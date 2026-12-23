@@ -29,6 +29,7 @@ import operator
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from decimal import Decimal
 from functools import partial
 from typing import Any, Final
 
@@ -49,6 +50,7 @@ from ...errors import (
 )
 from ...ports.object_storage import ObjectStorage
 from ...ports.repository import (
+    CLAIMS_SCOPE,
     CapabilityRegistryRepository,
     FlowSpecRepository,
     IdempotencyStore,
@@ -92,10 +94,14 @@ def _typed_value(value: Any) -> dict[str, Any]:
         return {"NULL": True}
     if isinstance(value, bool):
         return {"BOOL": value}
-    if isinstance(value, int):
+    if isinstance(value, int | Decimal):
         return {"N": str(value)}
     if isinstance(value, str):
         return {"S": value}
+    if isinstance(value, Mapping):
+        return {"M": _typed(value)}
+    if isinstance(value, list | tuple):
+        return {"L": [_typed_value(element) for element in value]}
     raise TypeError(f"tipo no admitido en un ítem de DynamoDB: {type(value).__name__}")
 
 
@@ -252,22 +258,24 @@ class DynamoDbSessionRepository(SessionRepository):
         events: Sequence[AuditEvent],
         *,
         expected_version: int | None = None,
+        session_data: Mapping[str, Any] | None = None,
     ) -> OnboardingSession:
         """Guarda la sesión y sus eventos en una sola transacción (todo o nada).
 
         La cabecera va en la posición 0 con su condición de versión y cada evento en
         su propia posición, con `attribute_not_exists(SK)`. Al cancelarse, la razón
         de la posición 0 es un conflicto de versión; la de cualquier otra, una
-        secuencia ya ocupada. Sin eventos equivale a `save`.
+        secuencia ya ocupada. Los datos de la sesión van al final, sin condición propia:
+        los protege la de la cabecera. Sin eventos ni datos equivale a `save`.
         """
         for event in events:
             if event.tenant_id != session.tenant_id.value:
                 raise TenantIsolationError("el evento no pertenece al inquilino de la sesión")
             if event.session_id != session.session_id.value:
                 raise ValidationError("el evento pertenece a otra sesión", field="events")
-        if not events:
+        if not events and session_data is None:
             return self.save(session, expected_version=expected_version)
-        if len(events) > MAX_AUDIT_EVENTS_PER_TRANSACTION:
+        if len(events) > MAX_AUDIT_EVENTS_PER_TRANSACTION - (session_data is not None):
             raise ValidationError(
                 "demasiados eventos de auditoría para una sola transacción",
                 field="events",
@@ -286,6 +294,23 @@ class DynamoDbSessionRepository(SessionRepository):
                         "TableName": self._table_name,
                         "Item": _typed(self._audit_item(event)),
                         "ConditionExpression": "attribute_not_exists(SK)",
+                    }
+                }
+            )
+        if session_data is not None:
+            items.append(
+                {
+                    "Update": {
+                        "TableName": self._table_name,
+                        "Key": _typed(
+                            {
+                                "PK": _pk(session.tenant_id),
+                                "SK": f"IDEM#{CLAIMS_SCOPE}#{session.session_id.value}",
+                            }
+                        ),
+                        "UpdateExpression": "SET #r = :r",
+                        "ExpressionAttributeNames": {"#r": "result"},
+                        "ExpressionAttributeValues": _typed({":r": dict(session_data)}),
                     }
                 }
             )

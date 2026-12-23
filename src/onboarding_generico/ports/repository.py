@@ -23,6 +23,9 @@ from ..domain.events import AuditEvent
 from ..domain.session import OnboardingSession
 from ..domain.value_objects import ProviderRef, SessionId, TenantId
 
+#: Ámbito del almacén de idempotencia donde quedan los datos cifrados de una sesión.
+CLAIMS_SCOPE: str = "claims"
+
 
 class SessionRepository(abc.ABC):
     """Persistencia del agregado `OnboardingSession`.
@@ -52,13 +55,20 @@ class SessionRepository(abc.ABC):
         events: Sequence[AuditEvent],
         *,
         expected_version: int | None = None,
+        session_data: Mapping[str, Any] | None = None,
     ) -> OnboardingSession:
         """Guarda la sesión y añade sus eventos de auditoría como un solo acto: todo o nada.
 
         Si falla cualquier parte, ni la sesión cambia ni se escribe evento alguno.
         Lanza `ConcurrencyError` si la versión guardada no es `expected_version` y
         `AuditSequenceConflictError` si alguno de los números de secuencia ya está
-        ocupado en la cadena de la sesión. Con `events` vacío equivale a `save`.
+        ocupado en la cadena de la sesión. Con `events` vacío y sin `session_data`
+        equivale a `save`.
+
+        `session_data` son datos derivados de la sesión, **ya cifrados**, que entran en el
+        mismo acto: quedan en `IdempotencyStore.result_for(tenant, CLAIMS_SCOPE, sesión)`.
+        Con `expected_version`, una purga confirmada antes hace fallar el guardado, de modo
+        que tras `PURGED` no queda dato escrito por un proceso en vuelo.
         """
 
     @abc.abstractmethod

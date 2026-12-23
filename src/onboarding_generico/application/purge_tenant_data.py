@@ -33,6 +33,7 @@ from ..domain.enums import EventType, SessionState
 from ..domain.value_objects import SessionId, TenantId, utc_now
 from ..errors import ConcurrencyError, LockAcquisitionError, ValidationError
 from ..observability import correlation_scope, get_logger
+from ..ports.repository import CLAIMS_SCOPE
 from .pending_audit import PendingAudit
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -49,9 +50,6 @@ INCOMPLETE_STATES: tuple[SessionState, ...] = (
 
 #: Recurso del mutex distribuido de la purga.
 PURGE_LOCK_RESOURCE: str = "gdpr-purge"
-
-#: Ámbito del almacén de idempotencia donde `SubmitDocument` guarda los atributos cifrados.
-CLAIMS_SCOPE: str = "claims"
 
 
 @dataclass(frozen=True, slots=True)
