@@ -16,7 +16,7 @@ from datetime import datetime, timedelta
 from typing import Any, Final
 
 from ..errors import ConfigurationError, ValidationError
-from .tenancy import DEFAULT_TENANT_CONFIG
+from .tenancy import DEFAULT_TENANT_CONFIG, normalize_jurisdiction
 
 #: Años por jurisdicción. Sin verificar con asesoría legal (ver la advertencia del módulo).
 #: El comercio solo puede alargarlos.
@@ -96,6 +96,7 @@ class RetentionPolicy:
         jurisdiction = config.get("jurisdiction")
         if not isinstance(jurisdiction, str):
             raise ConfigurationError("jurisdicción ausente o inválida", field="jurisdiction")
+        jurisdiction = normalize_jurisdiction(jurisdiction)
         retention = config.get("retention", {})
         if not isinstance(retention, Mapping):
             raise ConfigurationError("'retention' debe ser un objeto", field="retention")

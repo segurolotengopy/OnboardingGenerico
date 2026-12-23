@@ -212,7 +212,7 @@ La regla (`domain/retention.py`) lee tres datos de la configuración del inquili
 
 | Dato | Efecto |
 |---|---|
-| `jurisdiction` | Elige el plazo del país |
+| `jurisdiction` | Elige el plazo del país, sin importar mayúsculas ni espacios |
 | `retention.kyc_file_retention_days` | Plazo propio del comercio, en días. Rige **el mayor** entre este y el del país: nunca menos que el del país. Una jurisdicción sin plazo en la tabla usa el propio |
 | `retention.regulated_entity` | Se presume obligado. Solo el booleano `false`, por instrucción escrita del responsable, exime del plazo **del país**; el plazo propio, si se declaró, sigue rigiendo. Lo fija quien opera el alta, nunca la API del comercio |
 

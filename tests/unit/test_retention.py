@@ -32,6 +32,14 @@ def test_a_member_state_has_the_eu_period(jurisdiction: str) -> None:
     assert RetentionPolicy.from_config({"jurisdiction": jurisdiction}).years == 5
 
 
+@pytest.mark.parametrize(("stored", "years"), [("bo", 10), (" BO ", 10), ("mx", 10), ("es", 5)])
+def test_a_stored_jurisdiction_has_its_period_in_any_spelling(stored: str, years: int) -> None:
+    # Las configuraciones admiten minúsculas y espacios: el plazo propio corto no lo acorta.
+    config = {"jurisdiction": stored, "retention": {"kyc_file_retention_days": 30}}
+
+    assert RetentionPolicy.from_config(config) == RetentionPolicy(True, years=years, days=30)
+
+
 def test_there_are_twenty_seven_member_states() -> None:
     assert len(EU_MEMBER_STATES) == 27
 
@@ -56,7 +64,6 @@ def test_the_longer_of_the_country_and_the_own_period_applies(
     [
         {},
         {"jurisdiction": "AR"},
-        {"jurisdiction": "mx"},
         {"jurisdiction": None},
         {"jurisdiction": ["MX"]},
         {"jurisdiction": "AR", "retention": {"regulated_entity": False}},
