@@ -632,6 +632,11 @@ resource "aws_lambda_function" "zip" {
       : each.value.s3_key != null)
       error_message = "Las funciones con vision toman su artefacto de vision_zip_s3_key y no declaran s3_key; las demas exigen s3_key."
     }
+
+    precondition {
+      condition     = contains(local.vision_functions, each.key) || each.value.s3_key != var.vision_zip_s3_key
+      error_message = "s3_key (zip base) y vision_zip_s3_key deben ser claves distintas."
+    }
   }
 }
 
@@ -702,6 +707,11 @@ resource "aws_lambda_function" "identity_trigger" {
     precondition {
       condition     = each.value.s3_key != null
       error_message = "Los disparadores de identidad exigen s3_key."
+    }
+
+    precondition {
+      condition     = each.value.s3_key != var.vision_zip_s3_key
+      error_message = "s3_key (zip base) y vision_zip_s3_key deben ser claves distintas."
     }
   }
 }

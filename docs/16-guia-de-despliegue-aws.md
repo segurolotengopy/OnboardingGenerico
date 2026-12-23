@@ -431,26 +431,44 @@ export OG_SIGNING_PROFILE=$(aws signer list-signing-profiles --profile "$OG_ENV_
   --query "sort_by(profiles[?starts_with(profileName, 'og_${OG_ENV}_lambda_') && status=='Active'], &createdAt)[-1].profileName" \
   --output text)
 
-# 1. Subir el zip sin firmar y anotar su versión de objeto
-VERSION=$(aws s3api put-object --profile "$OG_ENV_PROFILE" --bucket "$OG_ARTIFACTS" \
-  --key unsigned/api-v1.zip --body api-v1.zip --query VersionId --output text)
+# firmar ZIP [PREFIJO]: sube ZIP, lo firma, comprueba que el objeto firmado sale de ese
+# ZIP e imprime la clave firmada. El mismo argumento es lo que se sube y lo que se firma.
+firmar() {
+  local zip=$1 prefix=${2:-lambdas/} version job key
+  # 1. Subir el zip sin firmar y anotar su versión de objeto
+  version=$(aws s3api put-object --profile "$OG_ENV_PROFILE" --bucket "$OG_ARTIFACTS" \
+    --key "unsigned/$zip" --body "$zip" --query VersionId --output text) || return 1
+  # 2. Iniciar el trabajo de firma
+  job=$(aws signer start-signing-job --profile "$OG_ENV_PROFILE" \
+    --profile-name "$OG_SIGNING_PROFILE" \
+    --source "s3={bucketName=$OG_ARTIFACTS,key=unsigned/$zip,version=$version}" \
+    --destination "s3={bucketName=$OG_ARTIFACTS,prefix=$prefix}" \
+    --query jobId --output text) || return 1
+  # 3. Esperar a que termine (consulta cada 20 s)
+  aws signer wait successful-signing-job --profile "$OG_ENV_PROFILE" --job-id "$job" || return 1
+  # 4. Obtener la clave del objeto firmado
+  key=$(aws signer describe-signing-job --profile "$OG_ENV_PROFILE" --job-id "$job" \
+    --query signedObject.s3.key --output text) || return 1
+  # 5. Comprobar: el firmado conserva cada archivo del zip construido y es de la misma variante
+  aws s3api get-object --profile "$OG_ENV_PROFILE" --bucket "$OG_ARTIFACTS" --key "$key" \
+    "signed-$zip" > /dev/null || return 1
+  python3 - "$zip" "signed-$zip" <<'PY' || return 1
+import sys, zipfile
+built, signed = ({i.filename: i.CRC for i in zipfile.ZipFile(p).infolist()} for p in sys.argv[1:])
+vision = "cv2/__init__.py"
+if not (built.items() <= signed.items() and (vision in built) == (vision in signed)):
+    sys.exit(f"{sys.argv[2]} no corresponde a {sys.argv[1]}: no use esa clave")
+PY
+  echo "clave firmada de $zip: $key"
+}
 
-# 2. Iniciar el trabajo de firma
-JOB=$(aws signer start-signing-job --profile "$OG_ENV_PROFILE" --profile-name "$OG_SIGNING_PROFILE" \
-  --source "s3={bucketName=$OG_ARTIFACTS,key=unsigned/api-v1.zip,version=$VERSION}" \
-  --destination "s3={bucketName=$OG_ARTIFACTS,prefix=lambdas/}" --query jobId --output text)
-
-# 3. Esperar a que termine (consulta cada 20 s)
-aws signer wait successful-signing-job --profile "$OG_ENV_PROFILE" --job-id "$JOB"
-
-# 4. Obtener la clave del objeto firmado y usarla como s3_key
-aws signer describe-signing-job --profile "$OG_ENV_PROFILE" --job-id "$JOB" \
-  --query signedObject.s3.key --output text
+firmar api-v1.zip         # base
+firmar api-vision-v1.zip  # con OpenCV
 ```
 
-Repita los pasos 1 a 4 con el zip con visión (`--key unsigned/api-vision-v1.zip`). Ponga la clave firmada del zip `base` en el `s3_key` de cada función que lo usa y la del zip con visión en `aws_vision_zip_s3_key` (la función `api` no declara `s3_key`), todo en `terraform.tfvars`, y aplique. Un zip sin firma válida hace fallar el despliegue; solo se bloquean despliegues nuevos, no el código ya desplegado. Las funciones de imagen de contenedor no admiten esta firma (ver el ADR-0018 y la compensación allí descrita). El flujo automático de publicación queda para el primer despliegue, porque exige un rol OIDC y una cuenta.
+Ponga la clave firmada de `api-v1.zip` en el `s3_key` de cada función que usa el zip `base` y la de `api-vision-v1.zip` en `aws_vision_zip_s3_key` (la función `api` no declara `s3_key`), todo en `terraform.tfvars`, y aplique. Terraform rechaza el plan si una función sin visión apunta a la misma clave que `aws_vision_zip_s3_key`; no comprueba el contenido del objeto, eso lo hace el paso 5. Un zip sin firma válida hace fallar el despliegue; solo se bloquean despliegues nuevos, no el código ya desplegado. Las funciones de imagen de contenedor no admiten esta firma (ver el ADR-0018 y la compensación allí descrita). El flujo automático de publicación queda para el primer despliegue, porque exige un rol OIDC y una cuenta.
 
-**Capa compartida.** Si define `shared_layer_s3_key`, la capa también debe estar firmada por el mismo perfil, o Lambda rechaza la función. Repita los pasos 1 a 4 con el zip de la capa (por ejemplo `--key unsigned/shared-layer-v1.zip`, y `prefix=layers/` en el destino) y ponga la clave firmada que devuelve el paso 4 en `shared_layer_s3_key`, no la del zip sin firmar.
+**Capa compartida.** Si define `shared_layer_s3_key`, la capa también debe estar firmada por el mismo perfil, o Lambda rechaza la función. Fírmela con `firmar shared-layer-v1.zip layers/` y ponga la clave firmada que imprime en `shared_layer_s3_key`, no la del zip sin firmar.
 
 **Volver a `Warn` en dev.** `Warn` permite desplegar un zip sin firma válida y deja registro de la advertencia. Conviene solo de forma temporal en `dev`: para migrar funciones que aún no tienen artefacto firmado, o para depurar un problema de firma sin bloquear el despliegue. Para activarlo, ponga `code_signing_policy = "Warn"` en el módulo `aws_compute` de `envs/dev/main.tf` y aplique; para volver a `Enforce`, restablezca el valor y aplique. No lo use en `stg` ni en `prd`.
 
