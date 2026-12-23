@@ -33,6 +33,7 @@ import json
 from collections.abc import Mapping
 from typing import Any
 
+from ...adapters.aws.identity import AuthenticationError, CognitoTokenVerifier
 from ...application.handle_manual_review import (
     AssignCaseCommand,
     HandleManualReview,
@@ -45,7 +46,6 @@ from ...application.start_session import StartSession, StartSessionCommand
 from ...application.submit_document import SubmitDocument, SubmitDocumentCommand
 from ...application.submit_selfie import SubmitSelfie, SubmitSelfieCommand
 from ...container import Container, build_container
-from ...domain.value_objects import TenantId
 from ...errors import OnboardingError, ValidationError
 from ...observability import correlation_scope, get_logger, new_correlation_id
 
@@ -53,6 +53,8 @@ _logger = get_logger("handlers.aws")
 
 #: Contenedor reutilizado entre invocaciones del mismo entorno de ejecución.
 _container: Container | None = None
+#: Verificador de tokens; se reutiliza para conservar las claves públicas en memoria.
+_token_verifier: CognitoTokenVerifier | None = None
 
 
 def get_container() -> Container:
@@ -65,8 +67,28 @@ def get_container() -> Container:
 
 def reset_container(container: Container | None = None) -> None:
     """Inyecta o limpia el contenedor. Se usa en pruebas."""
-    global _container
+    global _container, _token_verifier
     _container = container
+    _token_verifier = None
+
+
+def get_token_verifier() -> CognitoTokenVerifier:
+    """Devuelve el verificador de tokens de Cognito, construido desde la configuración."""
+    global _token_verifier
+    if _token_verifier is None:
+        settings = get_container().settings
+        _token_verifier = CognitoTokenVerifier(
+            region=settings.region,
+            user_pool_id=settings.cognito_user_pool_id,
+            allowed_client_ids=settings.cognito_allowed_client_ids,
+        )
+    return _token_verifier
+
+
+def reset_token_verifier(verifier: CognitoTokenVerifier | None = None) -> None:
+    """Inyecta o limpia el verificador de tokens. Se usa en pruebas."""
+    global _token_verifier
+    _token_verifier = verifier
 
 
 # --------------------------------------------------------------------------
@@ -77,23 +99,30 @@ def reset_container(container: Container | None = None) -> None:
 def lambda_authorizer(event: Mapping[str, Any], context: Any) -> dict[str, Any]:
     """Autorizador REQUEST de API Gateway.
 
-    Devuelve una política IAM y un contexto con `tenant_id` y `principal`, que
-    los manejadores de negocio leen. **La decisión real la toma el núcleo**
-    (`AuthorizationProvider`), no este envoltorio.
+    La identidad sale solo del token de acceso de `Authorization: Bearer`, una vez
+    verificado; las demás cabeceras del cliente no cuentan. Devuelve una política
+    IAM y un contexto con `tenant_id` y `principal`, que los manejadores de negocio
+    leen. **La decisión de permisos la toma el núcleo** (`AuthorizationProvider`),
+    no este envoltorio.
     """
-    container = get_container()
-    headers = {k.lower(): v for k, v in dict(event.get("headers") or {}).items()}
-    principal = str(headers.get("x-og-principal", ""))
-    tenant_raw = str(headers.get("x-og-tenant", ""))
     method_arn = str(event.get("methodArn", "*"))
-
-    if not principal or not tenant_raw:
+    token = _bearer_token(event)
+    if token is None:
         return _policy("anonymous", "Deny", method_arn, {})
 
     try:
-        tenant_id = TenantId(tenant_raw)
+        identity = get_token_verifier().verify(token)
+    except AuthenticationError:
+        return _policy("anonymous", "Deny", method_arn, {})
+    except OnboardingError as exc:
+        # Configuración o dependencia ausentes: se deniega y queda como error.
+        _logger.error("autorizador mal configurado", code=exc.code)
+        return _policy("anonymous", "Deny", method_arn, {})
+
+    principal = identity.principal
+    try:
         action = _action_for(str(event.get("httpMethod", "GET")), str(event.get("path", "/")))
-        allowed = container.authorization.authorize(principal, tenant_id, action)
+        allowed = get_container().authorization.authorize(principal, identity.tenant_id, action)
     except OnboardingError as exc:
         _logger.warning("autorización rechazada", code=exc.code)
         return _policy(principal, "Deny", method_arn, {})
@@ -102,8 +131,16 @@ def lambda_authorizer(event: Mapping[str, Any], context: Any) -> dict[str, Any]:
         principal,
         "Allow" if allowed else "Deny",
         method_arn,
-        {"tenant_id": tenant_raw, "principal": principal},
+        {"tenant_id": identity.tenant_id.value, "principal": principal},
     )
+
+
+def _bearer_token(event: Mapping[str, Any]) -> str | None:
+    headers = {k.lower(): v for k, v in dict(event.get("headers") or {}).items()}
+    parts = str(headers.get("authorization") or "").split()
+    if len(parts) != 2 or parts[0].lower() != "bearer":
+        return None
+    return parts[1]
 
 
 def _policy(
@@ -403,7 +440,9 @@ __all__ = [
     "composer",
     "gdpr_purge",
     "get_container",
+    "get_token_verifier",
     "lambda_authorizer",
     "reset_container",
+    "reset_token_verifier",
     "step_dispatch",
 ]

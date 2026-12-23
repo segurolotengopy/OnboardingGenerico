@@ -95,6 +95,12 @@ class Settings:
     #: Proyecto de GCP. Vacío con `cloud_provider` distinto de `gcp`.
     gcp_project: str = ""
 
+    # Identidad (AWS)
+    #: Grupo de usuarios de Cognito que emite los tokens. Vacío: el autorizador deniega todo.
+    cognito_user_pool_id: str = ""
+    #: Clientes de aplicación admitidos. Vacío: cualquier cliente del grupo.
+    cognito_allowed_client_ids: tuple[str, ...] = ()
+
     # Observabilidad
     log_level: str = "INFO"
     redact_pii: bool = True
@@ -195,6 +201,12 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         region=_get(source, "REGION", "us-east-1"),
         service_name=_get(source, "SERVICE_NAME", "onboarding-generico"),
         gcp_project=_get(source, "GCP_PROJECT", ""),
+        cognito_user_pool_id=_get(source, "COGNITO_USER_POOL_ID", ""),
+        cognito_allowed_client_ids=tuple(
+            item.strip()
+            for item in _get(source, "COGNITO_ALLOWED_CLIENT_IDS", "").split(",")
+            if item.strip()
+        ),
         log_level=_get(source, "LOG_LEVEL", "INFO").upper(),
         redact_pii=_get_bool(source, "REDACT_PII", True),
         telemetry_enabled=_get_bool(source, "TELEMETRY_ENABLED", True),
