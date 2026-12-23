@@ -91,13 +91,14 @@ def _sequence_conflict(session_id: str, sequence: int | None = None) -> AuditSeq
 def _has_class_name(exc: BaseException | None, name: str) -> bool:
     """Indica si `exc` (o su causa encadenada) es de una clase con ese nombre.
 
-    Se compara por nombre para no importar `google.api_core` a nivel de módulo.
+    Se compara por nombre para no importar `google.api_core` a nivel de módulo. No se recorre
+    `__context__`: es el error que se estaba manejando, no la causa de este.
     """
     seen = 0
     while exc is not None and seen < 5:
         if any(cls.__name__ == name for cls in type(exc).__mro__):
             return True
-        exc = exc.__cause__ or exc.__context__
+        exc = exc.__cause__
         seen += 1
     return False
 

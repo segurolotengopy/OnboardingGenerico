@@ -10,8 +10,8 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from gcp_firestore_fake import AlreadyExists, NotFound
 from gcp_firestore_fake import FakeFirestore as _FakeFirestore
-from gcp_firestore_fake import NotFound
 
 from onboarding_generico.adapters.gcp import _client, persistence
 from onboarding_generico.adapters.gcp.persistence import (
@@ -696,6 +696,33 @@ def test_delete_many_counts_only_keys_without_errors(gcs: _Gcs) -> None:
     bucket.denied.update(k for k in bucket.objects if k[0] == broken.key)
     assert store.delete_many(ACME, [broken, fine]) == 1
     assert gcs.names("docs") == [broken.key]
+
+
+def test_a_denied_delete_while_handling_a_not_found_is_not_counted_as_deleted(gcs: _Gcs) -> None:
+    store = _store()
+    ref = store.put(ACME, "a/uno", b"x")
+    gcs.bucket("docs").denied.update(gcs.bucket("docs").objects)
+    try:
+        raise NotFound("otro objeto")
+    except NotFound:
+        assert store.delete_many(ACME, [ref]) == 0
+    assert gcs.names("docs") == [ref.key]
+
+
+def test_a_timeout_while_handling_already_exists_is_not_a_reservation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _Reference:
+        def create(self, data: dict[str, Any]) -> None:
+            raise TimeoutError("sin respuesta")
+
+    store = persistence.FirestoreIdempotencyStore(Settings())
+    monkeypatch.setattr(type(store), "_document", lambda *a: _Reference())
+    try:
+        raise AlreadyExists("otra clave")
+    except AlreadyExists:
+        with pytest.raises(TimeoutError):
+            store.reserve(ACME, "session", "k1")
 
 
 def test_seal_reports_a_generation_it_could_not_delete(gcs: _Gcs) -> None:
