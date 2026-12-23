@@ -273,6 +273,10 @@ def test_the_container_is_wired_with_the_google_adapters(
     }
     assert {name: described[name] for name in expected} == expected
     assert container.alignment._storage is container.storage  # type: ignore[attr-defined]
+    # La MRZ se localiza con el mismo OCR, y el proveedor de claves usa la caché que la
+    # purga invalida: con otra, el material destruido seguiría sirviendo hasta caducar.
+    assert container.mrz._ocr is container.ocr  # type: ignore[attr-defined]
+    assert container.keys._cache is container.key_cache  # type: ignore[attr-defined]
     resolved = container.spec_registry.resolve(
         tenant_id=ACME.value, country="MX", document_type="INE_2019"
     )
