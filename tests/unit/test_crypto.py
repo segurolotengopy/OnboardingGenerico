@@ -17,6 +17,7 @@ from onboarding_generico.crypto.envelope import (
     LocalKeyProvider,
     build_aad,
     escape_component,
+    hkdf_sha256,
     shred_tenant_key,
 )
 from onboarding_generico.crypto.field_policy import (
@@ -526,3 +527,32 @@ def test_cached_key_provider_invalidates_on_shred(keys: LocalKeyProvider, tenant
     assert len(cached.cache) == 0
     with pytest.raises(KeyDestroyedError):
         cached.derive_key(tenant, purpose="sign")
+
+
+def test_hkdf_matches_rfc_5869_case_1_and_rejects_too_long_outputs() -> None:
+    okm = hkdf_sha256(
+        bytes.fromhex("0b" * 22),
+        salt=bytes.fromhex("000102030405060708090a0b0c"),
+        info=bytes.fromhex("f0f1f2f3f4f5f6f7f8f9"),
+        length=42,
+    )
+    assert okm.hex() == (
+        "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
+    )
+    with pytest.raises(ValueError):
+        hkdf_sha256(b"k", info=b"", length=8161)
+
+
+def test_aad_version_is_optional_and_defaults_to_the_envelope_one() -> None:
+    tenant = TenantId("acme")
+    assert build_aad(tenant) == b"og-env-v1|tenant=acme"
+    assert build_aad(tenant, version="og-aead-v1") == b"og-aead-v1|tenant=acme"
+
+
+def test_cache_accepts_a_shorter_ttl_per_entry() -> None:
+    now = [0.0]
+    cache: AtomicMaterialCache[bytes] = AtomicMaterialCache(ttl_seconds=300, clock=lambda: now[0])
+    cache.get_or_load("corta", lambda: b"1", ttl_seconds=60)
+    cache.get_or_load("larga", lambda: b"1")
+    now[0] = 61
+    assert "corta" not in cache and "larga" in cache

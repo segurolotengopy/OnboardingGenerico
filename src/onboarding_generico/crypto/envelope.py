@@ -86,8 +86,13 @@ class DeterministicRandom(SecureRandom):
         return self.token_bytes(length).hex()
 
 
-def _hkdf(key_material: bytes, *, info: bytes, length: int, salt: bytes = b"") -> bytes:
-    """HKDF-SHA256 (RFC 5869) implementado sobre `hmac` de la stdlib."""
+def hkdf_sha256(key_material: bytes, *, info: bytes, length: int, salt: bytes = b"") -> bytes:
+    """HKDF-SHA256 (RFC 5869) implementado sobre `hmac` de la stdlib.
+
+    La RFC limita la salida a 255 bloques de 32 bytes (8160).
+    """
+    if length > 8160:
+        raise ValueError("HKDF-SHA256 no puede derivar más de 8160 bytes")
     prk = hmac.new(salt or b"\x00" * 32, key_material, hashlib.sha256).digest()
     output = b""
     block = b""
@@ -97,6 +102,9 @@ def _hkdf(key_material: bytes, *, info: bytes, length: int, salt: bytes = b"") -
         output += block
         counter += 1
     return output[:length]
+
+
+_hkdf = hkdf_sha256
 
 
 def _keystream(key: bytes, nonce: bytes, length: int) -> bytes:
@@ -125,7 +133,12 @@ def escape_component(text: str) -> str:
     return text.replace("%", "%25").replace("|", "%7C").replace("=", "%3D")
 
 
-def build_aad(tenant_id: TenantId, *, context: Mapping[str, str] | None = None) -> bytes:
+def build_aad(
+    tenant_id: TenantId,
+    *,
+    context: Mapping[str, str] | None = None,
+    version: str = ENVELOPE_VERSION,
+) -> bytes:
     """Construye el Associated Data canónico.
 
     El AAD **siempre** empieza por el tenant. `context` añade campos extra
@@ -134,7 +147,7 @@ def build_aad(tenant_id: TenantId, *, context: Mapping[str, str] | None = None) 
     contexto escapan `%`, `|` y `=`; sin esos caracteres el AAD es idéntico al
     formato `og-env-v1` original.
     """
-    parts = [ENVELOPE_VERSION, f"tenant={tenant_id.value}"]
+    parts = [version, f"tenant={tenant_id.value}"]
     for key in sorted((context or {}).keys()):
         parts.append(f"{escape_component(key)}={escape_component(context[key])}")  # type: ignore[index]
     return "|".join(parts).encode("utf-8")
@@ -459,5 +472,6 @@ __all__ = [
     "SystemRandom",
     "build_aad",
     "escape_component",
+    "hkdf_sha256",
     "shred_tenant_key",
 ]

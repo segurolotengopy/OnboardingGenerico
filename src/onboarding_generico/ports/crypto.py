@@ -128,8 +128,11 @@ class MaterialCache(abc.ABC):
     """
 
     @abc.abstractmethod
-    def get_or_load(self, key: str, loader: Any) -> Any:
-        """Devuelve el valor cacheado o lo carga **una sola vez** por clave."""
+    def get_or_load(self, key: str, loader: Any, *, ttl_seconds: float | None = None) -> Any:
+        """Devuelve el valor cacheado o lo carga **una sola vez** por clave.
+
+        `ttl_seconds` fija la vigencia de la entrada; sin él rige la de la caché.
+        """
 
     @abc.abstractmethod
     def invalidate(self, key: str) -> bool:
