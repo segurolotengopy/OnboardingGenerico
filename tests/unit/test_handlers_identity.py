@@ -1,4 +1,4 @@
-"""La identidad de la petición sale del autorizador o de las cabeceras, nunca del cuerpo.
+"""La identidad de la petición sale del autorizador o del token, nunca del cuerpo.
 
 Y el identificador de sesión sale de la ruta, nunca del cuerpo.
 """
@@ -9,23 +9,32 @@ import asyncio
 import contextlib
 import json
 from collections.abc import Iterator
+from dataclasses import replace
 from typing import Any
 
 import pytest
+from gcp_identity_support import StubVerifier
 
 from onboarding_generico.application import StartSession, StartSessionCommand
 from onboarding_generico.container import Container, provision_demo_tenant
+from onboarding_generico.domain.enums import SessionState
 from onboarding_generico.domain.value_objects import SessionId, TenantId
 from onboarding_generico.handlers.aws import lambda_handlers as aws
 from onboarding_generico.handlers.gcp import entrypoints as gcp
 
 PRINCIPAL = "svc-requester"
+VERIFIER = StubVerifier()
+
+
+def _auth(tenant: TenantId, principal: str = PRINCIPAL) -> dict[str, str]:
+    return {"authorization": f"Bearer {VERIFIER.issue(tenant.value, principal)}"}
 
 
 @pytest.fixture(autouse=True)
 def _inject_container(container: Container) -> Iterator[None]:
     aws.reset_container(container)
     gcp.reset_container(container)
+    gcp.reset_token_verifier(VERIFIER)  # type: ignore[arg-type]
     yield
     aws.reset_container(None)
     gcp.reset_container(None)
@@ -44,7 +53,9 @@ def _aws(
     return int(response["statusCode"]), json.loads(response["body"])
 
 
-def _gcp(path: str, body: dict[str, Any], headers: dict[str, str]) -> tuple[int, dict[str, Any]]:
+def _gcp(
+    path: str, body: dict[str, Any], headers: dict[str, str], *, method: str = "POST"
+) -> tuple[int, dict[str, Any]]:
     app = gcp.create_app()
     payload = json.dumps(body).encode()
     raw_headers = [(b"content-type", b"application/json")] + [
@@ -54,7 +65,7 @@ def _gcp(path: str, body: dict[str, Any], headers: dict[str, str]) -> tuple[int,
         "type": "http",
         "asgi": {"version": "3.0"},
         "http_version": "1.1",
-        "method": "POST",
+        "method": method,
         "scheme": "http",
         "path": path,
         "raw_path": path.encode(),
@@ -127,8 +138,6 @@ def test_aws_without_authorizer_identity_is_a_401(
 
 
 def _first_state() -> Any:
-    from onboarding_generico.domain.enums import SessionState
-
     return SessionState.CREATED
 
 
@@ -189,7 +198,7 @@ def test_aws_route_without_session_in_the_path_is_a_400(tenant: TenantId) -> Non
     assert payload["error"]["code"] == "OG_VALIDATION"
 
 
-def test_gcp_without_identity_headers_is_a_401(container: Container, tenant: TenantId) -> None:
+def test_gcp_without_a_token_is_a_401(container: Container, tenant: TenantId) -> None:
     body = {**_CREATE_BODY, "tenant_id": tenant.value, "principal": PRINCIPAL}
     status, payload = _gcp("/v1/sessions", body, {})
     assert status == 401
@@ -200,7 +209,7 @@ def test_gcp_body_identity_and_session_id_are_ignored(
     container: Container, tenant: TenantId, other_tenant: TenantId
 ) -> None:
     provision_demo_tenant(container, other_tenant, principal=PRINCIPAL)
-    headers = {"x-og-tenant": tenant.value, "x-og-principal": PRINCIPAL}
+    headers = _auth(tenant)
     status, payload = _gcp(
         "/v1/sessions", {**_CREATE_BODY, "tenant_id": other_tenant.value}, headers
     )
@@ -219,7 +228,7 @@ def test_gcp_body_identity_and_session_id_are_ignored(
 def test_gcp_missing_required_field_is_a_400_without_the_body(
     container: Container, tenant: TenantId
 ) -> None:
-    headers = {"x-og-tenant": tenant.value, "x-og-principal": PRINCIPAL}
+    headers = _auth(tenant)
     session = _new_session(container, tenant, "subj-target")
     status, payload = _gcp(
         f"/v1/sessions/{session}/selfie", {"sha256": "secreto-del-cuerpo"}, headers
@@ -236,9 +245,7 @@ def test_aws_and_gcp_missing_field_envelopes_match(container: Container, tenant:
     _, aws_payload = _aws(
         "POST", path, {"sha256": "x"}, {"tenant_id": tenant.value, "principal": PRINCIPAL}
     )
-    _, gcp_payload = _gcp(
-        path, {"sha256": "x"}, {"x-og-tenant": tenant.value, "x-og-principal": PRINCIPAL}
-    )
+    _, gcp_payload = _gcp(path, {"sha256": "x"}, _auth(tenant))
     # GCP agrega `retryable` al objeto de error; el resto es idéntico.
     assert gcp_payload["error"].pop("retryable") is False
     assert aws_payload == gcp_payload
@@ -253,11 +260,7 @@ def test_gcp_internal_key_error_stays_a_500(
         raise KeyError("campo-interno")
 
     monkeypatch.setattr(StartSession, "execute", boom)
-    status, payload = _gcp(
-        "/v1/sessions",
-        _CREATE_BODY,
-        {"x-og-tenant": tenant.value, "x-og-principal": PRINCIPAL},
-    )
+    status, payload = _gcp("/v1/sessions", _CREATE_BODY, _auth(tenant))
     assert status == 500
     assert "campo-interno" not in json.dumps(payload)
 
@@ -313,3 +316,109 @@ def test_aws_empty_review_queue_is_a_204_without_a_body(
     response = aws.api_sessions(event, None)
     assert response["statusCode"] == 204
     assert response["body"] == ""
+
+
+def test_gcp_ignores_forged_identity_headers(
+    container: Container, tenant: TenantId, other_tenant: TenantId
+) -> None:
+    provision_demo_tenant(container, other_tenant, principal=PRINCIPAL)
+    forged = {"x-og-tenant": other_tenant.value, "x-og-principal": PRINCIPAL}
+    status, _ = _gcp("/v1/sessions", _CREATE_BODY, forged)
+    assert status == 401
+    status, payload = _gcp("/v1/sessions", _CREATE_BODY, {**_auth(tenant), **forged})
+    assert status == 201, payload
+    container.sessions.get(tenant, SessionId(payload["session_id"]))
+
+
+@pytest.mark.parametrize("header", ["authorization", "x-forwarded-authorization"])
+def test_gcp_reads_the_token_from_either_header(header: str, tenant: TenantId) -> None:
+    value = _auth(tenant)["authorization"]
+    status, payload = _gcp("/v1/sessions", _CREATE_BODY, {header: value})
+    assert status == 201, payload
+
+
+def test_gcp_the_forwarded_token_wins(
+    container: Container, tenant: TenantId, other_tenant: TenantId
+) -> None:
+    provision_demo_tenant(container, other_tenant, principal=PRINCIPAL)
+    headers = {
+        "authorization": _auth(other_tenant)["authorization"],
+        "x-forwarded-authorization": _auth(tenant)["authorization"],
+    }
+    status, payload = _gcp("/v1/sessions", _CREATE_BODY, headers)
+    assert status == 201, payload
+    container.sessions.get(tenant, SessionId(payload["session_id"]))
+
+
+@pytest.mark.parametrize("forwarded", ["Bearer desconocido", "", "Basic abc"])
+def test_gcp_a_bad_forwarded_token_never_falls_back(forwarded: str, tenant: TenantId) -> None:
+    headers = {**_auth(tenant), "x-forwarded-authorization": forwarded}
+    status, payload = _gcp("/v1/sessions", _CREATE_BODY, headers)
+    assert status == 401
+    assert payload == {"error": {"code": "OG_UNAUTHORIZED", "message": "no autenticado"}}
+
+
+def test_gcp_without_identity_configuration_denies(tenant: TenantId) -> None:
+    """El contenedor de prueba no trae emisor, audiencia ni JWKS."""
+    headers = _auth(tenant)
+    gcp.reset_token_verifier(None)
+    status, payload = _gcp("/v1/sessions", _CREATE_BODY, headers)
+    assert status == 401
+    assert payload == {"error": {"code": "OG_UNAUTHORIZED", "message": "no autenticado"}}
+
+
+def test_gcp_healthz_needs_no_token() -> None:
+    status, payload = _gcp("/healthz", {}, {}, method="GET")
+    assert status == 200
+    assert payload["status"] == "ok"
+
+
+def test_gcp_reviewer_is_the_token_principal_not_the_body(
+    container: Container, tenant: TenantId
+) -> None:
+    case_id = _open_case(container, tenant)
+    status, payload = _gcp("/v1/reviews:next", {"reviewer": "victima"}, _auth(tenant))
+    assert status == 200, payload
+    assert payload["case_id"] == case_id
+    assert payload["assigned_to"] == PRINCIPAL
+
+    container.authorization.grant("otro-revisor", tenant, "*")  # type: ignore[attr-defined]
+    body = {"case_id": case_id, "reviewer": PRINCIPAL, "outcome": "APPROVED"}
+    status, payload = _gcp("/v1/reviews:resolve", body, _auth(tenant, "otro-revisor"))
+    assert status == 409, payload
+    assert payload["error"]["code"] == "OG_DOMAIN"
+    case = container.human_review.get_case(tenant, case_id)
+    assert case is not None and case.state != "RESOLVED"
+
+
+def test_gcp_review_resolution_matches_the_aws_shape(
+    container: Container, tenant: TenantId
+) -> None:
+    session = _new_session(container, tenant, "subj-review-ok")
+    current = container.sessions.get(tenant, SessionId(session))
+    reviewable = replace(current, state=SessionState.PENDING_REVIEW, version=current.version + 1)
+    container.sessions.save(reviewable, expected_version=current.version)
+    case_id = container.human_review.open_case(tenant, SessionId(session), reasons=["T"]).case_id
+    headers = _auth(tenant)
+    _gcp("/v1/reviews:next", {}, headers)
+    status, payload = _gcp("/v1/reviews:resolve", {"outcome": "APPROVED"}, headers)
+    assert status == 400, payload
+    assert "case_id" in payload["error"]["message"]
+    status, payload = _gcp(
+        "/v1/reviews:resolve", {"case_id": case_id, "outcome": "APPROVED"}, headers
+    )
+    assert status == 200, payload
+    assert set(payload) == {"case_id", "session_id", "outcome", "session_state", "resumed"}
+    assert payload["session_state"] == "RETAINED"
+
+
+def test_gcp_empty_review_queue_is_a_204_without_a_body(tenant: TenantId) -> None:
+    status, payload = _gcp("/v1/reviews:next", {}, _auth(tenant))
+    assert status == 204
+    assert payload == {"raw": ""}
+
+
+@pytest.mark.parametrize("path", ["/v1/reviews:next", "/v1/reviews:resolve"])
+def test_gcp_reviews_require_permission(path: str, tenant: TenantId) -> None:
+    status, _ = _gcp(path, {"case_id": "c", "outcome": "APPROVED"}, _auth(tenant, "intruso"))
+    assert status == 403

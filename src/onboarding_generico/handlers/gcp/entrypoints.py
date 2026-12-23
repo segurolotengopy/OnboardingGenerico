@@ -11,6 +11,13 @@ núcleo.
 También se pierde el caché de authorizer de API Gateway (hasta 3.600 s); se
 sustituye por caché en proceso con TTL.
 
+La identidad sale solo del token de identidad de Google del comercio, que el
+middleware verifica de nuevo aunque el gateway ya lo haya validado. El gateway
+reemplaza `Authorization` por su propio token y deja el del cliente en
+`X-Forwarded-Authorization`
+(https://docs.cloud.google.com/api-gateway/docs/oasv2-extensions), de modo que
+esa cabecera tiene precedencia. Ninguna otra cabecera cuenta.
+
 FastAPI se importa de forma diferida dentro de `create_app()`, para que este
 módulo se pueda importar sin el extra `gcp` instalado.
 """
@@ -20,7 +27,14 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
+from ...adapters.gcp.identity import GoogleTokenVerifier
+from ...adapters.oidc import AuthenticationError, VerifiedIdentity
 from ...application.expire_stale_sessions import expire_tenants, sweep_tenants
+from ...application.handle_manual_review import (
+    AssignCaseCommand,
+    HandleManualReview,
+    ResolveCaseCommand,
+)
 from ...application.purge_tenant_data import PurgeCommand, PurgeTenantData
 from ...application.request_upload import RequestUploadCommand, RequestUploadTarget
 from ...application.resolve_decision import ResolveDecision, ResolveDecisionCommand
@@ -30,9 +44,9 @@ from ...application.submit_document import SubmitDocument, SubmitDocumentCommand
 from ...application.submit_selfie import SubmitSelfie, SubmitSelfieCommand
 from ...config import load_settings
 from ...container import Container, build_container
-from ...domain.value_objects import TenantId
 from ...errors import (
     AuthorizationError,
+    ConfigurationError,
     MissingDependencyError,
     OnboardingError,
     ValidationError,
@@ -45,6 +59,8 @@ if TYPE_CHECKING:  # pragma: no cover
 _logger = get_logger("handlers.gcp")
 
 _container: Container | None = None
+#: Verificador de tokens; se reutiliza para conservar las claves públicas en memoria.
+_token_verifier: GoogleTokenVerifier | None = None
 
 
 def get_container() -> Container:
@@ -57,8 +73,58 @@ def get_container() -> Container:
 
 def reset_container(container: Container | None = None) -> None:
     """Inyecta o limpia el contenedor. Se usa en pruebas."""
-    global _container
+    global _container, _token_verifier
     _container = container
+    _token_verifier = None
+
+
+def get_token_verifier() -> GoogleTokenVerifier:
+    """Devuelve el verificador de tokens de Google, construido desde la configuración."""
+    global _token_verifier
+    if _token_verifier is None:
+        container = get_container()
+        _token_verifier = GoogleTokenVerifier(
+            issuer=container.settings.oidc_issuer,
+            audience=container.settings.oidc_audience,
+            jwks_uri=container.settings.oidc_jwks_uri,
+            config=container.config,
+        )
+    return _token_verifier
+
+
+def reset_token_verifier(verifier: GoogleTokenVerifier | None = None) -> None:
+    """Inyecta o limpia el verificador de tokens. Se usa en pruebas."""
+    global _token_verifier
+    _token_verifier = verifier
+
+
+def _bearer_token(headers: Mapping[str, str]) -> str | None:
+    """Token del cliente. Si el gateway reenvió la cabecera original, solo cuenta esa."""
+    value = headers.get("x-forwarded-authorization")
+    if value is None:
+        value = headers.get("authorization")
+    parts = (value or "").split()
+    if len(parts) != 2 or parts[0].lower() != "bearer":
+        return None
+    return parts[1]
+
+
+def _authenticate(headers: Mapping[str, str]) -> VerifiedIdentity | None:
+    """Identidad del token, o `None`. Cualquier fallo niega y no se detalla al cliente."""
+    token = _bearer_token(headers)
+    if token is None:
+        return None
+    try:
+        return get_token_verifier().verify(token)
+    except AuthenticationError:
+        return None
+    except Exception as exc:
+        # Configuración o dependencia ausentes: se deniega y queda como error.
+        _logger.error(
+            "verificador de tokens no disponible",
+            code=str(getattr(exc, "code", type(exc).__name__)),
+        )
+        return None
 
 
 def _require_fastapi() -> tuple[Any, Any]:
@@ -83,26 +149,34 @@ def create_app() -> Any:
 
     @app.middleware("http")
     async def authorization_middleware(request: Any, call_next: Any) -> Any:
-        """Autorización **en el núcleo**, porque el gateway no la puede hacer."""
+        """Autenticación y autorización **en el núcleo**, porque el gateway no basta."""
         correlation_id = request.headers.get("x-correlation-id") or new_correlation_id()
-        principal = request.headers.get("x-og-principal", "")
-        tenant_raw = request.headers.get("x-og-tenant", "")
-        if request.url.path.startswith("/healthz"):
+        if request.url.path == "/healthz":
             return await call_next(request)
-        if not principal or not tenant_raw:
+        identity = _authenticate(request.headers)
+        if identity is None:
             return json_response(
                 status_code=401,
-                content={"error": {"code": "OG_UNAUTHORIZED", "message": "faltan credenciales"}},
+                content={"error": {"code": "OG_UNAUTHORIZED", "message": "no autenticado"}},
             )
         try:
             container.authorization.assert_authorized(
-                principal, TenantId(tenant_raw), _action_for(request.method, request.url.path)
+                identity.principal,
+                identity.tenant_id,
+                _action_for(request.method, request.url.path),
             )
         except AuthorizationError as exc:
             return json_response(status_code=403, content={"error": exc.to_dict()})
-        with correlation_scope(correlation_id=correlation_id, tenant_id=tenant_raw):
-            request.state.principal = principal
-            request.state.tenant_id = tenant_raw
+        except OnboardingError as exc:
+            _logger.warning("autorización rechazada", code=exc.code)
+            return json_response(
+                status_code=403,
+                content={"error": {"code": "OG_UNAUTHORIZED", "message": "no autorizado"}},
+            )
+        tenant_id = identity.tenant_id.value
+        with correlation_scope(correlation_id=correlation_id, tenant_id=tenant_id):
+            request.state.principal = identity.principal
+            request.state.tenant_id = tenant_id
             request.state.correlation_id = correlation_id
             return await call_next(request)
 
@@ -207,6 +281,37 @@ def create_app() -> Any:
         )
         return result.as_dict()
 
+    @app.post("/v1/reviews:next")
+    async def assign_next_review(request: Request) -> Any:
+        # El revisor es el principal del token: el cuerpo no se lee.
+        case = HandleManualReview(container).assign_next(
+            AssignCaseCommand(
+                tenant_id=request.state.tenant_id,
+                reviewer=request.state.principal,
+                principal=request.state.principal,
+                correlation_id=request.state.correlation_id,
+            )
+        )
+        if case is None:
+            # Un 204 no lleva cuerpo.
+            return fastapi.Response(status_code=204)
+        return case.as_dict()
+
+    @app.post("/v1/reviews:resolve")
+    async def resolve_review(payload: dict[str, Any], request: Request) -> dict[str, Any]:
+        result = HandleManualReview(container).resolve(
+            ResolveCaseCommand(
+                tenant_id=request.state.tenant_id,
+                case_id=str(_required(payload, "case_id")),
+                reviewer=request.state.principal,
+                outcome=str(_required(payload, "outcome")),
+                notes_digest=str(payload.get("notes_digest", "")),
+                principal=request.state.principal,
+                correlation_id=request.state.correlation_id,
+            )
+        )
+        return result.as_dict()
+
     return app
 
 
@@ -243,24 +348,77 @@ def purge_job(payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
     un barrido completo, no una petición.
     """
     data = dict(payload or {})
-    container = get_container()
+    session_id = data.get("session_id")
+    # Un identificador vacío no debe convertirse en un barrido de todo el inquilino.
+    if "session_id" in data and (not isinstance(session_id, str) or not session_id):
+        raise ValidationError("session_id debe ser un texto no vacío", field="session_id")
     with correlation_scope(correlation_id=str(data.get("correlation_id") or new_correlation_id())):
-        result = PurgeTenantData(container).execute(
+        return _purge(
             PurgeCommand(
                 tenant_id=str(data["tenant_id"]),
                 principal=str(data.get("principal", "svc-gdpr")),
-                session_id=data.get("session_id"),
-                shred_tenant_key=bool(data.get("shred_tenant_key", False)),
-                dry_run=bool(data.get("dry_run", False)),
+                session_id=session_id,
+                shred_tenant_key=_flag(data, "shred_tenant_key"),
+                dry_run=_flag(data, "dry_run"),
             )
         )
-        _logger.info(
-            "purga completada",
-            sessions_purged=len(result.sessions_purged),
-            objects_deleted=result.objects_deleted,
-            key_shredded=result.key_shredded,
-        )
-        return result.as_dict()
+
+
+class PurgeIncompleteError(OnboardingError):
+    """Quedó algo sin purgar: el trabajo debe contar como fallido."""
+
+    code = "OG_PURGE_INCOMPLETE"
+
+
+def _flag(data: Mapping[str, Any], name: str) -> bool:
+    """Bandera booleana real: un texto como ``"false"`` no puede activar nada."""
+    value = data.get(name, False)
+    if not isinstance(value, bool):
+        raise ValidationError(f"{name} debe ser un booleano", field=name)
+    return value
+
+
+def _purge(command: PurgeCommand) -> dict[str, Any]:
+    result = PurgeTenantData(get_container()).execute(command)
+    _logger.info(
+        "purga completada",
+        sessions_purged=len(result.sessions_purged),
+        objects_deleted=result.objects_deleted,
+        key_shredded=result.key_shredded,
+    )
+    return result.as_dict()
+
+
+def retention_sweep_job() -> dict[str, Any]:
+    """Barrido de retención sobre los inquilinos de `OG_TENANT_IDS`.
+
+    Un inquilino que falla no detiene a los demás; si algo queda sin purgar, lanza
+    tras recorrerlos todos.
+    """
+    with correlation_scope(correlation_id=new_correlation_id()):
+        tenants = load_settings().tenant_ids
+        if not tenants:
+            # Un barrido que no recorre a nadie no debe pasar por exitoso.
+            raise ConfigurationError("OG_TENANT_IDS está vacía", variable="OG_TENANT_IDS")
+        results: list[dict[str, Any]] = []
+        failed = 0
+        for tenant in tenants:
+            try:
+                outcome = _purge(PurgeCommand(tenant_id=tenant))
+            except Exception as exc:
+                code = str(getattr(exc, "code", type(exc).__name__))
+            else:
+                results.append(outcome)
+                if not outcome["failed"]:
+                    continue
+                code = "OG_PURGE_INCOMPLETE"
+            _logger.error("barrido de purga sin completar", code=code, tenant=tenant)
+            failed += 1
+        if failed:
+            raise PurgeIncompleteError(
+                f"barrido de purga incompleto: {failed} de {len(tenants)} inquilinos"
+            )
+        return {"mode": "RETENTION_SWEEP", "results": results}
 
 
 def expire_sessions_job(payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
@@ -277,4 +435,14 @@ def expire_sessions_job(payload: Mapping[str, Any] | None = None) -> dict[str, A
         return {"mode": "EXPIRY_SWEEP", "results": results}
 
 
-__all__ = ["create_app", "expire_sessions_job", "get_container", "purge_job", "reset_container"]
+__all__ = [
+    "PurgeIncompleteError",
+    "create_app",
+    "expire_sessions_job",
+    "get_container",
+    "get_token_verifier",
+    "purge_job",
+    "reset_container",
+    "reset_token_verifier",
+    "retention_sweep_job",
+]

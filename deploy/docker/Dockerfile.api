@@ -1,6 +1,6 @@
 # =============================================================================
 # Imagen del plano de control: API, motor de composición y despacho de pasos.
-# Sirve tanto para AWS Lambda (runtime interface client) como para Cloud Run.
+# Es la imagen de Cloud Run; la de AWS Lambda es Dockerfile.lambda.
 # Es deliberadamente ligera: no lleva modelos ni OpenCV. La inferencia vive en
 # Dockerfile.inference, para que un cambio en la API no obligue a reconstruir
 # ni a redistribuir cientos de megabytes de pesos.
@@ -18,7 +18,7 @@ COPY src/ ./src/
 
 # El extra se elige en tiempo de construcción para no arrastrar los SDK de las
 # dos nubes en la misma imagen.
-ARG CLOUD_EXTRA=aws
+ARG CLOUD_EXTRA=gcp
 RUN python -m venv /opt/venv \
     && /opt/venv/bin/pip install --upgrade pip \
     && /opt/venv/bin/pip install ".[api,${CLOUD_EXTRA}]"
@@ -35,7 +35,7 @@ LABEL org.opencontainers.image.title="onboarding-generico-api" \
 ENV PATH="/opt/venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
-    OG_CLOUD_PROVIDER=aws \
+    OG_CLOUD_PROVIDER=gcp \
     OG_REDACT_PII=true
 
 RUN apt-get update \
@@ -51,7 +51,7 @@ USER appuser
 EXPOSE 8080
 
 HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
-    CMD curl -fsS http://localhost:8080/v1/health || exit 1
+    CMD curl -fsS http://localhost:8080/healthz || exit 1
 
-CMD ["uvicorn", "onboarding_generico.handlers.gcp.entrypoints:app", \
+CMD ["uvicorn", "--factory", "onboarding_generico.handlers.gcp.entrypoints:create_app", \
      "--host", "0.0.0.0", "--port", "8080", "--workers", "2"]

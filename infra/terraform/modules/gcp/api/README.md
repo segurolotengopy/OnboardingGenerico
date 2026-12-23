@@ -7,6 +7,13 @@
 - El **documento OpenAPI 2.0** se genera con `yamlencode()` y se pasa en base64, de modo que la URL del
   backend, el emisor del JWT y los plazos son variables.
 - **Validacion declarativa del JWT** con `x-google-issuer`, `x-google-jwks_uri` y `x-google-audiences`.
+  El JWKS debe estar en formato JWK (para cuentas de servicio de Google,
+  `https://www.googleapis.com/oauth2/v3/certs`): la aplicacion no lee certificados PEM.
+- Publica **exactamente las rutas de `api/openapi.yaml`** (`/v1/sessions...`, `/v1/reviews:next`,
+  `/v1/reviews:resolve` y `/healthz`); una prueba lo compara.
+- La pasarela reemplaza `Authorization` por su propio token y deja el del cliente en
+  `X-Forwarded-Authorization`
+  ([documentacion](https://docs.cloud.google.com/api-gateway/docs/oasv2-extensions)).
 - Habilitacion de las APIs de Google Cloud necesarias.
 
 ## Advertencias
@@ -28,7 +35,7 @@
   segundos, y **sin streaming**.
 - **El limite de 32 MB por peticion importa** si se plantea subir imagenes de documentos por el
   gateway. **No lo haga**: use URLs firmadas de Cloud Storage, como hace la ruta
-  `/v1/onboarding/uploads` de este modulo.
+  `/v1/sessions/{sessionId}/uploads`.
 - **PENDIENTE DE VERIFICAR:** el timeout de peticion de API Gateway no aparece en la pagina de cuotas,
   y las regiones soportadas y su estado de desarrollo activo frente a mantenimiento no estan
   confirmados oficialmente. Para eKYC con politicas complejas, **Apigee o el propio Cloud Run detras de
