@@ -34,6 +34,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from onboarding_generico.application.provision_tenant import (
     ACCESS_WARNING,
+    DELEGATION_WARNING,
     ApplyProvisioningPlan,
     OnboardingCommand,
     PlanGlobalPublication,
@@ -240,7 +241,10 @@ def _describe_impacts(plan: ProvisioningPlan) -> list[str]:
 
 def render(plan: ProvisioningPlan) -> str:
     access = [f"  {note}" for note in plan.notes if note.startswith(ACCESS_WARNING)]
+    delegation = [f"  {note}" for note in plan.notes if note.startswith(DELEGATION_WARNING)]
+    highlighted = (ACCESS_WARNING, DELEGATION_WARNING)
     sections: list[tuple[str, Sequence[str]]] = [
+        ("Incumplimientos ya vigentes en Bolivia", delegation),
         ("Accesos que se conservan", access),
         ("Cambios (antes -> después)", _describe_changes(plan) or ["  ninguno"]),
         ("Impacto por inquilino y país", _describe_impacts(plan) or ["  ninguno"]),
@@ -248,7 +252,7 @@ def render(plan: ProvisioningPlan) -> str:
             "Umbrales efectivos",
             [f"  {k} = {v}" for k, v in sorted(plan.effective_thresholds.items())],
         ),
-        ("Avisos", [f"  {n}" for n in plan.notes if not n.startswith(ACCESS_WARNING)]),
+        ("Avisos", [f"  {n}" for n in plan.notes if not n.startswith(highlighted)]),
         ("Bloqueos", [f"  {reason}" for reason in plan.blockers]),
     ]
     lines: list[str] = []

@@ -57,6 +57,8 @@ from .provisioning_impact import (
 
 #: Prefijo de los avisos sobre quién conserva acceso.
 ACCESS_WARNING = "ATENCIÓN: "
+#: Prefijo de los incumplimientos de la regla de Bolivia que ya existían antes del plan.
+DELEGATION_WARNING = "ATENCIÓN Bolivia: "
 _PROVIDER_TOKEN = re.compile(r"[A-Za-z0-9_.\-]{1,64}")
 _COUNTRY = re.compile(r"[A-Z]{2}|\*")
 _DOCUMENT_TYPES = frozenset(str(member) for member in DocumentType) | {"*"}
@@ -204,7 +206,7 @@ class PlanTenantOnboarding:
         after = _project(snapshot, changes)
         impacts = compare(snapshot, after)
         blockers.extend(_blocking_reasons(impacts))
-        blockers.extend(_delegation_blockers(after, onboarded=tenant_id))
+        _check_delegation(snapshot, after, blockers, notes, onboarded=tenant_id)
         if spec is not None:
             blockers.extend(_requested_keys_blockers(spec, tenant_id, after))
         return _plan(snapshot, changes, impacts, blockers, notes, config["thresholds"])
@@ -253,7 +255,7 @@ class PlanGlobalPublication:
         after = _project(snapshot, changes)
         impacts = compare(snapshot, after)
         blockers.extend(_blocking_reasons(impacts))
-        blockers.extend(_delegation_blockers(after))
+        _check_delegation(snapshot, after, blockers, notes)
         return _plan(snapshot, changes, impacts, blockers, notes, {})
 
 
@@ -552,33 +554,62 @@ def _published_hash(entry: PublishedSpec) -> str:
         return ""
 
 
-def _delegation_blockers(after: ProvisioningSnapshot, onboarded: str = "") -> list[str]:
+def _check_delegation(
+    before: ProvisioningSnapshot,
+    after: ProvisioningSnapshot,
+    blockers: list[str],
+    notes: list[str],
+    onboarded: str = "",
+) -> None:
     """Art. 32(II) del Instructivo UIF: en Bolivia la Debida Diligencia no se delega.
 
-    Se juzga sobre la foto simulada: ningún inquilino cuyo emisor sea `MIDDLEWARE` puede quedar
-    con sesiones ejecutables en Bolivia, venga el cambio de donde venga.
+    Bloquea lo que el plan introduce o empeora: un inquilino `MIDDLEWARE` que gana una clave
+    ejecutable en Bolivia (porque cambia el flujo, el catálogo o su emisor, o porque se reactiva).
+    Lo que ya estaba así antes del plan se avisa en cada simulación y no bloquea.
     """
-    delegating = {
-        name: record.config
-        for name, record in sorted(after.tenants.items())
-        if record.config is not None
-        and record.config.get("decision_issuer") == DecisionIssuer.MIDDLEWARE.value
-    }
+    delegating = [name for name, record in sorted(after.tenants.items()) if _delegates(record)]
     if not delegating:
-        return []
-    tiers = sorted({key.tier for key in key_space(after)})
+        return
+    tiers = sorted({key.tier for key in key_space(before, after)})
     keys = [
         ResolutionKey(_DELEGATION_PROHIBITED, str(document_type), tier)
         for document_type in DocumentType
         for tier in tiers
     ]
-    result = evaluate(after, keys=keys, tenants=list(delegating))
-    return [
-        f"Bolivia no admite 'MIDDLEWARE' como emisor del veredicto: {name}"
-        for name, config in delegating.items()
-        if (name == onboarded and config.get("jurisdiction") == _DELEGATION_PROHIBITED)
-        or any(result[name, key].kind is OutcomeKind.EXECUTABLE for key in keys)
-    ]
+    new = evaluate(after, keys=keys, tenants=delegating)
+    old = evaluate(before, keys=keys, tenants=delegating)
+    for name in delegating:
+        previous = before.tenants.get(name)
+        config = after.tenants[name].config or {}
+        # Reactivar vuelve a poner en marcha sesiones que hoy no existen.
+        existed = (
+            previous is not None
+            and _delegates(previous)
+            and (_is_active(previous) or not _is_active(after.tenants[name]))
+        )
+        executable = {key for key in keys if new[name, key].kind is OutcomeKind.EXECUTABLE}
+        already = {key for key in keys if existed and old[name, key].kind is OutcomeKind.EXECUTABLE}
+        declared = config.get("jurisdiction") == _DELEGATION_PROHIBITED
+        already_declared = (
+            existed
+            and previous is not None
+            and (previous.config or {}).get("jurisdiction") == _DELEGATION_PROHIBITED
+        )
+        if executable - already or (name == onboarded and declared and not already_declared):
+            blockers.append(f"Bolivia no admite 'MIDDLEWARE' como emisor del veredicto: {name}")
+        elif executable or declared:
+            notes.append(
+                f"{DELEGATION_WARNING}'{name}' ya tenía 'MIDDLEWARE' como emisor del veredicto "
+                "en Bolivia; este plan no lo introduce ni lo empeora y hay que corregirlo"
+            )
+
+
+def _delegates(record: TenantRecord) -> bool:
+    return (record.config or {}).get("decision_issuer") == DecisionIssuer.MIDDLEWARE.value
+
+
+def _is_active(record: TenantRecord) -> bool:
+    return record.config is not None and record.config.get("active", True) is True
 
 
 def _blocking_reasons(impacts: Sequence[Impact]) -> list[str]:
@@ -723,6 +754,7 @@ def _plan(
 
 __all__ = [
     "ACCESS_WARNING",
+    "DELEGATION_WARNING",
     "ApplyProvisioningPlan",
     "OnboardingCommand",
     "PlanGlobalPublication",

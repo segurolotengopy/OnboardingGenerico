@@ -15,6 +15,7 @@ from provisioning_support import (
 )
 
 from onboarding_generico.application.provision_tenant import (
+    DELEGATION_WARNING,
     ApplyProvisioningPlan,
     OnboardingCommand,
     PlanGlobalPublication,
@@ -274,6 +275,52 @@ def test_bolivia_is_blocked_when_a_global_publication_reaches_it() -> None:
     assert PlanGlobalPublication(_Stub(state)).execute(only_mx).accepted
     bolivia = spec_document(name="Bolivia", countries=("BO",))
     assert _bolivia(PlanGlobalPublication(_Stub(state)).execute(bolivia))
+
+
+def _already_delegating(*, active: bool = True, jurisdiction: str = "MX") -> ProvisioningSnapshot:
+    """Un inquilino ajeno que ya delegaba en Bolivia antes del plan."""
+    record = tenant_record("globex")
+    config = {
+        **(record.config or {}),
+        "decision_issuer": "MIDDLEWARE",
+        "active": active,
+        "jurisdiction": jurisdiction,
+    }
+    return _state(replace(record, config=config), specs=(spec_document(),), coverage=rows())
+
+
+def _warned(plan: ProvisioningPlan, name: str) -> bool:
+    return any(note.startswith(f"{DELEGATION_WARNING}'{name}'") for note in plan.notes)
+
+
+@pytest.mark.parametrize("active", [True, False])
+@pytest.mark.parametrize("jurisdiction", ["MX", "BO"])
+def test_an_existing_delegation_in_bolivia_warns_and_does_not_block_others(
+    active: bool, jurisdiction: str
+) -> None:
+    state = _already_delegating(active=active, jurisdiction=jurisdiction)
+    onboarding = _plan(state, providers=())
+    publication = PlanGlobalPublication(_Stub(state)).execute(spec_document(version="1.1.0"))
+    for plan in (onboarding, publication):
+        assert not any(reason.startswith("Bolivia") for reason in plan.blockers)
+        assert _warned(plan, "globex")
+
+
+def test_reactivating_a_tenant_that_delegates_in_bolivia_is_blocked() -> None:
+    record = tenant_record("acme")
+    config = {**(record.config or {}), "decision_issuer": "MIDDLEWARE", "active": False}
+    state = _state(replace(record, config=config), specs=(spec_document(),), coverage=rows())
+    assert _bolivia(_plan(state, providers=(), spec_document=None, reactivate=True))
+    untouched = _plan(state, providers=(), spec_document=None)
+    assert not _bolivia(untouched)
+    assert _warned(untouched, "acme")
+
+
+def test_widening_an_existing_delegation_to_more_keys_is_blocked() -> None:
+    state = _already_delegating()
+    wider = spec_document(version="1.1.0", document_types=("PASSPORT", "CI_BO"))
+    plan = PlanGlobalPublication(_Stub(state)).execute(wider)
+    assert any(reason.endswith(": globex") for reason in plan.blockers)
 
 
 def test_invalid_input_is_rejected() -> None:
