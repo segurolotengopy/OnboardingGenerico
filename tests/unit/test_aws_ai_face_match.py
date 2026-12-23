@@ -1,4 +1,4 @@
-"""`RekognitionFaceMatch`: nunca hay coincidencia sin una devuelta por el servicio."""
+"""`RekognitionFaceMatch`: todos los rostros del documento deben ser la persona viva."""
 
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ from onboarding_generico.errors import (
     ProviderThrottledError,
     ProviderUnavailableError,
     TenantIsolationError,
+    ValidationError,
 )
 
 TENANT = TenantId("acme")
@@ -40,12 +41,13 @@ class _ServiceError(Exception):
         self.response = {"Error": {"Code": code}}
 
 
-def _response(*similarities: float, unmatched: int = 0) -> dict[str, Any]:
+def _face(similarity: Any, sharpness: float = 80.0) -> dict[str, Any]:
+    return {"Similarity": similarity, "Face": {"Quality": {"Sharpness": sharpness}}}
+
+
+def _response(*similarities: Any, unmatched: int = 0) -> dict[str, Any]:
     return {
-        "FaceMatches": [
-            {"Similarity": value, "Face": {"Quality": {"Sharpness": 80.0}}}
-            for value in similarities
-        ],
+        "FaceMatches": [_face(value) for value in similarities],
         "UnmatchedFaces": [{}] * unmatched,
     }
 
@@ -69,49 +71,77 @@ def _install(monkeypatch: pytest.MonkeyPatch, *outcomes: Any) -> _FakeRekognitio
     return fake
 
 
-def test_match_checks_both_images_by_s3_reference(monkeypatch: pytest.MonkeyPatch) -> None:
-    fake = _install(monkeypatch, _response(97.0), _response(96.0))
-    result = RekognitionFaceMatch(SETTINGS).compare(TENANT, REFERENCE, SELFIE, threshold=0.82)
-
-    assert result.matched and result.similarity == pytest.approx(0.96)
-    assert (result.quality_candidate, result.quality_reference) == (0.8, 0.8)
-    source = {"S3Object": {"Bucket": "biometria", "Name": REFERENCE.key}}
-    target = {"S3Object": {"Bucket": "biometria", "Name": SELFIE.key}}
-    assert fake.calls == [
-        {"SourceImage": source, "TargetImage": target, "SimilarityThreshold": 0},
-        {"SourceImage": target, "TargetImage": source, "SimilarityThreshold": 0},
-    ]
+def _compare(
+    reference: ObjectRef = REFERENCE, candidate: ObjectRef = FRONT, threshold: float = 0.82
+) -> Any:
+    return RekognitionFaceMatch(SETTINGS).compare(TENANT, reference, candidate, threshold=threshold)
 
 
 @pytest.mark.parametrize("pair", [(REFERENCE, FRONT), (FRONT, REFERENCE)])
-def test_the_document_is_compared_in_one_call_as_the_source(
+def test_one_call_with_the_liveness_photo_as_source(
     monkeypatch: pytest.MonkeyPatch, pair: tuple[ObjectRef, ObjectRef]
 ) -> None:
-    # Como origen, el servicio toma el rostro mayor: el retrato fantasma no decide.
-    fake = _install(monkeypatch, _response(97.0))
-    result = RekognitionFaceMatch(SETTINGS).compare(TENANT, *pair)
-    assert result.matched and result.similarity == pytest.approx(0.97)
+    fake = _install(monkeypatch, _response(97.0, 91.0))
+    result = _compare(*pair)
+    assert result.matched and not result.partial_match
+    assert result.similarity == pytest.approx(0.91)  # la menor entre los rostros
     assert fake.calls == [
         {
-            "SourceImage": {"S3Object": {"Bucket": "documentos", "Name": FRONT.key}},
-            "TargetImage": {"S3Object": {"Bucket": "biometria", "Name": REFERENCE.key}},
+            "SourceImage": {"S3Object": {"Bucket": "biometria", "Name": REFERENCE.key}},
+            "TargetImage": {"S3Object": {"Bucket": "documentos", "Name": FRONT.key}},
             "SimilarityThreshold": 0,
         }
     ]
     qualities = (result.quality_reference, result.quality_candidate)
-    assert qualities == ((0.8, 0.0) if pair[1] is FRONT else (0.0, 0.8))
+    assert qualities == ((0.0, 0.8) if pair[1] is FRONT else (0.8, 0.0))
 
 
 @pytest.mark.parametrize(
-    "response",
-    [_response(), _response(unmatched=1), _response(99.0, unmatched=1), _response(99.0, 98.0)],
+    ("response", "similarity"),
+    [(_response(99.0, 3.0), 0.03), (_response(99.0, unmatched=1), 0.0)],
 )
-def test_the_liveness_photo_needs_exactly_one_face(
+def test_own_face_next_to_someone_elses_document_does_not_match(
+    monkeypatch: pytest.MonkeyPatch, response: dict[str, Any], similarity: float
+) -> None:
+    _install(monkeypatch, response)
+    result = _compare()
+    assert not result.matched and result.partial_match
+    assert result.similarity == pytest.approx(similarity)
+    assert result.audit_summary()["partial_match"] is True
+
+
+@pytest.mark.parametrize("response", [_response(), _response(unmatched=2), _response(40.0, 3.0)])
+def test_without_any_matching_face_there_is_no_partial_match(
     monkeypatch: pytest.MonkeyPatch, response: dict[str, Any]
 ) -> None:
     _install(monkeypatch, response)
-    result = RekognitionFaceMatch(SETTINGS).compare(TENANT, REFERENCE, FRONT)
-    assert not result.matched and result.similarity == 0.0
+    result = _compare()
+    assert not result.matched and not result.partial_match
+
+
+DOC_BACK = _ref("tenants/acme/sessions/s/DOC_BACK")
+OTHER_FRONT = _ref("tenants/acme/sessions/t/DOC_FRONT")
+
+
+@pytest.mark.parametrize(
+    ("reference", "candidate"),
+    [
+        (FRONT, OTHER_FRONT),
+        (FRONT, FRONT),
+        (REFERENCE, REFERENCE),
+        (SELFIE, SELFIE),
+        (REFERENCE, SELFIE),
+        (FRONT, SELFIE),
+        (REFERENCE, DOC_BACK),
+    ],
+)
+def test_other_pairs_are_rejected_before_calling(
+    monkeypatch: pytest.MonkeyPatch, reference: ObjectRef, candidate: ObjectRef
+) -> None:
+    fake = _install(monkeypatch)
+    with pytest.raises(ValidationError):
+        _compare(reference, candidate)
+    assert fake.calls == []
 
 
 @pytest.mark.parametrize("threshold", [0.0, -0.1, 1.01, 82.0, float("nan"), float("inf")])
@@ -120,50 +150,30 @@ def test_an_invalid_threshold_fails_before_calling(
 ) -> None:
     fake = _install(monkeypatch)
     with pytest.raises(ConfigurationError):
-        RekognitionFaceMatch(SETTINGS).compare(TENANT, REFERENCE, FRONT, threshold=threshold)
+        _compare(threshold=threshold)
     assert fake.calls == []
 
 
 @pytest.mark.parametrize(
-    "similarity", [float("nan"), float("inf"), float("-inf"), None, "99", True, -1.0, 100.5]
-)
-@pytest.mark.parametrize("target", [FRONT, SELFIE])
-def test_an_invalid_similarity_breaks_the_contract(
-    monkeypatch: pytest.MonkeyPatch, similarity: Any, target: ObjectRef
-) -> None:
-    _install(monkeypatch, _response(similarity))
-    with pytest.raises(ProviderContractViolationError):
-        RekognitionFaceMatch(SETTINGS).compare(TENANT, REFERENCE, target)
-
-
-def test_low_similarity_is_reported_without_matching(monkeypatch: pytest.MonkeyPatch) -> None:
-    fake = _install(monkeypatch, _response(78.0))
-    result = RekognitionFaceMatch(SETTINGS).compare(TENANT, REFERENCE, SELFIE, threshold=0.82)
-    assert not result.matched and result.similarity == pytest.approx(0.78)
-    assert len(fake.calls) == 1
-
-
-@pytest.mark.parametrize(
-    "outcome",
+    "response",
     [
-        _response(),
-        _response(unmatched=1),
-        _response(99.0, unmatched=1),
-        _response(99.0, 98.0),
+        *(
+            _response(99.0, value)
+            for value in (float("nan"), float("inf"), float("-inf"), None, "99", True, -1.0, 100.5)
+        ),
+        {"FaceMatches": [None]},
+        {"FaceMatches": None},
+        {"FaceMatches": [{"Similarity": 99.0, "Face": "x"}]},
+        {"FaceMatches": [_face(99.0)], "UnmatchedFaces": [None]},
+        None,
     ],
 )
-def test_no_face_or_several_faces_never_match(
-    monkeypatch: pytest.MonkeyPatch, outcome: Any
+def test_a_malformed_response_breaks_the_contract(
+    monkeypatch: pytest.MonkeyPatch, response: Any
 ) -> None:
-    _install(monkeypatch, outcome)
-    result = RekognitionFaceMatch(SETTINGS).compare(TENANT, REFERENCE, SELFIE, threshold=0.82)
-    assert not result.matched and result.similarity == 0.0
-
-
-def test_several_faces_in_the_reference_never_match(monkeypatch: pytest.MonkeyPatch) -> None:
-    _install(monkeypatch, _response(99.0), _response(99.0, unmatched=1))
-    result = RekognitionFaceMatch(SETTINGS).compare(TENANT, REFERENCE, SELFIE, threshold=0.82)
-    assert not result.matched and result.similarity == 0.0
+    _install(monkeypatch, response)
+    with pytest.raises(ProviderContractViolationError):
+        _compare()
 
 
 @pytest.mark.parametrize(
@@ -182,14 +192,13 @@ def test_service_errors(
 ) -> None:
     _install(monkeypatch, failure)
     with pytest.raises(expected):
-        RekognitionFaceMatch(SETTINGS).compare(TENANT, REFERENCE, SELFIE)
+        _compare()
 
 
 def test_another_tenants_object_is_rejected_before_calling(monkeypatch: pytest.MonkeyPatch) -> None:
     fake = _install(monkeypatch)
-    foreign = _ref("tenants/otro/sessions/s/SELFIE")
     with pytest.raises(TenantIsolationError):
-        RekognitionFaceMatch(SETTINGS).compare(TENANT, REFERENCE, foreign)
+        _compare(candidate=_ref("tenants/otro/sessions/s/DOC_FRONT"))
     assert fake.calls == []
 
 

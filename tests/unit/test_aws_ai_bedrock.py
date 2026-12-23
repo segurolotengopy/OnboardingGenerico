@@ -35,7 +35,7 @@ SEXO F"""
 CLAIMS = {
     "first_name": "Maria Jose",
     "last_name": "PÉREZ LÓPEZ",
-    "id_number": "12345678",
+    "id_number": "1.234.567-8",
     "birth_date": "1990-03-05",
     "expiry_date": "2030-12-31",
     "sex": "F",
@@ -100,7 +100,7 @@ def test_values_that_differ_only_in_format_are_confirmed(monkeypatch: pytest.Mon
     ("field", "value"),
     [
         ("first_name", "Mariana"),
-        ("id_number", "1234567"),  # prefijo de otro número: no cuenta
+        ("id_number", "1.234.567"),  # prefijo de otro número: no cuenta
         ("birth_date", "1990-05-03"),  # día y mes invertidos
         ("expiry_date", "2031-12-31"),
         ("sex", "M"),
@@ -142,6 +142,16 @@ def test_the_instruction_line_is_not_ocr_text(monkeypatch: pytest.MonkeyPatch) -
         ("birth_date", "1990-03-05", "05/03\n1990"),
         ("sex", "M", "NOMBRE JUAN M PEREZ"),
         ("sex", "M", "SEXO F\nM"),
+        ("sex", "M", "SEXO M/F: F"),
+        ("sex", "M", "SEXO M F"),
+        ("sex", "M", "SEXO: M [ ] F [X]"),
+        ("sex", "M", "SEXO\nM\nF"),
+        ("sex", "M", "SEXO\nM JUAN"),
+        ("id_number", "12345678", "1234/5678"),
+        ("id_number", "12345678", "1234-5678"),
+        ("id_number", "12345678", "1234.5678"),
+        ("id_number", "05031990", "NACIMIENTO 05/03/1990"),
+        ("id_number", "12345678", "N° 1.234.567-8"),
     ],
 )
 def test_loose_fragments_do_not_confirm(
@@ -151,7 +161,18 @@ def test_loose_fragments_do_not_confirm(
     assert result.field_confidence[field] == 0.0
 
 
-@pytest.mark.parametrize("text", ["SEXO: F", "Sexo/Sex F", "SEXO\nF", "F 1\nGÉNERO F"])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "SEXO: F",
+        "Sexo/Sex F",
+        "SEXO\nF",
+        "F 1\nGÉNERO F",
+        "SEXO M/F: F",
+        "SEXO M/F\nF",
+        "SEXO F NACIONALIDAD BOL",
+    ],
+)
 def test_sex_is_confirmed_next_to_its_label(monkeypatch: pytest.MonkeyPatch, text: str) -> None:
     result, _ = _extract(monkeypatch, {"sex": "F"}, text=text)
     assert result.field_confidence["sex"] == 1.0

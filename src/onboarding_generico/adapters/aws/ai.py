@@ -20,12 +20,12 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import itertools
 import math
 import re
 import unicodedata
 import uuid
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from datetime import date
 from typing import Any
 
@@ -55,8 +55,12 @@ _INFERRED_FIELDS = frozenset({"document_type"})
 #: un valor de catálogo o de un solo carácter no se da nunca por confirmado.
 _SHORT_FIELD_LABELS = {"sex": frozenset({"sexo", "sex", "genero"})}
 
-#: Campos que deben coincidir con una sola palabra impresa, sin unir varias.
-_SINGLE_WORD_FIELDS = frozenset({"id_number"})
+#: Letras que un formulario imprime como opciones del campo de sexo.
+_OPTION_LETTERS = frozenset({"m", "f", "x"})
+
+#: Campos que deben coincidir tal cual con un token impreso: ni se unen ni se les quitan
+#: separadores.
+_SINGLE_TOKEN_FIELDS = frozenset({"id_number"})
 
 
 class TextractOcr(OcrPort):
@@ -231,9 +235,11 @@ class BedrockLlm(LlmPort):
         El modelo no emite una confianza calibrada por campo, así que no se le pide: un valor
         impreso según el OCR vale 1,0 y el resto vale 0,0, de modo que la aplicación lo derive
         a revisión. Se ignoran diferencias de mayúsculas, diacríticos, espacios y separadores,
-        siempre sobre palabras completas. Los números y las fechas no se arman uniendo líneas,
-        el número de documento debe ser una sola palabra y los campos de catálogo corto (sexo)
-        exigen su etiqueta al lado. Un campo obligatorio sin valor también vale 0,0.
+        siempre sobre palabras completas. Los números y las fechas no se arman uniendo líneas.
+        El número de documento debe ser igual a un token impreso, con sus mismos separadores.
+        Los campos de catálogo corto (sexo) exigen ser lo que sigue a su etiqueta, y si no se
+        distingue de las opciones impresas del formulario valen 0,0. Un campo obligatorio sin
+        valor también vale 0,0.
 
         **Límite conocido:** el cruce confirma que el valor está impreso, no en qué campo lo
         está, y un texto impreso por un atacante también confirma. Sin MRZ no hay otro control
@@ -251,8 +257,8 @@ class BedrockLlm(LlmPort):
                 found = _date_in(lines, value)
             elif "enum" in rules or len("".join(_words(value))) == 1:
                 found = _labelled_in(lines, _SHORT_FIELD_LABELS.get(name, frozenset()), value)
-            elif name in _SINGLE_WORD_FIELDS:
-                found = "".join(_words(value)) in _words(ocr_text)
+            elif name in _SINGLE_TOKEN_FIELDS:
+                found = _token_in(ocr_text, value)
             else:
                 found = _value_in(lines, value)
             confidences[name] = 1.0 if found else 0.0
@@ -303,19 +309,47 @@ def _value_in(lines: Sequence[str], value: str) -> bool:
     return False
 
 
+def _token_in(text: str, value: str) -> bool:
+    """`True` si el valor es, completo y con sus separadores, un token del texto."""
+    tokens = {token.strip(".-/#*") for token in re.split(r"[\s:;,<|()]+", _plain(text))}
+    target = _plain(value).strip()
+    return bool(target) and target in tokens
+
+
 def _labelled_in(lines: Sequence[str], labels: frozenset[str], value: str) -> bool:
-    """`True` si el valor está junto a su etiqueta: en la misma línea o solo en la siguiente."""
+    """`True` si el valor es lo que sigue a su etiqueta, en la línea o en la siguiente.
+
+    Las opciones impresas (`M/F`) se saltan. Si tras el valor viene otra opción suelta
+    (`M F`), no se sabe cuál es el dato y no se confirma.
+    """
     target = _parts(value)
     if len(target) != 1:
         return False
-    previous: list[str] = []
+    chunks: list[list[str]] = []
+    ends: set[int] = set()
     for line in lines:
-        parts = _parts(line)
-        if parts == target and previous and set(previous) <= labels:
+        for chunk in re.split(r"[\s:]+", line):
+            if parts := _parts(chunk):
+                chunks.append(parts)
+        ends.add(len(chunks))
+
+    def _is_option(index: int) -> bool:
+        return index < len(chunks) and set(chunks[index]) <= _OPTION_LETTERS
+
+    for index, parts in enumerate(chunks):
+        if not set(parts) <= labels:
+            continue
+        label_line_end = min(end for end in ends if end > index)
+        position = index + 1
+        while position < len(chunks) and (
+            set(chunks[position]) <= labels or (len(chunks[position]) > 1 and _is_option(position))
+        ):
+            position += 1
+        if position >= len(chunks) or chunks[position] != target or _is_option(position + 1):
+            continue
+        # En la línea siguiente, el valor tiene que estar solo.
+        if position < label_line_end or (position == label_line_end and position + 1 in ends):
             return True
-        if any(a in labels and b == target[0] for a, b in itertools.pairwise(parts)):
-            return True
-        previous = parts
     return False
 
 
@@ -498,22 +532,32 @@ _REKOGNITION_THROTTLING_CODES = frozenset(
 )
 
 
+@dataclass(frozen=True, slots=True)
+class DocumentFaceMatchResult(FaceMatchResult):
+    """Resultado con la señal de revisión que el puerto todavía no tiene.
+
+    `partial_match` es `True` si algún rostro del documento coincide con la persona viva y
+    otro no: no es un rechazo limpio y debe verlo una persona.
+    """
+
+    partial_match: bool = False
+
+    def audit_summary(self) -> dict[str, object]:
+        return {**FaceMatchResult.audit_summary(self), "partial_match": self.partial_match}
+
+
 class RekognitionFaceMatch(FaceMatchPort):
-    """Comparación facial 1:1 con `CompareFaces` de Amazon Rekognition.
+    """Comparación facial con `CompareFaces` de Amazon Rekognition.
+
+    Compara la foto verificada de la prueba de vida con **todos** los rostros del anverso del
+    documento, en una sola llamada: la foto de la prueba de vida va como origen (el servicio
+    toma su rostro mayor) y el documento como destino. Solo hay coincidencia si el documento
+    tiene al menos un rostro y todos alcanzan el umbral; así, el rostro propio puesto junto
+    al documento de otra persona no basta. La similitud informada es la menor de ellas.
 
     Las imágenes van por referencia a S3, nunca como bytes. El depósito de cada una se
     resuelve por su clave, con la misma regla que `S3ObjectStorage`: **no** se usa
     `ref.bucket`.
-
-    `CompareFaces` toma el rostro **mayor** de su imagen de origen y enumera todos los de la
-    imagen destino, así que:
-
-    * **Contra el anverso del documento** (una llamada): el documento va como origen de la
-      llamada y la foto de la prueba de vida como destino. Decide el retrato principal (un
-      retrato «fantasma» más chico no se compara) y en la foto de la prueba de vida debe
-      haber exactamente un rostro.
-    * **Entre dos capturas faciales** (hasta dos llamadas): solo hay coincidencia con un
-      rostro en cada una; si la primera llamada daría coincidencia, se repite invertida.
 
     La calidad informada es la nitidez que devuelve el servicio, llevada a [0, 1]. Del rostro
     de la imagen de origen el servicio no la informa: queda en 0.
@@ -534,57 +578,60 @@ class RekognitionFaceMatch(FaceMatchPort):
         candidate: ObjectRef,
         *,
         threshold: float = 0.82,
-    ) -> FaceMatchResult:
+    ) -> DocumentFaceMatchResult:
+        """Exige una foto de prueba de vida y un anverso de documento, en cualquier orden."""
         # Con 0 o menos, un resultado sin rostro contaría como coincidencia.
         if not 0.0 < threshold <= 1.0:
             raise ConfigurationError(
                 "el umbral de comparación facial debe ser mayor que 0 y no superar 1",
                 variable="OG_FACE_MATCH_MIN_SIMILARITY",
             )
-        first = self._s3_object(tenant_id, reference)
-        second = self._s3_object(tenant_id, candidate)
-        quality_reference = quality_candidate = 0.0
-        if _is_document_front(candidate):
-            similarity, quality_reference = self._single_face(second, first)
-        elif _is_document_front(reference):
-            similarity, quality_candidate = self._single_face(first, second)
-        else:
-            similarity, quality_candidate = self._single_face(first, second)
-            if similarity is not None and similarity >= threshold:
-                reverse, quality_reference = self._single_face(second, first)
-                similarity = None if reverse is None else min(similarity, reverse)
-        return FaceMatchResult(
-            similarity=similarity or 0.0,
+        slots = (_slot_of(reference), _slot_of(candidate))
+        expected = {str(ArtifactSlot.LIVENESS_REFERENCE), str(ArtifactSlot.DOC_FRONT)}
+        if set(slots) != expected:
+            raise ValidationError(
+                "la comparación facial exige la foto de la prueba de vida y el anverso",
+                field="face_match",
+            )
+        liveness_first = slots[0] == str(ArtifactSlot.LIVENESS_REFERENCE)
+        liveness, document = (reference, candidate) if liveness_first else (candidate, reference)
+        faces, unmatched = self._compare_faces(
+            self._s3_object(tenant_id, liveness), self._s3_object(tenant_id, document)
+        )
+        similarities = [similarity for similarity, _ in faces] + [0.0] * unmatched
+        lowest = min(similarities, default=0.0)
+        matched = bool(similarities) and not unmatched and lowest >= threshold
+        quality = min((sharpness for _, sharpness in faces), default=0.0)
+        return DocumentFaceMatchResult(
+            similarity=lowest,
             threshold=threshold,
-            matched=similarity is not None and similarity >= threshold,
+            matched=matched,
             provider_id=self.PROVIDER_ID,
-            quality_reference=quality_reference,
-            quality_candidate=quality_candidate,
+            quality_reference=0.0 if liveness_first else quality,
+            quality_candidate=quality if liveness_first else 0.0,
+            partial_match=not matched and any(value >= threshold for value in similarities),
         )
 
     def assess_quality(self, tenant_id: TenantId, ref: ObjectRef) -> float:
         """Nitidez del rostro (imagen comparada consigo misma); 0 si no hay exactamente uno."""
         image = self._s3_object(tenant_id, ref)
-        return self._single_face(image, image)[1]
+        faces, unmatched = self._compare_faces(image, image)
+        return faces[0][1] if len(faces) == 1 and not unmatched else 0.0
 
     def _s3_object(self, tenant_id: TenantId, ref: ObjectRef) -> dict[str, Any]:
         self._storage._require_scope(tenant_id, ref.key)
         return {"S3Object": {"Bucket": self._storage._bucket_for_key(ref.key), "Name": ref.key}}
 
-    def _single_face(
+    def _compare_faces(
         self, source: Mapping[str, Any], target: Mapping[str, Any]
-    ) -> tuple[float | None, float]:
-        """`(similitud, calidad)` del único rostro del destino.
-
-        La similitud es `None` si el destino no tiene exactamente un rostro o si el servicio
-        no lo devolvió como coincidencia.
-        """
+    ) -> tuple[list[tuple[float, float]], int]:
+        """`(similitud, nitidez)` de cada rostro coincidente y cuántos no coincidieron."""
         try:
             response = client("rekognition", self._settings.region).compare_faces(
                 SourceImage=source,
                 TargetImage=target,
-                # Con 0 el servicio devuelve la similitud aunque sea baja: la aplicación la
-                # necesita para distinguir la banda gris.
+                # Con 0, `FaceMatches` trae los rostros del destino con su similitud, por baja
+                # que sea; el umbral se aplica aquí a cada uno.
                 SimilarityThreshold=0,
             )
         except Exception as exc:
@@ -600,24 +647,37 @@ class RekognitionFaceMatch(FaceMatchPort):
                 "Rekognition no pudo comparar las imágenes", provider_id=self.PROVIDER_ID
             ) from exc
 
-        matches = response.get("FaceMatches") or []
-        unmatched = response.get("UnmatchedFaces") or []
-        if len(matches) != 1 or unmatched:
-            return None, 0.0
-        similarity = matches[0].get("Similarity")
-        if not _is_percentage(similarity):
-            raise ProviderContractViolationError(
-                "Rekognition devolvió una similitud inválida", provider_id=self.PROVIDER_ID
-            )
-        sharpness = ((matches[0].get("Face") or {}).get("Quality") or {}).get("Sharpness")
-        quality = float(str(sharpness)) / 100.0 if _is_percentage(sharpness) else 0.0
-        return similarity / 100.0, quality
+        matches = self._face_list(response, "FaceMatches")
+        unmatched = self._face_list(response, "UnmatchedFaces")
+        return [self._matched_face(match) for match in matches], len(unmatched)
+
+    def _face_list(self, response: Any, name: str) -> list[Mapping[str, Any]]:
+        faces = response.get(name, []) if isinstance(response, Mapping) else None
+        if not isinstance(faces, list) or not all(isinstance(face, Mapping) for face in faces):
+            raise self._broken_contract()
+        return faces
+
+    def _matched_face(self, match: Mapping[str, Any]) -> tuple[float, float]:
+        similarity = match.get("Similarity")
+        face = match.get("Face", {})
+        quality = face.get("Quality", {}) if isinstance(face, Mapping) else None
+        if not _is_percentage(similarity) or not isinstance(quality, Mapping):
+            raise self._broken_contract()
+        sharpness = quality.get("Sharpness", 0.0)
+        return (
+            float(str(similarity)) / 100.0,
+            float(str(sharpness)) / 100.0 if _is_percentage(sharpness) else 0.0,
+        )
+
+    def _broken_contract(self) -> ProviderContractViolationError:
+        return ProviderContractViolationError(
+            "Rekognition devolvió una respuesta inválida", provider_id=self.PROVIDER_ID
+        )
 
 
-def _is_document_front(ref: ObjectRef) -> bool:
-    """`True` si la clave es la del anverso del documento (mismo criterio que el depósito)."""
-    slot = ref.key.rstrip("/").rsplit("/", 1)[-1].split("-", 1)[0]
-    return slot == str(ArtifactSlot.DOC_FRONT)
+def _slot_of(ref: ObjectRef) -> str:
+    """Ranura según el último segmento de la clave (mismo criterio que el depósito)."""
+    return ref.key.rstrip("/").rsplit("/", 1)[-1].split("-", 1)[0]
 
 
 def _is_percentage(value: Any) -> bool:
@@ -630,4 +690,10 @@ def _is_percentage(value: Any) -> bool:
     )
 
 
-__all__ = ["BedrockLlm", "RekognitionFaceMatch", "RekognitionLiveness", "TextractOcr"]
+__all__ = [
+    "BedrockLlm",
+    "DocumentFaceMatchResult",
+    "RekognitionFaceMatch",
+    "RekognitionLiveness",
+    "TextractOcr",
+]
