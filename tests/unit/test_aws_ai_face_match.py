@@ -2,22 +2,27 @@
 
 from __future__ import annotations
 
+import hashlib
+import io
 from typing import Any
 
 import pytest
 
 from onboarding_generico.adapters.aws import ai
-from onboarding_generico.adapters.aws.ai import RekognitionFaceMatch
+from onboarding_generico.adapters.aws.ai import DocumentFace, RekognitionFaceMatch
 from onboarding_generico.config import Settings
 from onboarding_generico.domain.value_objects import ObjectRef, TenantId
 from onboarding_generico.errors import (
     ConfigurationError,
+    IntegrityError,
+    ObjectNotFoundError,
     ProviderContractViolationError,
     ProviderThrottledError,
     ProviderUnavailableError,
     TenantIsolationError,
     ValidationError,
 )
+from onboarding_generico.ports.ocr import BoundingBox
 
 TENANT = TenantId("acme")
 SETTINGS = Settings(artifact_bucket="documentos", biometrics_bucket="biometria")
@@ -25,7 +30,12 @@ SETTINGS = Settings(artifact_bucket="documentos", biometrics_bucket="biometria")
 
 def _ref(key: str) -> ObjectRef:
     # El depósito declarado es a propósito erróneo: el adaptador debe resolverlo por la clave.
-    return ObjectRef(uri=f"s3://otro/{key}", bucket="otro", key=key, sha256="0" * 64)
+    digest = hashlib.sha256(_content(key)).hexdigest()
+    return ObjectRef(uri=f"s3://otro/{key}", bucket="otro", key=key, sha256=digest)
+
+
+def _content(key: str) -> bytes:
+    return f"contenido sintetico de {key}".encode()
 
 
 REFERENCE = _ref("tenants/acme/sessions/s/LIVENESS_REFERENCE-ab")
@@ -41,21 +51,38 @@ class _ServiceError(Exception):
         self.response = {"Error": {"Code": code}}
 
 
+BOX = {"Left": 0.1, "Top": 0.2, "Width": 0.3, "Height": 0.4}
+
+
 def _face(similarity: Any, sharpness: float = 80.0) -> dict[str, Any]:
-    return {"Similarity": similarity, "Face": {"Quality": {"Sharpness": sharpness}}}
+    face = {"Quality": {"Sharpness": sharpness}, "BoundingBox": BOX}
+    return {"Similarity": similarity, "Face": face}
 
 
 def _response(*similarities: Any, unmatched: int = 0) -> dict[str, Any]:
     return {
         "FaceMatches": [_face(value) for value in similarities],
-        "UnmatchedFaces": [{}] * unmatched,
+        "UnmatchedFaces": [{"BoundingBox": BOX}] * unmatched,
     }
 
 
-class _FakeRekognition:
+class _FakeAws:
+    """Hace de S3 y de Rekognition."""
+
     def __init__(self, *outcomes: Any) -> None:
         self.outcomes = list(outcomes)
         self.calls: list[dict[str, Any]] = []
+        self.version: str | None = "v1"
+        self.replaced: set[str] = set()
+        self.reads: list[tuple[str, str, str]] = []
+
+    def head_object(self, **kwargs: Any) -> dict[str, Any]:
+        return {"VersionId": self.version} if self.version is not None else {}
+
+    def get_object(self, *, Bucket: str, Key: str, VersionId: str) -> dict[str, Any]:  # noqa: N803
+        self.reads.append((Bucket, Key, VersionId))
+        data = b"otra imagen" if Key in self.replaced else _content(Key)
+        return {"Body": io.BytesIO(data)}
 
     def compare_faces(self, **kwargs: Any) -> dict[str, Any]:
         self.calls.append(kwargs)
@@ -65,8 +92,8 @@ class _FakeRekognition:
         return outcome
 
 
-def _install(monkeypatch: pytest.MonkeyPatch, *outcomes: Any) -> _FakeRekognition:
-    fake = _FakeRekognition(*outcomes)
+def _install(monkeypatch: pytest.MonkeyPatch, *outcomes: Any) -> _FakeAws:
+    fake = _FakeAws(*outcomes)
     monkeypatch.setattr(ai, "client", lambda service, region: fake)
     return fake
 
@@ -87,8 +114,12 @@ def test_one_call_with_the_liveness_photo_as_source(
     assert result.similarity == pytest.approx(0.91)  # la menor entre los rostros
     assert fake.calls == [
         {
-            "SourceImage": {"S3Object": {"Bucket": "biometria", "Name": REFERENCE.key}},
-            "TargetImage": {"S3Object": {"Bucket": "documentos", "Name": FRONT.key}},
+            "SourceImage": {
+                "S3Object": {"Bucket": "biometria", "Name": REFERENCE.key, "Version": "v1"}
+            },
+            "TargetImage": {
+                "S3Object": {"Bucket": "documentos", "Name": FRONT.key, "Version": "v1"}
+            },
             "SimilarityThreshold": 0,
         }
     ]
@@ -161,9 +192,13 @@ def test_an_invalid_threshold_fails_before_calling(
             _response(99.0, value)
             for value in (float("nan"), float("inf"), float("-inf"), None, "99", True, -1.0, 100.5)
         ),
-        {"FaceMatches": [None]},
+        {"FaceMatches": [None], "UnmatchedFaces": []},
+        {"FaceMatches": [_face(99.0)]},
+        {"UnmatchedFaces": []},
+        {"FaceMatches": [{"Similarity": 99.0, "Face": {}}], "UnmatchedFaces": []},
+        {"FaceMatches": [], "UnmatchedFaces": [{"BoundingBox": {**BOX, "Left": float("nan")}}]},
         {"FaceMatches": None},
-        {"FaceMatches": [{"Similarity": 99.0, "Face": "x"}]},
+        {"FaceMatches": [{"Similarity": 99.0, "Face": "x"}], "UnmatchedFaces": []},
         {"FaceMatches": [_face(99.0)], "UnmatchedFaces": [None]},
         None,
     ],
@@ -205,3 +240,61 @@ def test_another_tenants_object_is_rejected_before_calling(monkeypatch: pytest.M
 def test_quality_of_a_single_face(monkeypatch: pytest.MonkeyPatch) -> None:
     _install(monkeypatch, _response(100.0))
     assert RekognitionFaceMatch(SETTINGS).assess_quality(TENANT, SELFIE) == pytest.approx(0.8)
+
+
+def test_the_compared_version_is_the_verified_one(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = _install(monkeypatch, _response(99.0))
+    _compare()
+    assert fake.reads == [("biometria", REFERENCE.key, "v1"), ("documentos", FRONT.key, "v1")]
+
+
+@pytest.mark.parametrize("replaced", [REFERENCE.key, FRONT.key])
+def test_a_replaced_image_is_never_compared(monkeypatch: pytest.MonkeyPatch, replaced: str) -> None:
+    fake = _install(monkeypatch)
+    fake.replaced.add(replaced)
+    with pytest.raises(IntegrityError):
+        _compare()
+    assert fake.calls == []
+
+
+@pytest.mark.parametrize("version", [None, "null"])
+def test_without_a_version_nothing_is_compared(
+    monkeypatch: pytest.MonkeyPatch, version: str | None
+) -> None:
+    fake = _install(monkeypatch)
+    fake.version = version
+    with pytest.raises(IntegrityError):
+        _compare()
+    assert fake.calls == []
+
+
+def test_a_missing_object_is_reported(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = _install(monkeypatch)
+    monkeypatch.setattr(fake, "head_object", lambda **kwargs: {}["no existe"])
+    with pytest.raises(ObjectNotFoundError):
+        _compare()
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "tenants/acme/sessions/OTHER/DOC_FRONT",
+        "tenants/acme/DOC_FRONT",
+        "tenants/acme/x/s/DOC_FRONT",
+    ],
+)
+def test_both_images_must_belong_to_the_same_session(
+    monkeypatch: pytest.MonkeyPatch, key: str
+) -> None:
+    fake = _install(monkeypatch)
+    with pytest.raises(ValidationError):
+        _compare(candidate=_ref(key))
+    assert fake.calls == [] and fake.reads == []
+
+
+def test_the_boxes_of_the_document_faces_are_returned(monkeypatch: pytest.MonkeyPatch) -> None:
+    _install(monkeypatch, _response(99.0, unmatched=1))
+    result = _compare()
+    box = BoundingBox(left=0.1, top=0.2, width=0.3, height=0.4)
+    assert result.target_faces == (DocumentFace(box, 0.99), DocumentFace(box, None))
+    assert "target_faces" not in result.audit_summary()
