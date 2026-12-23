@@ -477,12 +477,12 @@ class SubmitDocument:
     def _persist(
         self, session: OnboardingSession, stored_version: int, audit: PendingAudit
     ) -> None:
-        """Persiste el agregado tras la cadena de pasos y, solo entonces, audita.
+        """Persiste el agregado tras la cadena de pasos junto con su auditoría.
 
-        Los eventos de los pasos se acumulan en `audit` y se escriben después del
-        guardado: si este falla (por ejemplo `ConcurrencyError`), la auditoría no
-        queda con evidencias que nunca se guardaron. Si falla la escritura de la
-        auditoría, el error se propaga.
+        Los eventos de los pasos se acumulan en `audit` y se escriben junto con la
+        sesión en un solo acto (`commit`): si falla el guardado (por ejemplo
+        `ConcurrencyError`) no queda auditoría de evidencias que nunca se guardaron, y si
+        falla la escritura de la auditoría la sesión tampoco queda guardada.
 
         `stored_version` es la versión guardada al registrar el artefacto: el
         agregado avanzó varias versiones en memoria, pero si otro escritor
@@ -490,8 +490,7 @@ class SubmitDocument:
         mientras corrían OCR y extracción, esta copia es vieja y guardarla sin
         control revertiría su cambio (`consumed` volvería a `False`).
         """
-        self._c.sessions.save(session, expected_version=stored_version)
-        audit.flush()
+        audit.commit(session, expected_version=stored_version)
 
     def _audit_step(
         self,

@@ -327,3 +327,142 @@ def test_foreign_document_is_never_interpreted(
     table.items[key]["aggregate"] = json.dumps(doc)
     with pytest.raises(TenantIsolationError):
         repo.find(TENANT, session.session_id)
+
+
+# ----------------------------------------------------------------------------
+# Guardado atómico de sesión y auditoría (`TransactWriteItems`)
+# ----------------------------------------------------------------------------
+
+
+def _plain(typed: dict[str, Any]) -> dict[str, Any]:
+    """Deshace el formato de bajo nivel: falla si algún valor no viene tipado."""
+    out: dict[str, Any] = {}
+    for name, value in typed.items():
+        ((kind, raw),) = value.items()
+        out[name] = int(raw) if kind == "N" else raw
+    return out
+
+
+class _FakeLowLevelClient:
+    """Cliente de bajo nivel: valida todas las condiciones y aplica todo o nada."""
+
+    def __init__(self, table: _FakeTable) -> None:
+        self.table = table
+        self.calls: list[list[dict[str, Any]]] = []
+
+    def transact_write_items(self, *, TransactItems: list[dict[str, Any]]) -> dict[str, Any]:  # noqa: N803
+        self.calls.append(TransactItems)
+        codes: list[str] = []
+        puts: list[dict[str, Any]] = []
+        for entry in TransactItems:
+            put = entry["Put"]
+            item = _plain(put["Item"])
+            current = self.table.items.get((item["PK"], item["SK"]))
+            cond = put.get("ConditionExpression")
+            failed = False
+            if cond == "attribute_not_exists(SK)":
+                failed = current is not None
+            elif cond is not None:
+                assert cond == "#v = :v"
+                name = put["ExpressionAttributeNames"]["#v"]
+                values = _plain(put["ExpressionAttributeValues"])
+                failed = current is None or current[name] != values[":v"]
+            codes.append("ConditionalCheckFailed" if failed else "None")
+            puts.append(item)
+        if "ConditionalCheckFailed" in codes:
+            error = _ClientError("TransactionCanceledException")
+            error.response["CancellationReasons"] = [{"Code": c} for c in codes]
+            raise error
+        for item in puts:
+            self.table.items[(item["PK"], item["SK"])] = item
+        return {}
+
+
+@pytest.fixture()
+def low_level(monkeypatch: pytest.MonkeyPatch, table: _FakeTable) -> _FakeLowLevelClient:
+    fake = _FakeLowLevelClient(table)
+    monkeypatch.setattr(persistence, "client", lambda service, region: fake)
+    return fake
+
+
+def test_save_with_audit_writes_header_first_and_one_put_per_event(
+    repo: DynamoDbSessionRepository, table: _FakeTable, low_level: _FakeLowLevelClient
+) -> None:
+    session = _session()
+    events = _chain(session.session_id.value, n=2)
+    repo.save_with_audit(session, events, expected_version=0)
+    (items,) = low_level.calls
+    assert [e["Put"]["Item"]["SK"]["S"] for e in items] == [
+        f"SESSION#{session.session_id.value}",
+        f"AUDIT#{session.session_id.value}#0000000000",
+        f"AUDIT#{session.session_id.value}#0000000001",
+    ]
+    assert items[0]["Put"]["ConditionExpression"] == "attribute_not_exists(SK)"
+    assert all(e["Put"]["ConditionExpression"] == "attribute_not_exists(SK)" for e in items[1:])
+    assert repo.find(TENANT, session.session_id) == session
+    trail = repo.audit_trail(TENANT, session.session_id)
+    verify_chain(trail)
+    assert trail == tuple(events)
+
+
+def test_save_with_audit_version_condition_uses_the_alias(
+    repo: DynamoDbSessionRepository, low_level: _FakeLowLevelClient
+) -> None:
+    session = _session()
+    repo.save(session, expected_version=0)
+    advanced = session.start_step("liveness", persistence.ProviderRef("p", "1"))
+    repo.save_with_audit(
+        advanced, _chain(session.session_id.value, n=1), expected_version=session.version
+    )
+    header = low_level.calls[0][0]["Put"]
+    assert header["ConditionExpression"] == "#v = :v"
+    assert header["ExpressionAttributeNames"] == {"#v": "version"}
+    assert header["ExpressionAttributeValues"] == {":v": {"N": str(session.version)}}
+
+
+def test_cancellation_at_position_zero_is_a_concurrency_error_and_writes_nothing(
+    repo: DynamoDbSessionRepository, table: _FakeTable, low_level: _FakeLowLevelClient
+) -> None:
+    session = _session()
+    repo.save(session, expected_version=0)
+    before = dict(table.items)
+    advanced = session.start_step("liveness", persistence.ProviderRef("p", "1"))
+    with pytest.raises(ConcurrencyError) as caught:
+        repo.save_with_audit(advanced, _chain(session.session_id.value, n=2), expected_version=99)
+    assert not isinstance(caught.value, AuditSequenceConflictError)
+    assert table.items == before
+
+
+def test_cancellation_at_position_one_is_an_audit_sequence_conflict_and_writes_nothing(
+    repo: DynamoDbSessionRepository, table: _FakeTable, low_level: _FakeLowLevelClient
+) -> None:
+    session = _session()
+    repo.save(session, expected_version=0)
+    events = _chain(session.session_id.value, n=2)
+    repo.append_audit_event(events[0])  # otro escritor ocupó la secuencia 0
+    before = dict(table.items)
+    advanced = session.start_step("liveness", persistence.ProviderRef("p", "1"))
+    with pytest.raises(AuditSequenceConflictError):
+        repo.save_with_audit(advanced, events, expected_version=session.version)
+    assert table.items == before
+    assert repo.get(TENANT, session.session_id) == session
+
+
+def test_save_with_audit_without_events_is_a_plain_save(
+    repo: DynamoDbSessionRepository, table: _FakeTable, low_level: _FakeLowLevelClient
+) -> None:
+    session = _session()
+    repo.save_with_audit(session, (), expected_version=0)
+    assert low_level.calls == []
+    assert repo.find(TENANT, session.session_id) == session
+
+
+def test_more_than_99_events_is_a_validation_error(
+    repo: DynamoDbSessionRepository, table: _FakeTable, low_level: _FakeLowLevelClient
+) -> None:
+    session = _session()
+    with pytest.raises(ValidationError):
+        repo.save_with_audit(session, _chain(session.session_id.value, n=100))
+    assert table.items == {} and low_level.calls == []
+    repo.save_with_audit(session, _chain(session.session_id.value, n=99))
+    assert len(low_level.calls[0]) == 100

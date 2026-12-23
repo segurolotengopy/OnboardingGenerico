@@ -1243,6 +1243,13 @@ class _FailingSave:
             raise RuntimeError("fallo de guardado simulado")
         return self._real.save(*args, **kwargs)
 
+    def save_with_audit(self, *args: Any, **kwargs: Any) -> Any:
+        """El guardado final es atómico con su auditoría: cuenta igual que un `save`."""
+        self.calls += 1
+        if self.calls == self._fail_on:
+            raise RuntimeError("fallo de guardado simulado")
+        return self._real.save_with_audit(*args, **kwargs)
+
     def __getattr__(self, name: str) -> Any:
         return getattr(self._real, name)
 
@@ -1673,8 +1680,7 @@ def test_a_decision_between_the_save_and_its_audit_keeps_the_chain_valid(
     class _Interleaved:
         fired = False
 
-        def save(self, session: Any, **kwargs: Any) -> Any:
-            saved = real.save(session, **kwargs)
+        def _fire(self, session: Any) -> None:
             if not self.fired and len(session.evidences) >= 3:
                 self.fired = True
                 object.__setattr__(container, "sessions", real)
@@ -1682,6 +1688,15 @@ def test_a_decision_between_the_save_and_its_audit_keeps_the_chain_valid(
                     _resolve(container, tenant, session_id)
                 finally:
                     object.__setattr__(container, "sessions", self)
+
+        def save(self, session: Any, **kwargs: Any) -> Any:
+            saved = real.save(session, **kwargs)
+            self._fire(session)
+            return saved
+
+        def save_with_audit(self, session: Any, events: Any, **kwargs: Any) -> Any:
+            saved = real.save_with_audit(session, events, **kwargs)
+            self._fire(session)
             return saved
 
         def __getattr__(self, name: str) -> Any:
@@ -1935,9 +1950,25 @@ def test_a_selfie_when_the_liveness_step_is_unreachable_says_so_without_consumin
     assert stored.attributes["liveness"]["consumed"] is False
 
 
-def test_a_failed_audit_after_the_final_save_does_not_void_the_saved_attempt(
+class _CommitAuditDown:
+    """Hace fallar la escritura atómica de sesión y auditoría cuando lleva eventos de pasos."""
+
+    def __init__(self, real: Any) -> None:
+        self._real = real
+
+    def save_with_audit(self, session: Any, events: Any, **kwargs: Any) -> Any:
+        if any(str(e.event_type) == "STEP_COMPLETED" for e in events):
+            raise OSError("auditoría caída")
+        return self._real.save_with_audit(session, events, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._real, name)
+
+
+def test_a_failed_audit_at_the_final_commit_leaves_the_session_unsaved_and_frees_the_attempt(
     container: Container, tenant: TenantId, upload: Any
 ) -> None:
+    """Sesión y auditoría son un solo acto: sin auditoría no hay resultado guardado."""
     session_id = _start(container).session_id
     _submit_document(container, tenant, upload, session_id)
     started = _start_liveness(container, tenant, session_id)
@@ -1945,23 +1976,38 @@ def test_a_failed_audit_after_the_final_save_does_not_void_the_saved_attempt(
     container.liveness.script(started.provider_session_id, score=0.97, audited_image=photo)
     command = _selfie_command(container, tenant, upload, session_id, started.provider_session_id)
     real = container.sessions
-
-    class _StepAuditDown:
-        def append_audit_event(self, event: Any) -> Any:
-            if str(event.event_type) == "STEP_COMPLETED":
-                raise OSError("auditoría caída")
-            return real.append_audit_event(event)
-
-        def __getattr__(self, name: str) -> Any:
-            return getattr(real, name)
-
-    object.__setattr__(container, "sessions", _StepAuditDown())
+    object.__setattr__(container, "sessions", _CommitAuditDown(real))
     try:
         with pytest.raises(OSError, match="auditoría caída"):
             SubmitSelfie(container).execute(command)
     finally:
         object.__setattr__(container, "sessions", real)
     stored = container.sessions.get(tenant, SessionId(session_id))
-    assert stored.step("liveness_check").state is StepState.SUCCEEDED
+    assert stored.step("liveness_check").state is not StepState.SUCCEEDED
+    # Nada se guardó y no hubo rechazo: la persona puede repetir la prueba.
+    assert stored.attributes["liveness"].get("released") is True
+    assert len(_events(container, tenant, session_id, "LIVENESS_ATTEMPT_VOID")) == 1
+    verify_chain(container.sessions.audit_trail(tenant, SessionId(session_id)))
+
+
+def test_a_rejection_whose_audit_fails_stays_consumed_and_cannot_be_repeated(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id)
+    started = _start_liveness(container, tenant, session_id)
+    container.liveness.script(started.provider_session_id, score=0.10)
+    command = _selfie_command(container, tenant, upload, session_id, started.provider_session_id)
+    real = container.sessions
+    object.__setattr__(container, "sessions", _CommitAuditDown(real))
+    try:
+        with pytest.raises(OSError, match="auditoría caída"):
+            SubmitSelfie(container).execute(command)
+    finally:
+        object.__setattr__(container, "sessions", real)
+    stored = container.sessions.get(tenant, SessionId(session_id))
+    assert stored.attributes["liveness"]["consumed"] is True
     assert stored.attributes["liveness"].get("released") is not True
     assert _events(container, tenant, session_id, "LIVENESS_ATTEMPT_VOID") == []
+    with pytest.raises(ValidationError):
+        SubmitSelfie(container).execute(command)

@@ -148,6 +148,7 @@ class _FakeTransaction:
     def __init__(self, db: _FakeFirestore) -> None:
         self._db = db
         self.writes: list[tuple[_Ref, dict[str, Any]]] = []
+        self.created: set[str] = set()
 
     def note_read(self) -> None:
         # Regla de Firestore: todas las lecturas van antes de cualquier escritura.
@@ -155,6 +156,10 @@ class _FakeTransaction:
 
     def set(self, ref: _Ref, data: dict[str, Any], **kwargs: Any) -> None:
         assert not kwargs, "no se admite merge"
+        self.writes.append((ref, data))
+
+    def create(self, ref: _Ref, data: dict[str, Any]) -> None:
+        self.created.add(ref.path)
         self.writes.append((ref, data))
 
 
@@ -178,6 +183,7 @@ class _FakeFirestore:
             attempts += 1
             self.runs += 1
             tx.writes = []
+            tx.created = set()
             fn(tx)
             if self.always_abort and attempts >= 3:
                 error = ValueError("exceeded 3 attempts")
@@ -186,6 +192,8 @@ class _FakeFirestore:
             if self.abort_times > 0 or self.always_abort:
                 self.abort_times = max(0, self.abort_times - 1)
                 continue
+            if any(path in self.docs for path in tx.created):
+                raise AlreadyExists("create sobre un documento existente")  # al confirmar
             for ref, data in tx.writes:
                 self.docs[ref.path] = copy.deepcopy(data)
             return
@@ -493,3 +501,57 @@ def test_presign_get_rejects_foreign_objects(
     with pytest.raises(TenantIsolationError):
         store.presign_get(ACME, foreign)
     assert bucket.signed == ["tenants/acme/s1/doc"]
+
+
+# ----------------------------------------------------------------------------
+# Guardado atómico de sesión y auditoría
+# ----------------------------------------------------------------------------
+
+
+def _session_chain(session: OnboardingSession, count: int) -> list[Any]:
+    chain = AuditChain(session.tenant_id.value, session.session_id.value)
+    for i in range(count):
+        chain.append(EventType.SESSION_CREATED, actor=f"a{i}", attributes={"n": i})
+    return list(chain.events)
+
+
+def test_save_with_audit_is_one_transaction_with_reads_before_writes(
+    repo: FirestoreSessionRepository, db: _FakeFirestore
+) -> None:
+    session = _session()
+    events = _session_chain(session, 2)
+    repo.save_with_audit(session, events, expected_version=0)
+    assert db.runs == 1
+    sid = session.session_id.value
+    assert f"tenants/acme/audit/{sid}-000000" in db.docs
+    assert f"tenants/acme/audit/{sid}-000001" in db.docs
+    assert repo.find(ACME, session.session_id) == session
+    assert repo.audit_trail(ACME, session.session_id) == tuple(events)
+
+
+def test_save_with_audit_transaction_is_retried_and_remains_pure(
+    repo: FirestoreSessionRepository, db: _FakeFirestore
+) -> None:
+    session = _session()
+    db.abort_times = 2
+    repo.save_with_audit(session, _session_chain(session, 1), expected_version=0)
+    assert db.runs == 3
+    assert len(repo.audit_trail(ACME, session.session_id)) == 1
+
+
+def test_save_with_audit_conflict_writes_nothing(
+    repo: FirestoreSessionRepository, db: _FakeFirestore
+) -> None:
+    session = _session()
+    events = _session_chain(session, 2)
+    repo.save(session, expected_version=0)
+    repo.append_audit_event(events[1])  # otro escritor ocupó la secuencia 1
+    before = copy.deepcopy(db.docs)
+    advanced = session.start_step("liveness", persistence.ProviderRef("p", "1"))
+    with pytest.raises(AuditSequenceConflictError):
+        repo.save_with_audit(advanced, events, expected_version=session.version)
+    assert db.docs == before
+    with pytest.raises(ConcurrencyError) as caught:
+        repo.save_with_audit(advanced, [], expected_version=99)
+    assert not isinstance(caught.value, AuditSequenceConflictError)
+    assert db.docs == before

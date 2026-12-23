@@ -69,6 +69,57 @@ from ._client import client, resource
 MAX_AGGREGATE_BYTES: Final[int] = 350_000
 
 
+#: `TransactWriteItems` admite 100 operaciones: una es la cabecera de la sesión.
+MAX_AUDIT_EVENTS_PER_TRANSACTION: Final[int] = 99
+
+
+def _version_condition(expected_version: int | None) -> dict[str, Any]:
+    """Condición del bloqueo optimista sobre la cabecera (`version` es palabra reservada)."""
+    if expected_version is None:
+        return {}
+    if expected_version == 0:
+        return {"ConditionExpression": "attribute_not_exists(SK)"}
+    return {
+        "ConditionExpression": "#v = :v",
+        "ExpressionAttributeNames": {"#v": "version"},
+        "ExpressionAttributeValues": {":v": expected_version},
+    }
+
+
+def _typed_value(value: Any) -> dict[str, Any]:
+    """Valor en el formato de bajo nivel de DynamoDB (el recurso de alto nivel no aplica)."""
+    if value is None:
+        return {"NULL": True}
+    if isinstance(value, bool):
+        return {"BOOL": value}
+    if isinstance(value, int):
+        return {"N": str(value)}
+    if isinstance(value, str):
+        return {"S": value}
+    raise TypeError(f"tipo no admitido en un ítem de DynamoDB: {type(value).__name__}")
+
+
+def _typed(item: Mapping[str, Any]) -> dict[str, Any]:
+    return {name: _typed_value(value) for name, value in item.items()}
+
+
+def _typed_condition(condition: Mapping[str, Any]) -> dict[str, Any]:
+    out = dict(condition)
+    if "ExpressionAttributeValues" in out:
+        out["ExpressionAttributeValues"] = _typed(out["ExpressionAttributeValues"])
+    return out
+
+
+def _cancellation_codes(exc: Exception) -> list[str]:
+    """Razones de cancelación de una transacción, una por operación y en su orden."""
+    response = getattr(exc, "response", None)
+    if isinstance(response, Mapping):
+        reasons = response.get("CancellationReasons")
+        if isinstance(reasons, Sequence):
+            return [str(r.get("Code", "")) if isinstance(r, Mapping) else "" for r in reasons]
+    return []
+
+
 def _pk(tenant_id: TenantId) -> str:
     """Clave de partición del dominio. **Nunca lleva PII.**"""
     return f"TENANT#{tenant_id.value}"
@@ -144,6 +195,19 @@ class DynamoDbSessionRepository(SessionRepository):
         solo claves e índices. `expires_at` **no** se escribe: es el atributo de TTL de la
         tabla y un ítem de expediente nunca debe expirar solo.
         """
+        item = self._session_item(session)
+        kwargs: dict[str, Any] = {"Item": item, **_version_condition(expected_version)}
+        try:
+            self._table().put_item(**kwargs)
+        except Exception as exc:
+            if _error_code(exc) == "ConditionalCheckFailedException":
+                raise ConcurrencyError("otro escritor avanzó la versión de la sesión") from exc
+            raise
+        return session
+
+    @staticmethod
+    def _session_item(session: OnboardingSession) -> dict[str, Any]:
+        """Ítem de la cabecera: claves, columnas de consulta y el agregado en texto."""
         document = session_to_document(session)
         aggregate = json.dumps(document, separators=(",", ":"), sort_keys=True)
         if len(aggregate.encode("utf-8")) > MAX_AGGREGATE_BYTES:
@@ -169,20 +233,68 @@ class DynamoDbSessionRepository(SessionRepository):
         if session.external_ref:
             item["GSI2PK"] = f"TENANT#{tenant}#EXTREF"
             item["GSI2SK"] = session.external_ref
+        return item
 
-        kwargs: dict[str, Any] = {"Item": item}
-        if expected_version is not None:
-            if expected_version == 0:
-                kwargs["ConditionExpression"] = "attribute_not_exists(SK)"
-            else:
-                kwargs["ConditionExpression"] = "#v = :v"
-                kwargs["ExpressionAttributeNames"] = {"#v": "version"}
-                kwargs["ExpressionAttributeValues"] = {":v": expected_version}
+    @staticmethod
+    def _audit_item(event: AuditEvent) -> dict[str, Any]:
+        return {
+            **audit_event_to_document(event),
+            "PK": f"TENANT#{event.tenant_id}",
+            "SK": f"AUDIT#{event.session_id}#{event.sequence:010d}",
+        }
+
+    def save_with_audit(
+        self,
+        session: OnboardingSession,
+        events: Sequence[AuditEvent],
+        *,
+        expected_version: int | None = None,
+    ) -> OnboardingSession:
+        """Guarda la sesión y sus eventos en una sola transacción (todo o nada).
+
+        La cabecera va en la posición 0 con su condición de versión y cada evento en
+        su propia posición, con `attribute_not_exists(SK)`. Al cancelarse, la razón
+        de la posición 0 es un conflicto de versión; la de cualquier otra, una
+        secuencia ya ocupada. Sin eventos equivale a `save`.
+        """
+        if not events:
+            return self.save(session, expected_version=expected_version)
+        if len(events) > MAX_AUDIT_EVENTS_PER_TRANSACTION:
+            raise ValidationError(
+                "demasiados eventos de auditoría para una sola transacción",
+                field="events",
+                max_events=MAX_AUDIT_EVENTS_PER_TRANSACTION,
+            )
+        header: dict[str, Any] = {
+            "TableName": self._table_name,
+            "Item": _typed(self._session_item(session)),
+            **_typed_condition(_version_condition(expected_version)),
+        }
+        items: list[dict[str, Any]] = [{"Put": header}]
+        for event in events:
+            items.append(
+                {
+                    "Put": {
+                        "TableName": self._table_name,
+                        "Item": _typed(self._audit_item(event)),
+                        "ConditionExpression": "attribute_not_exists(SK)",
+                    }
+                }
+            )
         try:
-            self._table().put_item(**kwargs)
+            client("dynamodb", self._settings.region).transact_write_items(TransactItems=items)
         except Exception as exc:
-            if _error_code(exc) == "ConditionalCheckFailedException":
+            if _error_code(exc) != "TransactionCanceledException":
+                raise
+            reasons = _cancellation_codes(exc)
+            if reasons and reasons[0] == "ConditionalCheckFailed":
                 raise ConcurrencyError("otro escritor avanzó la versión de la sesión") from exc
+            if "ConditionalCheckFailed" in reasons[1:]:
+                position = reasons.index("ConditionalCheckFailed", 1)
+                raise AuditSequenceConflictError(
+                    "otro escritor ya ocupó esa secuencia de auditoría",
+                    sequence=events[position - 1].sequence,
+                ) from exc
             raise
         return session
 
@@ -262,11 +374,7 @@ class DynamoDbSessionRepository(SessionRepository):
         secuencia chocan en la misma clave y el perdedor recibe
         `AuditSequenceConflictError`, en vez de crear un eslabón bifurcado.
         """
-        item: dict[str, Any] = {
-            **audit_event_to_document(event),
-            "PK": f"TENANT#{event.tenant_id}",
-            "SK": f"AUDIT#{event.session_id}#{event.sequence:010d}",
-        }
+        item = self._audit_item(event)
         try:
             self._table().put_item(Item=item, ConditionExpression="attribute_not_exists(SK)")
         except Exception as exc:
