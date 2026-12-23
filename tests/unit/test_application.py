@@ -2845,7 +2845,7 @@ def test_a_partial_match_goes_to_review(
     decision = _resolve(container, tenant, session_id)
     assert decision.state == str(SessionState.PENDING_REVIEW)
     codes = {r["code"] for r in decision.reasons}
-    assert "FACE_PORTRAIT_UNCONFIRMED" in codes and "FACE_NO_MATCH" not in codes
+    assert "FACE_PARTIAL_MATCH" in codes and "FACE_NO_MATCH" not in codes
 
 
 def _blurry_front(
@@ -2916,6 +2916,15 @@ _GHOST = BoundingBox(0.70, 0.30, 0.05, 0.07)
 _FAR = BoundingBox(0.02, 0.75, 0.15, 0.20)
 
 
+_REASON_BY_CHECK = {
+    "OUTSIDE": "FACE_PORTRAIT_OUTSIDE",
+    "NO_PORTRAIT": "FACE_PORTRAIT_NOT_FOUND",
+    "NO_GEOMETRY": "FACE_PORTRAIT_NO_GEOMETRY",
+    "IMPLAUSIBLE_SIZE": "FACE_PORTRAIT_IMPLAUSIBLE_SIZE",
+    "INSIDE": "FACE_PORTRAIT_UNCONFIRMED",
+}
+
+
 def _selfie_on_scripted_faces(
     container: Container,
     tenant: TenantId,
@@ -2968,7 +2977,16 @@ def test_an_unconfirmed_portrait_goes_to_review(
     decision = _resolve(container, tenant, session_id)
     assert decision.state == str(SessionState.PENDING_REVIEW)
     assert decision.review_case_id is not None
-    assert "FACE_PORTRAIT_UNCONFIRMED" in {r["code"] for r in decision.reasons}
+    codes = {r["code"] for r in decision.reasons}
+    expected_codes = {_REASON_BY_CHECK[expected]} - {"FACE_PORTRAIT_UNCONFIRMED"}
+    if partial:
+        expected_codes.add("FACE_PARTIAL_MATCH")
+    assert {code for code in codes if code.startswith(("FACE_P", "FACE_N"))} == expected_codes
+    case = container.human_review.get_case(tenant, decision.review_case_id)
+    assert case is not None and expected_codes <= set(case.reasons)
+    printed = str(case.reasons) + str(decision.reasons)
+    for hidden in ("BoundingBox", "ERIKSSON", CLAIMS["id_number"]):
+        assert hidden not in printed
 
 
 def test_data_repeated_around_the_face_locates_nothing(
@@ -3002,7 +3020,10 @@ def test_a_match_inside_the_document_goes_to_review_with_the_switch_off(
     assert result.matched is False and result.grey_band is False
     assert result.steps["biometric_matching"] == str(StepState.INCONCLUSIVE)
     assert _face_check(container, tenant, session_id) == "INSIDE"
-    assert _resolve(container, tenant, session_id).state == str(SessionState.PENDING_REVIEW)
+    decision = _resolve(container, tenant, session_id)
+    assert decision.state == str(SessionState.PENDING_REVIEW)
+    case = container.human_review.get_case(tenant, decision.review_case_id)
+    assert case is not None and "FACE_PORTRAIT_UNCONFIRMED" in case.reasons
 
 
 @pytest.mark.parametrize(

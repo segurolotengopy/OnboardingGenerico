@@ -53,7 +53,7 @@ Se adopta la opción A como **filtro**, con revisión humana.
 - La región es la envolvente de los bloques donde aparecen el número de documento, los nombres, los apellidos y las fechas de nacimiento y de caducidad. Todo campo leído debe aparecer en exactamente un bloque y hacen falta al menos tres; si no, no hay región. Un bloque solo cuenta si su caja tiene forma de línea de texto (alto de hasta el 10 % y superficie de hasta el 8 % de la imagen) y no contiene a otro de los anclados, y la envolvente no puede superar el 50 % de la imagen (topes **por calibrar**). Se guarda con el anverso aceptado, como cuatro enteros en diezmilésimas.
 - Todos los rostros deben caer, al menos en un 95 % de su superficie, en la región ampliada en 0,6 veces su tamaño por cada lado, y el mayor debe ocupar entre el 1 % y el 25 % de esa región ampliada. Son constantes de plataforma **por calibrar con fotos reales**: ningún inquilino puede aflojarlas.
 - La regla la aplica el caso de uso, igual para todas las nubes.
-- Una coincidencia parcial, un documento sin rostro y una coincidencia sin ubicación confirmada quedan como inconclusas, con la razón `FACE_PORTRAIT_UNCONFIRMED`, y las decide una persona.
+- Una coincidencia parcial, un documento sin rostro y una coincidencia sin ubicación confirmada quedan como inconclusas y las decide una persona. La razón dice por qué: `FACE_PORTRAIT_OUTSIDE` (algún rostro fuera de la zona), `FACE_PORTRAIT_NOT_FOUND` (el documento no muestra rostro), `FACE_PORTRAIT_NO_GEOMETRY` (sin región o sin cajas), `FACE_PORTRAIT_IMPLAUSIBLE_SIZE`, `FACE_PARTIAL_MATCH` (algún rostro del documento no coincide; se suma a la anterior si además el control no dio dentro) y `FACE_PORTRAIT_UNCONFIRMED` (dentro de la zona, pendiente de confirmación). La evidencia guarda el resultado del control como un código numérico, sin coordenadas.
 - `OG_DOCUMENT_FACE_AUTO_MATCH` nace apagado (decisión del titular del 23/12/2026, opción «filtro y revisión humana»): con él apagado **toda** coincidencia va a revisión humana. Encenderlo aprueba las que superan el filtro y acepta los ataques que se listan abajo. El interruptor se consulta al comparar y otra vez al decidir: apagarlo envía a revisión también las altas abiertas que ya habían superado el cotejo.
 
 Este control **no** acredita que el documento sea auténtico.
@@ -75,8 +75,9 @@ Este control **no** acredita que el documento sea auténtico.
 ### Negativas
 
 - Una foto propia pegada sobre el retrato pasa el filtro, y también una cara pequeña o lejana junto al borde de la región.
+- Un anverso que trae los nombres también en la zona de lectura mecánica (MRZ) no ancla los nombres, porque aparecen en más de un bloque: esas altas van **siempre** a revisión.
 - Texto impreso junto a una cara externa puede desplazar la región: si el documento trae un dato en un formato que no se reconoce (una fecha con el mes en letras) o no lo trae legible (la caducidad), el mismo dato impreso junto a la cara ancla el campo, y el filtro la da por buena mientras la envolvente siga bajo los topes.
-- Más revisiones legítimas: fechas con el mes en letras, nombres repartidos en varias líneas o repetidos en la zona de lectura mecánica.
+- Más revisiones legítimas: fechas con el mes en letras, nombres repartidos en varias líneas.
 - En los flujos que no extraen los datos al aceptar el anverso (sin extracción, o con una extracción que espera al dorso) no hay región: el cotejo siempre va a revisión humana.
 - Con un proveedor que no informa los rostros (Google hoy) el cotejo siempre va a revisión humana.
 

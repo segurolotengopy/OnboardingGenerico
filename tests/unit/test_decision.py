@@ -23,6 +23,7 @@ from onboarding_generico.domain.decision import (
     DecisionEngine,
     DecisionThresholds,
 )
+from onboarding_generico.domain.document_region import FACE_CHECK_CODES, DocumentFaceCheck
 from onboarding_generico.domain.enums import (
     DecisionIssuer,
     DecisionOutcome,
@@ -118,12 +119,41 @@ def test_an_unconfirmed_portrait_goes_to_review_whatever_the_similarity(similari
     assert REASON_FACE_NO_MATCH not in decision.reason_codes
 
 
+@pytest.mark.parametrize(
+    ("check", "partial", "expected"),
+    [
+        (DocumentFaceCheck.NO_GEOMETRY, 0.0, {"FACE_PORTRAIT_NO_GEOMETRY"}),
+        (DocumentFaceCheck.NO_PORTRAIT, 0.0, {"FACE_PORTRAIT_NOT_FOUND"}),
+        (DocumentFaceCheck.OUTSIDE, 0.0, {"FACE_PORTRAIT_OUTSIDE"}),
+        (DocumentFaceCheck.IMPLAUSIBLE_SIZE, 0.0, {"FACE_PORTRAIT_IMPLAUSIBLE_SIZE"}),
+        (DocumentFaceCheck.INSIDE, 0.0, {"FACE_PORTRAIT_UNCONFIRMED"}),
+        (DocumentFaceCheck.INSIDE, 1.0, {"FACE_PARTIAL_MATCH"}),
+        (DocumentFaceCheck.OUTSIDE, 1.0, {"FACE_PARTIAL_MATCH", "FACE_PORTRAIT_OUTSIDE"}),
+    ],
+)
+def test_each_portrait_check_gives_its_own_reason(
+    check: DocumentFaceCheck, partial: float, expected: set[str]
+) -> None:
+    scores = {
+        "similarity": 0.10,
+        "portrait_review": 1.0,
+        "partial_match": partial,
+        "document_face_check": FACE_CHECK_CODES[check],
+    }
+    decision = _engine().evaluate(
+        [_evidence(EvidenceKind.FACE_MATCH, verdict=Verdict.INCONCLUSIVE, scores=scores)]
+    )
+    assert decision.outcome is DecisionOutcome.MANUAL_REVIEW
+    assert {code for code in decision.reason_codes if code.startswith("FACE_")} == expected
+
+
 def test_an_older_inconclusive_partial_match_goes_to_review() -> None:
     scores = {"similarity": 0.10, "partial_match": 1.0}
     decision = _engine().evaluate(
         [_evidence(EvidenceKind.FACE_MATCH, verdict=Verdict.INCONCLUSIVE, scores=scores)]
     )
     assert decision.outcome is DecisionOutcome.MANUAL_REVIEW
+    assert REASON_FACE_PORTRAIT_UNCONFIRMED in decision.reason_codes
 
 
 def test_an_inconclusive_match_below_the_grey_band_is_rejected() -> None:

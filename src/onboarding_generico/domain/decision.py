@@ -21,6 +21,7 @@ from datetime import datetime
 from typing import Any
 
 from ..errors import ValidationError
+from .document_region import FACE_CHECK_CODES, DocumentFaceCheck
 from .enums import (
     DecisionIssuer,
     DecisionOutcome,
@@ -40,6 +41,11 @@ REASON_PAD_INJECTION = "PAD_INJECTION_DETECTED"
 REASON_FACE_NO_MATCH = "FACE_NO_MATCH"
 REASON_FACE_GREY_BAND = "FACE_GREY_BAND"
 REASON_FACE_PORTRAIT_UNCONFIRMED = "FACE_PORTRAIT_UNCONFIRMED"
+REASON_FACE_PORTRAIT_OUTSIDE = "FACE_PORTRAIT_OUTSIDE"
+REASON_FACE_PORTRAIT_NOT_FOUND = "FACE_PORTRAIT_NOT_FOUND"
+REASON_FACE_PORTRAIT_NO_GEOMETRY = "FACE_PORTRAIT_NO_GEOMETRY"
+REASON_FACE_PORTRAIT_IMPLAUSIBLE_SIZE = "FACE_PORTRAIT_IMPLAUSIBLE_SIZE"
+REASON_FACE_PARTIAL_MATCH = "FACE_PARTIAL_MATCH"
 REASON_FORGERY_SUSPECTED = "FORGERY_SUSPECTED"
 REASON_OCR_LOW_CONFIDENCE = "OCR_LOW_CONFIDENCE"
 REASON_AML_HIT = "AML_HIT"
@@ -47,6 +53,35 @@ REASON_REGISTRY_MISMATCH = "REGISTRY_MISMATCH"
 REASON_MISSING_EVIDENCE = "MISSING_REQUIRED_EVIDENCE"
 REASON_INCONCLUSIVE_STEP = "INCONCLUSIVE_STEP"
 REASON_DEFAULT_POLICY = "DEFAULT_POLICY"
+
+
+#: Razón según el resultado del control del retrato que trae la evidencia. `INSIDE` solo llega
+#: a revisión pendiente de que una persona lo confirme.
+_PORTRAIT_REASONS: dict[float, tuple[str, str]] = {
+    FACE_CHECK_CODES[check]: reason
+    for check, reason in (
+        (
+            DocumentFaceCheck.NO_GEOMETRY,
+            (REASON_FACE_PORTRAIT_NO_GEOMETRY, "no hay zona del documento o cajas de los rostros"),
+        ),
+        (
+            DocumentFaceCheck.NO_PORTRAIT,
+            (REASON_FACE_PORTRAIT_NOT_FOUND, "el documento no muestra ningún rostro"),
+        ),
+        (
+            DocumentFaceCheck.OUTSIDE,
+            (REASON_FACE_PORTRAIT_OUTSIDE, "algún rostro está fuera de la zona del documento"),
+        ),
+        (
+            DocumentFaceCheck.IMPLAUSIBLE_SIZE,
+            (REASON_FACE_PORTRAIT_IMPLAUSIBLE_SIZE, "el tamaño del rostro no es plausible"),
+        ),
+        (
+            DocumentFaceCheck.INSIDE,
+            (REASON_FACE_PORTRAIT_UNCONFIRMED, "dentro de la zona; lo confirma una persona"),
+        ),
+    )
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -403,8 +438,26 @@ class DecisionEngine:
             ):
                 # Coincidencia parcial, sin retrato o sin ubicación confirmada (ADR-0021):
                 # decide una persona, sin mirar la similitud.
-                code, threshold = REASON_FACE_PORTRAIT_UNCONFIRMED, None
-                detail = "el retrato del documento no se confirmó; se deriva a revisión humana"
+                threshold = None
+                control = _PORTRAIT_REASONS.get(evidence.score("document_face_check"))
+                if control is None:
+                    # Evidencia anterior, sin el resultado del control.
+                    code = REASON_FACE_PORTRAIT_UNCONFIRMED
+                    detail = "el retrato del documento no se confirmó; se deriva a revisión humana"
+                elif evidence.score("partial_match") >= 1.0:
+                    if control[0] != REASON_FACE_PORTRAIT_UNCONFIRMED:
+                        reasons.append(
+                            DecisionReason(
+                                code=control[0],
+                                kind=EvidenceKind.FACE_MATCH,
+                                observed=similarity,
+                                detail=control[1],
+                            )
+                        )
+                    code = REASON_FACE_PARTIAL_MATCH
+                    detail = "algún rostro del documento no coincide; se deriva a revisión humana"
+                else:
+                    code, detail = control
             elif evidence.verdict is Verdict.INCONCLUSIVE:
                 if similarity < grey_low:
                     code, threshold, detail = REASON_FACE_NO_MATCH, grey_low, ""
@@ -539,6 +592,11 @@ __all__ = [
     "REASON_DOC_INCOHERENT",
     "REASON_FACE_GREY_BAND",
     "REASON_FACE_NO_MATCH",
+    "REASON_FACE_PARTIAL_MATCH",
+    "REASON_FACE_PORTRAIT_IMPLAUSIBLE_SIZE",
+    "REASON_FACE_PORTRAIT_NOT_FOUND",
+    "REASON_FACE_PORTRAIT_NO_GEOMETRY",
+    "REASON_FACE_PORTRAIT_OUTSIDE",
     "REASON_FACE_PORTRAIT_UNCONFIRMED",
     "REASON_FORGERY_SUSPECTED",
     "REASON_INCONCLUSIVE_STEP",

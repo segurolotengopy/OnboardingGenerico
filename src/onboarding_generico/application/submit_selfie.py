@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from ..domain.decision import DecisionThresholds
-from ..domain.document_region import DocumentFaceCheck, check_faces
+from ..domain.document_region import FACE_CHECK_CODES, DocumentFaceCheck, check_faces
 from ..domain.enums import (
     ArtifactSlot,
     Capability,
@@ -589,6 +589,8 @@ class SubmitSelfie:
                 "partial_match": 1.0 if partial else 0.0,
                 # 1.0: la ubicación del retrato no se confirmó y decide una persona.
                 "portrait_review": 1.0 if portrait_review else 0.0,
+                # Resultado del control, sin coordenadas: elige la razón que ve el revisor.
+                "document_face_check": FACE_CHECK_CODES[face_check],
             },
             thresholds={"face_match_min": threshold, "grey_band_low": grey_low},
         )

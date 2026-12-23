@@ -15,6 +15,7 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
+from types import MappingProxyType
 from typing import Final
 
 from .enums import StrEnum
@@ -71,6 +72,19 @@ class DocumentFaceCheck(StrEnum):
     OUTSIDE = "OUTSIDE"
     IMPLAUSIBLE_SIZE = "IMPLAUSIBLE_SIZE"
     INSIDE = "INSIDE"
+
+
+#: Código numérico **estable** de cada resultado, para la evidencia (solo admite números).
+#: No se renumera: las evidencias guardadas lo conservan.
+FACE_CHECK_CODES: Final[Mapping[DocumentFaceCheck, float]] = MappingProxyType(
+    {
+        DocumentFaceCheck.NO_GEOMETRY: 1.0,
+        DocumentFaceCheck.NO_PORTRAIT: 2.0,
+        DocumentFaceCheck.OUTSIDE: 3.0,
+        DocumentFaceCheck.IMPLAUSIBLE_SIZE: 4.0,
+        DocumentFaceCheck.INSIDE: 5.0,
+    }
+)
 
 
 def locate_text_area(
@@ -237,6 +251,7 @@ def _date_blocks(lines: Sequence[tuple[str, BoundingBox | None]], value: str) ->
 
 
 __all__ = [
+    "FACE_CHECK_CODES",
     "PORTRAIT_POLICY",
     "BoundingBox",
     "DocumentFaceCheck",
