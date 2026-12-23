@@ -48,7 +48,7 @@ from ...errors import (
     TenantIsolationError,
     ValidationError,
 )
-from ...ports.object_storage import ObjectStorage
+from ...ports.object_storage import ObjectStorage, PresignedUpload
 from ...ports.repository import (
     CLAIMS_SCOPE,
     CapabilityRegistryRepository,
@@ -1051,14 +1051,15 @@ class S3ObjectStorage(ObjectStorage):
         ttl_seconds: int = 900,
         content_type: str = "application/octet-stream",
         max_bytes: int | None = None,
-    ) -> str:
+    ) -> PresignedUpload:
         scoped_key = self._scoped(tenant_id, key)
+        kms_key = self._kms_key_arn()
         params: dict[str, Any] = {
             "Bucket": self._bucket_for_key(scoped_key),
             "Key": scoped_key,
             "ContentType": content_type,
             "ServerSideEncryption": "aws:kms",
-            "SSEKMSKeyId": self._kms_key_arn(),
+            "SSEKMSKeyId": kms_key,
             # Una sola escritura: una segunda carga a la misma clave recibe 412. La cabecera
             # queda firmada, así que el cliente no puede omitirla.
             "IfNoneMatch": "*",
@@ -1066,7 +1067,15 @@ class S3ObjectStorage(ObjectStorage):
         url: str = client("s3", self._settings.region).generate_presigned_url(
             "put_object", Params=params, ExpiresIn=ttl_seconds
         )
-        return url
+        # Las mismas que quedan firmadas. El ARN viaja porque la política del depósito exige
+        # la cabecera de la clave en cada carga.
+        headers = {
+            "Content-Type": content_type,
+            "If-None-Match": "*",
+            "x-amz-server-side-encryption": "aws:kms",
+            "x-amz-server-side-encryption-aws-kms-key-id": kms_key,
+        }
+        return PresignedUpload(url, headers)
 
     def presign_get(self, tenant_id: TenantId, ref: ObjectRef, *, ttl_seconds: int = 900) -> str:
         self._require_scope(tenant_id, ref.key)

@@ -11,8 +11,18 @@ from __future__ import annotations
 
 import abc
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 
 from ..domain.value_objects import ObjectRef, TenantId
+
+
+@dataclass(frozen=True, slots=True)
+class PresignedUpload:
+    """Una carga directa autorizada."""
+
+    url: str
+    #: Cabeceras que el cliente debe enviar tal cual junto con la carga.
+    required_headers: Mapping[str, str] = field(default_factory=dict)
 
 
 class ObjectStorage(abc.ABC):
@@ -55,8 +65,8 @@ class ObjectStorage(abc.ABC):
         ttl_seconds: int = 900,
         content_type: str = "application/octet-stream",
         max_bytes: int | None = None,
-    ) -> str:
-        """URL prefirmada de carga directa desde el cliente.
+    ) -> PresignedUpload:
+        """URL prefirmada de carga directa desde el cliente, con sus cabeceras obligatorias.
 
         La carga directa evita que la imagen atraviese el middleware, lo que
         reduce coste y superficie de exposición de datos biométricos.

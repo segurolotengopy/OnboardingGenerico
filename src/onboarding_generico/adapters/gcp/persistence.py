@@ -49,7 +49,7 @@ from ...errors import (
     ValidationError,
 )
 from ...ports.crypto import FieldCipher, KeyProvider
-from ...ports.object_storage import ObjectStorage
+from ...ports.object_storage import ObjectStorage, PresignedUpload
 from ...ports.repository import (
     CLAIMS_SCOPE,
     CapabilityRegistryRepository,
@@ -653,8 +653,11 @@ class GcsObjectStorage(ObjectStorage):
         ttl_seconds: int = 900,
         content_type: str = "application/octet-stream",
         max_bytes: int | None = None,
-    ) -> str:
+    ) -> PresignedUpload:
         from datetime import timedelta
+
+        # Una sola escritura (generación 0: el objeto no existe). Queda firmada.
+        precondition = {"x-goog-if-generation-match": "0"}
 
         url: str = (
             self._bucket()
@@ -664,11 +667,10 @@ class GcsObjectStorage(ObjectStorage):
                 expiration=timedelta(seconds=ttl_seconds),
                 method="PUT",
                 content_type=content_type,
-                # Una sola escritura (generación 0: el objeto no existe). Queda firmada.
-                headers={"x-goog-if-generation-match": "0"},
+                headers=dict(precondition),
             )
         )
-        return url
+        return PresignedUpload(url, {"Content-Type": content_type, **precondition})
 
     def presign_get(self, tenant_id: TenantId, ref: ObjectRef, *, ttl_seconds: int = 900) -> str:
         from datetime import timedelta

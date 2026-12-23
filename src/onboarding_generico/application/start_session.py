@@ -58,6 +58,18 @@ class UploadTarget:
     max_bytes: int
     mime_types: tuple[str, ...]
     expires_in_seconds: int
+    #: Cabeceras que el cliente debe enviar tal cual junto con la carga.
+    required_headers: Mapping[str, str]
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "slot": self.slot,
+            "url": self.url,
+            "max_bytes": self.max_bytes,
+            "mime_types": list(self.mime_types),
+            "expires_in_seconds": self.expires_in_seconds,
+            "required_headers": dict(self.required_headers),
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,16 +94,7 @@ class StartSessionResult:
                 "version": self.spec_version,
                 "content_hash": self.spec_hash,
             },
-            "upload_targets": [
-                {
-                    "slot": t.slot,
-                    "url": t.url,
-                    "max_bytes": t.max_bytes,
-                    "mime_types": list(t.mime_types),
-                    "expires_in_seconds": t.expires_in_seconds,
-                }
-                for t in self.upload_targets
-            ],
+            "upload_targets": [t.as_dict() for t in self.upload_targets],
             "warnings": list(self.warnings),
         }
 
@@ -221,7 +224,7 @@ class StartSession:
         targets: list[UploadTarget] = []
         for artifact in spec.required_artifacts:
             key = f"sessions/{session_id.value}/{artifact.slot}"
-            url = self._c.storage.presign_put(
+            upload = self._c.storage.presign_put(
                 tenant_id,
                 key,
                 ttl_seconds=ttl,
@@ -231,7 +234,8 @@ class StartSession:
             targets.append(
                 UploadTarget(
                     slot=str(artifact.slot),
-                    url=url,
+                    url=upload.url,
+                    required_headers=upload.required_headers,
                     max_bytes=min(artifact.max_bytes, self._c.settings.max_artifact_bytes),
                     mime_types=artifact.mime_types,
                     expires_in_seconds=ttl,

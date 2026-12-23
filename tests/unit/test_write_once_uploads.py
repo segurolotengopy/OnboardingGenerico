@@ -20,6 +20,7 @@ TENANT = TenantId("acme")
 
 def test_aws_signs_the_single_write_condition(monkeypatch: pytest.MonkeyPatch) -> None:
     seen: dict[str, Any] = {}
+    arn = "arn:aws:kms:us-east-1:111122223333:key/k"
 
     def presign(method: str, **kwargs: Any) -> str:
         seen.update(kwargs["Params"])
@@ -27,9 +28,15 @@ def test_aws_signs_the_single_write_condition(monkeypatch: pytest.MonkeyPatch) -
 
     fake = SimpleNamespace(generate_presigned_url=presign)
     monkeypatch.setattr(persistence, "client", lambda service, region: fake)
-    settings = Settings(storage_kms_key_arn="arn:aws:kms:us-east-1:111122223333:key/k")
-    persistence.S3ObjectStorage(settings).presign_put(TENANT, "sessions/s/DOC_FRONT")
+    storage = persistence.S3ObjectStorage(Settings(storage_kms_key_arn=arn))
+    upload = storage.presign_put(TENANT, "sessions/s/DOC_FRONT", content_type="image/jpeg")
     assert seen["IfNoneMatch"] == "*"
+    assert upload.required_headers == {
+        "Content-Type": "image/jpeg",
+        "If-None-Match": "*",
+        "x-amz-server-side-encryption": "aws:kms",
+        "x-amz-server-side-encryption-aws-kms-key-id": arn,
+    }
 
 
 def test_the_s3_client_signs_with_sigv4(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -61,19 +68,24 @@ def test_gcp_signs_the_single_write_condition(monkeypatch: pytest.MonkeyPatch) -
     blob = SimpleNamespace(generate_signed_url=sign)
     store = gcp.GcsObjectStorage(Settings())
     monkeypatch.setattr(type(store), "_bucket", lambda self: SimpleNamespace(blob=lambda key: blob))
-    store.presign_put(TENANT, "sessions/s/DOC_FRONT")
+    upload = store.presign_put(TENANT, "sessions/s/DOC_FRONT", content_type="image/jpeg")
     assert seen["headers"] == {"x-goog-if-generation-match": "0"}
+    assert upload.required_headers == {
+        "Content-Type": "image/jpeg",
+        "x-goog-if-generation-match": "0",
+    }
 
 
 def test_a_second_client_upload_to_the_same_key_is_rejected() -> None:
     storage = InMemoryObjectStorage()
-    url = storage.presign_put(TENANT, "sessions/s/DOC_FRONT")
+    url = storage.presign_put(TENANT, "sessions/s/DOC_FRONT").url
     storage.upload_presigned(url, b"primera")
-    for again in (url, storage.presign_put(TENANT, "sessions/s/DOC_FRONT")):
+    for again in (url, storage.presign_put(TENANT, "sessions/s/DOC_FRONT").url):
         with pytest.raises(ConcurrencyError):
             storage.upload_presigned(again, b"segunda")
     # Recaptura con clave nueva.
-    storage.upload_presigned(storage.presign_put(TENANT, "sessions/s/DOC_FRONT_2"), b"otra")
+    fresh = storage.presign_put(TENANT, "sessions/s/DOC_FRONT_2").url
+    storage.upload_presigned(fresh, b"otra")
     assert storage.object_count(TENANT) == 2
     # Las escrituras del servidor no cambian.
     ref = storage.put(TENANT, "sessions/s/DOC_FRONT", b"servidor")

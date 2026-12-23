@@ -540,20 +540,24 @@ components:
           type: array
           items:
             type: object
-            required: [slot, url, max_bytes, mime_types, expires_in_seconds]
+            required: [slot, url, max_bytes, mime_types, expires_in_seconds, required_headers]
             properties:
               slot: { $ref: '#/components/schemas/ArtifactSlot' }
               url:
                 type: string
                 description: >-
                   Destino de carga directa al almacenamiento de objetos (`PUT`), de una sola
-                  escritura: una segunda carga a la misma clave se rechaza con 412. Además de
-                  `Content-Type`, el cliente debe enviar la condición firmada en la URL:
-                  `If-None-Match: *` junto con las cabeceras de cifrado SSE-KMS en AWS, o
-                  `x-goog-if-generation-match: 0` en Google.
+                  escritura: una segunda carga a la misma clave se rechaza con 412. La carga
+                  debe llevar las cabeceras de `required_headers`.
               max_bytes: { type: integer }
               mime_types: { type: array, items: { type: string } }
               expires_in_seconds: { type: integer }
+              required_headers:
+                type: object
+                additionalProperties: { type: string }
+                description: >-
+                  Cabeceras (nombre y valor) que el cliente debe enviar tal cual en la carga.
+                  Pueden variar según el almacenamiento; no conviene fijarlas en el cliente.
         warnings: { type: array, items: { type: string } }
 
     SessionState:
