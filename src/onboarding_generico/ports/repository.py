@@ -87,14 +87,6 @@ class SessionRepository(abc.ABC):
         """Reconstruye la traza completa, en orden de secuencia."""
 
     @abc.abstractmethod
-    def delete_session_data(self, tenant_id: TenantId, session_id: SessionId) -> int:
-        """Elimina los datos del expediente y devuelve cuántos registros borró.
-
-        **No** borra el log de auditoría: la constancia de que la sesión
-        existió y fue purgada sobrevive, sin PII.
-        """
-
-    @abc.abstractmethod
     def list_session_ids(self, tenant_id: TenantId, *, limit: int = 1000) -> tuple[SessionId, ...]:
         """Enumera sesiones del tenant. Usado por el trabajo de purga."""
 

@@ -233,7 +233,6 @@ def test_list_by_state_drops_stale_index_entries(
     repo.save(session)
     key = ("TENANT#acme", f"SESSION#{session.session_id.value}")
     stale = dict(table.items[key])
-    repo.delete_session_data(TENANT, session.session_id)
     table.items[key] = stale  # índice viejo; la relectura lo contradice
     moved = json.loads(stale["aggregate"])
     moved["state"] = str(SessionState.PURGED)
@@ -290,15 +289,25 @@ def test_same_sequence_conflicts(repo: DynamoDbSessionRepository) -> None:
     assert len(repo.audit_trail(TENANT, SessionId(S1))) == 1
 
 
-def test_delete_session_data_keeps_audit(repo: DynamoDbSessionRepository) -> None:
-    session = _session()
+def test_purge_marker_replaces_the_record_keeps_the_audit_and_holds_no_personal_data(
+    repo: DynamoDbSessionRepository, table: _FakeTable, low_level: _FakeLowLevelClient
+) -> None:
+    session = replace(_session(), state=SessionState.EXPIRED)
     repo.save(session)
-    for event in _chain(session.session_id.value, n=2):
-        repo.append_audit_event(event)
-    assert repo.delete_session_data(TENANT, session.session_id) == 1
-    assert repo.delete_session_data(TENANT, session.session_id) == 0
-    assert repo.find(TENANT, session.session_id) is None
-    assert len(repo.audit_trail(TENANT, session.session_id)) == 2
+    events = _chain(session.session_id.value, n=2)
+    repo.save_with_audit(session.purge(), events, expected_version=session.version)
+    marker = repo.find(TENANT, session.session_id)
+    assert marker is not None and marker.state is SessionState.PURGED
+    assert repo.find_by_external_ref(TENANT, "ext-1") is None
+    assert [s.session_id for s in repo.list_by_state(TENANT, SessionState.PURGED)] == [
+        session.session_id
+    ]
+    assert repo.list_by_state(TENANT, SessionState.EXPIRED) == ()
+    assert repo.audit_trail(TENANT, session.session_id) == tuple(events)
+    (header,) = [i for k, i in table.items.items() if k[1].startswith("SESSION#")]
+    stored = json.dumps(header)
+    assert "sujeto-1" not in stored and "ext-1" not in stored
+    assert "GSI2PK" not in header  # el índice por referencia externa queda limpio
 
 
 def test_list_session_ids_only_headers_and_paginated(

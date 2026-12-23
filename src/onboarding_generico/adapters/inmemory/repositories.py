@@ -160,12 +160,6 @@ class InMemorySessionRepository(SessionRepository):
         events.sort(key=lambda e: e.sequence)
         return tuple(events)
 
-    def delete_session_data(self, tenant_id: TenantId, session_id: SessionId) -> int:
-        """Borra el expediente y **conserva** el log de auditoría."""
-        with self._lock:
-            removed = 1 if self._sessions.pop((tenant_id.value, session_id.value), None) else 0
-        return removed
-
     def list_session_ids(self, tenant_id: TenantId, *, limit: int = 1000) -> tuple[SessionId, ...]:
         with self._lock:
             ids = [SessionId(sid) for (tid, sid) in self._sessions if tid == tenant_id.value]

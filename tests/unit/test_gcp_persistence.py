@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import json
 from collections.abc import Callable, Iterator
 from dataclasses import replace
 from datetime import timedelta
@@ -299,7 +300,7 @@ def test_purged_session_keeps_empty_attributes(repo: FirestoreSessionRepository)
     purged = session.purge()
     repo.save(purged)
     restored = repo.get(ACME, session.session_id)
-    assert dict(restored.attributes) == {}
+    assert set(restored.attributes) == {"purged_at"}
     assert restored == purged
 
 
@@ -310,7 +311,6 @@ def test_tenant_isolation(repo: FirestoreSessionRepository) -> None:
     assert repo.find_by_external_ref(OTRO, "ext-1") is None
     assert repo.list_by_state(OTRO, session.state) == ()
     assert repo.list_session_ids(OTRO) == ()
-    assert repo.delete_session_data(OTRO, session.session_id) == 0
     assert repo.find(ACME, session.session_id) == session
 
 
@@ -386,17 +386,25 @@ def test_audit_event_of_another_tenant_is_rejected(
         repo.audit_trail(ACME, SessionId(SID))
 
 
-def test_delete_session_data_keeps_the_audit(
+def test_purge_marker_replaces_the_record_keeps_the_audit_and_holds_no_personal_data(
     repo: FirestoreSessionRepository, db: _FakeFirestore
 ) -> None:
-    session = _session()
+    session = replace(
+        _session().bind_liveness_session("p", "rekognition"), state=SessionState.EXPIRED
+    )
     repo.save(session)
-    for event in _chain(2).events:
-        repo.append_audit_event(event)
-    assert repo.delete_session_data(ACME, session.session_id) == 1
-    assert repo.delete_session_data(ACME, session.session_id) == 0
-    assert repo.find(ACME, session.session_id) is None
-    assert len(repo.audit_trail(ACME, SessionId(SID))) == 2
+    events = _session_chain(session, 2)
+    repo.save_with_audit(session.purge(), events, expected_version=session.version)
+    marker = repo.find(ACME, session.session_id)
+    assert marker is not None and marker.state is SessionState.PURGED
+    assert repo.find_by_external_ref(ACME, "ext-1") is None
+    assert [s.session_id for s in repo.list_by_state(ACME, SessionState.PURGED)] == [
+        session.session_id
+    ]
+    assert repo.list_by_state(ACME, SessionState.EXPIRED) == ()
+    assert repo.audit_trail(ACME, session.session_id) == tuple(events)
+    stored = json.dumps(db.docs[f"tenants/acme/sessions/{session.session_id.value}"], default=str)
+    assert "sujeto-1" not in stored and "ext-1" not in stored and '"p"' not in stored
 
 
 # ----------------------------------------------------------------------------
