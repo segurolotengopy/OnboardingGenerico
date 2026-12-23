@@ -40,6 +40,7 @@ from onboarding_generico.errors import (
     ConcurrencyError,
     NoApplicableFlowSpecError,
     OnboardingError,
+    SpecValidationError,
     ValidationError,
 )
 from onboarding_generico.ports.provisioning import (
@@ -244,6 +245,67 @@ def test_the_evaluator_agrees_with_the_real_resolution(aws: Aws) -> None:
                 for name, chain in chains.items()
             }
     assert seen == set(OutcomeKind)
+
+
+#: Nombres que romperían la clave del objeto, la de la cabecera o la salida.
+_BAD_NAMES = (
+    "Foo/Bar",
+    "a#b#c",
+    "salto\n",
+    "Flujo\n",
+    "con espacios",
+    " Flujo",
+    "",
+    "ab",
+    "x" * 65,
+)
+
+
+@pytest.mark.parametrize("name", _BAD_NAMES)
+def test_a_name_the_runtime_would_never_see_is_invalid_input(aws: Aws, name: str) -> None:
+    with pytest.raises(SpecValidationError):
+        PlanTenantOnboarding(_repository()).execute(
+            _command(spec_document=spec_document(name=name))
+        )
+    with pytest.raises(SpecValidationError):
+        PlanGlobalPublication(_repository()).execute(spec_document(name=name))
+    assert aws.writes == 0
+
+
+@pytest.mark.parametrize(
+    ("path", "value"),
+    [
+        (("metadata", "version"), "1.0.0\n"),
+        (("resolution", "document_types"), ["PASAPORTE"]),
+        (("resolution", "document_types"), ["PASSPORT", "PASAPORTE"]),
+        (("resolution", "tiers"), []),
+        (("resolution", "tiers"), ["IAL9"]),
+        (("resolution", "countries"), ["BO\n"]),
+        (("steps", 0, "provider"), "a/b"),
+        (("steps", 1, "fallback_provider"), ["a#b"]),
+        (("steps", 1, "retries"), {"base_ms": "mucho"}),
+    ],
+)
+def test_other_invalid_values_are_invalid_input(
+    aws: Aws, path: tuple[Any, ...], value: object
+) -> None:
+    document = spec_document()
+    target: Any = document
+    for part in path[:-1]:
+        target = target[part]
+    target[path[-1]] = value
+    with pytest.raises(SpecValidationError):
+        PlanTenantOnboarding(_repository()).execute(_command(spec_document=document))
+    assert aws.writes == 0
+
+
+@pytest.mark.parametrize("name", ["abc", "A-1", "9-flujo-", "x" * 64])
+def test_limit_names_are_published_and_resolved_by_the_runtime(aws: Aws, name: str) -> None:
+    _onboard(spec_document=spec_document(name=name))
+    registry = load_flow_spec_registry(DynamoDbFlowSpecRepository(SETTINGS))
+    resolved = registry.resolve(tenant_id="acme", country="BO", document_type="PASSPORT")
+    assert resolved.spec.name == name
+    assert not _onboard(spec_document=spec_document(name=name)).changes
 
 
 # -- Propiedad: ningún plan aceptado empeora a otro inquilino --------------------
