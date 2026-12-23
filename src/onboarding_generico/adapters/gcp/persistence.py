@@ -29,13 +29,15 @@ Spanner (el único con change streams reales: orden garantizado y replay de
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+import operator
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import UTC, datetime
-from typing import Any
+from functools import partial
+from typing import Any, Final
 
 from ...config import Settings
 from ...crypto.envelope import escape_component
-from ...domain.enums import Capability, SessionState
+from ...domain.enums import ArtifactSlot, Capability, SessionState
 from ...domain.events import AuditEvent
 from ...domain.session import OnboardingSession
 from ...domain.value_objects import ObjectRef, ProviderRef, SessionId, TenantId, utc_now
@@ -45,11 +47,13 @@ from ...errors import (
     ConfigurationError,
     DecryptionError,
     LockAcquisitionError,
+    OnboardingError,
     TenantIsolationError,
     ValidationError,
 )
 from ...ports.crypto import FieldCipher, KeyProvider
 from ...ports.object_storage import ObjectStorage, PresignedUpload
+from ...ports.provisioning import PublishedSpec
 from ...ports.repository import (
     CLAIMS_SCOPE,
     CapabilityRegistryRepository,
@@ -70,6 +74,7 @@ from ._client import (
     firestore_transactional,
     kms_client,
     secret_manager_client,
+    signing_access_token,
     storage_client,
 )
 
@@ -97,6 +102,11 @@ def _has_class_name(exc: BaseException | None, name: str) -> bool:
     return False
 
 
+def _firestore(settings: Settings) -> Any:
+    """Cliente de la base de datos de Firestore configurada."""
+    return firestore_client(settings.gcp_project, settings.firestore_database)
+
+
 def _tenant_root(db: Any, tenant_id: TenantId) -> Any:
     """Documento raíz del tenant. **Todo** acceso pasa por aquí."""
     return db.collection("tenants").document(tenant_id.value)
@@ -115,7 +125,7 @@ class FirestoreSessionRepository(SessionRepository):
         self._settings = settings
 
     def _db(self) -> Any:
-        return firestore_client(self._settings.gcp_project)
+        return _firestore(self._settings)
 
     def get(self, tenant_id: TenantId, session_id: SessionId) -> OnboardingSession:
         session = self.find(tenant_id, session_id)
@@ -320,7 +330,7 @@ class FirestoreCapabilityRegistry(CapabilityRegistryRepository):
         self._settings = settings
 
     def _db(self) -> Any:
-        return firestore_client(self._settings.gcp_project)
+        return _firestore(self._settings)
 
     def register_provider(
         self,
@@ -438,9 +448,9 @@ class FirestoreCapabilityRegistry(CapabilityRegistryRepository):
 class FirestoreMutexLock(MutexLock):
     """Mutex con transacción y token de vallado.
 
-    Firestore no tiene escritura condicional, así que la exclusión se logra
-    con `create()` (falla si existe) y la expiración se comprueba dentro de
-    una transacción.
+    Firestore no tiene escritura condicional: tomar y liberar leen y escriben dentro de una
+    misma transacción, así que de dos llamadas simultáneas solo una gana. El token es
+    aleatorio y solo quien lo recibió puede liberar.
     """
 
     __slots__ = ("_settings",)
@@ -448,38 +458,63 @@ class FirestoreMutexLock(MutexLock):
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
 
-    def _document(self, tenant_id: TenantId, resource: str) -> Any:
-        db = firestore_client(self._settings.gcp_project)
+    def _document(self, db: Any, tenant_id: TenantId, resource: str) -> Any:
         return _tenant_root(db, tenant_id).collection("locks").document(resource)
 
     def acquire(self, tenant_id: TenantId, resource: str, *, ttl_seconds: int = 60) -> str:
         import time
+        from uuid import uuid4
 
-        now = int(time.time())
-        token = f"{now}-{tenant_id.value}"
-        document = self._document(tenant_id, resource)
-        snapshot = document.get()
-        if snapshot.exists and int((snapshot.to_dict() or {}).get("expires_at", 0)) > now:
-            raise LockAcquisitionError(
+        db = _firestore(self._settings)
+        document = self._document(db, tenant_id, resource)
+        token = uuid4().hex
+
+        def busy() -> LockAcquisitionError:
+            return LockAcquisitionError(
                 "el recurso está bloqueado por otro titular",
                 tenant_id=tenant_id.value,
                 resource=resource,
             )
-        document.set({"fence_token": token, "expires_at": now + ttl_seconds})
+
+        def _run(tx: Any) -> None:
+            snapshot = document.get(transaction=tx)
+            now = int(time.time())
+            if snapshot.exists and int((snapshot.to_dict() or {}).get("expires_at", 0)) > now:
+                raise busy()
+            tx.set(document, {"fence_token": token, "expires_at": now + ttl_seconds})
+
+        try:
+            firestore_transactional(_run)(db.transaction())
+        except LockAcquisitionError:
+            raise
+        except Exception as exc:
+            if _has_class_name(exc, "Aborted"):
+                raise busy() from exc  # contención: otro lo está tomando
+            raise
         return token
 
     def release(self, tenant_id: TenantId, resource: str, token: str) -> bool:
-        document = self._document(tenant_id, resource)
-        snapshot = document.get()
-        if not snapshot.exists or (snapshot.to_dict() or {}).get("fence_token") != token:
-            return False
-        document.delete()
-        return True
+        db = _firestore(self._settings)
+        document = self._document(db, tenant_id, resource)
+
+        def _run(tx: Any) -> bool:
+            snapshot = document.get(transaction=tx)
+            if not snapshot.exists or (snapshot.to_dict() or {}).get("fence_token") != token:
+                return False
+            tx.delete(document)
+            return True
+
+        try:
+            return bool(firestore_transactional(_run)(db.transaction()))
+        except Exception as exc:
+            if _has_class_name(exc, "Aborted"):
+                return False  # no se liberó: vence solo
+            raise
 
     def is_held(self, tenant_id: TenantId, resource: str) -> bool:
         import time
 
-        snapshot = self._document(tenant_id, resource).get()
+        snapshot = self._document(_firestore(self._settings), tenant_id, resource).get()
         return bool(
             snapshot.exists
             and int((snapshot.to_dict() or {}).get("expires_at", 0)) > int(time.time())
@@ -499,7 +534,7 @@ class FirestoreIdempotencyStore(IdempotencyStore):
         self._settings = settings
 
     def _document(self, tenant_id: TenantId, scope: str, key: str) -> Any:
-        db = firestore_client(self._settings.gcp_project)
+        db = _firestore(self._settings)
         return _tenant_root(db, tenant_id).collection("idempotency").document(f"{scope}--{key}")
 
     def reserve(
@@ -511,7 +546,10 @@ class FirestoreIdempotencyStore(IdempotencyStore):
             self._document(tenant_id, scope, key).create(
                 {"expires_at": datetime.now(UTC) + timedelta(seconds=ttl_seconds)}
             )
-        except Exception:
+        except Exception as exc:
+            # Solo «ya existe» significa reservada; cualquier otro fallo se propaga.
+            if not _has_class_name(exc, "AlreadyExists"):
+                raise
             return False
         return True
 
@@ -541,7 +579,7 @@ class FirestoreFlowSpecRepository(FlowSpecRepository):
         from ...composer.spec import FlowSpec
 
         spec = FlowSpec.parse(document)
-        db = firestore_client(self._settings.gcp_project)
+        db = _firestore(self._settings)
         db.collection("flow_specs").document(f"{spec.key}--{spec.version}").create(
             {
                 "key": spec.key,
@@ -554,24 +592,47 @@ class FirestoreFlowSpecRepository(FlowSpecRepository):
         return spec.content_hash
 
     def get_version(self, key: str, version: str) -> Mapping[str, Any] | None:
-        db = firestore_client(self._settings.gcp_project)
+        db = _firestore(self._settings)
         snapshot = db.collection("flow_specs").document(f"{key}--{version}").get()
         if not snapshot.exists:
             return None
         document = (snapshot.to_dict() or {}).get("document")
         return dict(document) if isinstance(document, dict) else None
 
+    def published(self) -> Iterator[PublishedSpec]:
+        """Specs publicadas; `load` lee cada documento y comprueba su hash."""
+        db = _firestore(self._settings)
+        for snapshot in db.collection("flow_specs").stream():
+            data = snapshot.to_dict() or {}
+            key = str(data.get("key", ""))
+            version = str(data.get("version", ""))
+            document = data.get("document")
+            yield PublishedSpec(
+                key=key,
+                version=version,
+                resolution=document.get("resolution") if isinstance(document, Mapping) else None,
+                load=partial(self._load, key, version, str(data.get("content_hash", ""))),
+            )
+
+    def _load(self, key: str, version: str, content_hash: str) -> Mapping[str, Any]:
+        """Lee el documento y comprueba que es el que se publicó; si no, no se sirve."""
+        from ...composer.spec import FlowSpec
+        from ...errors import IntegrityError
+
+        document = self.get_version(key, version)
+        if document is None:
+            raise IntegrityError("falta el documento de una spec publicada", key=key)
+        if FlowSpec.parse(document).content_hash != content_hash:
+            raise IntegrityError("el contenido de la spec no coincide con el publicado", key=key)
+        return document
+
     def list_all(self) -> tuple[Mapping[str, Any], ...]:
-        db = firestore_client(self._settings.gcp_project)
-        return tuple(
-            dict((snapshot.to_dict() or {}).get("document", {}))
-            for snapshot in db.collection("flow_specs").stream()
-        )
+        return tuple(entry.load() for entry in self.published())
 
     def list_versions(self, key: str) -> tuple[str, ...]:
         from ...composer.registry import parse_semver
 
-        db = firestore_client(self._settings.gcp_project)
+        db = _firestore(self._settings)
         versions = [
             str((snapshot.to_dict() or {}).get("version", "0.0.0"))
             for snapshot in db.collection("flow_specs").where("key", "==", key).stream()
@@ -580,8 +641,23 @@ class FirestoreFlowSpecRepository(FlowSpecRepository):
         return tuple(versions)
 
 
+#: Ranuras biométricas (valores de `ArtifactSlot`); el resto va al depósito de documentos.
+_BIOMETRIC_SLOTS: Final[frozenset[str]] = frozenset(
+    {
+        str(ArtifactSlot.SELFIE),
+        str(ArtifactSlot.LIVENESS_VIDEO),
+        str(ArtifactSlot.LIVENESS_REFERENCE),
+    }
+)
+
+
+def _has_dot_segment(key: str) -> bool:
+    """Indica si la clave tiene algún segmento `..` o `.`."""
+    return any(part in {"..", "."} for part in key.replace("\\", "/").split("/"))
+
+
 class GcsObjectStorage(ObjectStorage):
-    """Artefactos en Cloud Storage con prefijo de tenant y CMEK."""
+    """Artefactos en Cloud Storage con prefijo de tenant y CMEK, en dos depósitos."""
 
     __slots__ = ("_settings",)
 
@@ -590,12 +666,58 @@ class GcsObjectStorage(ObjectStorage):
 
     @staticmethod
     def _scoped(tenant_id: TenantId, key: str) -> str:
+        """Prefija con el tenant; una clave con segmentos `..` o `.` se rechaza."""
+        if _has_dot_segment(key):
+            raise TenantIsolationError(
+                "la clave no puede salir del alcance del tenant", tenant_id=tenant_id.value
+            )
         prefix = f"tenants/{tenant_id.value}/"
         cleaned = key.lstrip("/")
         return cleaned if cleaned.startswith(prefix) else prefix + cleaned
 
-    def _bucket(self) -> Any:
-        return storage_client(self._settings.gcp_project).bucket(self._settings.artifact_bucket)
+    @staticmethod
+    def _in_scope(tenant_id: TenantId, key: str) -> bool:
+        """La clave está bajo `tenants/<t>/` y no tiene segmentos `..` ni `.`."""
+        return key.startswith(f"tenants/{tenant_id.value}/") and not _has_dot_segment(key)
+
+    def _require_scope(self, tenant_id: TenantId, key: str) -> None:
+        if not self._in_scope(tenant_id, key):
+            raise TenantIsolationError(
+                "la referencia apunta fuera del alcance del tenant", tenant_id=tenant_id.value
+            )
+
+    def _bucket_for_key(self, key: str) -> str:
+        """Depósito de un objeto según la ranura que dice su clave (misma regla que en AWS).
+
+        Se toma el último segmento, se corta en el primer ``-`` y, si es ``SELFIE``,
+        ``LIVENESS_VIDEO`` o ``LIVENESS_REFERENCE``, va al depósito de biometría; lo demás,
+        al de documentos. Depende solo de la clave: ninguna operación puede divergir.
+        """
+        slot = key.rstrip("/").rsplit("/", 1)[-1].split("-", 1)[0]
+        if slot in _BIOMETRIC_SLOTS:
+            return self._settings.biometrics_bucket_name
+        return self._settings.artifact_bucket
+
+    def _all_buckets(self) -> tuple[str, ...]:
+        """Los depósitos del adaptador, sin repetir (pueden ser el mismo)."""
+        names = (self._settings.artifact_bucket, self._settings.biometrics_bucket_name)
+        return tuple(dict.fromkeys(names))
+
+    def _bucket(self, name: str) -> Any:
+        return storage_client(self._settings.gcp_project).bucket(name)
+
+    def _blob(self, key: str) -> Any:
+        return self._bucket(self._bucket_for_key(key)).blob(key)
+
+    def _signing_identity(self) -> dict[str, str]:
+        """Argumentos para que la firma la haga IAM en nombre de la cuenta configurada."""
+        account = self._settings.signer_service_account
+        if not account:
+            raise ConfigurationError(
+                "falta OG_SIGNER_SERVICE_ACCOUNT: no hay cuenta con la que firmar las URL",
+                variable="OG_SIGNER_SERVICE_ACCOUNT",
+            )
+        return {"service_account_email": account, "access_token": signing_access_token()}
 
     def put(
         self,
@@ -609,12 +731,12 @@ class GcsObjectStorage(ObjectStorage):
         import hashlib
 
         scoped = self._scoped(tenant_id, key)
-        blob = self._bucket().blob(scoped)
+        blob = self._blob(scoped)
         blob.metadata = {"tenant-id": tenant_id.value, **dict(metadata or {})}
         blob.upload_from_string(data, content_type=content_type)
         return ObjectRef.build(
             scheme="gs",
-            bucket=self._settings.artifact_bucket,
+            bucket=self._bucket_for_key(scoped),
             key=scoped,
             sha256=hashlib.sha256(data).hexdigest(),
             size_bytes=len(data),
@@ -624,16 +746,15 @@ class GcsObjectStorage(ObjectStorage):
     def get(self, tenant_id: TenantId, ref: ObjectRef) -> bytes:
         import hashlib
 
-        from ...errors import IntegrityError, ObjectNotFoundError, TenantIsolationError
+        from ...errors import IntegrityError, ObjectNotFoundError
 
-        if not ref.key.startswith(f"tenants/{tenant_id.value}/"):
-            raise TenantIsolationError(
-                "la referencia apunta fuera del alcance del tenant", tenant_id=tenant_id.value
-            )
-        blob = self._bucket().blob(ref.key)
-        if not blob.exists():
-            raise ObjectNotFoundError("el objeto no existe", key=ref.key)
-        data: bytes = blob.download_as_bytes()
+        self._require_scope(tenant_id, ref.key)
+        try:
+            data: bytes = self._blob(ref.key).download_as_bytes()
+        except Exception as exc:
+            if not _has_class_name(exc, "NotFound"):
+                raise
+            raise ObjectNotFoundError("el objeto no existe", key=ref.key) from exc
         if hashlib.sha256(data).hexdigest() != ref.sha256:
             raise IntegrityError(
                 "el sha256 del objeto no coincide con el declarado (invariante I6)", key=ref.key
@@ -641,9 +762,9 @@ class GcsObjectStorage(ObjectStorage):
         return data
 
     def exists(self, tenant_id: TenantId, ref: ObjectRef) -> bool:
-        if not ref.key.startswith(f"tenants/{tenant_id.value}/"):
+        if not self._in_scope(tenant_id, ref.key):
             return False
-        blob = self._bucket().get_blob(ref.key)
+        blob = self._bucket(self._bucket_for_key(ref.key)).get_blob(ref.key)
         # Una marca de sellado (vacía) no es un artefacto.
         return blob is not None and blob.size != 0
 
@@ -661,65 +782,66 @@ class GcsObjectStorage(ObjectStorage):
         # Una sola escritura (generación 0: el objeto no existe). Queda firmada.
         precondition = {"x-goog-if-generation-match": "0"}
 
-        url: str = (
-            self._bucket()
-            .blob(self._scoped(tenant_id, key))
-            .generate_signed_url(
-                version="v4",
-                expiration=timedelta(seconds=ttl_seconds),
-                method="PUT",
-                content_type=content_type,
-                headers=dict(precondition),
-            )
+        url: str = self._blob(self._scoped(tenant_id, key)).generate_signed_url(
+            version="v4",
+            expiration=timedelta(seconds=ttl_seconds),
+            method="PUT",
+            content_type=content_type,
+            headers=dict(precondition),
+            **self._signing_identity(),
         )
         return PresignedUpload(url, {"Content-Type": content_type, **precondition})
 
     def presign_get(self, tenant_id: TenantId, ref: ObjectRef, *, ttl_seconds: int = 900) -> str:
         from datetime import timedelta
 
-        if not ref.key.startswith(f"tenants/{tenant_id.value}/"):
-            raise TenantIsolationError("el objeto no pertenece al inquilino solicitado")
-        url: str = (
-            self._bucket()
-            .blob(ref.key)
-            .generate_signed_url(
-                version="v4", expiration=timedelta(seconds=ttl_seconds), method="GET"
-            )
+        self._require_scope(tenant_id, ref.key)
+        url: str = self._blob(ref.key).generate_signed_url(
+            version="v4",
+            expiration=timedelta(seconds=ttl_seconds),
+            method="GET",
+            **self._signing_identity(),
         )
         return url
 
     def delete_many(self, tenant_id: TenantId, refs: Sequence[ObjectRef]) -> int:
-        deleted = 0
-        bucket = self._bucket()
-        for ref in refs:
-            if not ref.key.startswith(f"tenants/{tenant_id.value}/"):
-                continue
-            blob = bucket.blob(ref.key)
-            if blob.exists():
-                blob.delete()
-                deleted += 1
-        return deleted
+        """Borra **todas las generaciones** de cada clave pedida (y solo de ella).
+
+        Devuelve cuántas claves quedaron sin ningún error de borrado (como en AWS). Las claves
+        fuera del alcance del tenant se omiten.
+        """
+        done = 0
+        for key in dict.fromkeys(r.key for r in refs if self._in_scope(tenant_id, r.key)):
+            _, failed = self._purge_generations(
+                self._bucket(self._bucket_for_key(key)), key, partial(operator.eq, key)
+            )
+            done += 0 if failed else 1
+        return done
 
     def delete_prefix(self, tenant_id: TenantId, prefix: str) -> int:
-        """Borra todas las generaciones de cada objeto bajo el prefijo del inquilino.
+        """Borra, en los dos depósitos, todas las generaciones bajo el prefijo del inquilino.
 
-        Devuelve cuántas generaciones se borraron; una ya inexistente no cuenta.
+        Un prefijo con un segmento ``..`` o ``.`` se rechaza; uno vacío equivale a
+        ``tenants/<t>/``. Si queda algún error de borrado lanza `OnboardingError`: no devuelve
+        un conteo parcial. Una generación ya inexistente no cuenta.
         """
-        bucket = self._bucket()
         scoped = self._scoped(tenant_id, prefix)
         tenant_prefix = f"tenants/{tenant_id.value}/"
         deleted = 0
-        for blob in list(bucket.list_blobs(prefix=scoped, versions=True)):
-            if not blob.name.startswith(tenant_prefix):
-                continue  # nunca salir del prefijo del inquilino
-            try:
-                bucket.delete_blob(blob.name, generation=blob.generation)
-            except Exception as exc:
-                if _has_class_name(exc, "NotFound"):
-                    continue
-                raise
-            # Una marca de sellado (vacía) se borra pero no se cuenta.
-            deleted += 0 if getattr(blob, "size", None) == 0 else 1
+        failed = 0
+        for name in self._all_buckets():
+            done, errors = self._purge_generations(
+                self._bucket(name), scoped, lambda candidate: candidate.startswith(tenant_prefix)
+            )
+            deleted += done
+            failed += errors
+        if failed:
+            raise OnboardingError(
+                "no se pudieron borrar todos los objetos del prefijo",
+                tenant_id=tenant_id.value,
+                failed=failed,
+                deleted=deleted,
+            )
         return deleted
 
     def seal_upload(self, tenant_id: TenantId, key: str) -> None:
@@ -730,19 +852,66 @@ class GcsObjectStorage(ObjectStorage):
         Desde que la marca existe, `x-goog-if-generation-match: 0` rechaza cualquier carga del
         cliente (412). `custom_time` permite expirar las marcas con una regla de ciclo de vida.
         """
-        bucket = self._bucket()
         scoped = self._scoped(tenant_id, key)
+        bucket = self._bucket(self._bucket_for_key(scoped))
         marker = bucket.blob(scoped)
         marker.custom_time = utc_now()
         marker.upload_from_string(b"", content_type="application/octet-stream")
-        for blob in list(bucket.list_blobs(prefix=scoped, versions=True)):
-            if blob.name != scoped or getattr(blob, "size", None) == 0:
+        _, failed = self._purge_generations(
+            bucket, scoped, partial(operator.eq, scoped), spare_marks=True
+        )
+        if failed:
+            raise OnboardingError(
+                "no se pudo sellar la clave de subida", tenant_id=tenant_id.value, failed=failed
+            )
+
+    @staticmethod
+    def _purge_generations(
+        bucket: Any,
+        prefix: str,
+        keep: Callable[[str], bool],
+        spare_marks: bool = False,
+    ) -> tuple[int, int]:
+        """Borra las generaciones bajo `prefix` cuyo nombre cumpla `keep`.
+
+        Devuelve `(borradas, con_error)`. Las marcas de sellado (vacías) se borran pero no se
+        cuentan; con `spare_marks` no se tocan.
+        """
+        deleted = 0
+        failed = 0
+        for blob in list(bucket.list_blobs(prefix=prefix, versions=True)):
+            mark = getattr(blob, "size", None) == 0
+            if not keep(blob.name) or (spare_marks and mark):
                 continue
             try:
                 bucket.delete_blob(blob.name, generation=blob.generation)
             except Exception as exc:
                 if not _has_class_name(exc, "NotFound"):
-                    raise
+                    failed += 1
+                continue
+            deleted += 0 if mark else 1
+        return deleted, failed
+
+
+#: Valores de `CryptoKeyVersionState` que importan aquí, por si llega el entero sin nombre.
+_KMS_STATES: Final[Mapping[int, str]] = {
+    1: "ENABLED",
+    2: "DISABLED",
+    3: "DESTROYED",
+    4: "DESTROY_SCHEDULED",
+}
+#: Estados en los que el material ya no existe o tiene la destrucción programada.
+_KMS_GONE: Final[frozenset[str]] = frozenset({"DESTROYED", "DESTROY_SCHEDULED"})
+
+
+def _kms_state(state: Any) -> str:
+    """Nombre del estado de una versión, venga como enum, entero o texto."""
+    name = getattr(state, "name", None)
+    if name is not None:
+        return str(name)
+    if isinstance(state, int):
+        return _KMS_STATES.get(state, "UNKNOWN")
+    return str(state)
 
 
 def _kms_aad(tenant_id: TenantId, purpose: str) -> bytes:
@@ -825,7 +994,8 @@ class TinkKeyProvider(KeyProvider):
         versions = client.list_crypto_key_versions(request={"parent": self._key_name(tenant_id)})
         destroyed = 0
         for version in versions:
-            if str(version.state) == "ENABLED":
+            # Una versión deshabilitada se puede volver a habilitar: también se destruye.
+            if _kms_state(version.state) in {"ENABLED", "DISABLED"}:
                 client.destroy_crypto_key_version(request={"name": version.name})
                 destroyed += 1
         return destroyed > 0
@@ -835,7 +1005,8 @@ class TinkKeyProvider(KeyProvider):
         versions = list(
             client.list_crypto_key_versions(request={"parent": self._key_name(tenant_id)})
         )
-        return all(str(v.state) != "ENABLED" for v in versions)
+        # Sin versiones no hubo destrucción que comprobar.
+        return bool(versions) and all(_kms_state(v.state) in _KMS_GONE for v in versions)
 
 
 class TinkFieldCipher(FieldCipher):
