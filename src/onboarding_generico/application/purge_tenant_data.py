@@ -12,7 +12,10 @@ Tres realidades legales que este caso de uso codifica:
    tratamiento queda restringido a cumplir la obligación legal.
 3. **Una sesión sin decisión se cancela y se purga en el mismo acto** cuando se pide su
    supresión, por identificador o en la baja del inquilino (`shred_tenant_key`). El barrido
-   programado de retención no toca las sesiones en curso. Los expedientes decididos no cambian.
+   programado de retención no toca las sesiones en curso. Un expediente decidido solo se purga
+   entero cuando venció su plazo de retención (`domain.retention`) o el comercio no está obligado;
+   antes, un pedido de borrado solo elimina la biometría y lo deja `BLOCKED`. Los plazos no están
+   verificados con asesoría legal.
 4. **La constancia de que la sesión existió sobrevive.** El log de auditoría
    no se borra: se conserva sin PII. Borrarlo destruiría la prueba de que la
    supresión se ejecutó. La sesión misma queda como una marca mínima (`PURGED`,
@@ -27,16 +30,22 @@ está documentado; verificarlo antes de comprometer un SLA de borrado.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from ..crypto.material_cache import tenant_cache_prefix
 from ..domain.enums import EventType, SessionState
+from ..domain.retention import RetentionPolicy
 from ..domain.session import UNDECIDED_STATES
 from ..domain.value_objects import SessionId, TenantId, utc_now
-from ..errors import ConcurrencyError, LockAcquisitionError, ValidationError
+from ..errors import (
+    ConcurrencyError,
+    ConfigurationError,
+    LockAcquisitionError,
+    ValidationError,
+)
 from ..observability import correlation_scope, get_logger
 from ..ports.repository import CLAIMS_SCOPE
 from .pending_audit import PendingAudit
@@ -52,6 +61,9 @@ INCOMPLETE_STATES: tuple[SessionState, ...] = (
     SessionState.ABANDONED,
     SessionState.CANCELLED,
 )
+
+#: Código con que se informa un expediente que la retención legal no deja purgar entero.
+RETENTION_ACTIVE_CODE: str = "OG_RETENTION_ACTIVE"
 
 #: Recurso del mutex distribuido de la purga.
 PURGE_LOCK_RESOURCE: str = "gdpr-purge"
@@ -88,6 +100,8 @@ class PurgeResult:
     skipped_purged: tuple[str, ...] = ()
     #: Sesiones con un conflicto de escritura que quedaron sin purgar; hay que repetir la purga.
     failed: tuple[str, ...] = ()
+    #: Expedientes bajo retención legal (`session_id`, `code`, `purgeable_from`). No son fallos.
+    retained: tuple[Mapping[str, str | None], ...] = ()
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -135,11 +149,15 @@ class PurgeTenantData:
         blocked: list[str] = []
         already_purged: list[str] = []
         failed: list[str] = []
+        retained: list[Mapping[str, str | None]] = []
         objects_deleted = 0
         records_deleted = 0
 
         for session in self._sessions_to_purge(tenant_id, command, now):
-            if session.state is SessionState.BLOCKED:
+            if (
+                session.state is SessionState.BLOCKED
+                and "erasure_requested_at" not in session.attributes
+            ):
                 # Limitación del tratamiento (art. 18 GDPR): no se borra.
                 blocked.append(session.session_id.value)
                 continue
@@ -150,6 +168,33 @@ class PurgeTenantData:
                 if not command.dry_run:
                     self._erase_derived_data(tenant_id, session.session_id)
                 continue
+            if session.state in {SessionState.RETAINED, SessionState.BLOCKED}:
+                # Se evalúa antes de reservar la purga: bajo retención no se toca el expediente.
+                try:
+                    policy = RetentionPolicy.from_config(
+                        self._c.config.get_tenant_config(tenant_id)
+                    )
+                    deadline = policy.purgeable_from(
+                        session.created_at, session.relationship_ended_at
+                    )
+                except (ConfigurationError, ValidationError) as exc:
+                    _logger.warning(
+                        "retención sin evaluar: el expediente no se borra", code=exc.code
+                    )
+                    failed.append(session.session_id.value)
+                    continue
+                expired = deadline is not None and deadline <= now
+                # Un comercio no obligado borra todo solo ante un pedido sobre esa sesión.
+                exempt = not policy.regulated and command.session_id is not None
+                if not (expired or exempt):
+                    retained.append(
+                        {
+                            "session_id": session.session_id.value,
+                            "code": RETENTION_ACTIVE_CODE,
+                            "purgeable_from": deadline.isoformat() if deadline else None,
+                        }
+                    )
+                    continue
             # Las transiciones se validan antes de borrar nada: un expediente decidido y sin
             # sellar no se purga. Sin decisión, primero se cancela.
             cancelled = session.state in UNDECIDED_STATES
@@ -205,7 +250,11 @@ class PurgeTenantData:
                 if current is not None and current.state is SessionState.PURGED:
                     # Otra purga cerró la misma sesión mientras esta borraba los objetos.
                     already_purged.append(session.session_id.value)
-                elif current is not None and current.state is SessionState.BLOCKED:
+                elif (
+                    current is not None
+                    and current.state is SessionState.BLOCKED
+                    and session.state is not SessionState.BLOCKED
+                ):
                     blocked.append(session.session_id.value)
                 else:
                     # Se sigue con las demás y se informa: no se pierde el resultado parcial.
@@ -236,6 +285,7 @@ class PurgeTenantData:
             dry_run=command.dry_run,
             skipped_purged=tuple(already_purged),
             failed=tuple(failed),
+            retained=tuple(retained),
         )
 
     def _sessions_to_purge(
@@ -312,6 +362,7 @@ __all__ = [
     "CLAIMS_SCOPE",
     "INCOMPLETE_STATES",
     "PURGE_LOCK_RESOURCE",
+    "RETENTION_ACTIVE_CODE",
     "PurgeCommand",
     "PurgeResult",
     "PurgeTenantData",
