@@ -29,16 +29,19 @@ from onboarding_generico.application.provision_tenant import (
     ProviderRequest,
     ProvisioningPlan,
 )
-from onboarding_generico.application.provisioning_impact import compare
+from onboarding_generico.application.provisioning_impact import OutcomeKind, compare, evaluate
 from onboarding_generico.composer.spec import FlowSpec
 from onboarding_generico.composer.spec_loading import load_published_specs
 from onboarding_generico.config import Settings
 from onboarding_generico.domain.enums import Capability
 from onboarding_generico.domain.value_objects import TenantId
 from onboarding_generico.errors import (
+    AmbiguousFlowSpecError,
     ConcurrencyError,
     DomainError,
     IntegrityError,
+    NoApplicableFlowSpecError,
+    OnboardingError,
     SpecValidationError,
     TenantIsolationError,
     ValidationError,
@@ -614,6 +617,74 @@ def test_a_partial_state_is_not_consolidated_by_the_next_request(
     )
     again = PlanTenantOnboarding(repository).execute(_bolivia_command())
     assert any(reason.startswith("Bolivia") for reason in again.blockers)
+
+
+# -- Orden de carga: la ejecución resuelve lo que predijo la simulación -----------
+
+
+def _runtime_registry() -> Any:
+    """La carga del contenedor de Google (`build_gcp_container`)."""
+    return load_published_specs(persistence.FirestoreFlowSpecRepository(SETTINGS).published())
+
+
+def _assert_runtime_matches_simulation() -> set[OutcomeKind]:
+    registry = _runtime_registry()
+    seen: set[OutcomeKind] = set()
+    for (tenant, key), outcome in evaluate(_repository().snapshot()).items():
+        seen.add(outcome.kind)
+        try:
+            spec = registry.resolve(
+                tenant_id=tenant,
+                country=key.country,
+                document_type=key.document_type,
+                tier=key.tier,
+            ).spec
+        except NoApplicableFlowSpecError:
+            assert outcome.kind is OutcomeKind.NO_FLOW, (tenant, key)
+            continue
+        except OnboardingError as exc:
+            assert outcome.kind in {OutcomeKind.AMBIGUOUS, OutcomeKind.BROKEN}, (tenant, key)
+            assert outcome.code == exc.code
+            continue
+        assert outcome.kind in {OutcomeKind.EXECUTABLE, OutcomeKind.NOT_PROVISIONED}, (tenant, key)
+        assert (outcome.spec_key, outcome.spec_version) == (spec.key, spec.version), (tenant, key)
+    return seen
+
+
+def test_ambiguous_global_specs_leave_bolivia_blocked_as_simulated(
+    db: ProvisioningFirestore,
+) -> None:
+    _publish(spec_document(name="Flujo", countries=("BO", "MX")))
+    _publish(spec_document(name="Flujo-b", countries=("MX", "PY")))
+    _onboard("acme", config={"decision_issuer": "MIDDLEWARE"}, spec_document=None)
+    with pytest.raises(AmbiguousFlowSpecError):
+        _runtime_registry().resolve(tenant_id="acme", country="BO", document_type="PASSPORT")
+    _assert_runtime_matches_simulation()
+
+
+def test_the_runtime_resolves_what_the_simulation_predicted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    names = ("Flujo", "Flujo-b", "Flujo--1", "Flujo b", "Flujo.b", "Flujo_b", "Flujo:b", "Fluj")
+    seen: set[OutcomeKind] = set()
+    for seed in range(40):
+        rng = random.Random(seed)  # noqa: S311 - semilla fija, no es criptografía
+        _install(monkeypatch)
+        _onboard("acme", spec_document=None)
+        specs = persistence.FirestoreFlowSpecRepository(SETTINGS)
+        for name in rng.sample(names, 4):
+            # Por fuera del alta: así quedan publicadas specs que empatan.
+            specs.publish(
+                spec_document(
+                    name=name,
+                    tenant=rng.choice(("GLOBAL", "GLOBAL", "acme")),
+                    version=rng.choice(("1.0.0", "1.0.1", "10.0.0")),
+                    countries=tuple(rng.sample(("BO", "MX", "PY"), 2)),
+                    priority=rng.choice((10, 10, 100)),
+                )
+            )
+        seen |= _assert_runtime_matches_simulation()
+    assert {OutcomeKind.AMBIGUOUS, OutcomeKind.EXECUTABLE} <= seen
 
 
 # -- El script, sin cambios de interfaz ------------------------------------------

@@ -115,6 +115,8 @@ class Query:
             rows = [
                 (p, d) for p, d in rows if (d[field] == value if op == "==" else d[field] < value)
             ]
+        # Firestore devuelve por identificador de documento, que además desempata el orden pedido.
+        rows.sort(key=lambda row: row[0])
         order = self._order
         if order is not None:
             rows.sort(key=lambda row: row[1][order])

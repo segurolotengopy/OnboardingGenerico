@@ -98,10 +98,22 @@ def _resolution(raw: Any) -> ResolutionSpec | None:
         return None
 
 
+def publication_order(entry: PublishedSpec) -> str:
+    """Orden de carga de las specs: el de la clave de sus objetos en S3.
+
+    De dos specs ambiguas se omite la segunda, así que la simulación del alta y la ejecución, en
+    cualquier nube, tienen que recorrerlas igual. No depende del orden que devuelva el almacén.
+    """
+    return f"{entry.key}/{entry.version}/"
+
+
 def load_published_specs(entries: Iterable[PublishedSpec]) -> QuarantiningRegistry:
-    """Publica cada spec por separado. Los errores del almacén sí se propagan."""
+    """Publica cada spec por separado, en `publication_order`.
+
+    Los errores del almacén sí se propagan.
+    """
     registry = QuarantiningRegistry()
-    for entry in entries:
+    for entry in sorted(entries, key=publication_order):
         try:
             registry.publish(FlowSpec.parse(entry.load()))
         except (OnboardingError, ValueError, KeyError, TypeError, AttributeError) as exc:
@@ -109,4 +121,4 @@ def load_published_specs(entries: Iterable[PublishedSpec]) -> QuarantiningRegist
     return registry
 
 
-__all__ = ["QuarantiningRegistry", "load_published_specs"]
+__all__ = ["QuarantiningRegistry", "load_published_specs", "publication_order"]
