@@ -202,6 +202,7 @@ module "aws_identity" {
 
   pre_token_generation_lambda_arn = module.aws_compute[0].identity_trigger_function_arns["pre-token-generation"]
   tenant_ids                      = toset(keys(var.tenants))
+  core_table_name                 = module.aws_data[0].core_table_name
 
   tenant_table_arns  = [module.aws_data[0].core_table_arn]
   tenant_bucket_arns = module.aws_storage[0].tenant_scoped_bucket_arns
@@ -250,6 +251,8 @@ module "aws_compute" {
 
   tenant_ids                = keys(var.tenants)
   dedicated_tenant_key_arns = module.aws_kms[0].tenant_key_arns
+
+  expiry_schedule_expression = var.aws_expiry_schedule_expression
 
   enable_saga       = var.aws_enable_saga
   state_machine_arn = var.aws_enable_saga ? local.parent_state_machine_arn : null

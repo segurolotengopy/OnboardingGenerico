@@ -6,7 +6,7 @@
 - **Lambda Authorizer** de tipo `REQUEST` sobre la cabecera `Authorization`, con TTL de cache
   parametrizable.
 - **Las rutas de `api/openapi.yaml`**, todas con `AWS_PROXY` hacia `api_sessions`: `POST /sessions`,
-  `POST /sessions/{sessionId}/{artifacts,liveness,selfie,decision}`, `POST /reviews:next` y
+  `POST /sessions/{sessionId}/{artifacts,liveness,selfie,decision,uploads}`, `POST /reviews:next` y
   `POST /reviews:resolve`, con autorizador y clave de API; `GET /healthz` sin ninguno de los dos. La
   etapa se llama `v1`, asi que la ruta publica es `/v1/sessions`.
 - **Etapa** con logs de acceso en formato JSON que incluyen `tenant_id`, y `method_settings` con

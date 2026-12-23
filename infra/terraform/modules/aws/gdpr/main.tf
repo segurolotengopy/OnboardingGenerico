@@ -290,6 +290,12 @@ resource "aws_iam_role_policy" "scheduler" {
         Action   = ["sqs:SendMessage"]
         Resource = [aws_sqs_queue.purge_dlq.arn]
       },
+      {
+        # La cola de fallos va cifrada con esta clave.
+        Effect   = "Allow"
+        Action   = ["kms:Decrypt", "kms:GenerateDataKey"]
+        Resource = [var.kms_key_arn]
+      },
     ]
   })
 }

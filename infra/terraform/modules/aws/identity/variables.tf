@@ -107,3 +107,8 @@ variable "domain_prefix" {
   type        = string
   default     = ""
 }
+
+variable "core_table_name" {
+  description = "Nombre de la tabla core, donde se escribe el mapa cliente -> inquilino."
+  type        = string
+}

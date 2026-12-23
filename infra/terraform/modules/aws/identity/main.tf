@@ -164,6 +164,22 @@ resource "aws_cognito_user_pool_client" "tenant" {
   }
 }
 
+# Mapa cliente -> inquilino que lee `pre_token_generation` (`DynamoDbConfigProvider.get`).
+# No guarda secretos: solo el identificador publico del cliente y su inquilino.
+resource "aws_dynamodb_table_item" "client_tenant" {
+  for_each = aws_cognito_user_pool_client.tenant
+
+  table_name = var.core_table_name
+  hash_key   = "PK"
+  range_key  = "SK"
+
+  item = jsonencode({
+    PK    = { S = "PLATFORM#CONFIG" }
+    SK    = { S = "KEY#cognito/clients/${each.value.id}/tenant_id" }
+    value = { S = each.key }
+  })
+}
+
 # Permiso para que Cognito invoque la Lambda del trigger.
 resource "aws_lambda_permission" "pre_token_generation" {
   statement_id  = "AllowCognitoInvokePreTokenGeneration"

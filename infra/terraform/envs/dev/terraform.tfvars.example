@@ -66,6 +66,13 @@ aws_zip_functions = {
     s3_key      = "lambdas/api-v1.zip"
     memory_mb   = 1024
   }
+  "expire-sessions" = {
+    description     = "Vence las sesiones sin decidir (barrido programado)."
+    handler         = "onboarding_generico.handlers.aws.lambda_handlers.expire_sessions"
+    s3_key          = "lambdas/expire-sessions-v1.zip"
+    memory_mb       = 512
+    timeout_seconds = 300
+  }
   "gdpr-purge" = {
     description     = "Purga de datos personales sobre el stream de la tabla core."
     handler         = "onboarding_generico.handlers.aws.lambda_handlers.gdpr_purge"

@@ -57,6 +57,12 @@ variable "aws_enable_saga" {
   default     = false
 }
 
+variable "aws_expiry_schedule_expression" {
+  description = "Frecuencia del barrido que vence las sesiones sin decidir."
+  type        = string
+  default     = "rate(15 minutes)"
+}
+
 variable "aws_region" {
   description = "Region de AWS del entorno."
   type        = string

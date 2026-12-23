@@ -67,6 +67,9 @@ locals {
       },
       var.enable_saga ? { OG_STATE_MACHINE_ARN = var.state_machine_arn } : {},
     )
+    "expire-sessions" = {
+      OG_TENANT_IDS = join(",", sort(var.tenant_ids))
+    }
     "gdpr-purge" = {
       OG_TENANT_IDS            = join(",", sort(var.tenant_ids))
       OG_DEDICATED_KEY_TENANTS = join(",", sort(keys(var.dedicated_tenant_key_arns)))
@@ -247,9 +250,35 @@ data "aws_iam_policy_document" "base" {
   }
 }
 
+# Las funciones que atienden peticiones no escriben la configuracion de plataforma (de ahi
+# sale el inquilino de cada cliente) ni las especificaciones publicadas. La autorizacion de
+# `TransactWriteItems` es la de `PutItem`, `UpdateItem` y `DeleteItem`, asi que tambien queda
+# cubierta.
+data "aws_iam_policy_document" "deny_platform_writes" {
+  statement {
+    sid    = "DenyPlatformPartitionWrites"
+    effect = "Deny"
+    actions = [
+      "dynamodb:PutItem",
+      "dynamodb:UpdateItem",
+      "dynamodb:DeleteItem",
+    ]
+    resources = [var.core_table_arn]
+
+    condition {
+      test     = "ForAnyValue:StringLike"
+      variable = "dynamodb:LeadingKeys"
+      values   = ["PLATFORM#*", "SPEC#*"]
+    }
+  }
+}
+
 # `pre_token_generation`: lee el mapa cliente->inquilino de la configuracion de plataforma.
 data "aws_iam_policy_document" "pre_token_generation" {
-  source_policy_documents = [data.aws_iam_policy_document.base.json]
+  source_policy_documents = [
+    data.aws_iam_policy_document.base.json,
+    data.aws_iam_policy_document.deny_platform_writes.json,
+  ]
 
   statement {
     sid       = "ReadClientTenantMap"
@@ -267,7 +296,10 @@ data "aws_iam_policy_document" "pre_token_generation" {
 
 # `lambda_authorizer`: lee la concesion del principal.
 data "aws_iam_policy_document" "authorizer" {
-  source_policy_documents = [data.aws_iam_policy_document.base.json]
+  source_policy_documents = [
+    data.aws_iam_policy_document.base.json,
+    data.aws_iam_policy_document.deny_platform_writes.json,
+  ]
 
   statement {
     sid       = "ReadGrants"
@@ -297,9 +329,32 @@ data "aws_iam_policy_document" "gdpr_purge" {
   }
 }
 
+# `expire_sessions`: comprueba la concesion, lee las sesiones por estado y su auditoria, y
+# escribe la sesion vencida y su evento en una transaccion. No toca objetos ni claves.
+data "aws_iam_policy_document" "expire_sessions" {
+  source_policy_documents = [data.aws_iam_policy_document.base.json]
+
+  statement {
+    sid    = "ExpireSessions"
+    effect = "Allow"
+    actions = [
+      "dynamodb:GetItem",
+      "dynamodb:Query",
+      "dynamodb:PutItem",
+    ]
+    resources = [
+      var.core_table_arn,
+      "${var.core_table_arn}/index/*",
+    ]
+  }
+}
+
 # `api_sessions`: sesiones, artefactos, prueba de vida, decision y revision humana.
 data "aws_iam_policy_document" "api" {
-  source_policy_documents = [data.aws_iam_policy_document.base.json]
+  source_policy_documents = [
+    data.aws_iam_policy_document.base.json,
+    data.aws_iam_policy_document.deny_platform_writes.json,
+  ]
 
   statement {
     sid    = "CoreTableAccess"
@@ -308,6 +363,7 @@ data "aws_iam_policy_document" "api" {
       "dynamodb:GetItem",
       "dynamodb:PutItem",
       "dynamodb:UpdateItem",
+      "dynamodb:DeleteItem", # descarta el caso de revision que quedo huerfano
       "dynamodb:Query",
     ]
     resources = [
@@ -379,7 +435,6 @@ data "aws_iam_policy_document" "api" {
       "s3:GetObject",
       "s3:GetObjectVersion",
       "s3:PutObject",
-      "s3:DeleteObject",
       "s3:DeleteObjectVersion",
     ]
     resources = local.tenant_object_arns
@@ -465,18 +520,6 @@ data "aws_iam_policy_document" "api" {
     actions   = ["bedrock:InvokeModel"]
     resources = ["arn:${local.partition}:bedrock:${data.aws_region.current.region}::foundation-model/${local.bedrock_model_id}"]
   }
-
-  # Solo con orquestador: la resolucion de una revision reanuda la saga. Las acciones de
-  # task token no admiten ARN de recurso.
-  dynamic "statement" {
-    for_each = var.enable_saga ? [1] : []
-    content {
-      sid       = "ResumeSaga"
-      effect    = "Allow"
-      actions   = ["states:SendTaskSuccess"]
-      resources = ["*"]
-    }
-  }
 }
 
 locals {
@@ -485,6 +528,7 @@ locals {
     "authorizer"           = data.aws_iam_policy_document.authorizer.json
     "api"                  = data.aws_iam_policy_document.api.json
     "gdpr-purge"           = data.aws_iam_policy_document.gdpr_purge.json
+    "expire-sessions"      = data.aws_iam_policy_document.expire_sessions.json
   }
 }
 
@@ -743,4 +787,42 @@ resource "aws_lambda_provisioned_concurrency_config" "live" {
     var.zip_functions[each.key].provisioned_concurrency,
     var.container_functions[each.key].provisioned_concurrency,
   )
+}
+
+# ---------------------------------------------------------------------------
+# Barrido de vencimiento programado
+#
+# Vence las altas sin decidir cuya fecha ya paso; sin el, un alta abandonada no se purgaria
+# nunca. Solo existe si la funcion `expire-sessions` se declara.
+# ---------------------------------------------------------------------------
+
+locals {
+  expiry_functions = toset([for k in keys(var.zip_functions) : k if k == "expire-sessions"])
+}
+
+resource "aws_cloudwatch_event_rule" "expiry_sweep" {
+  for_each = local.expiry_functions
+
+  name                = "${local.name}-expiry-sweep"
+  description         = "Vence las sesiones sin decidir cuyo plazo ya paso."
+  schedule_expression = var.expiry_schedule_expression
+  tags                = var.tags
+}
+
+resource "aws_cloudwatch_event_target" "expiry_sweep" {
+  for_each = local.expiry_functions
+
+  rule  = aws_cloudwatch_event_rule.expiry_sweep[each.key].name
+  arn   = aws_lambda_function.zip[each.key].arn
+  input = jsonencode({ mode = "EXPIRY_SWEEP" })
+}
+
+resource "aws_lambda_permission" "expiry_sweep" {
+  for_each = local.expiry_functions
+
+  statement_id  = "AllowScheduledExpirySweep"
+  action        = "lambda:InvokeFunction"
+  function_name = aws_lambda_function.zip[each.key].function_name
+  principal     = "events.amazonaws.com"
+  source_arn    = aws_cloudwatch_event_rule.expiry_sweep[each.key].arn
 }

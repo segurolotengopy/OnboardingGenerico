@@ -221,7 +221,7 @@ variable "dedicated_tenant_key_arns" {
 }
 
 variable "enable_saga" {
-  description = "Hay orquestador: se pasa OG_STATE_MACHINE_ARN y se permite reanudar la saga."
+  description = "Hay orquestador: se pasa OG_STATE_MACHINE_ARN."
   type        = bool
   default     = false
 }
@@ -230,4 +230,10 @@ variable "state_machine_arn" {
   description = "ARN de la maquina de estados. Solo se usa con enable_saga."
   type        = string
   default     = null
+}
+
+variable "expiry_schedule_expression" {
+  description = "Frecuencia del barrido que vence las sesiones sin decidir."
+  type        = string
+  default     = "rate(15 minutes)"
 }

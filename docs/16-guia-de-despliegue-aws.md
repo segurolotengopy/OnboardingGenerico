@@ -383,7 +383,7 @@ Si esa verificación no pasa, **no continúe**. Un token sin tenant es una crede
 terraform apply -target=module.aws_compute
 ```
 
-El primer despliegue lleva cuatro funciones zip (`pre-token-generation`, `authorizer`, `api` y `gdpr-purge`, con manejadores en `onboarding_generico.handlers.aws.lambda_handlers`) y ninguna de imagen; cada una con su rol. Las de la tabla siguiente corresponden al diseño con saga.
+El primer despliegue lleva cinco funciones zip (`pre-token-generation`, `authorizer`, `api`, `expire-sessions` y `gdpr-purge`, con manejadores en `onboarding_generico.handlers.aws.lambda_handlers`) y ninguna de imagen; cada una con su rol. Las de la tabla siguiente corresponden al diseño con saga.
 
 > **Decisión requerida: dimensionado de memoria de las funciones.**
 >
@@ -454,6 +454,10 @@ terraform apply   # ya sin -target: el resto en un solo plan
 ```
 
 **El orquestador está apagado por defecto** (`aws_enable_saga = false`): no se crean máquinas de estado, roles ni alarmas de la saga. Antes de encenderlo faltan los manejadores de sus pasos. La API publica las rutas de `api/openapi.yaml` más `GET /healthz`, con la caché del autorizador en 0.
+
+**Barrido de vencimiento.** Una regla programada invoca `expire-sessions` con `{"mode": "EXPIRY_SWEEP"}` cada 15 minutos (`aws_expiry_schedule_expression`). Recorre los inquilinos de `tenants` y exige que el principal `svc-gdpr` tenga la concesión `tenant:purge` en cada uno.
+
+**Claves de API.** Salvo `healthz`, las rutas exigen la cabecera `x-api-key` además del token. Terraform crea una clave y un plan de uso (límite de tasa y cuota) por cada entrada de `aws_tenant_usage_plans`; el operador entrega la clave al requirente por un canal seguro a partir de la salida `aws_tenant_api_key_values` (sensible). Un inquilino sin plan de uso no tiene clave y el gateway responde 403. La clave solo limita y mide el consumo: la identidad la da el token.
 
 > **Decisión requerida: ¿Standard puro o el patrón anidado Standard + Express?**
 >
@@ -549,13 +553,13 @@ aws kms list-grants --key-id "$OG_TENANT_CMK_ARN" --profile "$OG_PROFILE" \
 
 ### 5.1 Identidad del tenant: cliente de aplicación
 
-Terraform crea un cliente `client_credentials` por cada entrada de `tenants`; no se crean clientes a mano. Falta dar de alta en la configuración de plataforma (tabla `core`) qué inquilino corresponde a cada cliente, con los identificadores de la salida `aws_tenant_client_ids`:
+Terraform crea un cliente `client_credentials` por cada entrada de `tenants` y escribe en la tabla `core` qué inquilino corresponde a cada uno; no se crean clientes ni ítems a mano. Los identificadores salen así:
 
 ```bash
 terraform output aws_tenant_client_ids
 ```
 
-Sin ese dato, el disparador de pre-generación de token no emite token (falla cerrado). El token se pide al dominio de Cognito con el alcance `og-{env}-api/invoke`.
+Sin ese ítem, el disparador de pre-generación de token no emite token (falla cerrado). El token se pide al dominio de Cognito con el alcance `og-{env}-api/invoke`.
 
 El autorizador se configura con `OG_COGNITO_USER_POOL_ID`, `OG_REGION` y, de forma opcional, `OG_COGNITO_ALLOWED_CLIENT_IDS` (identificadores separados por comas). Si la lista se define sin ningún elemento, la configuración es inválida y el autorizador deniega todo.
 
@@ -563,7 +567,7 @@ El autorizador se configura con `OG_COGNITO_USER_POOL_ID`, `OG_REGION` y, de for
 
 | Error frecuente | Causa | Qué hacer |
 |---|---|---|
-| No se emite token | El cliente no tiene inquilino dado de alta en la configuración de plataforma | Darlo de alta; no relajar el disparador |
+| No se emite token | Falta el ítem del mapa cliente → inquilino (cliente creado fuera de Terraform) | Crear el cliente con Terraform; no relajar el disparador |
 | La API responde 401 o 403 con un token válido | El cliente no figura en `OG_COGNITO_ALLOWED_CLIENT_IDS` o falta la concesión del principal | Revisar la salida `aws_tenant_client_ids` y las concesiones |
 
 ### 5.2 Registro del tenant en el Registro de Capacidades

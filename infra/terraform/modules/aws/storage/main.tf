@@ -367,12 +367,14 @@ data "aws_iam_policy_document" "baseline" {
     }
   }
 
-  # Una sola escritura para las cargas del cliente: una URL prefirmada (firma en la consulta)
-  # sin `If-None-Match` se rechaza. El servidor firma en la cabecera y no queda alcanzado.
+  # Una sola escritura para las cargas del cliente: lo que no firme en la cabecera (URL
+  # prefirmada, formulario POST) y no traiga `If-None-Match` se rechaza. Un formulario POST no
+  # admite esa condicion, asi que queda rechazado. El servidor firma en la cabecera y no queda
+  # alcanzado.
   dynamic "statement" {
     for_each = contains(local.write_once_buckets, each.key) ? [1] : []
     content {
-      sid       = "DenyPresignedOverwrite"
+      sid       = "DenyClientOverwrite"
       effect    = "Deny"
       actions   = ["s3:PutObject"]
       resources = ["${each.value}/*"]
@@ -383,9 +385,16 @@ data "aws_iam_policy_document" "baseline" {
       }
 
       condition {
-        test     = "StringEquals"
+        test     = "StringNotEquals"
         variable = "s3:authType"
-        values   = ["REST-QUERY-STRING"]
+        values   = ["REST-HEADER"]
+      }
+
+      # Sin esta, una peticion sin la clave (un servicio de AWS) quedaria negada.
+      condition {
+        test     = "Null"
+        variable = "s3:authType"
+        values   = ["false"]
       }
 
       condition {

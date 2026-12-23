@@ -6,8 +6,8 @@
   trigger de **pre token generation V3_0**, necesario para agregar `tenant_id` al token de acceso de
   `client_credentials`. Exige el plan `ESSENTIALS` o `PLUS` (con proteccion avanzada), con costo por uso.
 - **Dominio, servidor de recursos y un cliente `client_credentials` por inquilino**. El inquilino de cada
-  cliente se da de alta en la configuracion de plataforma; sin ese dato no se emite token. El
-  identificador sale en `aws_tenant_client_ids`.
+  cliente queda escrito en la tabla core (`PLATFORM#CONFIG` / `KEY#cognito/clients/<id>/tenant_id`);
+  sin ese item no se emite token. El identificador sale en `aws_tenant_client_ids`.
 - **Cliente de aplicacion** con secreto, solo flujos SRP y refresh. Hoy el trigger no emite token a
   este flujo, asi que no se usa; lo mismo ocurre con el rol tenant-scoped.
 - **Proveedor OIDC de IAM** apuntando al emisor del user pool, requisito de `AssumeRoleWithWebIdentity`.
@@ -28,6 +28,7 @@ module "identity" {
 
   pre_token_generation_lambda_arn = module.compute.identity_trigger_function_arns["pre-token-generation"]
   tenant_ids                      = toset(keys(var.tenants))
+  core_table_name                 = module.data.core_table_name
 
   tenant_table_arns   = [module.data.core_table_arn]
   tenant_bucket_arns  = [module.storage.documents_bucket_arn, module.storage.biometrics_bucket_arn]

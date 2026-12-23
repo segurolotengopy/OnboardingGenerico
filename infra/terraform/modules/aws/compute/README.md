@@ -20,7 +20,11 @@
   | `pre-token-generation` | `GetItem` en `core`, limitado a `PLATFORM#CONFIG` |
   | `authorizer` | `GetItem` en `core` |
   | `api` | `core`, registro de capacidades (lectura), claves por inquilino sin borrado, KMS, depositos de documentos y biometria bajo `tenants/*`, especificaciones (lectura), eventos, Textract, Bedrock y Rekognition |
+  | `expire-sessions` | `GetItem`, `Query` y `PutItem` en `core` |
   | `gdpr-purge` | cerrojo y cola de fallos; el borrado lo adjunta `aws/gdpr` |
+
+  `pre-token-generation`, `authorizer` y `api` tienen negada la escritura sobre las particiones
+  `PLATFORM#*` y `SPEC#*`.
 
   Todas suman descifrado con la clave de plataforma, logs y X-Ray. El aislamiento por inquilino lo
   aporta el cifrado (`tenant_id` como Associated Data y contexto de cifrado de las CMK dedicadas).
@@ -29,7 +33,9 @@
   `OG_BIOMETRICS_BUCKET` (biometria) y `OG_STORAGE_KMS_KEY_ARN`. Ademas: `authorizer` recibe
   `OG_COGNITO_USER_POOL_ID` y `OG_COGNITO_ALLOWED_CLIENT_IDS`; `api`, `OG_SPECS_BUCKET`,
   `OG_EVENT_BUS_NAME`, `OG_DEDICATED_KEY_TENANTS` y, solo con saga, `OG_STATE_MACHINE_ARN`;
-  `gdpr-purge`, `OG_TENANT_IDS` y `OG_DEDICATED_KEY_TENANTS`.
+  `gdpr-purge`, `OG_TENANT_IDS` y `OG_DEDICATED_KEY_TENANTS`; `expire-sessions`, `OG_TENANT_IDS`.
+- **Barrido de vencimiento**: regla programada (`expiry_schedule_expression`, cada 15 minutos) que
+  invoca `expire-sessions` con `{"mode": "EXPIRY_SWEEP"}`.
 - **Log groups explicitos** con retencion y cifrado controlados.
 - **Alias `live` y concurrencia aprovisionada** para las funciones que lo declaren.
 

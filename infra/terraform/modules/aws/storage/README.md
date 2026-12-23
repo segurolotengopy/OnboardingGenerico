@@ -14,7 +14,7 @@ Todos llevan bloqueo total de acceso publico, `BucketOwnerEnforced` (ACL desacti
 `bucket_key_enabled` y una politica que deniega transporte inseguro, subidas sin SSE-KMS y subidas con
 una llave KMS distinta a la configurada. En `specs` solo se niega una cabecera distinta de la esperada
 (la publicacion no la envia y rige el cifrado por defecto). En `documents` y `biometrics`, ademas, una
-URL prefirmada sin `If-None-Match` se rechaza: cada objeto del cliente se escribe una sola vez.
+subida sin firma en la cabecera (URL prefirmada o formulario POST) y sin `If-None-Match` se rechaza: cada objeto del cliente se escribe una sola vez.
 
 ## Como se usa
 

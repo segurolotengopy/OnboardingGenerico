@@ -98,7 +98,7 @@ resource "aws_api_gateway_authorizer" "tenant" {
 # ---------------------------------------------------------------------------
 
 locals {
-  session_actions = toset(["artifacts", "liveness", "selfie", "decision"])
+  session_actions = toset(["artifacts", "liveness", "selfie", "decision", "uploads"])
 
   # Rutas POST protegidas, con el identificador de su recurso.
   post_routes = merge(
