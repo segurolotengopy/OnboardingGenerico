@@ -906,32 +906,87 @@ def test_aws_every_zip_function_is_code_signed() -> None:
         )
 
 
-def _handlers_that_align() -> set[str]:
-    """Manejadores que llegan a `alignment.align`, derivados del código.
+def _module_name(path: Path) -> str:
+    parts = path.relative_to(_SRC.parent).with_suffix("").parts
+    return ".".join(parts[:-1] if parts[-1] == "__init__" else parts)
 
-    Parte de las clases de `application` que llaman al puerto y sigue, dentro de
-    `lambda_handlers`, las llamadas entre funciones del módulo.
+
+def _imports(tree: ast.Module, module: str, is_package: bool) -> dict[str, str]:
+    """Nombre local -> nombre completo, incluidas las importaciones dentro de funciones."""
+    package = module.split(".") if is_package else module.split(".")[:-1]
+    found: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            base = package[: len(package) - node.level + 1] if node.level else []
+            source = ".".join([*base, *([node.module] if node.module else [])])
+            for alias in node.names:
+                found[alias.asname or alias.name] = f"{source}.{alias.name}"
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                name = alias.asname or alias.name.split(".")[0]
+                found[name] = alias.name if alias.asname else name
+    return found
+
+
+def _handlers_that_align() -> set[str]:
+    """Manejadores que llegan a una llamada `.align`, derivados del código.
+
+    Grafo de referencias entre las definiciones de nivel de módulo de todo el paquete
+    (salvo `adapters`), resuelto por las importaciones: sigue funciones y clases de un
+    módulo a otro. Es una sobreaproximación: basta con nombrar la definición.
     """
-    classes: set[str] = set()
-    for path in sorted((_SRC / "application").glob("*.py")):
-        for node in ast.parse(path.read_text(encoding="utf-8")).body:
-            if isinstance(node, ast.ClassDef) and any(
-                isinstance(call, ast.Call) and ast.unparse(call.func).endswith("alignment.align")
-                for call in ast.walk(node)
-            ):
-                classes.add(node.name)
-    assert classes, "ningún caso de uso llama a alignment.align"
-    functions = {
-        node.name: {n.id for n in ast.walk(node) if isinstance(n, ast.Name)}
-        for node in ast.parse(_HANDLERS.read_text(encoding="utf-8")).body
-        if isinstance(node, ast.FunctionDef)
-    }
-    reaching = {name for name, used in functions.items() if used & classes}
-    while True:
-        more = {name for name, used in functions.items() if used & reaching} - reaching
-        if not more:
-            return reaching
+    imports: dict[str, str] = {}
+    references: dict[str, set[str]] = {}
+    reaching: set[str] = set()
+    for path in sorted(_SRC.rglob("*.py")):
+        if "adapters" in path.relative_to(_SRC).parts:
+            continue
+        module = _module_name(path)
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        local = _imports(tree, module, path.name == "__init__.py")
+        imports.update({f"{module}.{name}": target for name, target in local.items()})
+        definitions: dict[str, ast.stmt] = {}
+        for node in tree.body:
+            if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+                definitions[node.name] = node
+            elif isinstance(node, ast.Assign | ast.AnnAssign):
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                definitions.update({t.id: node for t in targets if isinstance(t, ast.Name)})
+        names = {**{name: f"{module}.{name}" for name in definitions}, **local}
+        for name, node in definitions.items():
+            used = references.setdefault(f"{module}.{name}", set())
+            for child in ast.walk(node):
+                if isinstance(child, ast.Name) and child.id in names:
+                    used.add(names[child.id])
+                elif isinstance(child, ast.Attribute):
+                    if child.attr == "align":
+                        reaching.add(f"{module}.{name}")
+                    head, _, tail = ast.unparse(child).partition(".")
+                    if head in names:
+                        used.add(f"{names[head]}.{tail}")
+
+    def resolve(name: str) -> str:
+        """Sigue reexportaciones y alias de módulo hasta la definición."""
+        for _ in range(10):
+            if name in references:
+                break
+            parts = name.split(".")
+            for cut in range(len(parts), 0, -1):
+                prefix = ".".join(parts[:cut])
+                if prefix in imports:
+                    name = ".".join([imports[prefix], *parts[cut:]])
+                    break
+            else:
+                break
+        return name
+
+    assert reaching, "ninguna definición llama a .align"
+    resolved = {name: {resolve(u) for u in used} for name, used in references.items()}
+    while more := {name for name, used in resolved.items() if used & reaching} - reaching:
         reaching |= more
+    prefix = f"{_module_name(_HANDLERS)}."
+    handlers = set(re.findall(r"(?m)^def (\w+)\(event", _read(_HANDLERS)))
+    return {name for name in handlers if prefix + name in reaching}
 
 
 def test_aws_the_functions_that_align_use_the_vision_artifact() -> None:
