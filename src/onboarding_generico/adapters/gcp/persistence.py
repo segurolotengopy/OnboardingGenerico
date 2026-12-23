@@ -839,6 +839,9 @@ class GcsObjectStorage(ObjectStorage):
         un conteo parcial. Una generación ya inexistente no cuenta.
         """
         scoped = self._scoped(tenant_id, prefix)
+        # El prefijo es un directorio: `a/b` no alcanza a `a/bc`.
+        if not scoped.endswith("/"):
+            scoped += "/"
         tenant_prefix = f"tenants/{tenant_id.value}/"
         deleted = 0
         failed = 0

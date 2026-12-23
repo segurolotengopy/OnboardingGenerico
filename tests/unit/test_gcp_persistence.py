@@ -621,6 +621,15 @@ def test_delete_prefix_walks_both_buckets(gcs: _Gcs) -> None:
     ]
 
 
+def test_delete_prefix_treats_the_prefix_as_a_directory(gcs: _Gcs) -> None:
+    store = _store()
+    for key in ("a/b/SELFIE", "a/b/DOC_FRONT", "a/bc/SELFIE", "a/bc/DOC_FRONT"):
+        store.put(ACME, key, b"x")
+    assert store.delete_prefix(ACME, "a/b") == 2
+    assert gcs.names("docs") == ["tenants/acme/a/bc/DOC_FRONT"]
+    assert gcs.names("bio") == ["tenants/acme/a/bc/SELFIE"]
+
+
 def test_delete_prefix_raises_instead_of_returning_a_partial_count(gcs: _Gcs) -> None:
     store = _store()
     store.put(ACME, "sessions/s1/SELFIE", b"x")
