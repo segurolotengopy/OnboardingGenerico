@@ -86,8 +86,13 @@ class DeterministicRandom(SecureRandom):
         return self.token_bytes(length).hex()
 
 
-def _hkdf(key_material: bytes, *, info: bytes, length: int, salt: bytes = b"") -> bytes:
-    """HKDF-SHA256 (RFC 5869) implementado sobre `hmac` de la stdlib."""
+def hkdf_sha256(key_material: bytes, *, info: bytes, length: int, salt: bytes = b"") -> bytes:
+    """HKDF-SHA256 (RFC 5869) implementado sobre `hmac` de la stdlib.
+
+    La RFC limita la salida a 255 bloques de 32 bytes (8160).
+    """
+    if length > 8160:
+        raise ValueError("HKDF-SHA256 no puede derivar más de 8160 bytes")
     prk = hmac.new(salt or b"\x00" * 32, key_material, hashlib.sha256).digest()
     output = b""
     block = b""
@@ -97,6 +102,9 @@ def _hkdf(key_material: bytes, *, info: bytes, length: int, salt: bytes = b"") -
         output += block
         counter += 1
     return output[:length]
+
+
+_hkdf = hkdf_sha256
 
 
 def _keystream(key: bytes, nonce: bytes, length: int) -> bytes:
@@ -125,7 +133,12 @@ def escape_component(text: str) -> str:
     return text.replace("%", "%25").replace("|", "%7C").replace("=", "%3D")
 
 
-def build_aad(tenant_id: TenantId, *, context: Mapping[str, str] | None = None) -> bytes:
+def build_aad(
+    tenant_id: TenantId,
+    *,
+    context: Mapping[str, str] | None = None,
+    version: str = ENVELOPE_VERSION,
+) -> bytes:
     """Construye el Associated Data canónico.
 
     El AAD **siempre** empieza por el tenant. `context` añade campos extra
@@ -134,7 +147,7 @@ def build_aad(tenant_id: TenantId, *, context: Mapping[str, str] | None = None) 
     contexto escapan `%`, `|` y `=`; sin esos caracteres el AAD es idéntico al
     formato `og-env-v1` original.
     """
-    parts = [ENVELOPE_VERSION, f"tenant={tenant_id.value}"]
+    parts = [version, f"tenant={tenant_id.value}"]
     for key in sorted((context or {}).keys()):
         parts.append(f"{escape_component(key)}={escape_component(context[key])}")  # type: ignore[index]
     return "|".join(parts).encode("utf-8")
@@ -340,25 +353,29 @@ class EnvelopeFieldCipher(FieldCipher):
         self._keys = key_provider
         self._policy = policy or default_policy()
 
-    def encrypt_item(self, tenant_id: TenantId, item: Mapping[str, Any]) -> dict[str, Any]:
+    def encrypt_item(
+        self, tenant_id: TenantId, item: Mapping[str, Any], *, record_id: str | None = None
+    ) -> dict[str, Any]:
         result: dict[str, Any] = {}
         for name, value in item.items():
             action = self._policy.action_for(name)
             if action is CryptoAction.ENCRYPT_AND_SIGN and value is not None:
                 envelope = self._cipher.encrypt(
-                    tenant_id, _to_bytes(value), context={"field": name}
+                    tenant_id, _to_bytes(value), context=_field_context(name, record_id)
                 )
                 result[self.ENVELOPE_PREFIX + name] = envelope.as_dict()
             else:
                 result[name] = value
-        result[self.SIGNATURE_FIELD] = self._sign(tenant_id, result)
+        result[self.SIGNATURE_FIELD] = self._sign(tenant_id, result, record_id)
         return result
 
-    def decrypt_item(self, tenant_id: TenantId, item: Mapping[str, Any]) -> dict[str, Any]:
+    def decrypt_item(
+        self, tenant_id: TenantId, item: Mapping[str, Any], *, record_id: str | None = None
+    ) -> dict[str, Any]:
         stored_signature = item.get(self.SIGNATURE_FIELD)
         body = {k: v for k, v in item.items() if k != self.SIGNATURE_FIELD}
         if stored_signature is not None:
-            expected = self._sign(tenant_id, body)
+            expected = self._sign(tenant_id, body, record_id)
             if not hmac.compare_digest(str(stored_signature), expected):
                 raise DecryptionError("la firma del registro no verifica para este tenant")
 
@@ -366,7 +383,9 @@ class EnvelopeFieldCipher(FieldCipher):
         for name, value in body.items():
             if name.startswith(self.ENVELOPE_PREFIX):
                 field_name = name[len(self.ENVELOPE_PREFIX) :]
-                plaintext = self._cipher.decrypt(tenant_id, value, context={"field": field_name})
+                plaintext = self._cipher.decrypt(
+                    tenant_id, value, context=_field_context(field_name, record_id)
+                )
                 result[field_name] = _from_bytes(plaintext)
             else:
                 result[name] = value
@@ -392,10 +411,21 @@ class EnvelopeFieldCipher(FieldCipher):
         # datos aleatoria por operación.
         return self._keys.derive_key(tenant_id, purpose="beacon")
 
-    def _sign(self, tenant_id: TenantId, body: Mapping[str, Any]) -> str:
+    def _sign(
+        self, tenant_id: TenantId, body: Mapping[str, Any], record_id: str | None = None
+    ) -> str:
         signing_key = self._keys.derive_key(tenant_id, purpose="sign")
         payload = _canonical(body).encode("utf-8")
+        if record_id is not None:
+            # Sin registro los bytes firmados son los de siempre (el JSON empieza por `{`).
+            payload = f"\x00record={escape_component(record_id)}\x00".encode() + payload
         return hmac.new(signing_key, tenant_id.aad + payload, hashlib.sha256).hexdigest()
+
+
+def _field_context(field_name: str, record_id: str | None) -> dict[str, str]:
+    if record_id is None:
+        return {"field": field_name}
+    return {"field": field_name, "record": record_id}
 
 
 def _canonical(body: Mapping[str, Any]) -> str:
@@ -459,5 +489,6 @@ __all__ = [
     "SystemRandom",
     "build_aad",
     "escape_component",
+    "hkdf_sha256",
     "shred_tenant_key",
 ]

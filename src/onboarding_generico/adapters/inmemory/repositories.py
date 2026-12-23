@@ -30,6 +30,7 @@ from ...errors import (
     ValidationError,
 )
 from ...ports.repository import (
+    CLAIMS_SCOPE,
     CapabilityRegistryRepository,
     FlowSpecRepository,
     IdempotencyStore,
@@ -41,9 +42,11 @@ from ...ports.repository import (
 class InMemorySessionRepository(SessionRepository):
     """Repositorio de sesiones con bloqueo optimista real."""
 
-    __slots__ = ("_audit", "_lock", "_sessions")
+    __slots__ = ("_audit", "_lock", "_records", "_sessions")
 
-    def __init__(self) -> None:
+    def __init__(self, records: InMemoryIdempotencyStore | None = None) -> None:
+        #: Donde `save_with_audit` deja `session_data`; el contenedor comparte el suyo.
+        self._records = records or InMemoryIdempotencyStore()
         self._sessions: dict[tuple[str, str], OnboardingSession] = {}
         self._audit: dict[tuple[str, str], list[AuditEvent]] = {}
         self._lock = threading.RLock()
@@ -85,6 +88,7 @@ class InMemorySessionRepository(SessionRepository):
         events: Sequence[AuditEvent],
         *,
         expected_version: int | None = None,
+        session_data: Mapping[str, Any] | None = None,
     ) -> OnboardingSession:
         """Todo o nada: se valida la versión y las secuencias antes de cambiar nada."""
         key = (session.tenant_id.value, session.session_id.value)
@@ -112,6 +116,8 @@ class InMemorySessionRepository(SessionRepository):
                 incoming.add(event.sequence)
             self._sessions[key] = session
             self._audit.setdefault(key, []).extend(events)
+            if session_data is not None:
+                self._records.record_result(session.tenant_id, CLAIMS_SCOPE, key[1], session_data)
             return session
 
     def list_by_state(

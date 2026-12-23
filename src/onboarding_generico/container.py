@@ -186,14 +186,16 @@ def build_inmemory_container(settings: Settings) -> Container:
     keys: Any = CachedKeyProvider(base_keys, key_cache)
     cipher = EnvelopeFieldCipher(EnvelopeCipher(keys, random_source=SystemRandom()), keys)
 
+    idempotency = InMemoryIdempotencyStore()
+
     return Container(
         settings=settings,
         logger=get_logger("container", redact_pii=settings.redact_pii),
-        sessions=InMemorySessionRepository(),
+        sessions=InMemorySessionRepository(idempotency),
         capabilities=InMemoryCapabilityRegistry(),
         flow_specs=InMemoryFlowSpecRepository(),
         locks=InMemoryMutexLock(),
-        idempotency=InMemoryIdempotencyStore(),
+        idempotency=idempotency,
         storage=InMemoryObjectStorage(bucket=settings.artifact_bucket),
         keys=keys,
         cipher=cipher,
@@ -226,25 +228,23 @@ def build_aws_container(settings: Settings) -> Container:
     `MissingDependencyError` explicando qué extra instalar, no con un
     `ModuleNotFoundError` al importar el paquete.
     """
+    from .adapters.aead import AesGcmFieldCipher
     from .adapters.aws.ai import BedrockLlm, RekognitionLiveness, TextractOcr
+    from .adapters.aws.field_crypto import KmsBranchKeyProvider
+    from .adapters.aws.human_review import DynamoDbHumanReview
     from .adapters.aws.orchestration import EventBridgeBus, StepFunctionsSaga
     from .adapters.aws.persistence import (
-        DbEsdkFieldCipher,
         DynamoDbCapabilityRegistry,
         DynamoDbFlowSpecRepository,
         DynamoDbIdempotencyStore,
         DynamoDbMutexLock,
         DynamoDbSessionRepository,
-        HierarchicalKeyProvider,
         S3ObjectStorage,
         SecretsManagerProvider,
     )
-    from .adapters.inmemory import (
-        InMemoryAuthorizationProvider,
-        InMemoryConfigProvider,
-        InMemoryHumanReview,
-        InMemoryTelemetry,
-    )
+    from .adapters.aws.spec_registry import load_flow_spec_registry
+    from .adapters.aws.tenant_config import DynamoDbAuthorizationProvider, DynamoDbConfigProvider
+    from .adapters.inmemory import InMemoryTelemetry
     from .adapters.providers.cv_providers import InsightFaceMatch, OpenCvAlignment, TruForForgery
     from .adapters.providers.local_mrz import LocalMrzReader
 
@@ -252,41 +252,55 @@ def build_aws_container(settings: Settings) -> Container:
         ttl_seconds=float(settings.key_cache_ttl_seconds),
         max_entries=settings.key_cache_max_entries,
     )
-    keys: Any = CachedKeyProvider(HierarchicalKeyProvider(settings), key_cache)
+    config = DynamoDbConfigProvider(settings)
+    # Sin `CachedKeyProvider`: el proveedor usa esta misma caché, la que la purga invalida.
+    keys: Any = KmsBranchKeyProvider(settings, key_cache, config)
+    field_policy = default_policy()
 
     # Una sola instancia de almacenamiento, compartida con el adaptador de liveness.
     storage = S3ObjectStorage(settings)
+
+    # Proveedores de rostro y de alineación de AWS: es el único punto donde se eligen.
+    face_match: FaceMatchPort = InsightFaceMatch()
+    alignment: DocumentAlignmentPort = OpenCvAlignment()
+    ocr = TextractOcr(settings)
+
+    # Sin `OG_SPECS_BUCKET` no hay specs publicadas que cargar y el registro queda vacío.
+    flow_specs = DynamoDbFlowSpecRepository(settings)
+    spec_registry = (
+        load_flow_spec_registry(flow_specs) if settings.specs_bucket else FlowSpecRegistry()
+    )
 
     return Container(
         settings=settings,
         logger=get_logger("container", redact_pii=settings.redact_pii),
         sessions=DynamoDbSessionRepository(settings),
         capabilities=DynamoDbCapabilityRegistry(settings),
-        flow_specs=DynamoDbFlowSpecRepository(settings),
+        flow_specs=flow_specs,
         locks=DynamoDbMutexLock(settings),
         idempotency=DynamoDbIdempotencyStore(settings),
         storage=storage,
         keys=keys,
-        cipher=DbEsdkFieldCipher(settings, keys),
-        field_policy=default_policy(),
+        cipher=AesGcmFieldCipher(keys, field_policy),
+        field_policy=field_policy,
         key_cache=key_cache,
         # La autorización vive en el núcleo, no en el gateway: así es portable.
-        config=InMemoryConfigProvider(),
+        config=config,
         secrets=SecretsManagerProvider(settings),
-        authorization=InMemoryAuthorizationProvider(),
-        ocr=TextractOcr(settings),
-        mrz=LocalMrzReader(),
-        alignment=OpenCvAlignment(),
+        authorization=DynamoDbAuthorizationProvider(settings),
+        ocr=ocr,
+        mrz=LocalMrzReader(ocr),
+        alignment=alignment,
         forgery=TruForForgery(),
-        face_match=InsightFaceMatch(),
+        face_match=face_match,
         liveness=RekognitionLiveness(settings, storage),
         llm=BedrockLlm(settings),
         saga=StepFunctionsSaga(settings),
         # HITL propio: A2I no admite clientes nuevos.
-        human_review=InMemoryHumanReview(),
+        human_review=DynamoDbHumanReview(settings),
         events=EventBridgeBus(settings),
         telemetry=InMemoryTelemetry(),
-        spec_registry=FlowSpecRegistry(),
+        spec_registry=spec_registry,
         validator=FlowSpecValidator(CapabilityCatalog()),
         compiler=FlowCompiler(),
     )

@@ -51,7 +51,14 @@ from ..domain.value_objects import (
     TenantId,
     utc_now,
 )
-from ..errors import DomainError, MrzParseError, ProviderError, ValidationError
+from ..errors import (
+    ConcurrencyError,
+    DomainError,
+    MrzParseError,
+    ObjectNotFoundError,
+    ProviderError,
+    ValidationError,
+)
 from ..observability import correlation_scope, get_logger
 from .pending_audit import PendingAudit
 from .start_session import UploadTarget
@@ -141,6 +148,7 @@ class SubmitDocumentResult:
                 "max_bytes": target.max_bytes,
                 "mime_types": list(target.mime_types),
                 "expires_in_seconds": target.expires_in_seconds,
+                "required_headers": dict(target.required_headers),
             }
         return payload
 
@@ -222,7 +230,13 @@ class SubmitDocument:
             session = self._bind_if_read(before, session, ref)
             if session.document_image is not None:
                 # Defensa adicional (I6): se liga solo si el objeto sigue siendo el leído.
-                self._c.storage.get(tenant_id, ref)
+                try:
+                    self._c.storage.get(tenant_id, ref)
+                except ObjectNotFoundError as exc:
+                    # Solo una purga borra un objeto ya registrado: la sesión cambió.
+                    raise ConcurrencyError(
+                        "la sesión cambió mientras se leía el documento"
+                    ) from exc
             self._persist(session, stored_version, audit)
             return self._result(
                 session,
@@ -356,7 +370,7 @@ class SubmitDocument:
             self._audit_step(audit, command, step_id, evidence)
 
         # El texto del OCR es PII: se guarda cifrado y no se registra.
-        self._store_claims(tenant_id, session.session_id, {"raw_text": ocr_result.text})
+        self._store_claims(audit, tenant_id, session.session_id, {"raw_text": ocr_result.text})
         return ocr_result.text, session
 
     def _run_extraction(
@@ -410,7 +424,7 @@ class SubmitDocument:
         steps[step_id] = str(state)
         evidences.append(evidence)
         self._audit_step(audit, command, step_id, evidence, extra=result.audit_summary())
-        self._store_claims(tenant_id, session.session_id, claims.as_dict())
+        self._store_claims(audit, tenant_id, session.session_id, claims.as_dict())
         return claims, session
 
     def _run_mrz(
@@ -454,7 +468,7 @@ class SubmitDocument:
         evidences.append(evidence)
         self._audit_step(audit, command, step_id, evidence, extra=record.audit_summary())
 
-        self._store_claims(tenant_id, session.session_id, record.to_claims().as_dict())
+        self._store_claims(audit, tenant_id, session.session_id, record.to_claims().as_dict())
         return result, session
 
     def _run_cross_field(
@@ -525,15 +539,17 @@ class SubmitDocument:
         key = f"sessions/{result.session_id}/{result.slot}-{uuid4().hex[:12]}"
         ttl = self._c.settings.presign_ttl_seconds
         max_bytes = self._c.settings.max_artifact_bytes
+        upload = self._c.storage.presign_put(
+            tenant_id,
+            key,
+            ttl_seconds=ttl,
+            content_type=command.content_type,
+            max_bytes=max_bytes,
+        )
         target = UploadTarget(
             slot=result.slot,
-            url=self._c.storage.presign_put(
-                tenant_id,
-                key,
-                ttl_seconds=ttl,
-                content_type=command.content_type,
-                max_bytes=max_bytes,
-            ),
+            url=upload.url,
+            required_headers=upload.required_headers,
             max_bytes=max_bytes,
             mime_types=(command.content_type,),
             expires_in_seconds=ttl,
@@ -620,13 +636,19 @@ class SubmitDocument:
         audit.append(EventType.STEP_COMPLETED, actor=command.principal, attributes=attributes)
 
     def _store_claims(
-        self, tenant_id: TenantId, session_id: SessionId, data: Mapping[str, Any]
+        self,
+        audit: PendingAudit,
+        tenant_id: TenantId,
+        session_id: SessionId,
+        data: Mapping[str, Any],
     ) -> None:
-        """Persiste atributos de identidad **cifrados** con el AAD del tenant."""
-        encrypted = self._c.cipher.encrypt_item(tenant_id, dict(data))
-        self._c.idempotency.record_result(
-            tenant_id, "claims", session_id.value, {"encrypted": encrypted}
-        )
+        """Cifra los atributos de identidad con el AAD del tenant.
+
+        Se escriben en `_persist`, en el mismo acto que la sesión: si una purga se
+        confirmó antes, el guardado falla por versión y no queda dato alguno.
+        """
+        encrypted = self._c.cipher.encrypt_item(tenant_id, dict(data), record_id=session_id.value)
+        audit.stage_session_data({"encrypted": encrypted})
 
     @staticmethod
     def _find_step(session: OnboardingSession, capability: Capability) -> str | None:

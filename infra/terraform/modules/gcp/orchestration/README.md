@@ -2,7 +2,13 @@
 
 ## Que crea
 
-- **Cloud Workflow** `og-{env}-onboarding-saga` con la saga completa: resolucion de plan, verificaciones
+**El orquestador esta apagado por defecto (`enable_saga = false`)**: el workflow, la suscripcion push y
+el trigger de Eventarc no se crean; cada alta se procesa directamente. Las colas y los topicos si se
+crean, y el runtime recibe `roles/pubsub.publisher` sobre `og-{env}-events`. Antes de activarlo falta
+revisar `roles/run.invoker` del workflow y de la suscripcion push, los permisos del agente de Pub/Sub
+para mensajes fallidos y la coleccion que observa el trigger.
+
+- **Cloud Workflow** `og-{env}-onboarding` con la saga completa: resolucion de plan, verificaciones
   en paralelo, scoring y espera de decision humana con callback endpoint.
 - **Dos colas de Cloud Tasks**: una para verificaciones internas y otra, mucho mas limitada, para
   llamadas facturables a proveedores externos.

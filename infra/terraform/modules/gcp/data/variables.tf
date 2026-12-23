@@ -9,9 +9,9 @@ variable "env" {
 }
 
 variable "location_id" {
-  description = "Ubicacion de las bases de datos de Firestore. Puede ser multirregion (nam5, eur3) o una region concreta. Es inmutable una vez creada la base de datos."
+  description = "Ubicacion de las bases de datos de Firestore. Debe ser la misma region que la llave de Cloud KMS (una multirregion como nam5 no admite una llave de us-central1). Es inmutable una vez creada la base de datos."
   type        = string
-  default     = "nam5"
+  default     = "us-central1"
 }
 
 variable "shared_database_name" {
@@ -48,7 +48,7 @@ variable "tenant_cmek_key_names" {
 }
 
 variable "enable_point_in_time_recovery" {
-  description = "Habilita la recuperacion a un punto en el tiempo. Obligatorio en produccion."
+  description = "Recuperacion a un punto en el tiempo. Apagada en todos los entornos por decision del titular (23/12/2026): conserva hasta 7 dias lo borrado y la purga debe hacerlo desaparecer de inmediato."
   type        = bool
   default     = false
 }
@@ -59,32 +59,7 @@ variable "enable_delete_protection" {
   default     = false
 }
 
-variable "cases_collection" {
-  description = "Nombre del grupo de colecciones de casos de onboarding."
+variable "runtime_service_account_email" {
+  description = "Cuenta de servicio del runtime, con acceso a la base de datos compartida."
   type        = string
-  default     = "cases"
-}
-
-variable "reviews_collection" {
-  description = "Nombre del grupo de colecciones de la cola de revision manual."
-  type        = string
-  default     = "reviews"
-}
-
-variable "capabilities_collection" {
-  description = "Nombre del grupo de colecciones del Registro de Capacidades."
-  type        = string
-  default     = "capabilities"
-}
-
-variable "locks_collection" {
-  description = "Nombre del grupo de colecciones del mutex distribuido."
-  type        = string
-  default     = "locks"
-}
-
-variable "ephemeral_collection" {
-  description = "Nombre del grupo de colecciones de artefactos de trabajo efimeros, unico con politica de TTL sobre expires_at."
-  type        = string
-  default     = "ephemeral"
 }

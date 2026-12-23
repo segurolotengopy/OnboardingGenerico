@@ -164,6 +164,7 @@ def test_create_session_matches_the_response_and_request(spec: dict[str, Any]) -
                 max_bytes=1,
                 mime_types=("image/jpeg",),
                 expires_in_seconds=60,
+                required_headers={"Content-Type": "image/jpeg"},
             ),
         ),
     )

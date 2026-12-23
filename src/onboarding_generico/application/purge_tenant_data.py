@@ -33,6 +33,7 @@ from ..domain.enums import EventType, SessionState
 from ..domain.value_objects import SessionId, TenantId, utc_now
 from ..errors import ConcurrencyError, LockAcquisitionError, ValidationError
 from ..observability import correlation_scope, get_logger
+from ..ports.repository import CLAIMS_SCOPE
 from .pending_audit import PendingAudit
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -80,7 +81,7 @@ class PurgeResult:
     dry_run: bool
     #: Sesiones que ya eran una marca de purga (o que otra purga cerró a la vez).
     skipped_purged: tuple[str, ...] = ()
-    #: Sesiones que cambiaron durante el barrido y quedaron sin purgar; hay que repetir la purga.
+    #: Sesiones con un conflicto de escritura que quedaron sin purgar; hay que repetir la purga.
     failed: tuple[str, ...] = ()
 
     def as_dict(self) -> dict[str, Any]:
@@ -139,9 +140,14 @@ class PurgeTenantData:
                 blocked.append(session.session_id.value)
                 continue
             if session.state is SessionState.PURGED:
-                # Ya es la marca de purga: no hay nada que borrar ni que auditar.
+                # Ya es la marca de purga: no hay nada que auditar. Se vuelven a borrar los
+                # datos derivados, porque un documento en vuelo pudo escribirlos después.
                 already_purged.append(session.session_id.value)
+                if not command.dry_run:
+                    self._erase_derived_data(tenant_id, session.session_id)
                 continue
+            # La transición se valida antes de borrar nada: una sesión activa no se purga.
+            marker = session.purge()
             if command.dry_run:
                 purged.append(session.session_id.value)
                 continue
@@ -153,28 +159,30 @@ class PurgeTenantData:
                 actor=command.principal,
                 attributes={"previous_state": str(session.state)},
             )
-            audit.flush()
-            deleted = self._c.storage.delete_prefix(
-                tenant_id, f"sessions/{session.session_id.value}/"
-            )
-            objects_deleted += deleted
-            # La marca reemplaza al expediente con el guardado normal, junto con el último
-            # evento: sin la constancia la marca no se guarda y la purga se puede repetir.
-            audit.append(
-                EventType.PURGE_COMPLETED,
-                actor=command.principal,
-                attributes={"objects_deleted": deleted},
-            )
             try:
-                audit.commit(session.purge(), expected_version=session.version)
+                audit.flush()
+                deleted = self._c.storage.delete_prefix(
+                    tenant_id, f"sessions/{session.session_id.value}/"
+                )
+                objects_deleted += deleted
+                # Va antes de la marca: un fallo deja la sesión sin marcar y se repite.
+                self._erase_derived_data(tenant_id, session.session_id)
+                # La marca reemplaza al expediente con el guardado normal, junto con el último
+                # evento: sin la constancia la marca no se guarda y la purga se puede repetir.
+                audit.append(
+                    EventType.PURGE_COMPLETED,
+                    actor=command.principal,
+                    attributes={"objects_deleted": deleted},
+                )
+                audit.commit(marker, expected_version=session.version)
             except ConcurrencyError:
                 current = self._c.sessions.find(tenant_id, session.session_id)
                 if current is not None and current.state is SessionState.PURGED:
                     # Otra purga cerró la misma sesión mientras esta borraba los objetos.
                     already_purged.append(session.session_id.value)
                 else:
-                    # Cambió de versión sin quedar purgada: se sigue con las demás y se informa.
-                    _logger.warning("la sesión cambió durante la purga: queda sin purgar")
+                    # Se sigue con las demás y se informa: no se pierde el resultado parcial.
+                    _logger.warning("conflicto de escritura durante la purga: queda sin purgar")
                     failed.append(session.session_id.value)
                 continue
             records_deleted += 1
@@ -203,6 +211,14 @@ class PurgeTenantData:
             failed=tuple(failed),
         )
 
+    def _erase_derived_data(self, tenant_id: TenantId, session_id: SessionId) -> None:
+        """Atributos cifrados de idempotencia y casos de revisión de una sesión. Repetible."""
+        # El puerto de idempotencia no borra entradas: se sobrescriben los atributos.
+        self._c.idempotency.record_result(
+            tenant_id, CLAIMS_SCOPE, session_id.value, {"encrypted": None}
+        )
+        self._c.human_review.discard_session_cases(tenant_id, session_id)
+
     def _candidates(self, tenant_id: TenantId, command: PurgeCommand, now: datetime) -> list[Any]:
         if command.session_id:
             session = self._c.sessions.find(tenant_id, SessionId(command.session_id))
@@ -228,6 +244,7 @@ class PurgeTenantData:
 
 
 __all__ = [
+    "CLAIMS_SCOPE",
     "INCOMPLETE_STATES",
     "PURGE_LOCK_RESOURCE",
     "PurgeCommand",

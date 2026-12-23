@@ -587,3 +587,21 @@ def test_already_exists_at_commit_is_rechained_and_retried(
     assert [e.sequence for e in trail] == [0, 1]
     verify_chain(trail)
     assert repo.get(ACME, session.session_id) == advanced
+
+
+def test_session_data_cannot_be_written_after_the_purge_marker(
+    repo: FirestoreSessionRepository, db: _FakeFirestore
+) -> None:
+    session = _session()
+    repo.save(session, expected_version=0)
+    path = f"tenants/acme/idempotency/claims--{session.session_id.value}"
+    data = {"encrypted": {"c": "secreto"}}
+    advanced = session.start_step("liveness", persistence.ProviderRef("p", "1"))
+    events = _session_chain(session, 1)
+    purged = session.transition_to(SessionState.EXPIRED).purge()
+    repo.save(purged, expected_version=session.version)
+    with pytest.raises(ConcurrencyError):
+        repo.save_with_audit(advanced, events, expected_version=session.version, session_data=data)
+    assert path not in db.docs
+    repo.save_with_audit(advanced, events, session_data=data)  # sin versión: queda escrito
+    assert db.docs[path] == {"result": data}

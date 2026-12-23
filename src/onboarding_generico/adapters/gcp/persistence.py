@@ -49,8 +49,9 @@ from ...errors import (
     ValidationError,
 )
 from ...ports.crypto import FieldCipher, KeyProvider
-from ...ports.object_storage import ObjectStorage
+from ...ports.object_storage import ObjectStorage, PresignedUpload
 from ...ports.repository import (
+    CLAIMS_SCOPE,
     CapabilityRegistryRepository,
     FlowSpecRepository,
     IdempotencyStore,
@@ -149,7 +150,7 @@ class FirestoreSessionRepository(SessionRepository):
     def save(
         self, session: OnboardingSession, *, expected_version: int | None = None
     ) -> OnboardingSession:
-        return self._write(session, (), expected_version)
+        return self._write(session, (), expected_version, None)
 
     def save_with_audit(
         self,
@@ -157,15 +158,17 @@ class FirestoreSessionRepository(SessionRepository):
         events: Sequence[AuditEvent],
         *,
         expected_version: int | None = None,
+        session_data: Mapping[str, Any] | None = None,
     ) -> OnboardingSession:
-        """Guarda la sesión y sus eventos en una sola transacción (todo o nada)."""
-        return self._write(session, tuple(events), expected_version)
+        """Guarda la sesión, sus eventos y sus datos en una sola transacción (todo o nada)."""
+        return self._write(session, tuple(events), expected_version, session_data)
 
     def _write(
         self,
         session: OnboardingSession,
         events: Sequence[AuditEvent],
         expected_version: int | None,
+        session_data: Mapping[str, Any] | None,
     ) -> OnboardingSession:
         db = self._db()
         root = _tenant_root(db, session.tenant_id)
@@ -206,6 +209,11 @@ class FirestoreSessionRepository(SessionRepository):
                 if reference.get(transaction=tx).exists:
                     raise _sequence_conflict(event.session_id, event.sequence)
             tx.set(document, payload)
+            if session_data is not None:
+                claims = f"{CLAIMS_SCOPE}--{session.session_id.value}"
+                tx.set(
+                    root.collection("idempotency").document(claims), {"result": dict(session_data)}
+                )
             for event, reference in references:
                 tx.create(reference, audit_event_to_document(event))
 
@@ -645,8 +653,11 @@ class GcsObjectStorage(ObjectStorage):
         ttl_seconds: int = 900,
         content_type: str = "application/octet-stream",
         max_bytes: int | None = None,
-    ) -> str:
+    ) -> PresignedUpload:
         from datetime import timedelta
+
+        # Una sola escritura (generación 0: el objeto no existe). Queda firmada.
+        precondition = {"x-goog-if-generation-match": "0"}
 
         url: str = (
             self._bucket()
@@ -656,9 +667,10 @@ class GcsObjectStorage(ObjectStorage):
                 expiration=timedelta(seconds=ttl_seconds),
                 method="PUT",
                 content_type=content_type,
+                headers=dict(precondition),
             )
         )
-        return url
+        return PresignedUpload(url, {"Content-Type": content_type, **precondition})
 
     def presign_get(self, tenant_id: TenantId, ref: ObjectRef, *, ttl_seconds: int = 900) -> str:
         from datetime import timedelta
@@ -817,7 +829,9 @@ class TinkFieldCipher(FieldCipher):
         self._settings = settings
         self._keys = key_provider
 
-    def encrypt_item(self, tenant_id: TenantId, item: Mapping[str, Any]) -> dict[str, Any]:
+    def encrypt_item(
+        self, tenant_id: TenantId, item: Mapping[str, Any], *, record_id: str | None = None
+    ) -> dict[str, Any]:
         raise NotImplementedError(
             "Falta decidir cómo se firma el registro completo, que Tink no cubre. Las opciones "
             "son: (a) firmar el documento entero con una clave MAC por tenant, lo que obliga a "
@@ -826,7 +840,9 @@ class TinkFieldCipher(FieldCipher):
             "parciales de Firestore, que son el patrón normal aquí."
         )
 
-    def decrypt_item(self, tenant_id: TenantId, item: Mapping[str, Any]) -> dict[str, Any]:
+    def decrypt_item(
+        self, tenant_id: TenantId, item: Mapping[str, Any], *, record_id: str | None = None
+    ) -> dict[str, Any]:
         raise NotImplementedError(
             "Simétrico a encrypt_item: depende de la misma decisión sobre la firma del registro."
         )

@@ -7,7 +7,11 @@
   arranque y vivacidad, Direct VPC egress opcional, GPU opcional y secretos montados con **version
   fija**.
 - **Jobs de Cloud Run v2** (`var.jobs`) para trabajo por lotes.
-- **Bindings `roles/run.invoker`**: ningun servicio es publico.
+- **Bindings `roles/run.invoker`**: ningun servicio es publico. El que publica API Gateway
+  (`gateway_service_key`, por defecto `composer`) admite `INGRESS_TRAFFIC_ALL` y solo lo invoca
+  `gateway_service_account_email` (mas los `invoker_members` declarados).
+- **Variables de entorno `OG_*`** que lee el codigo (salida `common_environment`, que tambien usa el
+  job de purga).
 
 ## Como se usa
 

@@ -348,7 +348,7 @@ def _plain(typed: dict[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for name, value in typed.items():
         ((kind, raw),) = value.items()
-        out[name] = int(raw) if kind == "N" else raw
+        out[name] = int(raw) if kind == "N" else _plain(raw) if kind == "M" else raw
     return out
 
 
@@ -363,7 +363,16 @@ class _FakeLowLevelClient:
         self.calls.append(TransactItems)
         codes: list[str] = []
         puts: list[dict[str, Any]] = []
+        updates: list[tuple[tuple[str, str], Any]] = []
         for entry in TransactItems:
+            if "Update" in entry:
+                update = entry["Update"]
+                assert update["UpdateExpression"] == "SET #r = :r"
+                key = _plain(update["Key"])
+                values = _plain(update["ExpressionAttributeValues"])
+                updates.append(((key["PK"], key["SK"]), values[":r"]))
+                codes.append("None")
+                continue
             put = entry["Put"]
             item = _plain(put["Item"])
             current = self.table.items.get((item["PK"], item["SK"]))
@@ -384,6 +393,8 @@ class _FakeLowLevelClient:
             raise error
         for item in puts:
             self.table.items[(item["PK"], item["SK"])] = item
+        for key, result in updates:
+            self.table.items[key] = {"result": result}
         return {}
 
 
@@ -513,3 +524,33 @@ def test_save_with_audit_rejects_events_of_another_session_or_tenant_before_call
     with pytest.raises(TenantIsolationError):
         repo.save_with_audit(session, _chain(session.session_id.value, tenant="otro", n=1))
     assert low_level.calls == []
+
+
+def test_append_audit_event_translates_a_transaction_conflict(
+    repo: DynamoDbSessionRepository, table: _FakeTable, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def conflict(**kw: Any) -> None:
+        raise _ClientError("TransactionConflictException")
+
+    monkeypatch.setattr(table, "put_item", conflict)
+    chain = AuditChain(TENANT.value, S1, ())
+    event = chain.append(EventType.PURGE_REQUESTED, actor="svc", attributes={})
+    with pytest.raises(ConcurrencyError):
+        repo.append_audit_event(event)
+
+
+def test_session_data_cannot_be_written_after_the_purge_marker(
+    repo: DynamoDbSessionRepository, table: _FakeTable, low_level: _FakeLowLevelClient
+) -> None:
+    session = _session()
+    repo.save(session, expected_version=0)
+    key = ("TENANT#acme", f"IDEM#claims#{session.session_id.value}")
+    data = {"encrypted": {"c": "secreto"}}
+    advanced = session.start_step("liveness", persistence.ProviderRef("p", "1"))
+    purged = session.transition_to(SessionState.EXPIRED).purge()
+    repo.save(purged, expected_version=session.version)
+    with pytest.raises(ConcurrencyError):
+        repo.save_with_audit(advanced, [], expected_version=session.version, session_data=data)
+    assert key not in table.items
+    repo.save_with_audit(advanced, [], session_data=data)  # sin versión: queda escrito
+    assert table.items[key]["result"] == data

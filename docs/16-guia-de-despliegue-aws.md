@@ -568,6 +568,10 @@ aws cognito-idp create-user-pool-client \
 [OK] credenciales asumidas con aws:PrincipalTag/TenantID = acme
 ```
 
+El autorizador se configura con `OG_COGNITO_USER_POOL_ID`, `OG_REGION` y, de forma opcional, `OG_COGNITO_ALLOWED_CLIENT_IDS` (identificadores separados por comas). Si la lista se define sin ningún elemento, la configuración es inválida y el autorizador deniega todo.
+
+> **Riesgo de no definir la lista.** Sin `OG_COGNITO_ALLOWED_CLIENT_IDS` se acepta un token de **cualquier** cliente de aplicación del grupo de usuarios, incluido uno creado para otro fin. Siguen exigiéndose la firma, el claim `tenant_id` y los permisos del núcleo, pero la lista es la única que limita qué clientes pueden llamar a la API.
+
 | Error frecuente | Causa | Qué hacer |
 |---|---|---|
 | El token se emite **sin** `tenant_id` | El *hook* de pre-generación no está asociado al pool, o resolvió `None` y devolvió el evento sin modificar | El *hook* debe **fallar cerrado**: si no hay tenant, no se emite token ([05 §3.1](05-multitenancy-y-aislamiento.md)). Un token sin `tenant_id` es una credencial universal en manos del primer componente que olvide comprobarlo |
@@ -718,6 +722,9 @@ UPLOAD_URL=$(echo "$SESSION" | jq -r '.upload_targets[] | select(.slot=="DOC_FRO
 curl -sS -X PUT "$UPLOAD_URL" \
   --upload-file tests/fixtures/passport_front.jpg \
   -H "Content-Type: image/jpeg" \
+  -H "If-None-Match: *" \
+  -H "x-amz-server-side-encryption: aws:kms" \
+  -H "x-amz-server-side-encryption-aws-kms-key-id: ${OG_STORAGE_KMS_KEY_ARN}" \
   -o /dev/null -w 'upload: %{http_code}\n'
 
 # 6. Confirmar

@@ -20,9 +20,13 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Final
 
-from .errors import ConfigurationError
+from .domain.value_objects import TenantId
+from .errors import ConfigurationError, ValidationError
 
 ENV_PREFIX: Final[str] = "OG_"
+
+#: Tope de vigencia del material de clave en caché: acota cuánto tarda una destrucción.
+KEY_CACHE_MAX_TTL_SECONDS: Final[int] = 300
 
 #: Proveedores de nube soportados por el composition root.
 SUPPORTED_CLOUD_PROVIDERS: Final[frozenset[str]] = frozenset({"inmemory", "aws", "gcp"})
@@ -84,6 +88,27 @@ def _get_float(
     return value
 
 
+def _tenant_ids(name: str, value: str) -> tuple[str, ...]:
+    """Lista de inquilinos separada por comas; un identificador mal escrito es un error."""
+    items = tuple(item.strip() for item in value.split(",") if item.strip())
+    try:
+        return tuple(TenantId(item).value for item in items)
+    except ValidationError as exc:
+        raise ConfigurationError(
+            f"{ENV_PREFIX}{name} contiene un identificador de inquilino inválido",
+            variable=ENV_PREFIX + name,
+        ) from exc
+
+
+def _client_ids(env: Mapping[str, str], value: str) -> tuple[str, ...]:
+    """Lista separada por comas. Definida pero sin elementos es un error, no «cualquiera»."""
+    name = ENV_PREFIX + "COGNITO_ALLOWED_CLIENT_IDS"
+    items = tuple(item.strip() for item in value.split(",") if item.strip())
+    if env.get(name, "") and not items:
+        raise ConfigurationError(f"{name} está definida pero no contiene clientes", variable=name)
+    return items
+
+
 @dataclass(frozen=True, slots=True)
 class Settings:
     """Configuración inmutable del proceso."""
@@ -95,6 +120,12 @@ class Settings:
     #: Proyecto de GCP. Vacío con `cloud_provider` distinto de `gcp`.
     gcp_project: str = ""
 
+    # Identidad (AWS)
+    #: Grupo de usuarios de Cognito que emite los tokens. Vacío: el autorizador deniega todo.
+    cognito_user_pool_id: str = ""
+    #: Clientes de aplicación admitidos. Vacío: cualquier cliente del grupo.
+    cognito_allowed_client_ids: tuple[str, ...] = ()
+
     # Observabilidad
     log_level: str = "INFO"
     redact_pii: bool = True
@@ -105,6 +136,8 @@ class Settings:
     #: Depósito de datos biométricos (selfie, video y foto de referencia). Vacío: se usa el
     #: de artefactos (compatibilidad local); ver `biometrics_bucket_name`.
     biometrics_bucket: str = ""
+    #: Depósito de especificaciones de flujo publicadas. Obligatorio para usarlas en AWS.
+    specs_bucket: str = ""
     presign_ttl_seconds: int = 900
 
     # Sesión
@@ -115,10 +148,14 @@ class Settings:
     # Criptografía
     key_cache_ttl_seconds: int = 300
     key_cache_max_entries: int = 512
-    kms_key_alias: str = "alias/og-dev-tenant"
+    #: Alias o llavero de claves que usa el adaptador de Google. AWS no lo usa: cifra con
+    #: `storage_kms_key_arn` o con la CMK del inquilino dedicado.
+    kms_key_alias: str = ""
     #: ARN de la clave que la política del bucket exige en cada escritura (`SSEKMSKeyId`) y
     #: con la que Rekognition cifra lo que genera. Un alias no sirve: la política compara el ARN.
     storage_kms_key_arn: str = ""
+    #: Inquilinos del plan dedicado, con CMK propia (`alias/og-{env}-tenant-<tid>`).
+    dedicated_key_tenants: tuple[str, ...] = ()
 
     # Decisión
     default_decision_issuer: str = "SIGNALS_ONLY"
@@ -129,6 +166,12 @@ class Settings:
 
     # Composición
     flow_spec_namespace: str = "GLOBAL"
+
+    # Orquestación e integración (AWS)
+    #: ARN de la máquina de estados. Vacío mientras se despliega sin orquestador.
+    state_machine_arn: str = ""
+    #: Nombre del bus de eventos de integración.
+    event_bus_name: str = ""
 
     #: Nombres de variable efectivamente leídos, útil para diagnósticos.
     read_variables: tuple[str, ...] = field(default=(), compare=False)
@@ -195,11 +238,16 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         region=_get(source, "REGION", "us-east-1"),
         service_name=_get(source, "SERVICE_NAME", "onboarding-generico"),
         gcp_project=_get(source, "GCP_PROJECT", ""),
+        cognito_user_pool_id=_get(source, "COGNITO_USER_POOL_ID", ""),
+        cognito_allowed_client_ids=_client_ids(
+            source, _get(source, "COGNITO_ALLOWED_CLIENT_IDS", "")
+        ),
         log_level=_get(source, "LOG_LEVEL", "INFO").upper(),
         redact_pii=_get_bool(source, "REDACT_PII", True),
         telemetry_enabled=_get_bool(source, "TELEMETRY_ENABLED", True),
         artifact_bucket=_get(source, "ARTIFACT_BUCKET", "og-dev-artifacts"),
         biometrics_bucket=_get(source, "BIOMETRICS_BUCKET", ""),
+        specs_bucket=_get(source, "SPECS_BUCKET", ""),
         presign_ttl_seconds=_get_int(
             source, "PRESIGN_TTL_SECONDS", 900, minimum=60, maximum=43_200
         ),
@@ -213,13 +261,16 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
             source, "MAX_ARTIFACT_BYTES", 12_000_000, minimum=1_000, maximum=50_000_000
         ),
         key_cache_ttl_seconds=_get_int(
-            source, "KEY_CACHE_TTL_SECONDS", 300, minimum=1, maximum=3_600
+            source, "KEY_CACHE_TTL_SECONDS", 300, minimum=1, maximum=KEY_CACHE_MAX_TTL_SECONDS
         ),
         key_cache_max_entries=_get_int(
             source, "KEY_CACHE_MAX_ENTRIES", 512, minimum=1, maximum=100_000
         ),
-        kms_key_alias=_get(source, "KMS_KEY_ALIAS", "alias/og-dev-tenant"),
+        kms_key_alias=_get(source, "KMS_KEY_ALIAS", ""),
         storage_kms_key_arn=_get(source, "STORAGE_KMS_KEY_ARN", ""),
+        dedicated_key_tenants=_tenant_ids(
+            "DEDICATED_KEY_TENANTS", _get(source, "DEDICATED_KEY_TENANTS", "")
+        ),
         default_decision_issuer=_get(source, "DEFAULT_DECISION_ISSUER", "SIGNALS_ONLY").upper(),
         face_match_min_similarity=_get_float(
             source, "FACE_MATCH_MIN_SIMILARITY", 0.82, minimum=0.0, maximum=1.0
@@ -232,6 +283,8 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
             source, "OCR_MIN_FIELD_CONFIDENCE", 0.85, minimum=0.0, maximum=1.0
         ),
         flow_spec_namespace=_get(source, "FLOW_SPEC_NAMESPACE", "GLOBAL"),
+        state_machine_arn=_get(source, "STATE_MACHINE_ARN", ""),
+        event_bus_name=_get(source, "EVENT_BUS_NAME", ""),
         read_variables=read,
     )
     return settings

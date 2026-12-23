@@ -81,6 +81,41 @@ resource "google_kms_crypto_key_iam_member" "platform_service_agents" {
   member        = each.value
 }
 
+# Agentes de servicio que cifran con la llave de plataforma: Cloud Storage,
+# Firestore, Pub/Sub y Artifact Registry. Los tres ultimos pueden no existir
+# todavia en un proyecto nuevo, por eso se fuerza su creacion.
+data "google_project" "this" {
+  project_id = var.project_id
+}
+
+data "google_storage_project_service_account" "gcs" {
+  project = var.project_id
+}
+
+resource "google_project_service_identity" "agents" {
+  for_each = toset(["firestore", "pubsub", "artifactregistry"])
+  provider = google-beta
+
+  project = var.project_id
+  service = "${each.value}.googleapis.com"
+}
+
+resource "google_kms_crypto_key_iam_member" "platform_required_agents" {
+  # Claves estaticas: los correos no se conocen al planificar.
+  for_each = {
+    storage          = data.google_storage_project_service_account.gcs.email_address
+    firestore        = "service-${data.google_project.this.number}@gcp-sa-firestore.iam.gserviceaccount.com"
+    pubsub           = "service-${data.google_project.this.number}@gcp-sa-pubsub.iam.gserviceaccount.com"
+    artifactregistry = "service-${data.google_project.this.number}@gcp-sa-artifactregistry.iam.gserviceaccount.com"
+  }
+
+  crypto_key_id = google_kms_crypto_key.platform.id
+  role          = "roles/cloudkms.cryptoKeyEncrypterDecrypter"
+  member        = "serviceAccount:${each.value}"
+
+  depends_on = [google_project_service_identity.agents]
+}
+
 # ---------------------------------------------------------------------------
 # Llave por tenant
 #
@@ -96,7 +131,9 @@ resource "google_kms_crypto_key_iam_member" "platform_service_agents" {
 resource "google_kms_crypto_key" "tenant" {
   for_each = var.tenants
 
-  name     = "${local.name}-tenant-${each.key}"
+  # El nombre lo arma el codigo (TinkKeyProvider): `<llavero>/cryptoKeys/tenant-<id>`.
+  # El entorno ya va en el nombre del llavero.
+  name     = "tenant-${each.key}"
   key_ring = google_kms_key_ring.this.id
   purpose  = "ENCRYPT_DECRYPT"
 

@@ -101,6 +101,10 @@ class HumanReviewPort(abc.ABC):
         """Recupera un caso por identificador dentro del alcance del tenant."""
 
     @abc.abstractmethod
+    def discard_session_cases(self, tenant_id: TenantId, session_id: SessionId) -> int:
+        """Borra todos los casos de una sesión (purga). Idempotente; devuelve cuántos."""
+
+    @abc.abstractmethod
     def pending_count(self, tenant_id: TenantId) -> Mapping[str, int]:
         """Conteo por estado, para la métrica de cola y las alertas de SLA."""
 

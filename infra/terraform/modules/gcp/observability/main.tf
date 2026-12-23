@@ -202,6 +202,9 @@ resource "google_monitoring_alert_policy" "tenant_scope_mismatch" {
 }
 
 resource "google_monitoring_alert_policy" "workflow_failures" {
+  # Sin orquestador no hay ejecuciones que vigilar.
+  count = var.enable_saga ? 1 : 0
+
   project      = var.project_id
   display_name = "${local.name}: ejecuciones fallidas del workflow"
   combiner     = "OR"

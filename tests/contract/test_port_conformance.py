@@ -176,7 +176,7 @@ def test_object_storage_contract(tenant: TenantId, other_tenant: TenantId) -> No
 
 def test_object_storage_presign_roundtrip(tenant: TenantId) -> None:
     storage = inmemory.InMemoryObjectStorage()
-    url = storage.presign_put(tenant, "docs/2", ttl_seconds=60, max_bytes=1024)
+    url = storage.presign_put(tenant, "docs/2", ttl_seconds=60, max_bytes=1024).url
     assert "token=" in url and "max_bytes=1024" in url
     assert storage.resolve_presigned(url) == f"tenants/{tenant.value}/docs/2"
     assert storage.resolve_presigned("mem://b/k?token=falso") is None

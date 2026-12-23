@@ -19,7 +19,7 @@ from typing import Any
 
 from ...config import Settings
 from ...domain.value_objects import SessionId, TenantId, utc_now
-from ...errors import ProviderUnavailableError
+from ...errors import ConfigurationError, ProviderUnavailableError
 from ...ports.events_bus import EventBusPort, IntegrationEvent
 from ...ports.saga import OnboardingSagaPort, ResumeToken, SagaHandle, SagaStatus
 from ._client import client
@@ -48,10 +48,16 @@ class StepFunctionsSaga(OnboardingSagaPort):
 
     def __init__(self, settings: Settings, state_machine_arn: str = "") -> None:
         self._settings = settings
-        self._state_machine_arn = state_machine_arn or (
-            f"arn:aws:states:{settings.region}:000000000000:stateMachine:"
-            f"{settings.resource_name('onboarding')}"
-        )
+        self._state_machine_arn = state_machine_arn or settings.state_machine_arn
+
+    def _require_state_machine_arn(self) -> str:
+        """ARN configurado, o un error claro: el despliegue sin orquestador no lo define."""
+        if not self._state_machine_arn.startswith("arn:"):
+            raise ConfigurationError(
+                "falta OG_STATE_MACHINE_ARN: no hay máquina de estados configurada",
+                variable="OG_STATE_MACHINE_ARN",
+            )
+        return self._state_machine_arn
 
     def start_verification(
         self,
@@ -63,6 +69,7 @@ class StepFunctionsSaga(OnboardingSagaPort):
     ) -> SagaHandle:
         import json
 
+        state_machine_arn = self._require_state_machine_arn()
         payload = {
             "tenant_id": tenant_id.value,
             "session_id": session_id.value,
@@ -78,7 +85,7 @@ class StepFunctionsSaga(OnboardingSagaPort):
             )
         try:
             response = client("stepfunctions", self._settings.region).start_execution(
-                stateMachineArn=self._state_machine_arn,
+                stateMachineArn=state_machine_arn,
                 # El nombre de ejecución es la clave de idempotencia natural:
                 # reintentar con el mismo nombre no arranca una segunda.
                 name=f"{tenant_id.value}-{session_id.value}",
@@ -161,7 +168,7 @@ class EventBridgeBus(EventBusPort):
 
     def __init__(self, settings: Settings, bus_name: str = "") -> None:
         self._settings = settings
-        self._bus_name = bus_name or settings.resource_name("bus")
+        self._bus_name = bus_name or settings.event_bus_name
 
     def publish(self, event: IntegrationEvent) -> str:
         return self.publish_batch([event])[0]
@@ -171,6 +178,11 @@ class EventBridgeBus(EventBusPort):
 
         if not events:
             return ()
+        if not self._bus_name:
+            raise ConfigurationError(
+                "falta OG_EVENT_BUS_NAME: no hay bus de eventos configurado",
+                variable="OG_EVENT_BUS_NAME",
+            )
         entries = [
             {
                 "EventBusName": self._bus_name,

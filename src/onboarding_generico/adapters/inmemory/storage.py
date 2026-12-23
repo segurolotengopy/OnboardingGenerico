@@ -22,8 +22,14 @@ from dataclasses import dataclass
 from typing import Any
 
 from ...domain.value_objects import ObjectRef, TenantId
-from ...errors import IntegrityError, ObjectNotFoundError, TenantIsolationError
-from ...ports.object_storage import ObjectStorage
+from ...errors import (
+    AuthorizationError,
+    ConcurrencyError,
+    IntegrityError,
+    ObjectNotFoundError,
+    TenantIsolationError,
+)
+from ...ports.object_storage import ObjectStorage, PresignedUpload
 
 SCHEME: str = "mem"
 
@@ -137,7 +143,7 @@ class InMemoryObjectStorage(ObjectStorage):
         ttl_seconds: int = 900,
         content_type: str = "application/octet-stream",
         max_bytes: int | None = None,
-    ) -> str:
+    ) -> PresignedUpload:
         scoped = self._scoped_key(tenant_id, key)
         token = hashlib.sha256(f"put:{scoped}:{self._clock()}:{ttl_seconds}".encode()).hexdigest()[
             :32
@@ -145,7 +151,8 @@ class InMemoryObjectStorage(ObjectStorage):
         with self._lock:
             self._presigned[token] = (scoped, self._clock() + ttl_seconds, "PUT")
         limit = f"&max_bytes={max_bytes}" if max_bytes else ""
-        return f"{SCHEME}://{self.bucket}/{scoped}?token={token}&op=put&ct={content_type}{limit}"
+        url = f"{SCHEME}://{self.bucket}/{scoped}?token={token}&op=put&ct={content_type}{limit}"
+        return PresignedUpload(url)
 
     def presign_get(self, tenant_id: TenantId, ref: ObjectRef, *, ttl_seconds: int = 900) -> str:
         scoped = self._assert_in_scope(tenant_id, ref)
@@ -177,6 +184,21 @@ class InMemoryObjectStorage(ObjectStorage):
         return len(targets)
 
     # -- Utilidades de prueba ---------------------------------------------
+
+    def upload_presigned(self, url: str, data: bytes) -> None:
+        """Carga de cliente con una URL prefirmada: una sola escritura por clave."""
+        key = self.resolve_presigned(url)
+        if key is None or "&op=put" not in url:
+            raise AuthorizationError("la URL prefirmada de carga no es válida o venció")
+        with self._lock:
+            if key in self._objects:
+                raise ConcurrencyError("ya existe un objeto en esa clave", key=key)
+            self._objects[key] = _StoredObject(
+                data=bytes(data),
+                content_type=url.split("&ct=", 1)[1].split("&", 1)[0],
+                metadata={},
+                sha256=hashlib.sha256(data).hexdigest(),
+            )
 
     def resolve_presigned(self, url: str) -> str | None:
         """Valida una URL prefirmada emulada y devuelve la clave, o `None`."""

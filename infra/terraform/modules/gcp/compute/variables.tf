@@ -93,12 +93,6 @@ variable "firestore_database_name" {
   type        = string
 }
 
-variable "capabilities_collection" {
-  description = "Nombre del grupo de colecciones del Registro de Capacidades."
-  type        = string
-  default     = "capabilities"
-}
-
 variable "documents_bucket_name" {
   description = "Nombre del bucket de imagenes de documentos."
   type        = string
@@ -106,16 +100,6 @@ variable "documents_bucket_name" {
 
 variable "biometrics_bucket_name" {
   description = "Nombre del bucket de datos biometricos."
-  type        = string
-}
-
-variable "staging_bucket_name" {
-  description = "Nombre del bucket de artefactos intermedios."
-  type        = string
-}
-
-variable "evidence_bucket_name" {
-  description = "Nombre del bucket WORM de evidencia."
   type        = string
 }
 
@@ -147,4 +131,20 @@ variable "labels" {
   description = "Etiquetas adicionales aplicadas a los recursos de este modulo."
   type        = map(string)
   default     = {}
+}
+
+variable "kms_key_ring_id" {
+  description = "Identificador completo del llavero de Cloud KMS donde viven las llaves de tenant."
+  type        = string
+}
+
+variable "gateway_service_account_email" {
+  description = "Cuenta de servicio de API Gateway, la que recibe roles/run.invoker sobre el servicio expuesto."
+  type        = string
+}
+
+variable "gateway_service_key" {
+  description = "Clave de var.services del servicio que publica API Gateway."
+  type        = string
+  default     = "composer"
 }

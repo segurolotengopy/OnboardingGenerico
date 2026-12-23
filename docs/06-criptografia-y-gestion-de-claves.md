@@ -13,6 +13,8 @@
 
 ---
 
+> **Implementación en AWS ([ADR-0019](adr/0019-cifrado-de-campos-propio-en-aws.md)).** AWS no usa el DB-ESDK ni el hierarchical keyring que este documento describe como diseño de referencia. Cifra campo a campo con AES-256-GCM (`adapters/aead.py`), con `tenant_id`, registro y campo como datos asociados, y firma el registro con HMAC-SHA256. La clave de cada inquilino está versionada en `og-{env}-keystore`, envuelta por KMS (`adapters/aws/field_crypto.py`): CMK de la plataforma, o la propia para los inquilinos de `OG_DEDICATED_KEY_TENANTS`. La caché dura como máximo 300 s (60 s con CMK dedicada). La rotación es manual. Destruir la clave deja una lápida y es definitivo; la CMK dedicada se programa para borrado a 30 días.
+
 ## 1. Objetivos criptográficos
 
 | # | Objetivo | Cómo se logra | Verificación |

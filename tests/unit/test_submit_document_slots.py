@@ -96,7 +96,7 @@ def test_failed_persist_leaves_no_step_events(
         },
     )
 
-    def flaky_save(session: Any, events: Any, *, expected_version: int | None = None) -> Any:
+    def flaky_save(session: Any, events: Any, **_: Any) -> Any:
         # El registro del artefacto usa `save`; el guardado final, `save_with_audit`.
         raise ConcurrencyError("escritor concurrente")
 
