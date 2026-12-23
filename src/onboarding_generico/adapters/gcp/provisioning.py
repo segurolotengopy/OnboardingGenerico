@@ -14,8 +14,8 @@ Terraform; aquí solo se lee. Las claves de KMS de cada inquilino también las c
 Diferencias con el adaptador de AWS:
 
 - **Una sola transacción** por `apply` cuando cabe en `TRANSACTION_LIMIT` escrituras, con el
-  catálogo, lo propio de los inquilinos, las specs (que van dentro del documento, sin subida
-  previa), el registro y la revisión: un corte no deja nada escrito. Si no cabe, como en AWS,
+  catálogo, lo propio de los inquilinos, las specs (como texto JSON dentro del documento, sin
+  subida previa), el registro y la revisión: un corte no deja nada escrito. Si no cabe, como en AWS,
   las filas del catálogo van antes en lotes (cada uno con su registro y su revisión) y lo demás
   en la transacción final: un corte puede dejar parte del catálogo, y repetir la operación la
   completa. Si la respuesta se pierde después de confirmar, volver a simular muestra lo que
@@ -63,6 +63,7 @@ from ...ports.provisioning import (
 from ..provisioning_common import change_summary, materialized, record_digest
 from ._client import firestore_client, firestore_transactional
 from .persistence import (
+    MAX_SPEC_BYTES,
     FirestoreCapabilityRegistry,
     FirestoreFlowSpecRepository,
     _has_class_name,
@@ -137,6 +138,7 @@ class FirestoreProvisioningRepository(ProvisioningRepository):
             specs=specs,
             client_tenants=clients,
             destination=self._destination(),
+            max_spec_bytes=MAX_SPEC_BYTES,
         )
 
     def _destination(self) -> str:
@@ -296,17 +298,7 @@ class FirestoreProvisioningRepository(ProvisioningRepository):
         if isinstance(change, SpecPublication):
             reference = db.collection("flow_specs").document(f"{change.key}--{change.version}")
             _expect(reference.get(transaction=tx).exists, False)
-            return (
-                "create",
-                reference,
-                {
-                    "key": change.key,
-                    "version": change.version,
-                    "content_hash": change.content_hash,
-                    "document": dict(change.document),
-                    "state": "PUBLISHED",
-                },
-            )
+            return "create", reference, self._specs.stored_fields(change.document)
         if isinstance(change, CoverageChange):
             return self._coverage_write(tx, change)
         tenant_id = TenantId(change.tenant_id)

@@ -29,6 +29,7 @@ Spanner (el único con change streams reales: orden garantizado y replay de
 
 from __future__ import annotations
 
+import json
 import operator
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import UTC, datetime
@@ -588,8 +589,28 @@ class FirestoreIdempotencyStore(IdempotencyStore):
         self._document(tenant_id, scope, key).set({"result": dict(result)}, merge=True)
 
 
+#: Tope del texto de una spec. Un documento de Firestore admite 1 MiB y `resolution` repite una
+#: parte del texto: con la mitad caben ambos.
+MAX_SPEC_BYTES: Final[int] = 500_000
+
+
+def _decoded(text: object) -> Any:
+    """El JSON guardado como texto; `None` si no lo es."""
+    if not isinstance(text, str):
+        return None
+    try:
+        return json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+
+
 class FirestoreFlowSpecRepository(FlowSpecRepository):
-    """Specs publicadas en Firestore, con los artefactos compilados en GCS."""
+    """Specs publicadas en `flow_specs/{clave}--{versión}`.
+
+    `document` y `resolution` se guardan como texto JSON compacto: Firestore no admite arreglos
+    anidados, ciertos nombres de campo ni más de 20 niveles, y una spec sí puede tenerlos.
+    `resolution` va aparte para saber a qué claves afecta una spec cuyo documento está dañado.
+    """
 
     __slots__ = ("_settings",)
 
@@ -602,15 +623,29 @@ class FirestoreFlowSpecRepository(FlowSpecRepository):
         spec = FlowSpec.parse(document)
         db = _firestore(self._settings)
         db.collection("flow_specs").document(f"{spec.key}--{spec.version}").create(
-            {
-                "key": spec.key,
-                "version": spec.version,
-                "content_hash": spec.content_hash,
-                "document": dict(document),
-                "state": "PUBLISHED",
-            }
+            self.stored_fields(document)
         )
         return spec.content_hash
+
+    @staticmethod
+    def stored_fields(document: Mapping[str, Any]) -> dict[str, Any]:
+        """Campos de una versión publicada."""
+        from ...composer.spec import FlowSpec, compact_spec_json
+
+        spec = FlowSpec.parse(document)
+        resolution = {
+            "countries": list(spec.resolution.countries),
+            "document_types": list(spec.resolution.document_types),
+            "tiers": list(spec.resolution.tiers),
+        }
+        return {
+            "key": spec.key,
+            "version": spec.version,
+            "content_hash": spec.content_hash,
+            "document": compact_spec_json(document),
+            "resolution": json.dumps(resolution, separators=(",", ":")),
+            "state": "PUBLISHED",
+        }
 
     def get_version(self, key: str, version: str) -> Mapping[str, Any] | None:
         """El documento publicado; `IntegrityError` si no coincide con su hash."""
@@ -622,7 +657,7 @@ class FirestoreFlowSpecRepository(FlowSpecRepository):
         if not snapshot.exists:
             return None
         data = snapshot.to_dict() or {}
-        document = data.get("document")
+        document = _decoded(data.get("document"))
         if not isinstance(document, dict):
             return None
         if FlowSpec.parse(document).content_hash != data.get("content_hash"):
@@ -636,11 +671,10 @@ class FirestoreFlowSpecRepository(FlowSpecRepository):
             data = snapshot.to_dict() or {}
             key = str(data.get("key", ""))
             version = str(data.get("version", ""))
-            document = data.get("document")
             yield PublishedSpec(
                 key=key,
                 version=version,
-                resolution=document.get("resolution") if isinstance(document, Mapping) else None,
+                resolution=_decoded(data.get("resolution")),
                 load=partial(self._load, key, version, str(data.get("content_hash", ""))),
             )
 

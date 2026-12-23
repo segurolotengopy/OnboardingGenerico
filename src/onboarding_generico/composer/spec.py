@@ -658,6 +658,11 @@ def compute_content_hash(document: Mapping[str, Any]) -> str:
     return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def compact_spec_json(document: Mapping[str, Any]) -> str:
+    """El documento como texto JSON compacto, para los almacenes que lo guardan así."""
+    return json.dumps(document, ensure_ascii=False, separators=(",", ":"))
+
+
 def parse_specs(documents: Sequence[Mapping[str, Any]]) -> tuple[FlowSpec, ...]:
     """Parsea un lote de especificaciones."""
     return tuple(FlowSpec.parse(document) for document in documents)
@@ -674,6 +679,7 @@ __all__ = [
     "ResolutionSpec",
     "RetryPolicy",
     "StepSpec",
+    "compact_spec_json",
     "compute_content_hash",
     "parse_specs",
 ]

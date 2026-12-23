@@ -1,4 +1,4 @@
-"""Doble de Firestore para el alta: el doble común más límites de la transacción y cortes."""
+"""Doble de Firestore para el alta: el doble común más el tope por transacción y los cortes."""
 
 from __future__ import annotations
 
@@ -10,18 +10,6 @@ from gcp_firestore_fake import FakeFirestore, FakeTransaction
 
 class CutError(Exception):
     """Corte simulado antes o después de confirmar."""
-
-
-def _reject_nested_arrays(value: Any) -> None:
-    """Firestore no admite un arreglo directamente dentro de otro."""
-    if isinstance(value, dict):
-        for inner in value.values():
-            _reject_nested_arrays(inner)
-    elif isinstance(value, list):
-        if any(isinstance(inner, list) for inner in value):
-            raise ValueError("Firestore no admite arreglos anidados")
-        for inner in value:
-            _reject_nested_arrays(inner)
 
 
 class ProvisioningFirestore(FakeFirestore):
@@ -37,8 +25,6 @@ class ProvisioningFirestore(FakeFirestore):
         def checked(transaction: FakeTransaction) -> Any:
             result = fn(transaction)
             assert len(transaction.writes) <= 500
-            for _, data in transaction.writes:
-                _reject_nested_arrays(data)
             if self.cut_before_commit:
                 raise CutError
             return result

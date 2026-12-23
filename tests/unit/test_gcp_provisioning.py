@@ -687,6 +687,68 @@ def test_the_runtime_resolves_what_the_simulation_predicted(
     assert {OutcomeKind.AMBIGUOUS, OutcomeKind.EXECUTABLE} <= seen
 
 
+# -- La forma del contenido nunca hace fallar la aplicación ------------------------
+
+
+def _awkward_spec() -> dict[str, Any]:
+    """Formas que Firestore rechaza en un mapa nativo y que la spec admite."""
+    document = spec_document(name="Flow-acme", tenant="acme")
+    deep: Any = "fondo"
+    for _ in range(25):
+        deep = {"n": deep}
+    document["steps"][0]["inputs"] = {
+        "roi": [[0, 0], [1, 1]],
+        "__name__": "x",
+        "": 1,
+        "deep": deep,
+        "texto": "año ñandú",
+    }
+    return document
+
+
+@pytest.mark.parametrize("countries", [1, 78])
+def test_a_spec_with_shapes_firestore_rejects_is_applied_and_read_back(
+    db: ProvisioningFirestore, countries: int
+) -> None:
+    codes = [f"{a}{b}" for a in "BCD" for b in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"]
+    requested = ("*", *codes[: countries - 1])
+    document = _awkward_spec()
+    _onboard(providers=_providers(requested, ("PASSPORT", "NATIONAL_ID")), spec_document=document)
+    assert len(db.commits) == 1 if countries == 1 else len(db.commits) > 2
+    specs = persistence.FirestoreFlowSpecRepository(SETTINGS)
+    (entry,) = tuple(specs.published())
+    assert entry.load() == document
+    assert entry.resolution["countries"] == ["BO", "MX"]
+    _assert_runtime_matches_simulation()
+
+
+def test_a_spec_too_large_for_a_document_is_rejected_when_simulating(
+    db: ProvisioningFirestore,
+) -> None:
+    document = spec_document(name="Flow-acme")
+    document["steps"][0]["inputs"] = {"blob": "ñ" * (persistence.MAX_SPEC_BYTES // 2)}
+    plan = PlanTenantOnboarding(_repository()).execute(_command(spec_document=document))
+    assert any("supera los" in reason for reason in plan.blockers)
+    with pytest.raises(DomainError):
+        _apply(plan)
+    assert not db.commits
+    document["steps"][0]["inputs"] = {"blob": "x" * (persistence.MAX_SPEC_BYTES // 2)}
+    _onboard(spec_document=document)
+
+
+def test_a_damaged_document_only_affects_the_keys_its_resolution_declares(
+    db: ProvisioningFirestore,
+) -> None:
+    _publish(spec_document(countries=("*",), priority=1))
+    _publish(spec_document(name="Rota", countries=("PY",)))
+    db.docs["flow_specs/GLOBAL:Rota--1.0.0"]["document"] = "{"
+    registry = _runtime_registry()
+    assert registry.resolve(tenant_id="acme", country="BO", document_type="PASSPORT")
+    with pytest.raises(IntegrityError):
+        registry.resolve(tenant_id="acme", country="PY", document_type="PASSPORT")
+    _onboard(providers=_providers(("BO",)), spec_document=spec_document(countries=("BO",)))
+
+
 # -- El script, sin cambios de interfaz ------------------------------------------
 
 

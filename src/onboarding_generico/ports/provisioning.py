@@ -79,6 +79,9 @@ class ProvisioningSnapshot:
     #: Identificador no secreto del destino (nube, región y tabla o proyecto): distingue
     #: entornos en la huella y en la salida.
     destination: str = ""
+    #: Tamaño máximo en bytes (JSON compacto, UTF-8) de una spec que el destino puede guardar;
+    #: `None` si no hay un tope que la simulación deba comprobar.
+    max_spec_bytes: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
