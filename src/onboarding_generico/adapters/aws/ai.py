@@ -1,4 +1,4 @@
-"""Adaptadores de AWS para OCR, LLM y liveness.
+"""Adaptadores de AWS para OCR, LLM, liveness y comparación facial.
 
 Tres advertencias que este módulo respeta y que conviene no perder:
 
@@ -18,9 +18,13 @@ Tres advertencias que este módulo respeta y que conviene no perder:
 
 from __future__ import annotations
 
+import base64
 import hashlib
+import re
+import unicodedata
 import uuid
 from collections.abc import Mapping, Sequence
+from datetime import date
 from typing import Any
 
 from ...config import Settings
@@ -29,13 +33,21 @@ from ...domain.value_objects import Confidence, ObjectRef, SessionId, TenantId
 from ...errors import (
     ConfigurationError,
     ProviderContractViolationError,
+    ProviderThrottledError,
     ProviderUnavailableError,
+    ValidationError,
 )
+from ...ports.face_match import FaceMatchPort, FaceMatchResult
 from ...ports.liveness import LivenessPort, LivenessResult, LivenessSession
 from ...ports.llm import ExtractionResult, LlmPort, LlmUsage
 from ...ports.object_storage import ObjectStorage
 from ...ports.ocr import BoundingBox, OcrPort, OcrResult, TextBlock
 from ._client import client
+from .persistence import S3ObjectStorage
+
+#: Campos que el modelo deduce del diseño del documento en vez de transcribirlos: no se
+#: pueden cruzar contra el texto del OCR.
+_INFERRED_FIELDS = frozenset({"document_type"})
 
 
 class TextractOcr(OcrPort):
@@ -104,13 +116,16 @@ class BedrockLlm(LlmPort):
     diferenciador del producto es portable.
     """
 
-    __slots__ = ("_model_id", "_settings")
+    __slots__ = ("_model_id", "_settings", "_storage")
 
     PROVIDER_ID = "bedrock_claude"
 
-    def __init__(self, settings: Settings, model_id: str = "") -> None:
+    def __init__(
+        self, settings: Settings, model_id: str = "", storage: ObjectStorage | None = None
+    ) -> None:
         self._settings = settings
         self._model_id = model_id or "anthropic.claude-sonnet-4-5-v1:0"
+        self._storage = storage or S3ObjectStorage(settings)
 
     def extract_structured(
         self,
@@ -126,14 +141,10 @@ class BedrockLlm(LlmPort):
 
         content: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
         for ref in image_refs:
-            # Se pasa la referencia, no los bytes: el binario no atraviesa el
-            # estado del orquestador ni el payload de la Lambda.
-            content.append(
-                {
-                    "type": "image",
-                    "source": {"type": "s3", "s3Location": {"uri": ref.uri, "bucketOwner": ""}},
-                }
-            )
+            # El binario se lee aquí, dentro del adaptador, y se envía en base64: la API de
+            # mensajes de Claude en Bedrock solo documenta ese tipo de origen. Por el estado
+            # del orquestador sigue viajando únicamente el `ObjectRef`.
+            content.append(self._image_block(tenant_id, ref))
         body: dict[str, Any] = {
             "anthropic_version": "bedrock-2023-05-31",
             "max_tokens": 2048,
@@ -172,10 +183,13 @@ class BedrockLlm(LlmPort):
             )
         usage = payload.get("usage", {})
         data = dict(tool_use.get("input", {}))
+        # Contrato con la aplicación: la primera línea del prompt es la instrucción y el resto
+        # es el texto del OCR. Sin texto, ningún campo queda confirmado.
+        field_confidence = self._field_confidence(data, schema, prompt.partition("\n")[2])
         return ExtractionResult(
             data=data,
-            confidence=Confidence(1.0 if data else 0.0),
-            field_confidence=self._field_confidence(data, schema),
+            confidence=Confidence(min(field_confidence.values(), default=0.0)),
+            field_confidence=field_confidence,
             usage=LlmUsage(
                 input_tokens=int(usage.get("input_tokens", 0)),
                 output_tokens=int(usage.get("output_tokens", 0)),
@@ -186,17 +200,107 @@ class BedrockLlm(LlmPort):
             model_id=self._model_id,
         )
 
+    def _image_block(self, tenant_id: TenantId, ref: ObjectRef) -> dict[str, Any]:
+        data = self._storage.get(tenant_id, ref)
+        media_type = _sniff_image_type(data)
+        if not media_type.startswith("image/"):
+            raise ValidationError("la imagen del documento no es JPEG ni PNG", field="image")
+        return {
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": media_type,
+                "data": base64.b64encode(data).decode("ascii"),
+            },
+        }
+
     def _field_confidence(
-        self, data: Mapping[str, Any], schema: Mapping[str, Any]
+        self, data: Mapping[str, Any], schema: Mapping[str, Any], ocr_text: str
     ) -> dict[str, float]:
-        raise NotImplementedError(
-            "Falta decidir cómo se deriva la confianza por campo de un LLM que no emite "
-            "logprobs por campo. Las opciones son: (a) pedir al modelo una confianza "
-            "autodeclarada, que es poco fiable; (b) cruzar contra el OCR y usar la confianza de "
-            "Textract; (c) doble pasada con dos modelos y comparar. Cada una tiene un coste y una "
-            "fiabilidad distintos, y la elección afecta directamente al umbral de derivación a "
-            "revisión humana."
-        )
+        """Confianza por campo, cruzando lo que leyó el modelo con el texto del OCR.
+
+        El modelo no emite una confianza calibrada por campo, así que no se le pide: un valor
+        que aparece en el OCR vale 1,0 y uno que no aparece vale 0,0, de modo que la
+        aplicación lo derive a revisión. Se ignoran diferencias de mayúsculas, diacríticos,
+        espacios y separadores. Un campo obligatorio sin valor también vale 0,0.
+        """
+        words = _words(ocr_text)
+        date_parts = _date_parts(ocr_text)
+        properties = schema.get("properties", {})
+        confidences: dict[str, float] = {}
+        for name in dict.fromkeys([*data, *schema.get("required", ())]):
+            if name in _INFERRED_FIELDS:
+                continue
+            value = str(data.get(name) or "")
+            if properties.get(name, {}).get("format") == "date":
+                found = _date_in(date_parts, value) or _value_in(words, value)
+            else:
+                found = _value_in(words, value)
+            confidences[name] = 1.0 if found else 0.0
+        return confidences
+
+
+def _plain(text: str) -> str:
+    """Texto sin mayúsculas ni diacríticos."""
+    decomposed = unicodedata.normalize("NFKD", text.casefold())
+    return "".join(char for char in decomposed if not unicodedata.combining(char))
+
+
+def _words(text: str) -> list[str]:
+    """Palabras separadas por espacios o puntuación de etiqueta, sin separadores internos.
+
+    Un punto o un guion dentro de un número no lo parte: `1.234.567-8` es una sola palabra.
+    """
+    chunks = re.split(r"[\s:;,<|()]+", _plain(text))
+    return [word for chunk in chunks if (word := re.sub(r"[\W_]+", "", chunk))]
+
+
+def _date_parts(text: str) -> list[str]:
+    """Grupos de letras o dígitos: aquí cualquier separador parte, para leer las fechas."""
+    return re.findall(r"[^\W_]+", _plain(text))
+
+
+def _value_in(words: Sequence[str], value: str) -> bool:
+    """`True` si el valor coincide con una secuencia de palabras completas del texto.
+
+    Comparar palabras completas evita que `123` se dé por leído dentro de `12345` o que una
+    letra suelta, como el sexo, se encuentre dentro de cualquier palabra.
+    """
+    target = "".join(_words(value))
+    if not target:
+        return False
+    for start in range(len(words)):
+        joined = ""
+        for word in words[start:]:
+            joined += word
+            if joined == target:
+                return True
+            if not target.startswith(joined):
+                break
+    return False
+
+
+def _date_in(parts: Sequence[str], value: str) -> bool:
+    """Busca una fecha ISO en el texto como día-mes-año o año-mes-día.
+
+    No se acepta mes-día-año: daría por buena una fecha con día y mes invertidos.
+    """
+    try:
+        parsed = date.fromisoformat(value)
+    except ValueError:
+        return False
+    day, month, year = parsed.day, parsed.month, parsed.year
+    if {f"{day:02}{month:02}{year}", f"{year}{month:02}{day:02}"} & set(parts):
+        return True
+    for window in zip(parts, parts[1:], parts[2:], strict=False):
+        if not all(part.isdecimal() for part in window):
+            continue
+        first, second, third = window
+        if (len(third) == 4 and (int(first), int(second), int(third)) == (day, month, year)) or (
+            len(first) == 4 and (int(first), int(second), int(third)) == (year, month, day)
+        ):
+            return True
+    return False
 
 
 #: Vigencia real del `SessionId` de Face Liveness: 3 minutos (documentación de AWS).
@@ -346,4 +450,109 @@ class RekognitionLiveness(LivenessPort):
         )
 
 
-__all__ = ["BedrockLlm", "RekognitionLiveness", "TextractOcr"]
+_REKOGNITION_THROTTLING_CODES = frozenset(
+    {"ThrottlingException", "ProvisionedThroughputExceededException"}
+)
+
+
+class RekognitionFaceMatch(FaceMatchPort):
+    """Comparación facial 1:1 con `CompareFaces` de Amazon Rekognition.
+
+    Las imágenes van por referencia a S3, nunca como bytes. El depósito de cada una se
+    resuelve por su clave, con la misma regla que `S3ObjectStorage`: **no** se usa
+    `ref.bucket`.
+
+    Solo hay coincidencia si hay exactamente un rostro en cada imagen. `CompareFaces`
+    únicamente enumera los rostros de la imagen destino (de la de origen toma el mayor), así
+    que, cuando la primera llamada daría coincidencia, se repite con las imágenes invertidas
+    para contar los de la referencia.
+
+    La calidad informada es la nitidez que devuelve el servicio, llevada a [0, 1].
+    """
+
+    __slots__ = ("_settings", "_storage")
+
+    PROVIDER_ID = "rekognition_compare_faces"
+
+    def __init__(self, settings: Settings) -> None:
+        self._settings = settings
+        self._storage = S3ObjectStorage(settings)
+
+    def compare(
+        self,
+        tenant_id: TenantId,
+        reference: ObjectRef,
+        candidate: ObjectRef,
+        *,
+        threshold: float = 0.82,
+    ) -> FaceMatchResult:
+        source = self._s3_object(tenant_id, reference)
+        target = self._s3_object(tenant_id, candidate)
+        similarity, quality_candidate = self._single_face(source, target)
+        quality_reference = 0.0
+        if similarity >= threshold:
+            reverse_similarity, quality_reference = self._single_face(target, source)
+            # Se conserva la menor de las dos: con más de un rostro en la referencia es 0.
+            similarity = min(similarity, reverse_similarity)
+        return FaceMatchResult(
+            similarity=similarity,
+            threshold=threshold,
+            matched=similarity >= threshold,
+            provider_id=self.PROVIDER_ID,
+            quality_reference=quality_reference,
+            quality_candidate=quality_candidate,
+        )
+
+    def assess_quality(self, tenant_id: TenantId, ref: ObjectRef) -> float:
+        """Nitidez del rostro (imagen comparada consigo misma); 0 si no hay exactamente uno."""
+        image = self._s3_object(tenant_id, ref)
+        return self._single_face(image, image)[1]
+
+    def _s3_object(self, tenant_id: TenantId, ref: ObjectRef) -> dict[str, Any]:
+        self._storage._require_scope(tenant_id, ref.key)
+        return {"S3Object": {"Bucket": self._storage._bucket_for_key(ref.key), "Name": ref.key}}
+
+    def _single_face(
+        self, source: Mapping[str, Any], target: Mapping[str, Any]
+    ) -> tuple[float, float]:
+        """`(similitud, calidad)` del único rostro del destino; `(0, 0)` si no hay uno solo."""
+        try:
+            response = client("rekognition", self._settings.region).compare_faces(
+                SourceImage=source,
+                TargetImage=target,
+                # Con 0 el servicio devuelve la similitud aunque sea baja: la aplicación la
+                # necesita para distinguir la banda gris.
+                SimilarityThreshold=0,
+            )
+        except Exception as exc:
+            error = getattr(exc, "response", None) or {}
+            code = str(error.get("Error", {}).get("Code", ""))
+            if code == "InvalidParameterException":
+                # Es lo que devuelve el servicio cuando no detecta ningún rostro.
+                return 0.0, 0.0
+            if code in _REKOGNITION_THROTTLING_CODES:
+                raise ProviderThrottledError(
+                    "Rekognition limitó la tasa de peticiones", provider_id=self.PROVIDER_ID
+                ) from exc
+            raise ProviderUnavailableError(
+                "Rekognition no respondió", provider_id=self.PROVIDER_ID
+            ) from exc
+
+        matches = response.get("FaceMatches") or []
+        unmatched = response.get("UnmatchedFaces") or []
+        if len(matches) + len(unmatched) != 1 or not matches:
+            return 0.0, 0.0
+        match = matches[0]
+        quality = (match.get("Face") or {}).get("Quality") or {}
+        return (
+            _ratio(match.get("Similarity", 0.0)),
+            _ratio(quality.get("Sharpness", 0.0)),
+        )
+
+
+def _ratio(percentage: Any) -> float:
+    """Porcentaje del proveedor (0 a 100) llevado a [0, 1]."""
+    return max(0.0, min(1.0, float(percentage) / 100.0))
+
+
+__all__ = ["BedrockLlm", "RekognitionFaceMatch", "RekognitionLiveness", "TextractOcr"]
