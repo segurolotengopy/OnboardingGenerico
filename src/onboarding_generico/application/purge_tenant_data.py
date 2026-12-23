@@ -90,6 +90,9 @@ _DECIDED_STATES: tuple[SessionState, ...] = (
     SessionState.BLOCKED,
 )
 
+#: Motivo, sin datos personales, de un expediente cuyo plazo no se pudo evaluar.
+RETENTION_UNEVALUATED_CODE: str = "OG_RETENTION_UNEVALUATED"
+
 #: Recurso del mutex distribuido de la purga.
 PURGE_LOCK_RESOURCE: str = "gdpr-purge"
 
@@ -129,6 +132,8 @@ class PurgeResult:
     retained: tuple[Mapping[str, str | None], ...] = ()
     #: `True` si la baja no destruye la clave porque quedan expedientes decididos.
     key_withheld: bool = False
+    #: Motivo (`session_id`, `code`) de los expedientes de `failed` cuyo plazo no se entendió.
+    failure_reasons: tuple[Mapping[str, str], ...] = ()
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -143,6 +148,7 @@ class PurgeResult:
             "failed": list(self.failed),
             "retained": [dict(entry) for entry in self.retained],
             "key_withheld": self.key_withheld,
+            "failure_reasons": [dict(entry) for entry in self.failure_reasons],
         }
 
 
@@ -179,6 +185,7 @@ class PurgeTenantData:
         already_purged: list[str] = []
         failed: list[str] = []
         retained: list[Mapping[str, str | None]] = []
+        failure_reasons: list[Mapping[str, str]] = []
         objects_deleted = 0
         records_deleted = 0
 
@@ -198,7 +205,9 @@ class PurgeTenantData:
                     self._erase_derived_data(tenant_id, session.session_id)
                 continue
             if session.state in {SessionState.RETAINED, SessionState.BLOCKED}:
-                # Se evalúa antes de reservar la purga: bajo retención no se toca el expediente.
+                # Se evalúa antes de reservar la purga. Ante cualquier duda sobre el plazo se
+                # conserva el expediente, pero la biometría se borra igual.
+                policy, deadline, unevaluated = None, None, False
                 try:
                     policy = RetentionPolicy.from_config(
                         self._c.config.get_tenant_config(tenant_id)
@@ -210,11 +219,12 @@ class PurgeTenantData:
                     _logger.warning(
                         "retención sin evaluar: el expediente no se borra", code=exc.code
                     )
-                    failed.append(session.session_id.value)
-                    continue
+                    policy, unevaluated = None, True
                 expired = deadline is not None and deadline <= now
                 # Un comercio no obligado borra todo solo ante un pedido sobre esa sesión.
-                exempt = not policy.regulated and command.session_id is not None
+                exempt = (
+                    policy is not None and not policy.regulated and command.session_id is not None
+                )
                 if not (expired or exempt):
                     # Un pedido sobre la sesión borra la biometría; el barrido y la baja solo
                     # retoman un borrado ya pedido que quedó a medias.
@@ -225,7 +235,14 @@ class PurgeTenantData:
                     if not command.dry_run and (command.session_id or interrupted):
                         try:
                             deleted, complete = self._minimize(
-                                tenant_id, session, command.principal, now, deadline
+                                tenant_id,
+                                session,
+                                command.principal,
+                                now,
+                                deadline,
+                                RETENTION_UNEVALUATED_CODE
+                                if unevaluated
+                                else RETENTION_ACTIVE_CODE,
                             )
                         except OnboardingError as exc:
                             # Conflicto de versión o almacén: sin constancia de borrado.
@@ -236,6 +253,15 @@ class PurgeTenantData:
                         if not complete:
                             failed.append(session.session_id.value)
                             continue
+                    if unevaluated:
+                        failed.append(session.session_id.value)
+                        failure_reasons.append(
+                            {
+                                "session_id": session.session_id.value,
+                                "code": RETENTION_UNEVALUATED_CODE,
+                            }
+                        )
+                        continue
                     retained.append(
                         {
                             "session_id": session.session_id.value,
@@ -345,6 +371,7 @@ class PurgeTenantData:
             failed=tuple(failed),
             retained=tuple(retained),
             key_withheld=key_withheld,
+            failure_reasons=tuple(failure_reasons),
         )
 
     def _has_decided_files(self, tenant_id: TenantId, purged: list[str], dry_run: bool) -> bool:
@@ -383,6 +410,7 @@ class PurgeTenantData:
         actor: str,
         now: datetime,
         purgeable_from: datetime | None,
+        code: str,
     ) -> tuple[int, bool]:
         """Restringe el expediente bajo retención y borra solo su biometría. Repetible.
 
@@ -401,7 +429,7 @@ class PurgeTenantData:
                 EventType.RETENTION_APPLIED,
                 actor=actor,
                 attributes={
-                    "code": RETENTION_ACTIVE_CODE,
+                    "code": code,
                     "purgeable_from": purgeable_from.isoformat() if purgeable_from else None,
                 },
             )
@@ -505,6 +533,7 @@ __all__ = [
     "INCOMPLETE_STATES",
     "PURGE_LOCK_RESOURCE",
     "RETENTION_ACTIVE_CODE",
+    "RETENTION_UNEVALUATED_CODE",
     "PurgeCommand",
     "PurgeResult",
     "PurgeTenantData",

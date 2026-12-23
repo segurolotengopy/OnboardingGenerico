@@ -220,36 +220,54 @@ def test_each_jurisdiction_keeps_the_file_until_its_exact_limit(
     assert approved.c.storage.object_count(approved.tenant) == 0
 
 
-@pytest.mark.parametrize(
-    "config",
-    [
-        {"jurisdiction": "AR"},
-        {"jurisdiction": "MX", "retention": {"kyc_file_retention_days": "3650"}},
-    ],
-)
-@pytest.mark.parametrize("sweep", [False, True])
-def test_an_unusable_configuration_never_deletes_a_file(
-    approved: _Client, config: dict[str, Any], sweep: bool
+UNUSABLE = [
+    {"jurisdiction": "AR"},
+    {"jurisdiction": "MX", "retention": {"kyc_file_retention_days": "3650"}},
+]
+
+
+def _assert_unevaluated(client: _Client, result: Any) -> None:
+    assert result.failed == (client.session_id,)
+    assert result.sessions_purged == () and result.retained == ()
+    assert result.as_dict()["failure_reasons"] == [
+        {"session_id": client.session_id, "code": "OG_RETENTION_UNEVALUATED"}
+    ]
+
+
+@pytest.mark.parametrize("config", UNUSABLE)
+def test_an_unusable_configuration_erases_biometrics_and_keeps_the_file(
+    approved: _Client, config: dict[str, Any]
+) -> None:
+    _configure(approved, **config)
+
+    _assert_unevaluated(approved, _purge(approved))
+    _assert_minimized(approved)
+    # Repetir informa lo mismo y no cambia nada.
+    after = approved.session()
+    _assert_unevaluated(approved, _purge(approved))
+    assert approved.session() == after
+
+
+def test_an_invalid_end_date_erases_biometrics_and_keeps_the_file(approved: _Client) -> None:
+    _set_attributes(approved, relationship_ended_at="2000-01-01T00:00:00")
+
+    _assert_unevaluated(approved, _purge(approved))
+    _assert_minimized(approved)
+
+
+@pytest.mark.parametrize("config", UNUSABLE)
+def test_the_sweep_never_touches_a_file_it_cannot_evaluate(
+    approved: _Client, config: dict[str, Any]
 ) -> None:
     _set_attributes(approved, relationship_ended_at=datetime(2000, 1, 1, tzinfo=UTC).isoformat())
+    _age(approved, years=30)
     before = approved.session()
     objects = approved.c.storage.object_count(approved.tenant)
     _configure(approved, **config)
 
-    result = _purge(approved, sweep=sweep)
-
-    assert result.failed == (approved.session_id,)
-    assert result.sessions_purged == () and result.retained == ()
+    _assert_unevaluated(approved, _purge(approved, sweep=True))
     assert approved.session() == before
     assert approved.c.storage.object_count(approved.tenant) == objects
-
-
-def test_an_invalid_end_date_never_deletes_a_file(approved: _Client) -> None:
-    _set_attributes(approved, relationship_ended_at="2000-01-01T00:00:00")
-    before = approved.session()
-
-    assert _purge(approved).failed == (approved.session_id,)
-    assert approved.session() == before
 
 
 def test_a_merchant_that_is_not_obliged_purges_everything_on_request(approved: _Client) -> None:
