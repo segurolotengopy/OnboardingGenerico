@@ -105,6 +105,8 @@ class Settings:
     #: Depósito de datos biométricos (selfie, video y foto de referencia). Vacío: se usa el
     #: de artefactos (compatibilidad local); ver `biometrics_bucket_name`.
     biometrics_bucket: str = ""
+    #: Depósito de especificaciones de flujo publicadas. Obligatorio para usarlas en AWS.
+    specs_bucket: str = ""
     presign_ttl_seconds: int = 900
 
     # Sesión
@@ -115,7 +117,9 @@ class Settings:
     # Criptografía
     key_cache_ttl_seconds: int = 300
     key_cache_max_entries: int = 512
-    kms_key_alias: str = "alias/og-dev-tenant"
+    #: Alias de la clave de la plataforma. Vacío: en AWS se usa `alias/og-{env}-platform`
+    #: (ver `platform_kms_key_alias`).
+    kms_key_alias: str = ""
     #: ARN de la clave que la política del bucket exige en cada escritura (`SSEKMSKeyId`) y
     #: con la que Rekognition cifra lo que genera. Un alias no sirve: la política compara el ARN.
     storage_kms_key_arn: str = ""
@@ -129,6 +133,12 @@ class Settings:
 
     # Composición
     flow_spec_namespace: str = "GLOBAL"
+
+    # Orquestación e integración (AWS)
+    #: ARN de la máquina de estados. Vacío mientras se despliega sin orquestador.
+    state_machine_arn: str = ""
+    #: Nombre del bus de eventos de integración.
+    event_bus_name: str = ""
 
     #: Nombres de variable efectivamente leídos, útil para diagnósticos.
     read_variables: tuple[str, ...] = field(default=(), compare=False)
@@ -175,6 +185,11 @@ class Settings:
         """Depósito efectivo de biometría: el propio, o el de artefactos si no se definió."""
         return self.biometrics_bucket or self.artifact_bucket
 
+    @property
+    def platform_kms_key_alias(self) -> str:
+        """Alias efectivo de la clave de la plataforma en AWS."""
+        return self.kms_key_alias or f"alias/{self.resource_name('platform')}"
+
     def resource_name(self, component: str) -> str:
         """Nomenclatura obligatoria del proyecto: ``og-{env}-{componente}``."""
         return f"og-{self.environment}-{component}"
@@ -200,6 +215,7 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         telemetry_enabled=_get_bool(source, "TELEMETRY_ENABLED", True),
         artifact_bucket=_get(source, "ARTIFACT_BUCKET", "og-dev-artifacts"),
         biometrics_bucket=_get(source, "BIOMETRICS_BUCKET", ""),
+        specs_bucket=_get(source, "SPECS_BUCKET", ""),
         presign_ttl_seconds=_get_int(
             source, "PRESIGN_TTL_SECONDS", 900, minimum=60, maximum=43_200
         ),
@@ -218,7 +234,7 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         key_cache_max_entries=_get_int(
             source, "KEY_CACHE_MAX_ENTRIES", 512, minimum=1, maximum=100_000
         ),
-        kms_key_alias=_get(source, "KMS_KEY_ALIAS", "alias/og-dev-tenant"),
+        kms_key_alias=_get(source, "KMS_KEY_ALIAS", ""),
         storage_kms_key_arn=_get(source, "STORAGE_KMS_KEY_ARN", ""),
         default_decision_issuer=_get(source, "DEFAULT_DECISION_ISSUER", "SIGNALS_ONLY").upper(),
         face_match_min_similarity=_get_float(
@@ -232,6 +248,8 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
             source, "OCR_MIN_FIELD_CONFIDENCE", 0.85, minimum=0.0, maximum=1.0
         ),
         flow_spec_namespace=_get(source, "FLOW_SPEC_NAMESPACE", "GLOBAL"),
+        state_machine_arn=_get(source, "STATE_MACHINE_ARN", ""),
+        event_bus_name=_get(source, "EVENT_BUS_NAME", ""),
         read_variables=read,
     )
     return settings

@@ -46,6 +46,7 @@ from ...errors import (
     TenantIsolationError,
     ValidationError,
 )
+from ...ports.config_port import ConfigProvider
 from ...ports.crypto import FieldCipher, KeyProvider
 from ...ports.object_storage import ObjectStorage
 from ...ports.repository import (
@@ -71,6 +72,10 @@ MAX_AGGREGATE_BYTES: Final[int] = 350_000
 
 #: `TransactWriteItems` admite 100 operaciones: una es la cabecera de la sesión.
 MAX_AUDIT_EVENTS_PER_TRANSACTION: Final[int] = 99
+
+#: Valores de `tier` que identifican el plan dedicado (clave KMS propia). Terraform usa
+#: `premium`; `docs/05` lo llama `DEDICADO`.
+DEDICATED_TIERS: Final[frozenset[str]] = frozenset({"premium", "dedicated", "dedicado"})
 
 
 def _version_condition(expected_version: int | None) -> dict[str, Any]:
@@ -696,6 +701,14 @@ class DynamoDbFlowSpecRepository(FlowSpecRepository):
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
 
+    def _specs_bucket(self) -> str:
+        if not self._settings.specs_bucket:
+            raise ConfigurationError(
+                "falta OG_SPECS_BUCKET: no hay depósito de especificaciones configurado",
+                variable="OG_SPECS_BUCKET",
+            )
+        return self._settings.specs_bucket
+
     def publish(self, document: Mapping[str, Any]) -> str:
         from ...composer.spec import FlowSpec
 
@@ -703,7 +716,7 @@ class DynamoDbFlowSpecRepository(FlowSpecRepository):
         import json
 
         client("s3", self._settings.region).put_object(
-            Bucket=self._settings.resource_name("specs"),
+            Bucket=self._specs_bucket(),
             Key=f"{spec.key}/{spec.version}.json",
             Body=json.dumps(document).encode("utf-8"),
             ContentType="application/json",
@@ -724,9 +737,10 @@ class DynamoDbFlowSpecRepository(FlowSpecRepository):
     def get_version(self, key: str, version: str) -> Mapping[str, Any] | None:
         import json
 
+        bucket = self._specs_bucket()
         try:
             response = client("s3", self._settings.region).get_object(
-                Bucket=self._settings.resource_name("specs"), Key=f"{key}/{version}.json"
+                Bucket=bucket, Key=f"{key}/{version}.json"
             )
         except Exception:
             return None
@@ -1018,16 +1032,29 @@ class HierarchicalKeyProvider(KeyProvider):
     `og-{env}-keystore` y reducen las llamadas a KMS a una por rotación.
     """
 
-    __slots__ = ("_settings",)
+    __slots__ = ("_config", "_settings")
 
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, config: ConfigProvider | None = None) -> None:
         self._settings = settings
+        self._config = config
+
+    def _key_alias(self, tenant_id: TenantId) -> str:
+        """Clave de la plataforma, salvo para los inquilinos del plan dedicado.
+
+        El plan se lee del atributo `tier` de la configuración del inquilino; un inquilino sin
+        configurar hace fallar la llamada en vez de cifrar con la clave equivocada.
+        """
+        if self._config is not None:
+            tier = str(self._config.get_tenant_config(tenant_id).get("tier", "")).lower()
+            if tier in DEDICATED_TIERS:
+                return f"alias/{self._settings.resource_name('tenant')}-{tenant_id.value}"
+        return self._settings.platform_kms_key_alias
 
     def data_key_for(self, tenant_id: TenantId, *, purpose: str = "field") -> tuple[bytes, bytes]:
         response = client("kms", self._settings.region).generate_data_key(
-            KeyId=self._settings.kms_key_alias,
+            KeyId=self._key_alias(tenant_id),
             KeySpec="AES_256",
-            EncryptionContext={"tenant_id": tenant_id.value, "purpose": purpose},
+            EncryptionContext={"tenant": tenant_id.value, "purpose": purpose},
         )
         return response["Plaintext"], response["CiphertextBlob"]
 
@@ -1035,7 +1062,7 @@ class HierarchicalKeyProvider(KeyProvider):
         try:
             response = client("kms", self._settings.region).decrypt(
                 CiphertextBlob=wrapped_key,
-                EncryptionContext={"tenant_id": tenant_id.value, "purpose": purpose},
+                EncryptionContext={"tenant": tenant_id.value, "purpose": purpose},
             )
         except Exception as exc:
             # El contexto de cifrado es el AAD: si el tenant no cuadra, KMS
