@@ -151,7 +151,9 @@ def create_app() -> Any:
     async def authorization_middleware(request: Any, call_next: Any) -> Any:
         """Autenticación y autorización **en el núcleo**, porque el gateway no basta."""
         correlation_id = request.headers.get("x-correlation-id") or new_correlation_id()
-        if request.url.path == "/healthz":
+        # La ruta sale del `scope`: `request.url` puede incorporar la cabecera `Host`.
+        path = request.scope["path"]
+        if path == "/healthz":
             return await call_next(request)
         identity = _authenticate(request.headers)
         if identity is None:
@@ -163,7 +165,7 @@ def create_app() -> Any:
             container.authorization.assert_authorized(
                 identity.principal,
                 identity.tenant_id,
-                _action_for(request.method, request.url.path),
+                _action_for(request.method, path),
             )
         except AuthorizationError as exc:
             return json_response(status_code=403, content={"error": exc.to_dict()})

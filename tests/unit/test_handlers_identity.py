@@ -422,3 +422,34 @@ def test_gcp_empty_review_queue_is_a_204_without_a_body(tenant: TenantId) -> Non
 def test_gcp_reviews_require_permission(path: str, tenant: TenantId) -> None:
     status, _ = _gcp(path, {"case_id": "c", "outcome": "APPROVED"}, _auth(tenant, "intruso"))
     assert status == 403
+
+
+def _url_built_from_the_host_header(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`request.url` como en las versiones de Starlette que no validan la cabecera `Host`."""
+    requests = pytest.importorskip("starlette.requests")
+    from starlette.datastructures import URL
+
+    monkeypatch.setattr(
+        requests.HTTPConnection,
+        "url",
+        property(lambda self: URL(f"http://{self.headers.get('host', 'test')}{self.scope['path']}")),
+    )
+
+
+@pytest.mark.parametrize("host", ["x/healthz?", "x/healthz#"])
+def test_gcp_the_host_header_does_not_open_the_health_exemption(
+    host: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _url_built_from_the_host_header(monkeypatch)
+    status, payload = _gcp("/v1/sessions", _CREATE_BODY, {"host": host})
+    assert status == 401, payload
+
+
+def test_gcp_the_host_header_does_not_change_the_permission(
+    container: Container, tenant: TenantId, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _url_built_from_the_host_header(monkeypatch)
+    container.authorization.grant("solo-alta", tenant, {"session:create"})  # type: ignore[attr-defined]
+    headers = {**_auth(tenant, "solo-alta"), "host": "x/artifacts?"}
+    status, payload = _gcp("/v1/sessions", _CREATE_BODY, headers)
+    assert status == 201, payload
