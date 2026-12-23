@@ -657,3 +657,43 @@ def test_writes_refuse_dot_segments(gcs: _Gcs) -> None:
     with pytest.raises(TenantIsolationError):
         store.seal_upload(ACME, "../otro/1")
     assert gcs.buckets == {}
+
+
+def test_delete_many_removes_every_generation_of_exactly_the_requested_keys(gcs: _Gcs) -> None:
+    store = _store()
+    first = store.put(ACME, "sessions/s1/SELFIE", b"uno")
+    store.put(ACME, "sessions/s1/SELFIE", b"dos")
+    store.put(ACME, "sessions/s1/SELFIE-0123456789abcdef", b"vecino")
+    doc = store.put(ACME, "sessions/s1/DOC_FRONT", b"a")
+    store.put(ACME, "sessions/s1/DOC_FRONT", b"b")
+
+    assert store.delete_many(ACME, [first, first, doc]) == 2
+
+    assert gcs.names("bio") == ["tenants/acme/sessions/s1/SELFIE-0123456789abcdef"]
+    assert gcs.names("docs") == []
+
+
+def test_delete_many_does_not_take_a_longer_name_with_the_same_prefix(gcs: _Gcs) -> None:
+    store = _store()
+    short = store.put(ACME, "a/b", b"x")
+    store.put(ACME, "a/bc", b"y")
+    assert store.delete_many(ACME, [short]) == 1
+    assert gcs.names("docs") == ["tenants/acme/a/bc"]
+
+
+def test_delete_many_counts_only_keys_without_errors(gcs: _Gcs) -> None:
+    store = _store()
+    broken = store.put(ACME, "a/uno", b"x")
+    fine = store.put(ACME, "a/dos", b"y")
+    bucket = gcs.bucket("docs")
+    bucket.denied.update(k for k in bucket.objects if k[0] == broken.key)
+    assert store.delete_many(ACME, [broken, fine]) == 1
+    assert gcs.names("docs") == [broken.key]
+
+
+def test_seal_reports_a_generation_it_could_not_delete(gcs: _Gcs) -> None:
+    store = _store()
+    store.put(ACME, "a/uno", b"x")
+    gcs.bucket("docs").denied.update(gcs.bucket("docs").objects)
+    with pytest.raises(OnboardingError):
+        store.seal_upload(ACME, "a/uno")

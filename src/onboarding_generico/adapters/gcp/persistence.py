@@ -29,8 +29,10 @@ Spanner (el único con change streams reales: orden garantizado y replay de
 
 from __future__ import annotations
 
+import operator
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
+from functools import partial
 from typing import Any, Final
 
 from ...config import Settings
@@ -736,15 +738,18 @@ class GcsObjectStorage(ObjectStorage):
         return url
 
     def delete_many(self, tenant_id: TenantId, refs: Sequence[ObjectRef]) -> int:
-        deleted = 0
-        for ref in refs:
-            if not self._in_scope(tenant_id, ref.key):
-                continue
-            blob = self._blob(ref.key)
-            if blob.exists():
-                blob.delete()
-                deleted += 1
-        return deleted
+        """Borra **todas las generaciones** de cada clave pedida (y solo de ella).
+
+        Devuelve cuántas claves quedaron sin ningún error de borrado (como en AWS). Las claves
+        fuera del alcance del tenant se omiten.
+        """
+        done = 0
+        for key in dict.fromkeys(r.key for r in refs if self._in_scope(tenant_id, r.key)):
+            _, failed = self._purge_generations(
+                self._bucket(self._bucket_for_key(key)), key, partial(operator.eq, key)
+            )
+            done += 0 if failed else 1
+        return done
 
     def delete_prefix(self, tenant_id: TenantId, prefix: str) -> int:
         """Borra, en los dos depósitos, todas las generaciones bajo el prefijo del inquilino.
@@ -786,7 +791,7 @@ class GcsObjectStorage(ObjectStorage):
         marker.custom_time = utc_now()
         marker.upload_from_string(b"", content_type="application/octet-stream")
         _, failed = self._purge_generations(
-            bucket, scoped, lambda candidate: candidate == scoped, spare_marks=True
+            bucket, scoped, partial(operator.eq, scoped), spare_marks=True
         )
         if failed:
             raise OnboardingError(
