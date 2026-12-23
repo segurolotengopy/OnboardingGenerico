@@ -190,6 +190,7 @@ module "aws_compute" {
   zip_functions         = var.aws_zip_functions
   container_functions   = var.aws_container_functions
   artifacts_bucket_name = var.aws_artifacts_bucket_name
+  code_signing_policy   = "Enforce" # ADR-0018: sin firma valida no se despliega
 
   core_table_arn         = module.aws_data[0].core_table_arn
   capabilities_table_arn = module.aws_data[0].capabilities_table_arn

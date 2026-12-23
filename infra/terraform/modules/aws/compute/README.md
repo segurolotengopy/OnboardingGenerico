@@ -9,6 +9,10 @@
   (tags inmutables, escaneo al hacer push, cifrado con la llave de plataforma) y su politica de ciclo
   de vida.
 - **Capa compartida** opcional con el nucleo hexagonal.
+- **Firma de codigo** (ADR-0018): un perfil de AWS Signer (`AWSLambda-SHA384-ECDSA`) y una
+  configuracion de firma de codigo asociada a todas las funciones zip. Con `code_signing_policy =
+  "Enforce"` (valor por defecto) Lambda rechaza al desplegar un zip sin firma valida de ese perfil.
+  Las funciones de imagen de contenedor no admiten firma de codigo y llevan una excepcion escrita.
 - **Rol de ejecucion compartido** de menor privilegio. Ademas de poder `sts:AssumeRole` +
   `sts:TagSession` sobre el rol tenant-scoped, el codigo de la aplicacion opera con este rol sobre la
   tabla `core` (`GetItem`, `PutItem`, `UpdateItem`, `DeleteItem`, `Query`) y sobre los depositos de
@@ -84,3 +88,10 @@ module "compute" {
   reproducibilidad y evita que `v1` cambie de digest bajo los pies.
 - Meter una funcion en la VPC solo es necesario si accede a recursos privados. Hacerlo "por seguridad"
   agrega ENIs, consumo de IPs y latencia de arranque sin beneficio real.
+- **Firma de codigo: el objeto de `s3_key` debe ser el artefacto firmado.** Con `Enforce`, apuntar a
+  un zip sin firmar hace fallar el despliegue. La capa compartida tambien debe estar firmada por un
+  perfil permitido (Lambda lo exige a las capas de una funcion con configuracion de firma). La
+  configuracion solo bloquea despliegues nuevos: un codigo sin firma ya desplegado sigue ejecutandose
+  hasta el siguiente despliegue. El deposito de artefactos debe tener versionado habilitado, porque
+  el trabajo de firma de Signer referencia la version del objeto. El procedimiento esta en
+  `docs/16-guia-de-despliegue-aws.md`.
