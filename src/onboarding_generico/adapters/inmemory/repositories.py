@@ -22,7 +22,13 @@ from ...domain.enums import Capability, SessionState
 from ...domain.events import AuditEvent
 from ...domain.session import OnboardingSession
 from ...domain.value_objects import ProviderRef, SessionId, TenantId
-from ...errors import ConcurrencyError, LockAcquisitionError, SessionNotFoundError
+from ...errors import (
+    AuditSequenceConflictError,
+    ConcurrencyError,
+    LockAcquisitionError,
+    SessionNotFoundError,
+    ValidationError,
+)
 from ...ports.repository import (
     CapabilityRegistryRepository,
     FlowSpecRepository,
@@ -73,6 +79,41 @@ class InMemorySessionRepository(SessionRepository):
             self._sessions[key] = session
             return session
 
+    def save_with_audit(
+        self,
+        session: OnboardingSession,
+        events: Sequence[AuditEvent],
+        *,
+        expected_version: int | None = None,
+    ) -> OnboardingSession:
+        """Todo o nada: se valida la versión y las secuencias antes de cambiar nada."""
+        key = (session.tenant_id.value, session.session_id.value)
+        with self._lock:
+            current = self._sessions.get(key)
+            if expected_version is not None:
+                actual = current.version if current is not None else 0
+                if actual != expected_version:
+                    raise ConcurrencyError(
+                        "otro escritor avanzó la versión de la sesión",
+                        expected_version=expected_version,
+                        actual_version=actual,
+                    )
+            trail = self._audit.get(key, [])
+            taken = {e.sequence for e in trail}
+            incoming: set[int] = set()
+            for event in events:
+                if (event.tenant_id, event.session_id) != key:
+                    raise ValidationError("el evento pertenece a otra sesión", field="events")
+                if event.sequence in taken or event.sequence in incoming:
+                    raise AuditSequenceConflictError(
+                        "otro escritor ya ocupó esa secuencia de auditoría",
+                        sequence=event.sequence,
+                    )
+                incoming.add(event.sequence)
+            self._sessions[key] = session
+            self._audit.setdefault(key, []).extend(events)
+            return session
+
     def list_by_state(
         self,
         tenant_id: TenantId,
@@ -104,7 +145,13 @@ class InMemorySessionRepository(SessionRepository):
     def append_audit_event(self, event: AuditEvent) -> AuditEvent:
         key = (event.tenant_id, event.session_id)
         with self._lock:
-            self._audit.setdefault(key, []).append(event)
+            trail = self._audit.setdefault(key, [])
+            if any(e.sequence == event.sequence for e in trail):
+                raise AuditSequenceConflictError(
+                    "otro escritor ya ocupó esa secuencia de auditoría",
+                    sequence=event.sequence,
+                )
+            trail.append(event)
         return event
 
     def audit_trail(self, tenant_id: TenantId, session_id: SessionId) -> tuple[AuditEvent, ...]:
@@ -112,12 +159,6 @@ class InMemorySessionRepository(SessionRepository):
             events = list(self._audit.get((tenant_id.value, session_id.value), ()))
         events.sort(key=lambda e: e.sequence)
         return tuple(events)
-
-    def delete_session_data(self, tenant_id: TenantId, session_id: SessionId) -> int:
-        """Borra el expediente y **conserva** el log de auditoría."""
-        with self._lock:
-            removed = 1 if self._sessions.pop((tenant_id.value, session_id.value), None) else 0
-        return removed
 
     def list_session_ids(self, tenant_id: TenantId, *, limit: int = 1000) -> tuple[SessionId, ...]:
         with self._lock:

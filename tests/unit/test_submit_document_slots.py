@@ -95,16 +95,12 @@ def test_failed_persist_leaves_no_step_events(
             "birth_date": "1974-08-12",
         },
     )
-    real_save = container.sessions.save
-    calls: list[int] = []
 
-    def flaky_save(session: Any, *, expected_version: int | None = None) -> Any:
-        calls.append(1)
-        if len(calls) == 2:  # 1.º: registro del artefacto; 2.º: guardado final
-            raise ConcurrencyError("escritor concurrente")
-        return real_save(session, expected_version=expected_version)
+    def flaky_save(session: Any, events: Any, *, expected_version: int | None = None) -> Any:
+        # El registro del artefacto usa `save`; el guardado final, `save_with_audit`.
+        raise ConcurrencyError("escritor concurrente")
 
-    container.sessions.save = flaky_save  # type: ignore[method-assign]
+    container.sessions.save_with_audit = flaky_save  # type: ignore[method-assign]
     with pytest.raises(ConcurrencyError):
         SubmitDocument(container).execute(_command(session_id, "DOC_FRONT", key, digest, size))
 

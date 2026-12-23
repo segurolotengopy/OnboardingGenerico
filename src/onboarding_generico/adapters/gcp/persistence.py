@@ -73,6 +73,15 @@ from ._client import (
 )
 
 
+def _sequence_conflict(session_id: str, sequence: int | None = None) -> AuditSequenceConflictError:
+    """Error de dominio para una secuencia de auditoría ya ocupada."""
+    return AuditSequenceConflictError(
+        "ese número de secuencia ya está ocupado en la cadena de auditoría",
+        session_id=session_id,
+        sequence=sequence,
+    )
+
+
 def _has_class_name(exc: BaseException | None, name: str) -> bool:
     """Indica si `exc` (o su causa encadenada) es de una clase con ese nombre.
 
@@ -140,12 +149,36 @@ class FirestoreSessionRepository(SessionRepository):
     def save(
         self, session: OnboardingSession, *, expected_version: int | None = None
     ) -> OnboardingSession:
+        return self._write(session, (), expected_version)
+
+    def save_with_audit(
+        self,
+        session: OnboardingSession,
+        events: Sequence[AuditEvent],
+        *,
+        expected_version: int | None = None,
+    ) -> OnboardingSession:
+        """Guarda la sesión y sus eventos en una sola transacción (todo o nada)."""
+        return self._write(session, tuple(events), expected_version)
+
+    def _write(
+        self,
+        session: OnboardingSession,
+        events: Sequence[AuditEvent],
+        expected_version: int | None,
+    ) -> OnboardingSession:
         db = self._db()
-        document = (
-            _tenant_root(db, session.tenant_id)
-            .collection("sessions")
-            .document(session.session_id.value)
-        )
+        root = _tenant_root(db, session.tenant_id)
+        document = root.collection("sessions").document(session.session_id.value)
+        audit = root.collection("audit")
+        references = [
+            (event, audit.document(f"{event.session_id}-{event.sequence:06d}")) for event in events
+        ]
+        for event, _ in references:
+            if event.tenant_id != session.tenant_id.value:
+                raise TenantIsolationError("el evento no pertenece al inquilino de la sesión")
+            if event.session_id != session.session_id.value:
+                raise ValidationError("el evento pertenece a otra sesión", field="events")
         # Campos de consulta en la raíz (con índice); el agregado completo va
         # codificado en `aggregate`. `created_at` es una fecha nativa para
         # poder ordenar y comparar en las consultas.
@@ -157,7 +190,7 @@ class FirestoreSessionRepository(SessionRepository):
             "aggregate": session_to_document(session),
         }
 
-        def _write(tx: Any) -> None:
+        def _run(tx: Any) -> None:
             # Todas las lecturas antes de cualquier escritura y sin efectos
             # externos: el SDK puede reejecutar esta función ante `Aborted`.
             if expected_version is not None:
@@ -169,11 +202,16 @@ class FirestoreSessionRepository(SessionRepository):
                         expected_version=expected_version,
                         actual_version=actual,
                     )
+            for event, reference in references:
+                if reference.get(transaction=tx).exists:
+                    raise _sequence_conflict(event.session_id, event.sequence)
             tx.set(document, payload)
+            for event, reference in references:
+                tx.create(reference, audit_event_to_document(event))
 
         try:
-            firestore_transactional(_write)(db.transaction())
-        except ConcurrencyError:
+            firestore_transactional(_run)(db.transaction())
+        except (ConcurrencyError, AuditSequenceConflictError):
             raise
         except Exception as exc:
             if _has_class_name(exc, "Aborted"):
@@ -183,6 +221,9 @@ class FirestoreSessionRepository(SessionRepository):
                     "otro escritor avanzó la versión de la sesión",
                     expected_version=expected_version,
                 ) from exc
+            if _has_class_name(exc, "AlreadyExists") and references:
+                # Otro escritor ocupó una secuencia entre la lectura y la confirmación.
+                raise _sequence_conflict(session.session_id.value) from exc
             raise
         return session
 
@@ -253,16 +294,6 @@ class FirestoreSessionRepository(SessionRepository):
             events.append(audit_event_from_document(data))
         events.sort(key=lambda e: e.sequence)
         return tuple(events)
-
-    def delete_session_data(self, tenant_id: TenantId, session_id: SessionId) -> int:
-        """Borra el expediente y **conserva** la auditoría (la marca de purga es de W8)."""
-        document = (
-            _tenant_root(self._db(), tenant_id).collection("sessions").document(session_id.value)
-        )
-        if not document.get().exists:
-            return 0
-        document.delete()
-        return 1
 
     def list_session_ids(self, tenant_id: TenantId, *, limit: int = 1000) -> tuple[SessionId, ...]:
         db = self._db()

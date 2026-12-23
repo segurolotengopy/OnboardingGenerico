@@ -14,7 +14,7 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from ..errors import DomainError, InvalidStateTransitionError, ValidationError
@@ -37,6 +37,9 @@ from .value_objects import (
     TenantId,
     utc_now,
 )
+
+#: Sujeto de la marca de purga: sustituye al seudónimo del titular, que es un dato personal.
+PURGED_SUBJECT: str = "purged"
 
 #: Transiciones permitidas de la sesión (doc 03 §3).
 ALLOWED_TRANSITIONS: dict[SessionState, frozenset[SessionState]] = {
@@ -457,13 +460,23 @@ class OnboardingSession:
         """Limitación del tratamiento (art. 18 GDPR). **No es un borrado.**"""
         return self.transition_to(SessionState.BLOCKED)
 
-    def purge(self) -> OnboardingSession:
-        """Estado terminal con expediente eliminado o crypto-shredded."""
+    def purge(self, *, now: datetime | None = None) -> OnboardingSession:
+        """Marca de purga: el registro mínimo del alta, sin datos personales.
+
+        Conserva identificador, inquilino, fechas, versión y los datos de clasificación
+        del flujo (país, tipo de documento, nivel y especificación). El sujeto pasa a la
+        constante `PURGED_SUBJECT`; la referencia externa, los pasos, los artefactos, las
+        evidencias y los atributos desaparecen. Solo queda `purged_at` en los atributos.
+        """
+        moment = (now or utc_now()).astimezone(UTC)
         return replace(
             self.transition_to(SessionState.PURGED),
+            subject=SubjectRef(PURGED_SUBJECT),
+            external_ref=None,
+            steps=(),
             artifacts=(),
             evidences=(),
-            attributes={},
+            attributes={"purged_at": moment.isoformat()},
         )
 
     # -- Interno ----------------------------------------------------------
@@ -556,6 +569,7 @@ def liveness_attempt_ref(provider_session_id: str) -> str:
 
 __all__ = [
     "ALLOWED_TRANSITIONS",
+    "PURGED_SUBJECT",
     "STEP_SATISFYING_STATES",
     "STEP_TERMINAL_STATES",
     "TERMINAL_STATES",

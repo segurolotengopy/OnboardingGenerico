@@ -806,7 +806,8 @@ def _purge() -> None:
     )
     assert session_id in result.sessions_purged
     assert result.key_shredded is True
-    assert container.sessions.find(tenant, SessionId(session_id)) is None
+    marker = container.sessions.find(tenant, SessionId(session_id))
+    assert marker is not None and marker.state is SessionState.PURGED
 
     # La constancia de la purga sobrevive, sin PII.
     trail = container.sessions.audit_trail(tenant, SessionId(session_id))

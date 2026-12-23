@@ -46,6 +46,22 @@ class SessionRepository(abc.ABC):
         """Guarda con bloqueo optimista y devuelve el agregado persistido."""
 
     @abc.abstractmethod
+    def save_with_audit(
+        self,
+        session: OnboardingSession,
+        events: Sequence[AuditEvent],
+        *,
+        expected_version: int | None = None,
+    ) -> OnboardingSession:
+        """Guarda la sesión y añade sus eventos de auditoría como un solo acto: todo o nada.
+
+        Si falla cualquier parte, ni la sesión cambia ni se escribe evento alguno.
+        Lanza `ConcurrencyError` si la versión guardada no es `expected_version` y
+        `AuditSequenceConflictError` si alguno de los números de secuencia ya está
+        ocupado en la cadena de la sesión. Con `events` vacío equivale a `save`.
+        """
+
+    @abc.abstractmethod
     def list_by_state(
         self,
         tenant_id: TenantId,
@@ -69,14 +85,6 @@ class SessionRepository(abc.ABC):
     @abc.abstractmethod
     def audit_trail(self, tenant_id: TenantId, session_id: SessionId) -> tuple[AuditEvent, ...]:
         """Reconstruye la traza completa, en orden de secuencia."""
-
-    @abc.abstractmethod
-    def delete_session_data(self, tenant_id: TenantId, session_id: SessionId) -> int:
-        """Elimina los datos del expediente y devuelve cuántos registros borró.
-
-        **No** borra el log de auditoría: la constancia de que la sesión
-        existió y fue purgada sobrevive, sin PII.
-        """
 
     @abc.abstractmethod
     def list_session_ids(self, tenant_id: TenantId, *, limit: int = 1000) -> tuple[SessionId, ...]:

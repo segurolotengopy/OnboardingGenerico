@@ -132,9 +132,10 @@ class ResolveDecision:
 
             audit = PendingAudit(self._c.sessions, tenant_id, session_id)
             session, review_case_id = self._apply(session, decision, command, audit)
-            self._c.sessions.save(session, expected_version=read_version)
-            # La auditoría va después de guardar: un guardado fallido no deja eventos huérfanos.
-            self._publish(tenant_id, session, decision, audit.flush())
+            # Sesión y auditoría se guardan como un solo acto: sin eventos huérfanos ni
+            # decisión sin constancia.
+            chain = audit.commit(session, expected_version=read_version)
+            self._publish(tenant_id, session, decision, chain)
 
             self._c.telemetry.increment(
                 "decisions_issued",

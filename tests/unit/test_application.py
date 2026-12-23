@@ -1014,11 +1014,139 @@ def test_purge_removes_expired_sessions_and_keeps_the_audit_trail(
     )
     assert session_id in result.sessions_purged
     assert result.objects_deleted >= 1
-    assert container.sessions.find(tenant, SessionId(session_id)) is None
+    # Queda la marca de purga, no la sesión.
+    marker = container.sessions.find(tenant, SessionId(session_id))
+    assert marker is not None and marker.state is SessionState.PURGED
     # La constancia de que la sesión existió y fue purgada sobrevive.
     trail = container.sessions.audit_trail(tenant, SessionId(session_id))
     assert any(str(event.event_type) == "PURGE_COMPLETED" for event in trail)
     verify_chain(trail)
+
+
+def _expired_session(container: Container, tenant: TenantId, **start: Any) -> str:
+    from datetime import timedelta
+
+    session_id = _start(container, **start).session_id
+    session = container.sessions.get(tenant, SessionId(session_id))
+    container.sessions.save(
+        dataclasses.replace(
+            session.transition_to(SessionState.EXPIRED),
+            created_at=session.created_at - timedelta(days=30),
+        )
+    )
+    return session_id
+
+
+def test_purge_leaves_a_marker_without_personal_data(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    session_id = _expired_session(container, tenant, external_ref="ref-externa-1")
+    before = container.sessions.get(tenant, SessionId(session_id))
+    PurgeTenantData(container).execute(
+        PurgeCommand(tenant_id=tenant.value, principal=TEST_PRINCIPAL)
+    )
+    marker = container.sessions.get(tenant, SessionId(session_id))
+    assert marker.subject.value == "purged" and marker.external_ref is None
+    assert (marker.steps, marker.artifacts, marker.evidences) == ((), (), ())
+    assert set(marker.attributes) == {"purged_at"}
+    assert marker.state is SessionState.PURGED
+    assert marker.created_at == before.created_at and marker.tenant_id == before.tenant_id
+    assert container.sessions.find_by_external_ref(tenant, "ref-externa-1") is None
+    listed = container.sessions.list_by_state(tenant, SessionState.PURGED)
+    assert [s.session_id.value for s in listed] == [session_id]
+    trail = container.sessions.audit_trail(tenant, SessionId(session_id))
+    kinds = [str(e.event_type) for e in trail]
+    assert kinds.index("PURGE_REQUESTED") < kinds.index("PURGE_COMPLETED")
+    verify_chain(trail)
+
+
+def test_a_second_purge_is_a_no_op_and_keeps_the_chain_valid(
+    container: Container, tenant: TenantId
+) -> None:
+    session_id = _expired_session(container, tenant)
+    command = PurgeCommand(tenant_id=tenant.value, principal=TEST_PRINCIPAL, session_id=session_id)
+    PurgeTenantData(container).execute(command)
+    trail = container.sessions.audit_trail(tenant, SessionId(session_id))
+    again = PurgeTenantData(container).execute(command)
+    assert again.sessions_purged == () and again.skipped_purged == (session_id,)
+    assert container.sessions.audit_trail(tenant, SessionId(session_id)) == trail
+    verify_chain(trail)
+
+
+def test_two_purges_racing_on_one_session_close_it_once(
+    container: Container, tenant: TenantId
+) -> None:
+    session_id = _expired_session(container, tenant)
+    real = container.sessions
+    command = PurgeCommand(tenant_id=tenant.value, principal=TEST_PRINCIPAL, session_id=session_id)
+
+    class _OtherPurgeFirst:
+        fired = False
+
+        def save_with_audit(self, session: Any, events: Any, **kwargs: Any) -> Any:
+            if not self.fired:
+                self.fired = True
+                object.__setattr__(container, "sessions", real)
+                try:
+                    # Sin pasar por el mutex: el de la purga exterior sigue tomado.
+                    PurgeTenantData(container)._run(tenant, command)
+                finally:
+                    object.__setattr__(container, "sessions", self)
+            return real.save_with_audit(session, events, **kwargs)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(real, name)
+
+    hook = _OtherPurgeFirst()
+    object.__setattr__(container, "sessions", hook)
+    try:
+        result = PurgeTenantData(container).execute(command)
+    finally:
+        object.__setattr__(container, "sessions", real)
+    assert hook.fired
+    assert result.sessions_purged == () and result.skipped_purged == (session_id,)
+    trail = container.sessions.audit_trail(tenant, SessionId(session_id))
+    assert [str(e.event_type) for e in trail].count("PURGE_COMPLETED") == 1
+    verify_chain(trail)
+
+
+def test_a_session_changed_during_the_sweep_is_reported_and_the_rest_continue(
+    container: Container, tenant: TenantId
+) -> None:
+    first = _expired_session(container, tenant)
+    second = _expired_session(container, tenant)
+    real = container.sessions
+
+    class _ChangesFirst:
+        fired = False
+
+        def save_with_audit(self, session: Any, events: Any, **kwargs: Any) -> Any:
+            if not self.fired:
+                self.fired = True
+                other = real.get(tenant, session.session_id)
+                real.save(dataclasses.replace(other, version=other.version + 1))
+            return real.save_with_audit(session, events, **kwargs)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(real, name)
+
+    hook = _ChangesFirst()
+    object.__setattr__(container, "sessions", hook)
+    try:
+        result = PurgeTenantData(container).execute(
+            PurgeCommand(tenant_id=tenant.value, principal=TEST_PRINCIPAL, shred_tenant_key=True)
+        )
+    finally:
+        object.__setattr__(container, "sessions", real)
+    assert hook.fired
+    assert len(result.failed) == 1 and len(result.sessions_purged) == 1
+    assert set(result.failed) | set(result.sessions_purged) == {first, second}
+    assert result.as_dict()["failed"] == list(result.failed)
+    # Con una sesión sin purgar, la clave del inquilino no se destruye.
+    assert result.key_shredded is False
+    for sid in result.sessions_purged:
+        assert real.get(tenant, SessionId(sid)).state is SessionState.PURGED
+    verify_chain(real.audit_trail(tenant, SessionId(result.failed[0])))
 
 
 def test_purge_skips_blocked_sessions(container: Container, tenant: TenantId, upload: Any) -> None:
@@ -1243,6 +1371,13 @@ class _FailingSave:
         if self.calls == self._fail_on:
             raise RuntimeError("fallo de guardado simulado")
         return self._real.save(*args, **kwargs)
+
+    def save_with_audit(self, *args: Any, **kwargs: Any) -> Any:
+        """El guardado final es atómico con su auditoría: cuenta igual que un `save`."""
+        self.calls += 1
+        if self.calls == self._fail_on:
+            raise RuntimeError("fallo de guardado simulado")
+        return self._real.save_with_audit(*args, **kwargs)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._real, name)
@@ -1663,7 +1798,7 @@ def test_a_void_attempt_with_a_concurrent_document_keeps_the_chain_valid(
     assert _attempt(container, tenant, upload, session_id, score=0.97).liveness_passed is True
 
 
-def test_a_decision_between_the_save_and_its_audit_keeps_the_chain_valid(
+def test_a_decision_right_after_the_atomic_save_keeps_the_chain_valid(
     container: Container, tenant: TenantId, upload: Any
 ) -> None:
     session_id = _start(container).session_id
@@ -1674,8 +1809,7 @@ def test_a_decision_between_the_save_and_its_audit_keeps_the_chain_valid(
     class _Interleaved:
         fired = False
 
-        def save(self, session: Any, **kwargs: Any) -> Any:
-            saved = real.save(session, **kwargs)
+        def _fire(self, session: Any) -> None:
             if not self.fired and len(session.evidences) >= 3:
                 self.fired = True
                 object.__setattr__(container, "sessions", real)
@@ -1683,6 +1817,15 @@ def test_a_decision_between_the_save_and_its_audit_keeps_the_chain_valid(
                     _resolve(container, tenant, session_id)
                 finally:
                     object.__setattr__(container, "sessions", self)
+
+        def save(self, session: Any, **kwargs: Any) -> Any:
+            saved = real.save(session, **kwargs)
+            self._fire(session)
+            return saved
+
+        def save_with_audit(self, session: Any, events: Any, **kwargs: Any) -> Any:
+            saved = real.save_with_audit(session, events, **kwargs)
+            self._fire(session)
             return saved
 
         def __getattr__(self, name: str) -> Any:
@@ -1936,9 +2079,25 @@ def test_a_selfie_when_the_liveness_step_is_unreachable_says_so_without_consumin
     assert stored.attributes["liveness"]["consumed"] is False
 
 
-def test_a_failed_audit_after_the_final_save_does_not_void_the_saved_attempt(
+class _CommitAuditDown:
+    """Hace fallar la escritura atómica de sesión y auditoría cuando lleva eventos de pasos."""
+
+    def __init__(self, real: Any) -> None:
+        self._real = real
+
+    def save_with_audit(self, session: Any, events: Any, **kwargs: Any) -> Any:
+        if any(str(e.event_type) == "STEP_COMPLETED" for e in events):
+            raise OSError("auditoría caída")
+        return self._real.save_with_audit(session, events, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._real, name)
+
+
+def test_a_failed_audit_at_the_final_commit_leaves_the_session_unsaved_and_frees_the_attempt(
     container: Container, tenant: TenantId, upload: Any
 ) -> None:
+    """Sesión y auditoría son un solo acto: sin auditoría no hay resultado guardado."""
     session_id = _start(container).session_id
     _submit_document(container, tenant, upload, session_id)
     started = _start_liveness(container, tenant, session_id)
@@ -1946,26 +2105,44 @@ def test_a_failed_audit_after_the_final_save_does_not_void_the_saved_attempt(
     container.liveness.script(started.provider_session_id, score=0.97, audited_image=photo)
     command = _selfie_command(container, tenant, upload, session_id, started.provider_session_id)
     real = container.sessions
-
-    class _StepAuditDown:
-        def append_audit_event(self, event: Any) -> Any:
-            if str(event.event_type) == "STEP_COMPLETED":
-                raise OSError("auditoría caída")
-            return real.append_audit_event(event)
-
-        def __getattr__(self, name: str) -> Any:
-            return getattr(real, name)
-
-    object.__setattr__(container, "sessions", _StepAuditDown())
+    object.__setattr__(container, "sessions", _CommitAuditDown(real))
     try:
         with pytest.raises(OSError, match="auditoría caída"):
             SubmitSelfie(container).execute(command)
     finally:
         object.__setattr__(container, "sessions", real)
     stored = container.sessions.get(tenant, SessionId(session_id))
-    assert stored.step("liveness_check").state is StepState.SUCCEEDED
+    assert stored.step("liveness_check").state is not StepState.SUCCEEDED
+    # Nada se guardó y no hubo rechazo: la persona puede repetir la prueba.
+    assert stored.attributes["liveness"].get("released") is True
+    assert len(_events(container, tenant, session_id, "LIVENESS_ATTEMPT_VOID")) == 1
+    verify_chain(container.sessions.audit_trail(tenant, SessionId(session_id)))
+
+
+def test_a_rejection_whose_audit_fails_stays_consumed_and_cannot_be_repeated(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id)
+    started = _start_liveness(container, tenant, session_id)
+    container.liveness.script(started.provider_session_id, score=0.10)
+    command = _selfie_command(container, tenant, upload, session_id, started.provider_session_id)
+    real = container.sessions
+    object.__setattr__(container, "sessions", _CommitAuditDown(real))
+    try:
+        with pytest.raises(OSError, match="auditoría caída"):
+            SubmitSelfie(container).execute(command)
+    finally:
+        object.__setattr__(container, "sessions", real)
+    stored = container.sessions.get(tenant, SessionId(session_id))
+    assert stored.attributes["liveness"]["consumed"] is True
     assert stored.attributes["liveness"].get("released") is not True
     assert _events(container, tenant, session_id, "LIVENESS_ATTEMPT_VOID") == []
+    with pytest.raises(ValidationError):
+        SubmitSelfie(container).execute(command)
+    # Tampoco se puede abrir otra prueba de vida: el rechazo no se evade.
+    with pytest.raises(DomainError):
+        _start_liveness(container, tenant, session_id)
 
 
 # --------------------------------------------------------------------------
