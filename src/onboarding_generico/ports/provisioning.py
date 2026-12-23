@@ -144,7 +144,7 @@ class ProvisioningChangeSet:
     actor: str
     plan_hash: str
     changes: tuple[ProvisioningChange, ...]
-    #: Motivo del operador para escribir aunque el último registro no verifique.
+    #: Motivo del operador para escribir aunque el registro vigente no verifique.
     acknowledged_break: str = ""
 
 
@@ -177,7 +177,7 @@ class ProvisioningRepository(abc.ABC):
         catálogo pueden quedar escritas si se corta, y repetir la operación la completa.
         Nunca borra.
 
-        Antes de escribir comprueba el último registro de cambios y, si no verifica, lanza
+        Antes de escribir comprueba el registro de cambios de la revisión vigente y, si no verifica, lanza
         `IntegrityError` salvo que `changes.acknowledged_break` traiga el motivo.
         """
 

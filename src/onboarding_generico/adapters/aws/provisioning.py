@@ -204,7 +204,7 @@ class DynamoDbProvisioningRepository(ProvisioningRepository):
         acknowledged = changes.acknowledged_break
         if broken is not None and not acknowledged:
             raise IntegrityError(
-                "el último registro de cambios no coincide con la revisión: no se escribió nada. "
+                "el registro de cambios vigente no coincide con la revisión: no se escribió nada. "
                 "Revise con 'verify-chain' quién modificó PLATFORM#PROVISIONING; para continuar "
                 "de todos modos, use --acknowledge-chain-break con el motivo"
             )
@@ -250,42 +250,35 @@ class DynamoDbProvisioningRepository(ProvisioningRepository):
         return ":".join(parts)
 
     def _check_last_record(self, revision: int, head: str) -> tuple[int, dict[str, str] | None]:
-        """Número del registro siguiente y, si el último no verifica, en qué no coincide.
+        """Número del registro siguiente y, si el vigente no verifica, en qué no coincide.
 
-        Lee un solo registro, de modo que el costo no crece con el historial. La cadena completa la
-        recorre `verify_history`.
+        Lee el registro de la revisión y el hueco que le sigue, de modo que el costo no crece con
+        el historial. La cadena completa la recorre `verify_history`.
         """
-        records = self._records(last_only=True)
-        if not records:
-            if revision == 0:
-                return 1, None
-            return revision + 1, {"expected_hash": head, "found_hash": ""}
-        last = records[0]
-        number = _number(last)
-        found = str(last.get("change_hash", ""))
-        if (
-            number == revision
-            and _sound(last)
-            and int(last.get("revision", 0)) == revision
+        current = self._record(revision) if revision else None
+        found = "" if current is None else str(current.get("change_hash", ""))
+        intact = (
+            current is not None
+            and _sound(current)
+            and int(current.get("revision", 0)) == revision
             and found == head
-        ):
-            return revision + 1, None
+        )
+        following = revision + 1
+        occupied = self._record(following)
+        if (intact or revision == 0) and occupied is None:
+            return following, None
         if self._revision()[0] != revision:
             raise ConcurrencyError("otro cambio se aplicó a la vez: vuelva a simular")
-        # El número siguiente salta los registros añadidos por fuera: no se sobrescribe ninguno.
-        return max(revision, number) + 1, {"expected_hash": head, "found_hash": found}
+        if intact or revision == 0:
+            found = str(occupied.get("change_hash", "")) if occupied else ""
+        # Se salta lo añadido por fuera: no se sobrescribe ningún registro.
+        while occupied is not None:
+            following += 1
+            occupied = self._record(following)
+        return following, {"expected_hash": head, "found_hash": found}
 
-    def _records(self, *, last_only: bool = False) -> list[Mapping[str, Any]]:
-        if not last_only:
-            return self._query("core", _CONTROL, "CHANGE#")
-        response = self._table("core").query(
-            KeyConditionExpression="PK = :pk AND begins_with(SK, :prefix)",
-            ExpressionAttributeValues={":pk": _CONTROL, ":prefix": "CHANGE#"},
-            ScanIndexForward=False,
-            Limit=1,
-            ConsistentRead=True,
-        )
-        return list(response.get("Items", []))
+    def _record(self, number: int) -> Mapping[str, Any] | None:
+        return self._item(_CONTROL, f"CHANGE#{number:010d}")
 
     def verify_history(self) -> HistoryReport:
         """Recorre todo el registro desde el primer cambio. No escribe.
@@ -295,7 +288,7 @@ class DynamoDbProvisioningRepository(ProvisioningRepository):
         registros y devuelva el ítem de revisión a uno anterior.
         """
         revision, head = self._revision()
-        records = self._records()
+        records = self._query("core", _CONTROL, "CHANGE#")
         problems: list[str] = []
         acknowledged: list[str] = []
         previous, expected = "", 1

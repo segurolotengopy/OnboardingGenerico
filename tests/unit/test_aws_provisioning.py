@@ -190,9 +190,11 @@ def _tamper(aws: Aws, how: str) -> None:
         table[last]["declared_actor"] = "otro"
     elif how == "deleted":
         del table[last]
+    elif how == "occupied":
+        following = f"CHANGE#{table[_HEAD]['revision'] + 1:010d}"
+        table["PLATFORM#PROVISIONING", following] = {**table[last], "SK": following}
     elif how == "appended":
-        added = {**table[last], "SK": "CHANGE#0000000099"}
-        table["PLATFORM#PROVISIONING", "CHANGE#0000000099"] = added
+        table["PLATFORM#PROVISIONING", "CHANGE#9999999999"] = dict(table[last])
     elif how == "head":
         table[_HEAD]["change_hash"] = "0" * 64
     else:
@@ -208,7 +210,7 @@ def _apply_next(acknowledge: str | None = None) -> int:
     )
 
 
-@pytest.mark.parametrize("how", ["last", "deleted", "appended", "head"])
+@pytest.mark.parametrize("how", ["last", "deleted", "occupied", "head"])
 def test_a_broken_last_record_stops_the_next_change(aws: Aws, how: str) -> None:
     _onboard("acme")
     _onboard("globex")
@@ -220,7 +222,7 @@ def test_a_broken_last_record_stops_the_next_change(aws: Aws, how: str) -> None:
     assert _repository().verify_history().problems
 
 
-@pytest.mark.parametrize("how", ["last", "deleted", "appended", "head"])
+@pytest.mark.parametrize("how", ["last", "deleted", "occupied", "head"])
 def test_an_acknowledged_break_is_written_and_the_chain_goes_on(aws: Aws, how: str) -> None:
     _onboard("acme")
     _onboard("globex")
@@ -234,6 +236,16 @@ def test_an_acknowledged_break_is_written_and_the_chain_goes_on(aws: Aws, how: s
     assert report.acknowledged == (f"CHANGE#{revision:010d}: restauración desde copia",)
     # El cambio siguiente ya no pide reconocimiento.
     _onboard("initech", config={"thresholds": {"liveness_min": 0.5}}, overwrite=True)
+
+
+def test_a_foreign_record_with_a_higher_number_is_reported_and_does_not_obstruct(
+    aws: Aws,
+) -> None:
+    _onboard("acme")
+    _onboard("globex")
+    _tamper(aws, "appended")
+    _apply_next()
+    assert any("no encadena" in problem for problem in _repository().verify_history().problems)
 
 
 def test_an_old_tampered_record_is_found_only_by_the_full_verification(aws: Aws) -> None:

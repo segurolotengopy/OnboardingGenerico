@@ -91,7 +91,7 @@ def _parser() -> argparse.ArgumentParser:
     common.add_argument(
         "--acknowledge-chain-break",
         metavar="MOTIVO",
-        help="Aplica aunque el último registro de cambios no verifique; el motivo queda escrito. "
+        help="Aplica aunque el registro de cambios vigente no verifique; el motivo queda escrito. "
         "No incluya datos personales.",
     )
 
