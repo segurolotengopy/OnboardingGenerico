@@ -402,6 +402,10 @@ def build_provisioning(settings: Settings) -> ProvisioningRepository:
         from .adapters.aws.provisioning import DynamoDbProvisioningRepository
 
         return DynamoDbProvisioningRepository(settings)
+    if settings.cloud_provider == "gcp":
+        from .adapters.gcp.provisioning import FirestoreProvisioningRepository
+
+        return FirestoreProvisioningRepository(settings)
     if settings.cloud_provider == "inmemory":
         from .adapters.inmemory.provisioning import InMemoryProvisioningRepository
 

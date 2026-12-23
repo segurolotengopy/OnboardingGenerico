@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import copy
+import importlib.util
 import json
 import random
+import re
 from dataclasses import replace
+from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 import pytest
@@ -548,3 +552,56 @@ def test_a_partial_state_is_not_consolidated_by_the_next_request(
     )
     again = PlanTenantOnboarding(repository).execute(_bolivia_command())
     assert any(reason.startswith("Bolivia") for reason in again.blockers)
+
+
+# -- El script, sin cambios de interfaz ------------------------------------------
+
+
+def _script() -> ModuleType:
+    path = Path(__file__).resolve().parents[2] / "scripts" / "provision.py"
+    spec = importlib.util.spec_from_file_location("provision_script_gcp", path)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_the_script_works_on_google(
+    db: ProvisioningFirestore,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("OG_CLOUD_PROVIDER", "gcp")
+    monkeypatch.setenv("OG_GCP_PROJECT", "proj")
+    request = tmp_path / "alta.json"
+    request.write_text(
+        json.dumps(
+            {
+                "tenant_id": "acme",
+                "providers": [
+                    {"capability": str(c), "provider_id": p, "countries": ["*"]}
+                    for c, p in PROVIDERS.items()
+                ],
+            }
+        ),
+        "utf-8",
+    )
+    spec = tmp_path / "flujo.json"
+    spec.write_text(json.dumps(spec_document(countries=("*",))), "utf-8")
+    script = _script()
+    clients = ["--requester-client", "acme-req", "--reviewer-client", "acme-rev"]
+    onboard = ["onboard", "--request", str(request), *clients]
+    publish = ["publish-global", "--spec", str(spec)]
+
+    for command in (publish, onboard):
+        assert script.main(command) == 0
+        output = capsys.readouterr().out
+        assert "Destino: gcp:proj:(default)" in output
+        found = re.search(r"Huella del plan: ([0-9a-f]{64})", output)
+        assert found
+        assert script.main([*command, "--apply", "--actor", "op", "--plan", found[1]]) == 0
+        capsys.readouterr()
+
+    assert script.main(["verify-chain"]) == 0
+    assert "Revisión: 2. Registros: 2." in capsys.readouterr().out
