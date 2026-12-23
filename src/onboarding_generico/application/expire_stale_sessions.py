@@ -5,6 +5,9 @@ Una sesión que no llegó a decidirse antes de su fecha de vencimiento pasa a `E
 un alta abandonada no se purgaría nunca. Está pensado para un disparador programado y se
 puede repetir sin efecto: lo ya vencido deja de estar en los estados que se revisan.
 
+Vence también una captura completa cuya decisión no se pidió: el comercio debe pedirla
+dentro del plazo de la sesión.
+
 No toca las sesiones en revisión, bloqueadas ni terminales.
 """
 

@@ -105,6 +105,15 @@ def _submit_document(
     )
 
 
+def _submit_back(container: Container, tenant: TenantId, upload: Any, session_id: str) -> Any:
+    """Envía el dorso: solo registra el artefacto, así que sirve como escritura concurrente."""
+    key = f"sessions/{session_id}/DOC_BACK"
+    _, digest, size = upload(container, tenant, key, b"imagen-dorso")
+    return SubmitDocument(container).execute(
+        _document_command(tenant, session_id, "DOC_BACK", key, digest, size)
+    )
+
+
 def _script_face_match(
     container: Container,
     tenant: TenantId,
@@ -112,13 +121,10 @@ def _script_face_match(
     photo: Any,
     similarity: float,
 ) -> None:
-    """Guioniza la comparación de la foto verificada contra el anverso ya registrado."""
-    from onboarding_generico.domain.enums import ArtifactSlot
-
-    session = container.sessions.get(tenant, SessionId(session_id))
-    document = session.artifact(ArtifactSlot.DOC_FRONT)
+    """Guioniza la comparación de la foto verificada contra el anverso aceptado."""
+    document = container.sessions.get(tenant, SessionId(session_id)).document_image
     if document is not None:
-        container.face_match.script(photo, document.ref, similarity)
+        container.face_match.script(photo, document, similarity)
 
 
 def _submit_selfie(
@@ -1387,7 +1393,7 @@ def test_reference_photo_is_deleted_when_it_cannot_be_registered(
     class _Hook:
         def get_result(self, *args: Any, **kwargs: Any) -> Any:
             result = real.get_result(*args, **kwargs)
-            _submit_document(container, tenant, upload, session_id)  # otro escritor guarda antes
+            _submit_back(container, tenant, upload, session_id)  # otro escritor guarda antes
             return result
 
         def __getattr__(self, name: str) -> Any:
@@ -1920,8 +1926,8 @@ def test_a_rejection_that_could_not_be_saved_still_blocks_the_retry(
     session_id = _start(container).session_id
     _submit_document(container, tenant, upload, session_id)
 
-    def _document() -> None:
-        _submit_document(container, tenant, upload, session_id)
+    def _document() -> None:  # escritura concurrente
+        _submit_back(container, tenant, upload, session_id)
 
     with pytest.raises(ConcurrencyError):
         _evaluate_while(
@@ -1948,7 +1954,7 @@ def test_a_void_attempt_with_a_concurrent_document_keeps_the_chain_valid(
     _submit_document(container, tenant, upload, session_id)
 
     def _document() -> None:
-        _submit_document(container, tenant, upload, session_id)
+        _submit_back(container, tenant, upload, session_id)
 
     voided = _evaluate_while(
         container, tenant, upload, session_id, _document, score=0.0, retry_allowed=True
@@ -1994,7 +2000,7 @@ def test_a_decision_right_after_the_atomic_save_keeps_the_chain_valid(
     hook = _Interleaved()
     object.__setattr__(container, "sessions", hook)
     try:
-        _submit_document(container, tenant, upload, session_id)
+        _submit_back(container, tenant, upload, session_id)
     finally:
         object.__setattr__(container, "sessions", real)
     assert hook.fired
@@ -2566,14 +2572,12 @@ class _WithoutDocument:
         self._reads = 0
 
     def get(self, tenant_id: TenantId, session_id: SessionId) -> Any:
-        from onboarding_generico.domain.enums import ArtifactSlot
-
         session = self._inner.get(tenant_id, session_id)
         self._reads += 1
         if self._reads < self._from_read:
             return session
-        kept = tuple(a for a in session.artifacts if a.slot is not ArtifactSlot.DOC_FRONT)
-        return dataclasses.replace(session, artifacts=kept)
+        kept = {k: v for k, v in session.attributes.items() if k != "document_image"}
+        return dataclasses.replace(session, attributes=kept)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
@@ -2606,3 +2610,141 @@ def test_a_session_without_the_document_image_never_matches(
     assert spy.calls == 0
     stored = real.get(tenant, SessionId(session_id))
     assert stored.attributes["liveness"]["consumed"] is (from_read != 1)
+
+
+def _document_command(
+    tenant: TenantId, session_id: str, slot: str, key: str, digest: str, size: int
+) -> SubmitDocumentCommand:
+    return SubmitDocumentCommand(
+        tenant_id=tenant.value,
+        session_id=session_id,
+        slot=slot,
+        object_key=key,
+        sha256=digest,
+        size_bytes=size,
+        principal=TEST_PRINCIPAL,
+    )
+
+
+def _submit_side(
+    container: Container,
+    tenant: TenantId,
+    upload: Any,
+    session_id: str,
+    slot: str,
+    key_name: str,
+    data: bytes,
+) -> Any:
+    key = f"sessions/{session_id}/{key_name}"
+    ref, digest, size = upload(container, tenant, key, data)
+    container.ocr.script(ref, TD1_CANONICAL)
+    container.mrz.script(ref, TD1_CANONICAL)
+    container.llm.script("MX/INE_2019", dict(CLAIMS))
+    return SubmitDocument(container).execute(
+        _document_command(tenant, session_id, slot, key, digest, size)
+    )
+
+
+@pytest.mark.parametrize("key_name", ["DOC_FRONT-2", "DOC_FRONT"], ids=["otra-clave", "misma"])
+@pytest.mark.parametrize("compared_before", [False, True], ids=["antes", "despues-del-cotejo"])
+def test_a_second_front_after_acceptance_is_rejected_and_changes_nothing(
+    container: Container, tenant: TenantId, upload: Any, key_name: str, compared_before: bool
+) -> None:
+    session_id = _start(container).session_id
+    _document_of(container, tenant, upload, session_id, b"victima")
+    if compared_before:
+        _submit_faces(
+            container, tenant, upload, session_id, live=b"victima:vivo", selfie=b"victima:s"
+        )
+    before = container.sessions.get(tenant, SessionId(session_id))
+    trail = container.sessions.audit_trail(tenant, SessionId(session_id))
+    # Con otra clave; con la misma, el objeto se sobrescribe pero el envío igual se rechaza.
+    with pytest.raises(DomainError, match="ya fue aceptado") as caught:
+        _submit_side(
+            container, tenant, upload, session_id, "DOC_FRONT", key_name, b"impostor:documento"
+        )
+    assert caught.value.http_status == 409
+    assert container.sessions.get(tenant, SessionId(session_id)) == before
+    assert container.sessions.audit_trail(tenant, SessionId(session_id)) == trail
+
+
+def test_the_comparison_uses_the_accepted_front(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    session_id = _start(container).session_id
+    _document_of(container, tenant, upload, session_id, b"victima")
+    with pytest.raises(DomainError, match="ya fue aceptado"):
+        _submit_side(
+            container, tenant, upload, session_id, "DOC_FRONT", "DOC_FRONT-2", b"impostor:d"
+        )
+    result, _ = _submit_faces(
+        container, tenant, upload, session_id, live=b"impostor:vivo", selfie=b"impostor:s"
+    )
+    assert result.matched is False
+
+
+def test_an_object_overwritten_after_reading_is_never_compared(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    session_id = _start(container).session_id
+    _document_of(container, tenant, upload, session_id, b"victima")
+    upload(container, tenant, f"sessions/{session_id}/DOC_FRONT", b"impostor:documento")
+    result, faces = _submit_faces(
+        container, tenant, upload, session_id, live=b"impostor:vivo", selfie=b"impostor:s"
+    )
+    assert faces.compared == [] and result.matched is False
+    assert result.steps["biometric_matching"] == str(StepState.NEGATIVE)
+    assert _resolve(container, tenant, session_id).reasons
+
+
+def test_the_back_sent_first_reads_nothing_and_is_never_the_candidate(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    session_id = _start(container).session_id
+    back = _submit_side(
+        container, tenant, upload, session_id, "DOC_BACK", "DOC_BACK", b"victima:dorso"
+    )
+    assert back.steps == {} and back.evidence_ids == ()
+    stored = container.sessions.get(tenant, SessionId(session_id))
+    assert stored.document_image is None and stored.evidences == ()
+    assert all(step.state is StepState.PENDING for step in stored.steps)
+    started = _start_liveness(container, tenant, session_id)
+    command = _selfie_command(container, tenant, upload, session_id, started.provider_session_id)
+    with pytest.raises(DomainError, match="el documento debe procesarse antes"):
+        SubmitSelfie(container).execute(command)
+    _document_of(container, tenant, upload, session_id, b"titular")
+    result, faces = _submit_faces(
+        container, tenant, upload, session_id, live=b"titular:vivo", selfie=b"titular:s"
+    )
+    assert result.matched is True and faces.compared == [("foto", "DOC_FRONT")]
+
+
+def test_a_recapture_before_acceptance_is_compared_against_the_accepted_image(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    from onboarding_generico.ports.imaging import AlignmentResult
+
+    session_id = _start(container).session_id
+    ref, _, _ = upload(container, tenant, f"sessions/{session_id}/DOC_FRONT", b"borrosa:doc")
+    container.alignment.script(
+        ref,
+        AlignmentResult(aligned=ref, detected=True, sharpness=0.1, glare=0.9, resolution_px=200),
+    )
+    first = _submit_side(
+        container, tenant, upload, session_id, "DOC_FRONT", "DOC_FRONT", b"borrosa:doc"
+    )
+    assert first.recapture_required is True
+    assert container.sessions.get(tenant, SessionId(session_id)).document_image is None
+    # Sin documento aceptado la prueba de vida no se consume: la sesión conserva su salida.
+    started = _start_liveness(container, tenant, session_id)
+    command = _selfie_command(container, tenant, upload, session_id, started.provider_session_id)
+    with pytest.raises(DomainError, match="el documento debe procesarse antes"):
+        SubmitSelfie(container).execute(command)
+    _submit_side(container, tenant, upload, session_id, "DOC_FRONT", "DOC_FRONT-2", b"titular:doc")
+    accepted = container.sessions.get(tenant, SessionId(session_id)).document_image
+    assert accepted is not None and accepted.key.endswith("/DOC_FRONT-2")
+    result, faces = _submit_faces(
+        container, tenant, upload, session_id, live=b"titular:vivo", selfie=b"titular:s"
+    )
+    assert result.matched is True and faces.compared == [("foto", "DOC_FRONT-2")]
+    assert _resolve(container, tenant, session_id).state == str(SessionState.RETAINED)

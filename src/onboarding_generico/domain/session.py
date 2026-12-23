@@ -219,6 +219,12 @@ class OnboardingSession:
                 "la sesión venció: hay que iniciar un onboarding nuevo", state=str(self.state)
             )
 
+    @property
+    def document_image(self) -> ObjectRef | None:
+        """Anverso que leyeron y validaron los pasos del documento; `None` si no hay ninguno."""
+        image = self.attributes.get("document_image")
+        return ObjectRef(**image) if isinstance(image, Mapping) else None
+
     def can_run(self, step_id: str) -> bool:
         """Invariante I2: un paso solo corre si todas sus dependencias cerraron bien."""
         target = self.step(step_id)
@@ -361,6 +367,29 @@ class OnboardingSession:
             self,
             artifacts=(*remaining, artifact),
             state=state,
+            version=self.version + 1,
+        )
+
+    def bind_document_image(self, ref: ObjectRef) -> OnboardingSession:
+        """Liga a la sesión el anverso aceptado: es la única candidata del cotejo facial.
+
+        Se liga una sola vez. Se guarda la referencia completa (con su `sha256`), no la
+        ranura: un envío posterior no puede cambiar contra qué se compara.
+        """
+        self._assert_mutable("ligar la imagen del documento")
+        if self.document_image is not None:
+            raise DomainError("el documento ya fue aceptado: no se admite otro anverso")
+        image = {
+            "uri": ref.uri,
+            "bucket": ref.bucket,
+            "key": ref.key,
+            "sha256": ref.sha256,
+            "size_bytes": ref.size_bytes,
+            "content_type": ref.content_type,
+        }
+        return replace(
+            self,
+            attributes={**self.attributes, "document_image": image},
             version=self.version + 1,
         )
 

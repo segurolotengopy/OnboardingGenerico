@@ -18,7 +18,6 @@ import pytest
 
 from onboarding_generico.application import StartSession, StartSessionCommand
 from onboarding_generico.container import Container, provision_demo_tenant
-from onboarding_generico.domain.enums import ArtifactSlot
 from onboarding_generico.domain.value_objects import SessionId, TenantId
 from onboarding_generico.handlers.aws import lambda_handlers as aws
 from onboarding_generico.handlers.gcp import entrypoints as gcp
@@ -205,11 +204,9 @@ def test_full_flow_liveness_then_selfie_through_the_handler(
     data = b"selfie"
     ref = container.storage.put(tenant, key, data, content_type="image/jpeg")
     container.liveness.script(ticket["liveness_session_id"], score=0.96, audited_image=ref)
-    document = container.sessions.get(tenant, SessionId(session_id)).artifact(
-        ArtifactSlot.DOC_FRONT
-    )
+    document = container.sessions.get(tenant, SessionId(session_id)).document_image
     assert document is not None
-    container.face_match.script(ref, document.ref, 0.93)
+    container.face_match.script(ref, document, 0.93)
     body = {
         "session_id": session_id,
         "object_key": key,

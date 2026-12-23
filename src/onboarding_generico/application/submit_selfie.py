@@ -12,8 +12,9 @@ Reglas que este caso de uso hace cumplir:
 - El `liveness_session_id` es obligatorio: debe haberlo creado `StartLiveness` para
   esta misma sesión y solo se acepta una vez (uso único, con bloqueo optimista).
 - La comparación facial que decide es la foto de referencia que verificó el proveedor de
-  liveness (referencia) contra la imagen del anverso del documento registrada en la sesión
-  (candidata). Sin cualquiera de las dos no hay comparación: ni coincidencia ni aprobación.
+  liveness (referencia) contra el anverso que leyeron y validaron los pasos del documento
+  (candidata), no contra el último archivo subido. Sin cualquiera de las dos, o si el objeto
+  cambió después de leerse, no hay comparación: ni coincidencia ni aprobación.
 - La selfie se recibe y se guarda como artefacto biométrico, pero no decide: no se compara.
 - Una inyección detectada es terminal: **no se reintenta ni se degrada** a un
   proveedor sin certificación iBeta.
@@ -42,7 +43,13 @@ from ..domain.session import (
     liveness_attempt_ref,
 )
 from ..domain.value_objects import Evidence, ObjectRef, ProviderRef, SessionId, TenantId
-from ..errors import ConcurrencyError, DomainError, ValidationError
+from ..errors import (
+    ConcurrencyError,
+    DomainError,
+    IntegrityError,
+    ObjectNotFoundError,
+    ValidationError,
+)
 from ..observability import correlation_scope, get_logger
 from ..ports.liveness import LivenessResult
 from .pending_audit import PendingAudit
@@ -140,10 +147,13 @@ class SubmitSelfie:
                 if session.is_reachable(liveness_step):
                     raise DomainError("el documento debe procesarse antes de la prueba de vida")
                 raise DomainError("la prueba de vida ya no puede realizarse en esta sesión")
-            if _document_front(session) is None and session.has_open_step(
-                Capability.BIOMETRICS_FACEMATCH
+            face_step = _find_step(session, Capability.BIOMETRICS_FACEMATCH)
+            if (
+                face_step is not None
+                and session.document_image is None
+                and session.is_reachable(face_step)
             ):
-                # Sin la imagen del documento no habría contra qué comparar: no se consume el id.
+                # El cotejo todavía es posible, pero falta aceptar el documento: no se consume.
                 raise DomainError("el documento debe procesarse antes de la prueba de vida")
             # 2. Comprobar la selfie y su integridad (I6) sin escribir nada: una
             #    carga ausente no quema el id.
@@ -243,8 +253,9 @@ class SubmitSelfie:
         similarity = 0.0
         matched = False
         grey_band = False
-        # La vigente: si hubo recaptura, la última que registró la sesión.
-        document = _document_front(session)
+        document = self._unchanged_document(tenant_id, session)
+        face_step = _find_step(session, Capability.BIOMETRICS_FACEMATCH)
+        blocked = face_step is not None and not session.can_run(face_step)
         if liveness.passed and liveness.audited_image is not None and document is not None:
             face = self._run_face_match(
                 tenant_id,
@@ -262,6 +273,9 @@ class SubmitSelfie:
             else:
                 similarity, matched, grey_band, session = face
                 attempt.rejected = not matched
+        elif liveness.passed and liveness.audited_image is not None and blocked:
+            # El documento no permite comparar (lectura dudosa o fallida): no hubo rechazo.
+            _logger.warning("comparación facial omitida: el paso no puede ejecutarse")
         elif liveness.passed:
             # Sin foto verificada o sin documento no hay comparación: ni coincidencia ni
             # aprobación.
@@ -380,6 +394,20 @@ class SubmitSelfie:
             )
         self._c.storage.get(tenant_id, ref)  # I6
         return ref
+
+    def _unchanged_document(
+        self, tenant_id: TenantId, session: OnboardingSession
+    ) -> ObjectRef | None:
+        """El anverso aceptado, si el objeto sigue siendo el que se leyó (I6); si no, `None`."""
+        document = session.document_image
+        if document is None:
+            return None
+        try:
+            self._c.storage.get(tenant_id, document)
+        except (IntegrityError, ObjectNotFoundError):
+            _logger.warning("la imagen del documento cambió después de leerse")
+            return None
+        return document
 
     def _register_selfie(
         self, session: OnboardingSession, ref: ObjectRef, command: SubmitSelfieCommand
@@ -574,12 +602,6 @@ class _Attempt:
     provider_session_id: str
     rejected: bool = False
     saved: bool = False
-
-
-def _document_front(session: OnboardingSession) -> ObjectRef | None:
-    """Imagen del anverso del documento que la sesión registró; nunca una clave del cliente."""
-    artifact = session.artifact(ArtifactSlot.DOC_FRONT)
-    return None if artifact is None else artifact.ref
 
 
 def _provider_id(session: OnboardingSession) -> str:

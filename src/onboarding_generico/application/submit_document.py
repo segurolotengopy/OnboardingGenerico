@@ -12,6 +12,9 @@ evidencia por paso. Puntos que conviene explicitar:
   puede llevar PII en claro.
 - Los datos de identidad extraídos se persisten **cifrados** con el
   `tenant_id` como AAD.
+- Solo el anverso se lee. La imagen que leyeron y validaron los pasos queda ligada a la
+  sesión (es la candidata del cotejo facial) y desde entonces no se admite otro anverso.
+  El dorso se registra como artefacto y se le mide la calidad, sin tocar ningún paso.
 """
 
 from __future__ import annotations
@@ -43,12 +46,13 @@ from ..domain.value_objects import (
     TenantId,
     utc_now,
 )
-from ..errors import MrzParseError, ProviderError, ValidationError
+from ..errors import DomainError, MrzParseError, ProviderError, ValidationError
 from ..observability import correlation_scope, get_logger
 from .pending_audit import PendingAudit
 
 if TYPE_CHECKING:  # pragma: no cover
     from ..container import Container
+    from ..ports.imaging import AlignmentResult
 
 _logger = get_logger("application.submit_document")
 
@@ -150,6 +154,8 @@ class SubmitDocument:
             session = self._c.sessions.get(tenant_id, session_id)
             session.assert_not_expired()
             slot = _coerce_slot(command.slot)
+            if slot is ArtifactSlot.DOC_FRONT and session.document_image is not None:
+                raise DomainError("el documento ya fue aceptado: no se admite otro anverso")
             ref = self._register_artifact(tenant_id, session, slot, command)
             session = self._c.sessions.get(tenant_id, session_id)
             stored_version = session.version
@@ -165,6 +171,10 @@ class SubmitDocument:
 
             steps: dict[str, str] = {}
             evidences: list[Evidence] = []
+            if slot is ArtifactSlot.DOC_BACK:
+                poor = not self._meets_quality(self._c.alignment.align(tenant_id, ref, page="BACK"))
+                return self._result(session, slot, steps, None, (), (), (), poor)
+            before = session
 
             aligned_ref, session, recapture = self._run_alignment(
                 tenant_id, session, ref, steps, evidences, audit, command
@@ -186,6 +196,7 @@ class SubmitDocument:
                 session, mrz_result, claims, steps, evidences, audit, command
             )
 
+            session = self._bind_if_read(before, session, ref)
             self._persist(session, stored_version, audit)
             return self._result(
                 session,
@@ -242,13 +253,8 @@ class SubmitDocument:
         command: SubmitDocumentCommand,
     ) -> tuple[ObjectRef, OnboardingSession, bool]:
         step_id = self._find_step(session, Capability.DOCUMENT_ALIGNMENT)
-        page = "FRONT" if command.slot == str(ArtifactSlot.DOC_FRONT) else "BACK"
-        result = self._c.alignment.align(tenant_id, ref, page=page)
-        meets = result.meets(
-            min_sharpness=float(self.DEFAULT_QUALITY["min_sharpness"]),
-            max_glare=float(self.DEFAULT_QUALITY["max_glare"]),
-            min_resolution_px=int(self.DEFAULT_QUALITY["min_resolution_px"]),
-        )
+        result = self._c.alignment.align(tenant_id, ref, page="FRONT")
+        meets = self._meets_quality(result)
         if step_id is None:
             return result.aligned, session, not meets
 
@@ -290,9 +296,8 @@ class SubmitDocument:
         )
         provider = chain_of_providers[0] if chain_of_providers else ProviderRef("unknown")
 
-        page = "FRONT" if command.slot == str(ArtifactSlot.DOC_FRONT) else "BACK"
         try:
-            ocr_result = self._c.ocr.detect_text(tenant_id, ref, page=page)
+            ocr_result = self._c.ocr.detect_text(tenant_id, ref, page="FRONT")
         except ProviderError as exc:
             # La cadena de reserva se activa arriba, en el dispatcher; aquí se
             # deja constancia del fallo con su código estable.
@@ -466,6 +471,33 @@ class SubmitDocument:
         return session
 
     # -- Auxiliares --------------------------------------------------------
+
+    def _meets_quality(self, result: AlignmentResult) -> bool:
+        return result.meets(
+            min_sharpness=float(self.DEFAULT_QUALITY["min_sharpness"]),
+            max_glare=float(self.DEFAULT_QUALITY["max_glare"]),
+            min_resolution_px=int(self.DEFAULT_QUALITY["min_resolution_px"]),
+        )
+
+    @staticmethod
+    def _bind_if_read(
+        before: OnboardingSession, after: OnboardingSession, ref: ObjectRef
+    ) -> OnboardingSession:
+        """Liga `ref` si en este envío se cerró la lectura del documento.
+
+        La lectura son los pasos de OCR y extracción; un flujo sin ellos se guía por la
+        alineación, y uno sin ninguno acepta la primera imagen. Si la lectura ya estaba
+        cerrada al empezar, la cerró otra imagen y esta no se liga.
+        """
+        readers = [
+            s
+            for s in before.steps
+            if s.capability in {Capability.OCR_DOCUMENT, Capability.EXTRACTION_SEMANTIC}
+        ] or [s for s in before.steps if s.capability is Capability.DOCUMENT_ALIGNMENT]
+        read_now = any(not s.is_terminal and after.step(s.step_id).is_terminal for s in readers)
+        if after.document_image is None and (read_now or not readers):
+            return after.bind_document_image(ref)
+        return after
 
     def _advance(
         self,

@@ -74,7 +74,6 @@ from onboarding_generico.crypto.field_policy import CryptoAction, default_policy
 from onboarding_generico.crypto.material_cache import AtomicMaterialCache  # noqa: E402
 from onboarding_generico.domain.decision import DecisionEngine, DecisionThresholds  # noqa: E402
 from onboarding_generico.domain.enums import (  # noqa: E402
-    ArtifactSlot,
     Capability,
     DecisionIssuer,
     DecisionOutcome,
@@ -613,10 +612,9 @@ def _run_selfie(
         StartLivenessCommand(tenant_id=tenant.value, session_id=session_id, principal=PRINCIPAL)
     )
     container.liveness.script(liveness.provider_session_id, score=score, audited_image=ref)
-    session = container.sessions.get(tenant, SessionId(session_id))
-    document = session.artifact(ArtifactSlot.DOC_FRONT)
+    document = container.sessions.get(tenant, SessionId(session_id)).document_image
     assert document is not None
-    container.face_match.script(ref, document.ref, similarity)
+    container.face_match.script(ref, document, similarity)
     return SubmitSelfie(container).execute(
         SubmitSelfieCommand(
             tenant_id=tenant.value,
