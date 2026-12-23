@@ -9,19 +9,38 @@
 - **Claude en Vertex AI / Model Garden**: es el componente que **elimina** la
   brecha de cobertura documental, porque tiene paridad total con Bedrock. El
   diferenciador del producto queda portable.
+
+Los dos leen la imagen con `ObjectStorage`, que verifica el inquilino y el `sha256`, y la envían
+dentro de la petición: por el estado del orquestador solo viaja el `ObjectRef`.
 """
 
 from __future__ import annotations
 
+import base64
 from collections.abc import Mapping, Sequence
 from typing import Any
 
 from ...config import Settings
 from ...domain.value_objects import Confidence, ObjectRef, TenantId
-from ...errors import ProviderContractViolationError, ProviderUnavailableError
+from ...errors import (
+    ConfigurationError,
+    ProviderContractViolationError,
+    ProviderError,
+    ProviderThrottledError,
+    ProviderUnavailableError,
+    TenantIsolationError,
+    ValidationError,
+)
 from ...ports.llm import ExtractionResult, LlmPort, LlmUsage
+from ...ports.object_storage import ObjectStorage
 from ...ports.ocr import BoundingBox, OcrPort, OcrResult, TextBlock
+from ..document_fields import field_confidence, session_of, sniff_image_type
 from ._client import documentai_client, require
+from .persistence import GcsObjectStorage
+
+#: Tamaño máximo de una imagen codificada en base64 para Claude en Google Cloud.
+#: https://platform.claude.com/docs/en/build-with-claude/vision (consultada el 23/12/2026).
+MAX_IMAGE_BASE64_CHARS = 10_000_000
 
 
 class DocumentAiOcr(OcrPort):
@@ -100,20 +119,30 @@ class DocumentAiOcr(OcrPort):
 class ClaudeOnVertexLlm(LlmPort):
     """Extracción estructurada con Claude en Vertex AI.
 
+    La confianza por campo es la misma que en Bedrock: el valor que da el modelo se cruza con el
+    texto del OCR (`document_fields.field_confidence`) y, sin respaldo, vale 0.
+
     Sobre el *context caching* de Vertex: como en Bedrock, la reducción
     anunciada es de **coste**, no de tokens, y tiene mínimos por checkpoint.
     En tenants de bajo volumen puede salir neto negativo, así que se activa
     por tenant y no globalmente.
     """
 
-    __slots__ = ("_location", "_model_id", "_settings")
+    __slots__ = ("_location", "_model_id", "_settings", "_storage")
 
     PROVIDER_ID = "vertex_claude"
 
-    def __init__(self, settings: Settings, model_id: str = "", location: str = "us-east5") -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        model_id: str = "",
+        location: str = "",
+        storage: ObjectStorage | None = None,
+    ) -> None:
         self._settings = settings
-        self._model_id = model_id or "claude-sonnet-4-5@20250929"
-        self._location = location
+        self._model_id = model_id
+        self._location = location or settings.region
+        self._storage = storage or GcsObjectStorage(settings)
 
     def extract_structured(
         self,
@@ -125,25 +154,22 @@ class ClaudeOnVertexLlm(LlmPort):
         template: str = "",
         enable_prompt_cache: bool = False,
     ) -> ExtractionResult:
-        module = require("anthropic", "anthropic[vertex]")
-        client = module.AnthropicVertex(
-            region=self._location, project_id=self._settings.gcp_project
-        )
-
+        if not self._model_id:
+            raise ConfigurationError(
+                "no hay modelo de Claude en Vertex AI configurado", variable="model_id"
+            )
+        _require_scope(tenant_id, image_refs)
         content: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
         for ref in image_refs:
-            raise NotImplementedError(
-                "Vertex no acepta punteros gs:// en el contenido del mensaje de Claude: la imagen "
-                "hay que enviarla en base64. Falta decidir dónde se hace esa descarga y "
-                f"codificación de {ref.uri}: en el worker (memoria proporcional al tamaño de la "
-                "imagen, con el tope de 32 GiB por instancia de Cloud Run) o en un servicio de "
-                "preparación aparte que además redimensione. Es una decisión de coste y de "
-                "superficie de exposición del dato biométrico."
-            )
+            content.append(self._image_block(tenant_id, ref))
         if enable_prompt_cache:
             content[0]["cache_control"] = {"type": "ephemeral"}
 
+        module = require("anthropic", "anthropic[vertex]")
         try:
+            client = module.AnthropicVertex(
+                region=self._location, project_id=self._settings.gcp_project
+            )
             response = client.messages.create(
                 model=self._model_id,
                 max_tokens=2048,
@@ -158,28 +184,95 @@ class ClaudeOnVertexLlm(LlmPort):
                 tool_choice={"type": "tool", "name": "emit_identity_claims"},
             )
         except Exception as exc:
-            raise ProviderUnavailableError(
-                "Vertex AI no respondió", provider_id=self.PROVIDER_ID
-            ) from exc
+            raise _service_error(exc, "Vertex AI", self.PROVIDER_ID) from exc
 
-        tool_use = next((block for block in response.content if block.type == "tool_use"), None)
-        if tool_use is None:
+        tool_use = next(
+            (
+                block
+                for block in getattr(response, "content", None) or ()
+                if getattr(block, "type", "") == "tool_use"
+            ),
+            None,
+        )
+        if tool_use is None or not isinstance(getattr(tool_use, "input", None), Mapping):
             raise ProviderContractViolationError(
                 "el modelo no emitió la herramienta esperada", provider_id=self.PROVIDER_ID
             )
         data = dict(tool_use.input)
+        # Contrato con la aplicación: la primera línea del prompt es la instrucción y el resto
+        # es el texto del OCR. Sin texto, ningún campo queda confirmado.
+        confidences = field_confidence(data, schema, prompt.partition("\n")[2])
+        usage = getattr(response, "usage", None)
         return ExtractionResult(
             data=data,
-            confidence=Confidence(1.0 if data else 0.0),
-            field_confidence={},
+            confidence=Confidence(min(confidences.values(), default=0.0)),
+            field_confidence=confidences,
             usage=LlmUsage(
-                input_tokens=int(response.usage.input_tokens),
-                output_tokens=int(response.usage.output_tokens),
-                cached_input_tokens=int(getattr(response.usage, "cache_read_input_tokens", 0) or 0),
+                input_tokens=_tokens(usage, "input_tokens"),
+                output_tokens=_tokens(usage, "output_tokens"),
+                cached_input_tokens=_tokens(usage, "cache_read_input_tokens"),
+                cache_write_tokens=_tokens(usage, "cache_creation_input_tokens"),
             ),
             provider_id=self.PROVIDER_ID,
             model_id=self._model_id,
         )
+
+    def _image_block(self, tenant_id: TenantId, ref: ObjectRef) -> dict[str, Any]:
+        data = self._storage.get(tenant_id, ref)
+        media_type = _image_type(data)
+        encoded = base64.b64encode(data).decode("ascii")
+        if len(encoded) > MAX_IMAGE_BASE64_CHARS:
+            raise ValidationError("la imagen del documento es demasiado grande", field="image")
+        return {
+            "type": "image",
+            "source": {"type": "base64", "media_type": media_type, "data": encoded},
+        }
+
+
+def _require_scope(tenant_id: TenantId, refs: Sequence[ObjectRef]) -> None:
+    """Todas las imágenes son del inquilino y de una sola sesión.
+
+    El puerto no recibe la sesión: aquí solo se impide mezclar sesiones en una llamada.
+    """
+    sessions: set[str] = set()
+    for ref in refs:
+        if not ref.key.startswith(f"tenants/{tenant_id.value}/"):
+            raise TenantIsolationError(
+                "la referencia apunta fuera del alcance del tenant", tenant_id=tenant_id.value
+            )
+        session = session_of(ref)
+        if session in ("", ".", ".."):
+            raise ValidationError("la imagen no pertenece a una sesión", field="image")
+        sessions.add(session)
+    if len(sessions) > 1:
+        raise ValidationError("las imágenes deben ser de la misma sesión", field="image")
+
+
+def _image_type(data: bytes) -> str:
+    """Tipo de la imagen según su contenido; la extensión y lo declarado no cuentan."""
+    media_type = sniff_image_type(data)
+    if not media_type.startswith("image/"):
+        raise ValidationError("la imagen del documento no es JPEG ni PNG", field="image")
+    return media_type
+
+
+def _service_error(exc: Exception, service: str, provider_id: str) -> ProviderError:
+    """Traduce el error del SDK por su estado HTTP (`status_code` o `code`).
+
+    Sin estado (red, tiempo agotado) se trata como transitorio. El mensaje del SDK no se copia.
+    """
+    status = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+    if status == 429:
+        return ProviderThrottledError(
+            f"{service} limitó la tasa de peticiones", provider_id=provider_id
+        )
+    if isinstance(status, int) and 400 <= status < 500 and status not in (408, 409):
+        return ProviderError(f"{service} rechazó la petición", provider_id=provider_id)
+    return ProviderUnavailableError(f"{service} no respondió", provider_id=provider_id)
+
+
+def _tokens(usage: Any, name: str) -> int:
+    return int(getattr(usage, name, 0) or 0)
 
 
 __all__ = ["ClaudeOnVertexLlm", "DocumentAiOcr"]
