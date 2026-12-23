@@ -163,6 +163,8 @@ class Settings:
     default_decision_issuer: str = "SIGNALS_ONLY"
     face_match_min_similarity: float = 0.82
     face_match_grey_band_low: float = 0.74
+    #: Apagado: toda coincidencia facial va a revisión humana (ADR-0021).
+    document_face_auto_match: bool = False
     liveness_min_score: float = 0.90
     ocr_min_field_confidence: float = 0.85
 
@@ -281,6 +283,7 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         face_match_grey_band_low=_get_float(
             source, "FACE_MATCH_GREY_BAND_LOW", 0.74, minimum=0.0, maximum=1.0
         ),
+        document_face_auto_match=_get_bool(source, "DOCUMENT_FACE_AUTO_MATCH", False),
         liveness_min_score=_get_float(source, "LIVENESS_MIN_SCORE", 0.90, minimum=0.0, maximum=1.0),
         ocr_min_field_confidence=_get_float(
             source, "OCR_MIN_FIELD_CONFIDENCE", 0.85, minimum=0.0, maximum=1.0

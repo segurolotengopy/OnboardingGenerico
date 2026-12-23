@@ -7,6 +7,7 @@ from dataclasses import replace
 import pytest
 
 from onboarding_generico.adapters.inmemory import InMemoryFaceMatch
+from onboarding_generico.config import load_settings
 from onboarding_generico.domain.document_region import (
     BoundingBox,
     DocumentFaceCheck,
@@ -164,3 +165,9 @@ def test_the_session_keeps_the_area_as_four_integers() -> None:
 def test_a_malformed_stored_area_is_ignored(stored: object) -> None:
     session = replace(_bound(None), attributes={"document_text_area": stored})
     assert session.document_text_area is None
+
+
+def test_the_auto_match_switch_is_off_by_default() -> None:
+    assert load_settings({}).document_face_auto_match is False
+    enabled = load_settings({"OG_DOCUMENT_FACE_AUTO_MATCH": "true"})
+    assert enabled.document_face_auto_match is True
