@@ -1153,11 +1153,14 @@ class S3ObjectStorage(ObjectStorage):
             if version_marker is not None:
                 kwargs["VersionIdMarker"] = version_marker
             page = s3.list_object_versions(**kwargs)
-            entries = [
-                {"Key": e["Key"], "VersionId": e["VersionId"]}
+            matched = [
+                e
                 for e in (*page.get("Versions", []), *page.get("DeleteMarkers", []))
                 if keep(str(e["Key"])) and e["VersionId"] != spare
             ]
+            entries = [{"Key": e["Key"], "VersionId": e["VersionId"]} for e in matched]
+            # Las marcas de sellado (versiones vacías) se borran pero no se cuentan.
+            deleted -= sum(1 for e in matched if e.get("Size") == 0)
             for start in range(0, len(entries), 1000):
                 batch = entries[start : start + 1000]
                 response = s3.delete_objects(

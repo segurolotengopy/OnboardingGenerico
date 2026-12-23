@@ -167,6 +167,7 @@ Esto tiene una consecuencia arquitectónica fuerte: **el middleware no puede ges
 ```http
 POST /v1/subjects/{subject_ref}/relationship-ended
 Authorization: Bearer <token con scope subjects:lifecycle>
+x-api-key: <clave de API del inquilino, solo AWS>
 Idempotency-Key: <uuid>
 
 {

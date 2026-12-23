@@ -182,9 +182,9 @@ class InMemoryObjectStorage(ObjectStorage):
         scoped_prefix = self._scoped_key(tenant_id, prefix)
         with self._lock:
             targets = [k for k in self._objects if k.startswith(scoped_prefix)]
-            for key in targets:
-                self._objects.pop(key, None)
-        return len(targets)
+            # Las marcas de sellado se borran pero no se cuentan.
+            removed = [self._objects.pop(key) for key in targets]
+        return sum(1 for stored in removed if not stored.sealed)
 
     def seal_upload(self, tenant_id: TenantId, key: str) -> None:
         scoped = self._scoped_key(tenant_id, key)

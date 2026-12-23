@@ -293,3 +293,19 @@ def test_liveness_documents_only_statuses_the_code_returns(spec: dict[str, Any])
     responses = spec["paths"]["/sessions/{sessionId}/liveness"]["post"]["responses"]
     assert "503" not in responses
     assert "502" in responses
+
+
+def test_aws_requires_the_api_key_together_with_the_token(spec: dict[str, Any]) -> None:
+    assert spec["security"] == [
+        {"cognitoBearer": [], "apiKey": []},
+        {"principalHeader": [], "tenantHeader": []},
+    ]
+    scheme = spec["components"]["securitySchemes"]["apiKey"]
+    assert (scheme["type"], scheme["in"], scheme["name"]) == ("apiKey", "header", "x-api-key")
+    open_routes = {
+        path
+        for path, item in spec["paths"].items()
+        for operation in item.values()
+        if isinstance(operation, dict) and "security" in operation
+    }
+    assert open_routes == {"/healthz"}

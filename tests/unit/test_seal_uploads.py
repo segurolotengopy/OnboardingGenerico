@@ -78,7 +78,7 @@ def test_no_issued_address_leaves_content_after_a_purge(client: _Client, offboar
     _assert_nothing_gets_in(client, urls)
     marker = client.session()
     assert marker.artifacts == () and "upload_keys" not in marker.attributes
-    _purge(client)
+    assert _purge(client).objects_deleted == 0
     _assert_nothing_gets_in(client, urls)
 
 
@@ -217,3 +217,57 @@ def test_gcp_keeps_only_the_marker_generation(monkeypatch: pytest.MonkeyPatch) -
 
     assert generations == {(SCOPED, 9): b"", (OTHER_KEY, 2): b"otra"}
     assert marker.custom_time is not None
+
+
+def test_a_retried_purge_does_not_count_previous_markers(client: _Client) -> None:
+    real = client.c.storage
+    failed: list[str] = []
+
+    class _LastFails:
+        def __getattr__(self, name: str) -> Any:
+            return getattr(real, name)
+
+        def seal_upload(self, tenant_id: TenantId, key: str) -> None:
+            if key.endswith("DOC_FRONT") and not failed:
+                failed.append(key)
+                raise OnboardingError("almacén caído")
+            real.seal_upload(tenant_id, key)
+
+    object.__setattr__(client.c, "storage", _LastFails())
+    try:
+        assert _purge(client).failed == (client.session_id,)
+        assert _purge(client).objects_deleted == 0
+    finally:
+        object.__setattr__(client.c, "storage", real)
+
+
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+def test_cloud_adapters_delete_markers_without_counting_them(
+    monkeypatch: pytest.MonkeyPatch, cloud: str
+) -> None:
+    if cloud == "aws":
+        fake, storage = _s3(monkeypatch)
+        rows = [
+            {"Key": SCOPED, "VersionId": "marca", "Size": 0},
+            {"Key": OTHER_KEY, "VersionId": "foto", "Size": 4},
+        ]
+        monkeypatch.setattr(
+            fake,
+            "list_object_versions",
+            lambda **kw: {"Versions": rows if kw["Bucket"] == BIO else []},
+        )
+        monkeypatch.setattr(fake, "delete_objects", lambda **kw: {})
+        assert storage.delete_prefix(TenantId("acme"), f"sessions/{SID}/") == 1
+        return
+    removed: list[str] = []
+    bucket = SimpleNamespace(
+        list_blobs=lambda prefix, versions: [
+            SimpleNamespace(name=SCOPED, generation=1, size=0),
+            SimpleNamespace(name=OTHER_KEY, generation=2, size=4),
+        ],
+        delete_blob=lambda name, generation: removed.append(name),
+    )
+    store = gcp.GcsObjectStorage(Settings())
+    monkeypatch.setattr(type(store), "_bucket", lambda self: bucket)
+    assert store.delete_prefix(TenantId("acme"), f"sessions/{SID}/") == 1
+    assert removed == [SCOPED, OTHER_KEY]

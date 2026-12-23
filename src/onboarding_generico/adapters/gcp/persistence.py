@@ -718,7 +718,8 @@ class GcsObjectStorage(ObjectStorage):
                 if _has_class_name(exc, "NotFound"):
                     continue
                 raise
-            deleted += 1
+            # Una marca de sellado (vacía) se borra pero no se cuenta.
+            deleted += 0 if getattr(blob, "size", None) == 0 else 1
         return deleted
 
     def seal_upload(self, tenant_id: TenantId, key: str) -> None:
