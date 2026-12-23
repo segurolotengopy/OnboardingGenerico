@@ -17,7 +17,7 @@ variable "bucket_name_suffix" {
 variable "document_retention_days" {
   description = "Dias de retencion de las imagenes de documentos de identidad. Debe derivarse de la obligacion KYC/AML de la jurisdiccion mas exigente entre los tenants del entorno; nulo desactiva la expiracion."
   type        = number
-  default     = 2555 # aproximadamente 7 anios
+  default     = 3653 # 10 anios: el plazo mas largo de la tabla
 }
 
 variable "biometric_retention_days" {
