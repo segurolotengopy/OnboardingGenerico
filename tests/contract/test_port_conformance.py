@@ -33,6 +33,7 @@ if str(_UNIT) not in sys.path:
 from gcp_firestore_fake import FakeFirestore  # noqa: E402
 from gcp_firestore_review_fake import install as install_firestore_review  # noqa: E402
 from test_aws_capability_registry import _Resource as _RegistryResource  # noqa: E402
+from test_aws_storage_delete_prefix import BIO, DOCS, KMS_ARN, _FakeS3  # noqa: E402
 from test_aws_tenant_state import _Resource  # noqa: E402
 from test_gcp_persistence import _Gcs  # noqa: E402
 
@@ -40,8 +41,10 @@ import onboarding_generico  # noqa: E402
 from onboarding_generico.adapters import inmemory  # noqa: E402
 from onboarding_generico.adapters.aws import human_review as dynamo_review  # noqa: E402
 from onboarding_generico.adapters.aws import persistence as dynamo_persistence  # noqa: E402
+from onboarding_generico.adapters.aws import tenant_config as dynamo_config  # noqa: E402
 from onboarding_generico.adapters.gcp import human_review as gcp_review  # noqa: E402
 from onboarding_generico.adapters.gcp import persistence as gcp_persistence  # noqa: E402
+from onboarding_generico.adapters.gcp import tenant_config as gcp_config  # noqa: E402
 from onboarding_generico.adapters.inmemory.provisioning import (  # noqa: E402
     InMemoryProvisioningRepository,
 )
@@ -239,6 +242,35 @@ def test_object_storage_contract(
         storage.get(tenant, ref)
 
 
+@pytest.fixture(params=["memoria", "s3", "gcs"])
+def prefix_storage(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> ObjectStorage:
+    if request.param == "memoria":
+        return inmemory.InMemoryObjectStorage(bucket="og-test-artifacts")
+    if request.param == "s3":
+        s3 = _FakeS3()
+        monkeypatch.setattr(dynamo_persistence, "client", lambda service, region: s3)
+        return dynamo_persistence.S3ObjectStorage(
+            Settings(artifact_bucket=DOCS, biometrics_bucket=BIO, storage_kms_key_arn=KMS_ARN)
+        )
+    fake = _Gcs()
+    monkeypatch.setattr(gcp_persistence, "storage_client", lambda project: fake)
+    return gcp_persistence.GcsObjectStorage(Settings(artifact_bucket="og-test-artifacts"))
+
+
+def test_delete_prefix_treats_the_prefix_as_a_directory(
+    prefix_storage: ObjectStorage, tenant: TenantId
+) -> None:
+    kept = prefix_storage.put(tenant, "a/bc/uno", b"x")
+    removed = prefix_storage.put(tenant, "a/b/uno", b"x")
+
+    assert prefix_storage.delete_prefix(tenant, "a/b") == 1
+
+    assert prefix_storage.exists(tenant, removed) is False
+    assert prefix_storage.exists(tenant, kept) is True
+
+
 def test_object_storage_presign_roundtrip(tenant: TenantId) -> None:
     storage = inmemory.InMemoryObjectStorage()
     url = storage.presign_put(tenant, "docs/2", ttl_seconds=60, max_bytes=1024).url
@@ -427,6 +459,62 @@ def test_config_provider_enforces_bolivian_rule(tenant: TenantId) -> None:
     config.register_tenant(tenant, {"jurisdiction": "BO", "decision_issuer": "MIDDLEWARE"})
     with pytest.raises(ConfigurationError):
         config.get_decision_issuer(tenant)
+
+
+@pytest.fixture(params=["memoria", "dynamodb", "firestore"])
+def tenant_provider(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> Any:
+    """El proveedor de configuración y la forma de darle de alta un inquilino."""
+    if request.param == "memoria":
+        memory = inmemory.InMemoryConfigProvider()
+        return memory, memory.register_tenant
+    if request.param == "dynamodb":
+        table = _Resource()
+        monkeypatch.setattr(dynamo_config, "resource", lambda service, region: table)
+        dynamo = dynamo_config.DynamoDbConfigProvider(Settings())
+        return dynamo, dynamo.put_tenant_config
+    fake = FakeFirestore()
+    monkeypatch.setattr(gcp_config, "firestore_client", lambda *a: fake)
+    firestore = gcp_config.FirestoreConfigProvider(Settings())
+    return firestore, firestore.put_tenant_config
+
+
+@pytest.mark.parametrize(
+    "jurisdiction",
+    ["\uff22\uff2f", "\u0412\u041e", "B\u200bO", "BO\u200b", "B0", "BOL", "", None, 591],
+    ids=[
+        "ancho-completo",
+        "cirilico",
+        "cero-dentro",
+        "cero-final",
+        "cifra",
+        "tres",
+        "vacia",
+        "nula",
+        "numero",
+    ],
+)
+def test_config_provider_rejects_a_jurisdiction_that_is_not_two_ascii_letters(
+    tenant_provider: Any, tenant: TenantId, jurisdiction: object
+) -> None:
+    from onboarding_generico.errors import ConfigurationError
+
+    provider, register = tenant_provider
+    register(tenant, {"jurisdiction": jurisdiction, "decision_issuer": "MIDDLEWARE"})
+
+    with pytest.raises(ConfigurationError):
+        provider.get_tenant_config(tenant)
+    with pytest.raises(ConfigurationError):
+        provider.get_decision_issuer(tenant)
+
+
+@pytest.mark.parametrize("jurisdiction", ["MX", " py ", "Mx"])
+def test_config_provider_accepts_two_ascii_letters_with_spaces_and_any_case(
+    tenant_provider: Any, tenant: TenantId, jurisdiction: str
+) -> None:
+    provider, register = tenant_provider
+    register(tenant, {"jurisdiction": jurisdiction})
+
+    assert provider.get_tenant_config(tenant)["jurisdiction"] == jurisdiction
 
 
 def test_secrets_provider_never_returns_a_silent_default() -> None:

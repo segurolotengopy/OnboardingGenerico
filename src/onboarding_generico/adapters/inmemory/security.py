@@ -14,7 +14,12 @@ from collections.abc import Mapping
 from typing import Any
 
 from ...domain.enums import DecisionIssuer
-from ...domain.tenancy import DEFAULT_TENANT_CONFIG, TENANT_ACTIONS, prohibits_delegation
+from ...domain.tenancy import (
+    DEFAULT_TENANT_CONFIG,
+    TENANT_ACTIONS,
+    prohibits_delegation,
+    require_valid_jurisdiction,
+)
 from ...domain.value_objects import TenantId
 from ...errors import AuthorizationError, ConfigurationError
 from ...ports.config_port import AuthorizationProvider, ConfigProvider
@@ -87,6 +92,7 @@ class InMemoryConfigProvider(ConfigProvider):
             raise ConfigurationError("el tenant no está configurado", tenant_id=tenant_id.value)
         merged = dict(DEFAULT_TENANT_CONFIG)
         merged.update(config)
+        require_valid_jurisdiction(tenant_id, merged)
         return merged
 
     def get_thresholds(self, tenant_id: TenantId) -> Mapping[str, float]:

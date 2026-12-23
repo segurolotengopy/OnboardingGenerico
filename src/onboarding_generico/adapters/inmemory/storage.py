@@ -180,6 +180,9 @@ class InMemoryObjectStorage(ObjectStorage):
 
     def delete_prefix(self, tenant_id: TenantId, prefix: str) -> int:
         scoped_prefix = self._scoped_key(tenant_id, prefix)
+        # El prefijo es un directorio, como en S3 y GCS: `a/b` no alcanza a `a/bc`.
+        if not scoped_prefix.endswith("/"):
+            scoped_prefix += "/"
         with self._lock:
             targets = [k for k in self._objects if k.startswith(scoped_prefix)]
             # Las marcas de sellado se borran pero no se cuentan.
