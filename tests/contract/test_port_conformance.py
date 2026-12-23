@@ -33,6 +33,7 @@ if str(_UNIT) not in sys.path:
 from gcp_firestore_fake import FakeFirestore  # noqa: E402
 from gcp_firestore_review_fake import install as install_firestore_review  # noqa: E402
 from test_aws_capability_registry import _Resource as _RegistryResource  # noqa: E402
+from test_aws_storage_delete_prefix import BIO, DOCS, KMS_ARN, _FakeS3  # noqa: E402
 from test_aws_tenant_state import _Resource  # noqa: E402
 from test_gcp_persistence import _Gcs  # noqa: E402
 
@@ -237,6 +238,35 @@ def test_object_storage_contract(
     assert storage.delete_many(tenant, [ref]) == 1
     with pytest.raises(ObjectNotFoundError):
         storage.get(tenant, ref)
+
+
+@pytest.fixture(params=["memoria", "s3", "gcs"])
+def prefix_storage(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> ObjectStorage:
+    if request.param == "memoria":
+        return inmemory.InMemoryObjectStorage(bucket="og-test-artifacts")
+    if request.param == "s3":
+        s3 = _FakeS3()
+        monkeypatch.setattr(dynamo_persistence, "client", lambda service, region: s3)
+        return dynamo_persistence.S3ObjectStorage(
+            Settings(artifact_bucket=DOCS, biometrics_bucket=BIO, storage_kms_key_arn=KMS_ARN)
+        )
+    fake = _Gcs()
+    monkeypatch.setattr(gcp_persistence, "storage_client", lambda project: fake)
+    return gcp_persistence.GcsObjectStorage(Settings(artifact_bucket="og-test-artifacts"))
+
+
+def test_delete_prefix_treats_the_prefix_as_a_directory(
+    prefix_storage: ObjectStorage, tenant: TenantId
+) -> None:
+    kept = prefix_storage.put(tenant, "a/bc/uno", b"x")
+    removed = prefix_storage.put(tenant, "a/b/uno", b"x")
+
+    assert prefix_storage.delete_prefix(tenant, "a/b") == 1
+
+    assert prefix_storage.exists(tenant, removed) is False
+    assert prefix_storage.exists(tenant, kept) is True
 
 
 def test_object_storage_presign_roundtrip(tenant: TenantId) -> None:
