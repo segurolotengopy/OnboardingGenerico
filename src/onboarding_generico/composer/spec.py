@@ -49,11 +49,13 @@ _CAPABILITY_RE = re.compile(
     r"^(?P<id>[a-z][a-z0-9._]*\.v[0-9]+)"
     r"(?:@(?P<range>[\^~]?[0-9]+\.[0-9]+(?:\.[0-9]+)?))?$"
 )
-# Nombre, ámbito y proveedor acaban en claves de almacenamiento y en la salida del operador:
-# sin `/`, `#`, espacios ni saltos de línea. El nombre usa el patrón del esquema JSON.
-_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{2,63}")
-_SCOPE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,62}")
-_PROVIDER_RE = re.compile(r"[A-Za-z0-9_.\-]{1,64}")
+# Las mismas reglas que `api/schemas/flow-spec.schema.json`: ASCII imprimible, sin caracteres de
+# control ni espacios en los extremos. El nombre y el ámbito forman claves de almacenamiento:
+# `/` separa segmentos del objeto publicado, `#` separa la versión en la cabecera y el primer `:`
+# separa el ámbito del nombre. El proveedor no forma parte de ninguna clave de la especificación.
+_NAME_RE = re.compile(r"""^(?! )[ -"$-.0-~]{1,128}(?<! )$""")
+_SCOPE_RE = re.compile(r"""^(?! )[ -"$-.0-9;-~]{1,63}(?<! )$""")
+_PROVIDER_RE = re.compile(r"^[!-~](?:[ -~]{0,126}[!-~])?$")
 _DOCUMENT_TYPES = frozenset(str(member) for member in DocumentType) | {"*"}
 _TIERS = frozenset({"IAL1", "IAL2", "IAL3", "*"})
 
@@ -83,12 +85,13 @@ def _require_str_list(value: Any, path: str) -> tuple[str, ...]:
     return tuple(value)
 
 
-def _require_token(value: str, pattern: re.Pattern[str], path: str) -> str:
+def _require_token(value: Any, pattern: re.Pattern[str], path: str) -> str:
+    _require_type(value, str, path, "una cadena")
     if not pattern.fullmatch(value):
         raise SpecValidationError(
             f"identificador inválido: se espera el patrón {pattern.pattern}", check="V1", path=path
         )
-    return value
+    return str(value)
 
 
 def _require_number_map(value: Any, path: str) -> dict[str, float]:
@@ -316,9 +319,9 @@ class StepSpec:
                 path=f"{path}.fallback_provider",
             )
 
-        provider = str(raw.get("provider", ""))
-        if provider:
-            _require_token(provider, _PROVIDER_RE, f"{path}.provider")
+        provider = ""
+        if "provider" in raw:
+            provider = _require_token(raw["provider"], _PROVIDER_RE, f"{path}.provider")
         for index, reserve in enumerate(fallback):
             _require_token(reserve, _PROVIDER_RE, f"{path}.fallback_provider[{index}]")
 
@@ -569,7 +572,7 @@ class FlowSpec:
             "$.metadata",
             "un objeto",
         )
-        name = str(_require(metadata, "name", "$.metadata", "nombre de la spec"))
+        name = _require(metadata, "name", "$.metadata", "nombre de la spec")
         version = str(_require(metadata, "version", "$.metadata", "versión semver"))
         if not _SEMVER_RE.fullmatch(version):
             raise SpecValidationError(
@@ -607,9 +610,8 @@ class FlowSpec:
             document.get("retention", {"inherits_from": "tenant"}), dict, "$.retention", "un objeto"
         )
 
-        _require_token(name, _NAME_RE, "$.metadata.name")
-        tenant = str(metadata.get("tenant", "GLOBAL"))
-        _require_token(tenant, _SCOPE_RE, "$.metadata.tenant")
+        name = _require_token(name, _NAME_RE, "$.metadata.name")
+        tenant = _require_token(metadata.get("tenant", "GLOBAL"), _SCOPE_RE, "$.metadata.tenant")
 
         spec = cls(
             name=name,

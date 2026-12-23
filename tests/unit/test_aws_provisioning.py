@@ -312,11 +312,11 @@ _BAD_NAMES = (
     "a#b#c",
     "salto\n",
     "Flujo\n",
-    "con espacios",
+    "a:b\t",
     " Flujo",
+    "Flujo ",
     "",
-    "ab",
-    "x" * 65,
+    "x" * 129,
 )
 
 
@@ -340,8 +340,8 @@ def test_a_name_the_runtime_would_never_see_is_invalid_input(aws: Aws, name: str
         (("resolution", "tiers"), []),
         (("resolution", "tiers"), ["IAL9"]),
         (("resolution", "countries"), ["BO\n"]),
-        (("steps", 0, "provider"), "a/b"),
-        (("steps", 1, "fallback_provider"), ["a#b"]),
+        (("steps", 0, "provider"), "a\nb"),
+        (("steps", 1, "fallback_provider"), [" a"]),
         (("steps", 1, "retries"), {"base_ms": "mucho"}),
     ],
 )
@@ -358,7 +358,9 @@ def test_other_invalid_values_are_invalid_input(
     assert aws.writes == 0
 
 
-@pytest.mark.parametrize("name", ["abc", "A-1", "9-flujo-", "x" * 64])
+@pytest.mark.parametrize(
+    "name", ["ab", "A-1", "flujo_estandar", "Flujo estandar v2.1:MX", "x" * 128]
+)
 def test_limit_names_are_published_and_resolved_by_the_runtime(aws: Aws, name: str) -> None:
     _onboard(spec_document=spec_document(name=name))
     registry = load_flow_spec_registry(DynamoDbFlowSpecRepository(SETTINGS))
