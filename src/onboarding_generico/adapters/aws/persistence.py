@@ -27,7 +27,6 @@ from __future__ import annotations
 import json
 import operator
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
 from functools import partial
@@ -49,6 +48,7 @@ from ...errors import (
     ValidationError,
 )
 from ...ports.object_storage import ObjectStorage, PresignedUpload
+from ...ports.provisioning import PublishedSpec
 from ...ports.repository import (
     CLAIMS_SCOPE,
     CapabilityRegistryRepository,
@@ -754,16 +754,6 @@ class DynamoDbIdempotencyStore(IdempotencyStore):
             ExpressionAttributeNames={"#r": "result"},
             ExpressionAttributeValues={":r": dict(result)},
         )
-
-
-@dataclass(frozen=True, slots=True)
-class PublishedSpec:
-    """Una spec publicada: identidad, criterios de resolución y lectura diferida."""
-
-    key: str
-    version: str
-    resolution: Any
-    load: Callable[[], Mapping[str, Any]]
 
 
 class DynamoDbFlowSpecRepository(FlowSpecRepository):

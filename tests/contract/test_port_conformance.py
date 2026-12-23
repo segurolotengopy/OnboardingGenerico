@@ -434,6 +434,17 @@ def test_repository_port_exposes_no_dynamodb_primitives() -> None:
         assert token not in surface, f"el puerto de repositorio expone '{token}'"
 
 
+def test_provisioning_port_exposes_no_dynamodb_primitives() -> None:
+    """El plano de control tampoco puede hablar de claves, consultas ni tablas."""
+    from onboarding_generico.ports.provisioning import ProvisioningRepository
+
+    surface = {
+        name: sorted(inspect.signature(getattr(ProvisioningRepository, name)).parameters)
+        for name in ProvisioningRepository.__abstractmethods__
+    }
+    assert surface == {"snapshot": ["self"], "apply": ["changes", "expected_revision", "self"]}
+
+
 def test_field_policy_forbids_pii_in_index_keys() -> None:
     from onboarding_generico.crypto.field_policy import default_policy
     from onboarding_generico.errors import ValidationError

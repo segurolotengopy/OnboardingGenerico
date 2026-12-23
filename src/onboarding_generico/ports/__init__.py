@@ -32,6 +32,12 @@ from .llm import ExtractionResult, LlmPort, LlmUsage
 from .mrz_reader import MrzReaderPort
 from .object_storage import ObjectStorage
 from .ocr import BoundingBox, OcrPort, OcrResult, TextBlock
+from .provisioning import (
+    ProvisioningChangeSet,
+    ProvisioningRepository,
+    ProvisioningSnapshot,
+    PublishedSpec,
+)
 from .repository import (
     CapabilityRegistryRepository,
     FlowSpecRepository,
@@ -103,6 +109,10 @@ __all__ = [
     "OcrPort",
     "OcrResult",
     "OnboardingSagaPort",
+    "ProvisioningChangeSet",
+    "ProvisioningRepository",
+    "ProvisioningSnapshot",
+    "PublishedSpec",
     "ResumeToken",
     "ReviewCase",
     "ReviewResolution",
