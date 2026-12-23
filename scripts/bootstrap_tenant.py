@@ -8,10 +8,11 @@ es la vía más corta a un inquilino que existe a medias.
 
 Este script **no ejecuta nada**: emite el plan, los fragmentos de configuración
 y la lista de verificación. La ejecución pasa por Terraform y por revisión, como
-cualquier otro cambio de infraestructura.
+cualquier otro cambio de infraestructura. Los datos que la aplicación lee en AWS
+(configuración, permisos, vínculos y especificación) los escribe `seed_tenant.py`.
 
 Uso:
-    python scripts/bootstrap_tenant.py --tenant-id BANCO_X --nombre "Banco X" \\
+    python scripts/bootstrap_tenant.py --tenant-id banco-x --nombre "Banco X" \\
         --entorno dev --nube aws --paises BO,PY --tier pool
 """
 
@@ -19,19 +20,24 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import sys
+from pathlib import Path
 
-PATRON_TENANT = re.compile(r"^[A-Z][A-Z0-9_]{2,63}$")
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+
+from onboarding_generico.domain.value_objects import TenantId
+from onboarding_generico.errors import ValidationError
 
 
 def main() -> int:
     analizador = argparse.ArgumentParser(description=__doc__)
-    analizador.add_argument("--tenant-id", required=True, help="Identificador en MAYÚSCULAS.")
+    analizador.add_argument("--tenant-id", required=True, help="Identificador en minúsculas.")
     analizador.add_argument("--nombre", required=True, help="Razón social del cliente.")
     analizador.add_argument("--entorno", default="dev", choices=["dev", "stg", "prd"])
     analizador.add_argument("--nube", default="aws", choices=["aws", "gcp"])
-    analizador.add_argument("--paises", default="", help="Códigos ISO separados por coma, p. ej. BO,PY,MX")
+    analizador.add_argument(
+        "--paises", default="", help="Códigos ISO separados por coma, p. ej. BO,PY,MX"
+    )
     analizador.add_argument(
         "--tier",
         default="pool",
@@ -44,19 +50,19 @@ def main() -> int:
     )
     argumentos = analizador.parse_args()
 
-    if not PATRON_TENANT.match(argumentos.tenant_id):
-        print(
-            "El identificador debe ir en MAYÚSCULAS, empezar por letra y usar solo "
-            "letras, dígitos y guion bajo (3 a 64 caracteres)."
-        )
+    try:
+        tenant = TenantId(argumentos.tenant_id).value
+    except ValidationError as error:
+        print(error.message)
         return 2
 
-    tenant = argumentos.tenant_id
     entorno = argumentos.entorno
     paises = [p.strip().upper() for p in argumentos.paises.split(",") if p.strip()]
 
     print(f"Plan de alta — inquilino {tenant} ({argumentos.nombre})")
-    print(f"Entorno: {entorno} | Nube: {argumentos.nube} | Modelo de aislamiento: {argumentos.tier}")
+    print(
+        f"Entorno: {entorno} | Nube: {argumentos.nube} | Modelo de aislamiento: {argumentos.tier}"
+    )
     print("=" * 78)
 
     print("\n1. Clave de cifrado dedicada")
@@ -79,7 +85,7 @@ def main() -> int:
             "burst_limit": 50 if entorno != "prd" else 200,
         }
     }
-    print("   En infra/terraform/envs/%s/terraform.tfvars, dentro de `tenants`:" % entorno)
+    print(f"   En infra/terraform/envs/{entorno}/terraform.tfvars, dentro de `tenants`:")
     print("   " + json.dumps(bloque, indent=2, ensure_ascii=False).replace("\n", "\n   "))
 
     print("\n3. Proveedor de identidad")
