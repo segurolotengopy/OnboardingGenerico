@@ -80,8 +80,8 @@ _SEALED_BIOMETRIC_SLOTS: tuple[ArtifactSlot, ...] = (
     ArtifactSlot.LIVENESS_VIDEO,
 )
 
-#: Máximo de expedientes retenidos que revisa un barrido.
-_RETAINED_LIMIT: int = 500
+#: Límite que pide todas las sesiones de un estado: el puerto no tiene cursor.
+_UNBOUNDED: int = 2**31 - 1
 
 #: Estados con decisión: mientras quede un expediente en ellos, la clave no se destruye.
 _DECIDED_STATES: tuple[SessionState, ...] = (
@@ -377,7 +377,7 @@ class PurgeTenantData:
     def _has_decided_files(self, tenant_id: TenantId, purged: list[str], dry_run: bool) -> bool:
         """`True` si queda algún expediente decidido (en un simulacro, sin contar los purgables)."""
         # El simulacro no borra nada: hay que descartar los que la purga habría eliminado.
-        limit = 500 if dry_run else 1
+        limit = _UNBOUNDED if dry_run else 1
         return any(
             session.session_id.value not in purged
             for state in _DECIDED_STATES
@@ -389,7 +389,7 @@ class PurgeTenantData:
     ) -> Iterator[Any]:
         """Candidatas de la purga. En la baja se repite hasta que no quede ninguna nueva.
 
-        El puerto lista como máximo 500 sesiones por estado.
+        Sin decisión, el puerto lista como máximo 500 sesiones por estado.
         """
         seen: set[str] = set()
         while True:
@@ -498,33 +498,11 @@ class PurgeTenantData:
             candidates.extend(
                 self._c.sessions.list_by_state(tenant_id, state, limit=500, older_than=cutoff)
             )
-        candidates.extend(self._retained_candidates(tenant_id, now))
-        candidates.extend(
-            self._c.sessions.list_by_state(tenant_id, SessionState.BLOCKED, limit=500)
-        )
+        # Sin tope: los que no se purgan (limitados o bajo retención) no deben ocupar el cupo de
+        # los vencidos ni quedar fuera del informe.
+        for state in (SessionState.RETAINED, SessionState.BLOCKED):
+            candidates.extend(self._c.sessions.list_by_state(tenant_id, state, limit=_UNBOUNDED))
         return candidates
-
-    def _retained_candidates(self, tenant_id: TenantId, now: datetime) -> list[OnboardingSession]:
-        """Expedientes `RETAINED` con fin de relación registrado que podrían haber vencido.
-
-        Los creados hace menos que el plazo no se listan. Con una configuración inservible se
-        listan todos, para que la evaluación los informe como fallidos sin borrar nada.
-        """
-        try:
-            older_than = RetentionPolicy.from_config(
-                self._c.config.get_tenant_config(tenant_id)
-            ).created_before(now)
-        except ConfigurationError:
-            older_than = None
-        listed = self._c.sessions.list_by_state(
-            tenant_id, SessionState.RETAINED, limit=_RETAINED_LIMIT, older_than=older_than
-        )
-        if len(listed) >= _RETAINED_LIMIT:
-            # El puerto no pagina: pueden quedar expedientes vencidos sin revisar.
-            _logger.warning(
-                "el barrido alcanzó el tope de expedientes retenidos", limit=len(listed)
-            )
-        return [s for s in listed if s.attributes.get("relationship_ended_at") is not None]
 
 
 __all__ = [

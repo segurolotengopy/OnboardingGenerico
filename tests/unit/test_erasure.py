@@ -466,24 +466,53 @@ def test_an_expired_restricted_file_is_purged_by_the_sweep(
     assert approved.c.storage.object_count(approved.tenant) == 0
 
 
-def test_the_sweep_only_takes_retained_files_that_could_have_expired(
+def test_the_sweep_reports_every_retained_file_with_or_without_an_end_date(
     approved: _Client, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     created = approved.session().created_at
     later = created.replace(year=created.year + 50)
 
-    # Sin fin de relación registrado, el plazo no vence nunca para el barrido.
+    # Sin fin de relación registrado, el plazo no vence nunca.
     _clock(monkeypatch, later)
     result = _purge(approved, sweep=True)
-    assert result.sessions_purged == () and result.retained == ()
+    assert result.sessions_purged == ()
+    assert [r["purgeable_from"] for r in result.retained] == [None]
 
     _set_attributes(approved, relationship_ended_at=created.isoformat())
+    limit = created.replace(year=created.year + 10)
     _clock(monkeypatch, created.replace(year=created.year + 9))
-    assert _purge(approved, sweep=True).retained == ()
+    assert [r["purgeable_from"] for r in _purge(approved, sweep=True).retained] == [
+        limit.isoformat()
+    ]
 
-    # En el límite exacto el barrido ya lo toma y lo purga.
-    _clock(monkeypatch, created.replace(year=created.year + 10))
+    # En el límite exacto el barrido ya lo purga.
+    _clock(monkeypatch, limit)
     assert _purge(approved, sweep=True).sessions_purged == (approved.session_id,)
+
+
+def test_skipped_files_never_hide_an_expired_one(
+    approved: _Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Más expedientes omitidos, y más antiguos, que el tope de 500 de los otros listados."""
+    template = approved.session()
+    created = template.created_at
+    for index in range(501):
+        approved.c.sessions.save(
+            replace(
+                template,
+                session_id=SessionId(f"{index:032x}"),
+                state=SessionState.BLOCKED if index % 2 else SessionState.RETAINED,
+                created_at=created - timedelta(days=1),
+                external_ref=None,
+            )
+        )
+    _set_attributes(approved, relationship_ended_at=created.isoformat())
+    _clock(monkeypatch, created.replace(year=created.year + 10))
+
+    result = _purge(approved, sweep=True)
+
+    assert result.sessions_purged == (approved.session_id,) and result.failed == ()
+    assert len(result.retained) == 251 and len(result.skipped_blocked) == 250
 
 
 def _offboard(client: _Client, **options: Any) -> Any:

@@ -111,20 +111,6 @@ def test_a_leap_day_without_equivalent_moves_to_the_first_of_march() -> None:
     assert RetentionPolicy(True, 4).purgeable_from(leap, leap) == leap.replace(year=2032)
 
 
-@pytest.mark.parametrize(
-    "now", [datetime(2031, 1, 10, 12, 0, tzinfo=UTC), datetime(2028, 2, 29, 0, 0, tzinfo=UTC)]
-)
-def test_the_listing_bound_never_leaves_out_an_expired_file(now: datetime) -> None:
-    policy = RetentionPolicy(regulated=True, years=5)
-    for offset in (timedelta(days=-2), timedelta(0), timedelta(microseconds=1), timedelta(days=2)):
-        created = datetime(now.year - 5, now.month, 28 if now.month == 2 else now.day, tzinfo=UTC)
-        created = created.replace(hour=now.hour) + offset
-        deadline = policy.purgeable_from(created, created)
-        assert deadline is not None
-        if deadline <= now:
-            assert created < policy.created_before(now)
-
-
 def test_an_end_date_beyond_the_calendar_is_a_validation_error() -> None:
     far = datetime(9999, 12, 31, tzinfo=UTC)
 

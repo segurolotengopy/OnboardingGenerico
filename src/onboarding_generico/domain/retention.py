@@ -137,11 +137,6 @@ class RetentionPolicy:
                 "fecha de fin de relación fuera de rango", field="relationship_ended_at"
             ) from exc
 
-    def created_before(self, now: datetime) -> datetime:
-        """Cota exclusiva de creación: un expediente creado después no puede haber vencido."""
-        by_years = _add_years(now, -self.years)
-        return min(by_years, now - timedelta(days=self.days)) + timedelta(microseconds=1)
-
 
 __all__ = [
     "EU_MEMBER_STATES",
