@@ -215,6 +215,17 @@ def test_gcp_compute_receives_the_identity_values_of_the_gateway() -> None:
     assert _attribute(location, "default") == '"us"'
 
 
+def test_gcp_the_document_service_cannot_be_deployed_without_a_model() -> None:
+    main = _gcp("compute")
+    service = _block(main, 'resource "google_cloud_run_v2_service" "this"')
+    precondition = _block(_block(service, "lifecycle"), "precondition")
+    assert _attribute(precondition, "condition") == (
+        'each.key != var.gateway_service_key || trimspace(var.vertex_model_id) != ""'
+    )
+    # Los jobs de purga y vencimiento no dependen del modelo.
+    assert "precondition" not in _block(main, 'resource "google_cloud_run_v2_job" "this"')
+
+
 def test_gcp_compute_receives_the_dedicated_tenants_as_aws_does() -> None:
     compute = _gcp("compute")
     assert _attribute(compute, "OG_DEDICATED_KEY_TENANTS") == (

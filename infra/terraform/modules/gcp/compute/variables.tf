@@ -143,7 +143,7 @@ variable "documentai_location" {
 }
 
 variable "vertex_model_id" {
-  description = "Identificador del modelo de Claude en Vertex AI. Obligatorio para arrancar la aplicacion."
+  description = "Identificador del modelo de Claude en Vertex AI. Obligatorio para desplegar el servicio que procesa documentos."
   type        = string
   default     = ""
 }

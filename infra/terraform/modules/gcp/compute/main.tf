@@ -47,7 +47,7 @@ locals {
       # Procesador de Document AI para el OCR.
       OG_DOCUMENTAI_PROCESSOR_ID = var.documentai_processor_id
       OG_DOCUMENTAI_LOCATION     = var.documentai_location
-      # Claude en Vertex AI: lee la imagen del documento. Sin modelo la aplicacion no arranca.
+      # Claude en Vertex AI: lee la imagen del documento.
       OG_VERTEX_MODEL_ID = var.vertex_model_id
       OG_VERTEX_LOCATION = var.vertex_location
       # Inquilinos que recorren los trabajos por lotes (purga y vencimiento).
@@ -116,6 +116,15 @@ resource "google_cloud_run_v2_service" "this" {
   ingress = each.key == var.gateway_service_key ? "INGRESS_TRAFFIC_ALL" : each.value.ingress
 
   deletion_protection = var.enable_deletion_protection
+
+  # El servicio que publica la pasarela es el que procesa documentos: sin modelo no extrae
+  # ningun campo. Los jobs (purga y vencimiento) no lo necesitan.
+  lifecycle {
+    precondition {
+      condition     = each.key != var.gateway_service_key || trimspace(var.vertex_model_id) != ""
+      error_message = "vertex_model_id (gcp_vertex_model_id) es obligatorio para el servicio que procesa documentos."
+    }
+  }
 
   template {
     service_account = var.runtime_service_account_email
