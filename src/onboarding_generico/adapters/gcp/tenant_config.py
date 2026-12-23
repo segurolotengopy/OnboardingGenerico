@@ -115,7 +115,9 @@ class FirestoreConfigProvider(_FirestoreDocuments, ConfigProvider):
         snapshot = self._db().collection("platform_config").document(document_id).get()
         if not snapshot.exists:
             return default
-        return str((snapshot.to_dict() or {})["value"])
+        value = (snapshot.to_dict() or {})["value"]
+        # Un valor nulo, vacío o que no es texto equivale a clave ausente.
+        return value if isinstance(value, str) and value else default
 
     def _stored(self, tenant_id: TenantId) -> dict[str, Any] | None:
         data = self._tenant_document(tenant_id, "meta", "config")

@@ -274,3 +274,12 @@ def test_a_missing_sdk_names_the_extra(monkeypatch: pytest.MonkeyPatch) -> None:
     _client.firestore_client.cache_clear()
     with pytest.raises(MissingDependencyError):
         FirestoreConfigProvider(SETTINGS).get_tenant_config(TENANT)
+
+
+@pytest.mark.parametrize("value", [None, "", 0, ["acme"], {"id": "acme"}])
+def test_a_platform_value_that_is_not_text_is_an_absent_key(
+    db: _Firestore, config: FirestoreConfigProvider, value: Any
+) -> None:
+    db.docs["platform_config/clave"] = {"value": value}
+    assert config.get("clave") is None
+    assert config.get("clave", "x") == "x"
