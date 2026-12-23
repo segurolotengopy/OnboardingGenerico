@@ -4,11 +4,12 @@
 |---|---|---|
 | `check_docs_links.py` | Verifica que ningún enlace relativo de la documentación esté roto | Integración continua, y antes de una entrega documental |
 | `validate_flow_spec.py` | Valida una especificación de flujo contra su esquema JSON y contra el Registro de Capacidades | Antes de publicar una versión nueva de un flujo |
-| `bootstrap_tenant.py` | Genera el plan de alta de un inquilino nuevo | Al incorporar un cliente B2B |
+| `provision.py` | Alta de un inquilino (`onboard`), publicación de especificaciones globales (`publish-global`) y verificación del registro de cambios (`verify-chain`). Simula por defecto ([ADR-0020](../docs/adr/0020-alta-de-inquilinos-como-operacion-del-paquete.md)) | Al incorporar un cliente B2B o publicar un flujo para todos |
+| `bootstrap_tenant.py` | **Obsoleto**: use `provision.py`. Se conserva hasta que el titular autorice eliminarlo | No usar |
 | `build_lambda_zip.py` | Arma el zip de las funciones Lambda con firma de código | Antes de firmar y publicar una versión |
 | `verify_mrz.py` | Valida una MRZ y muestra el detalle de cada dígito de control | Diagnóstico de rechazos documentales |
 
-Ninguno requiere credenciales de nube. `build_lambda_zip.py` descarga las dependencias con `pip`; los demás funcionan con la biblioteca estándar de Python.
+Funcionan con la biblioteca estándar de Python y no requieren credenciales de nube, con dos salvedades: `provision.py` contra AWS necesita el extra `aws` y las credenciales del rol operador, y `build_lambda_zip.py` descarga las dependencias con `pip`.
 
 ## Empaquetado de las funciones Lambda
 

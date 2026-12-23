@@ -16,6 +16,7 @@ Principios:
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Final
@@ -35,6 +36,9 @@ SUPPORTED_CLOUD_PROVIDERS: Final[frozenset[str]] = frozenset({"inmemory", "aws",
 SUPPORTED_DECISION_ISSUERS: Final[frozenset[str]] = frozenset(
     {"MIDDLEWARE", "SIGNALS_ONLY", "REQUESTER_CONFIRMS"}
 )
+
+
+_DESTINATION_RE = re.compile(r"[a-z][a-z0-9-]{1,62}")
 
 
 def _get(env: Mapping[str, str], name: str, default: str) -> str:
@@ -175,6 +179,11 @@ class Settings:
     #: Nombre del bus de eventos de integración.
     event_bus_name: str = ""
 
+    # Aprovisionamiento (operador)
+    #: Nombre que el operador da al destino (p. ej. `cliente-prd`); distingue dos cuentas con el
+    #: mismo `environment`. No es el número de cuenta.
+    destination_name: str = ""
+
     #: Nombres de variable efectivamente leídos, útil para diagnósticos.
     read_variables: tuple[str, ...] = field(default=(), compare=False)
 
@@ -208,6 +217,12 @@ class Settings:
                 "El piso de la banda gris no puede superar el umbral de similitud",
                 grey_band_low=self.face_match_grey_band_low,
                 min_similarity=self.face_match_min_similarity,
+            )
+
+        if self.destination_name and not _DESTINATION_RE.fullmatch(self.destination_name):
+            raise ConfigurationError(
+                "OG_DESTINATION_NAME admite 2-63 caracteres [a-z0-9-] y empieza por letra",
+                variable=ENV_PREFIX + "DESTINATION_NAME",
             )
 
     @property
@@ -288,6 +303,7 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         flow_spec_namespace=_get(source, "FLOW_SPEC_NAMESPACE", "GLOBAL"),
         state_machine_arn=_get(source, "STATE_MACHINE_ARN", ""),
         event_bus_name=_get(source, "EVENT_BUS_NAME", ""),
+        destination_name=_get(source, "DESTINATION_NAME", ""),
         read_variables=read,
     )
     return settings

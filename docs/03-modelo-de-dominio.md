@@ -380,6 +380,11 @@ El plano de datos son cuatro tablas, no una. La single-table cubre el **dominio 
 | Clave de idempotencia | `TENANT#<tid>` | `IDEM#<scope>#<key>` | `resultado_ref`, `expires_at` | **El único uso legítimo del TTL**: los ítems de expediente nunca llevan `expires_at` |
 | Vínculo de clave | `TENANT#<tid>` | `SUBJKEY#<subject_ref>` | `branch_key_id`, `estado`, `destruccion_programada` | |
 | Especificación publicada | `SPEC#<tenant_o_GLOBAL>` | `FLOW#<clave_resolucion>#v<semver>` | `hash_contenido`, `puntero_asl`, `puntero_yaml`, `publicada_en`, `estado` | Plano de control, sin PII |
+| Concesión | `TENANT#<tid>` | `GRANT#<principal>` | `principal`, `actions[]` | Plano de control. Lo que no está concedido se deniega |
+| Mapa cliente→inquilino | `PLATFORM#CONFIG` | `KEY#cognito/clients/<cliente>/tenant_id` | `value` | Lo escribe la infraestructura |
+| Directorio de inquilinos | `PLATFORM#TENANTS` | `TENANT#<tid>` | `tenant_id` | Se escribe en la misma transacción que `META` ([ADR-0020](adr/0020-alta-de-inquilinos-como-operacion-del-paquete.md)) |
+| Revisión del plano de control | `PLATFORM#PROVISIONING` | `REVISION` | `revision`, `change_hash` | Toda transacción de aprovisionamiento la exige y la incrementa |
+| Registro de cambios | `PLATFORM#PROVISIONING` | `CHANGE#<revisión:010d>` | `declared_actor`, `plan_hash`, `previous_hash`, `change_hash`, `changes`, `occurred_at`, `chain_break` (opcional) | Solo de agregado y encadenado; antes de escribir se verifica el de la revisión vigente y `verify-chain` recorre todos. El actor es declarativo. Sin PII |
 
 ### 4.3 Índices secundarios
 
@@ -421,6 +426,10 @@ Notas sobre esta forma concreta:
 | AP-18 | Adquirir el mutex de purga | `PutItem` condicional sobre `LOCK#<tenant>#<recurso>` | Tabla `locks` |
 | AP-19 | Consolidar o leer el conjunto de claims de una sesión | `GetItem` / `UpdateItem` condicional sobre `SESSION#<sid>#CLAIMS` con `version` | Base |
 | AP-20 | Localizar los templates biométricos persistidos de una sesión para purgarlos | `Query(TENANT#t, begins_with(SK,'SESSION#s#BIOTPL#'))` | Base |
+| AP-21 | Enumerar inquilinos (solo plano de control) | `Query(PLATFORM#TENANTS)` y `Query(PLATFORM#CONFIG, begins_with(SK,'KEY#cognito/clients/'))`, paginadas y con lectura consistente | Base |
+| AP-22 | Leer la foto de un inquilino (configuración, concesiones, vínculos) | `GetItem(TENANT#t, META)` y `Query(TENANT#t, begins_with(SK,'GRANT#'/'CAP#'))` | Base |
+| AP-23 | Leer el catálogo completo de una capacidad | `Query(CAPABILITY#<id>)` | Tabla `capability-registry` |
+| AP-24 | Aplicar un cambio de plataforma | `TransactWriteItems` condicionado a `PLATFORM#PROVISIONING/REVISION`, con hasta 100 operaciones | Base y `capability-registry` |
 
 > **Cómo se añade un patrón nuevo.** Un patrón de acceso que no esté en esta tabla no se implementa con una consulta improvisada: se añade aquí primero, se comprueba que su clave empieza por `TENANT#` (o que su índice cumple §4.1, punto 2) y se le da un identificador `AP-xx` estable. La tabla es el contrato entre el dominio y el esquema físico, y `Scan` **está denegado por política IAM** ([05 §4](05-multitenancy-y-aislamiento.md)): un patrón no previsto no degrada el rendimiento, sencillamente no se puede ejecutar.
 

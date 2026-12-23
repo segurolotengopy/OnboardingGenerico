@@ -503,64 +503,71 @@ Recursos que Terraform declara o que el repositorio conserva y que el código ac
 
 ## 5. Creación del primer tenant
 
-El aprovisionamiento de un tenant es un procedimiento, no un `INSERT`.
+El alta es una operación del paquete ([ADR-0020](adr/0020-alta-de-inquilinos-como-operacion-del-paquete.md)) que se ejecuta con `scripts/provision.py`. Reparto de responsabilidades:
 
-```mermaid
-flowchart TD
-    A["1. Registro del tenant<br/>metadatos, jurisdicción, tier"] --> B["2. Branch key en el keystore"]
-    B --> C["3. Grant de KMS<br/>(aquí, NUNCA en la petición)"]
-    C --> D["4. Prefijos en los buckets"]
-    D --> E["5. Vínculos de capacidad<br/>proveedores y presupuestos"]
-    E --> F["6. Credenciales de API"]
-    F --> G["7. Especificación de flujo"]
-    G --> H["8. Verificación de humo"]
+| Elemento | Quién lo crea |
+|---|---|
+| Clientes de identidad y mapa cliente→inquilino | Terraform |
+| Clave de API y plan de uso | Terraform (`aws_tenant_usage_plans`) |
+| `OG_TENANT_IDS`, `OG_DEDICATED_KEY_TENANTS` y CMK dedicada | Terraform |
+| Clave de cifrado por inquilino | La aplicación, en el primer uso ([ADR-0019](adr/0019-cifrado-de-campos-propio-en-aws.md)) |
+| Configuración, concesiones, vínculos, catálogo, directorio y especificación | `scripts/provision.py onboard` |
+| Especificación `GLOBAL` | `scripts/provision.py publish-global` |
+
+> **Pendiente de infraestructura.** Terraform ya crea los clientes solicitante y revisor con su mapa, y falla en `plan` si `tenants` y `aws_tenant_usage_plans` no nombran los mismos inquilinos. Falta el rol del operador: antes de ejecutar el alta contra una cuenta real debe existir con permisos de lectura, de `PutItem` y `UpdateItem` sobre `core` y el catálogo, y de escritura en el depósito de especificaciones.
+
+> **Decisión requerida: tier de aislamiento del tenant.** `standard` y `regulado` usan el pool compartido con clave propia; `premium`, `dedicated` o `dedicado` exigen además la CMK dedicada que declara Terraform. El tier no se cambia en caliente.
+
+> **Decisión requerida: política de retención del tenant.** La fija el cliente (responsable del tratamiento), no usted. Obténgala por escrito antes del alta. La configuración se guarda, pero hoy ningún proceso la consume ([12](12-retencion-y-borrado.md) §7).
+
+### 5.1 Documento de alta
+
+```json
+{
+  "tenant_id": "acme",
+  "config": {"jurisdiction": "BO", "tier": "standard"},
+  "providers": [
+    {"capability": "ocr.document.v1", "provider_id": "textract_ocr", "version": "1.0.0",
+     "countries": ["BO"], "document_types": ["*"]}
+  ]
+}
 ```
+
+`config` admite `jurisdiction`, `decision_issuer`, `thresholds`, `retention` y `tier`; los umbrales parciales se combinan con los predeterminados. `retention` solo admite `inherits_from` (`jurisdiction`, `tenant` o `flow`), `min_years`, `session_ttl_seconds`, `kyc_file_retention_days` y `biometric_retention_days`. El orden de `providers` define la cadena de cada capacidad. El ejemplo muestra una sola capacidad: declare una por cada paso de la especificación.
+
+### 5.2 Simular y aplicar
 
 ```bash
-export OG_TENANT=acme
+export OG_CLOUD_PROVIDER=aws OG_ENVIRONMENT="$OG_ENV" OG_SPECS_BUCKET="<depósito de especificaciones>"
+# Nombre que el operador da a este destino (no el número de cuenta); --apply lo exige.
+export OG_DESTINATION_NAME="<cliente>-$OG_ENV"
 
-# 1–5: el script de aprovisionamiento ejecuta los pasos en orden y es idempotente
-./scripts/provision_tenant.sh \
-  --env "$OG_ENV" \
-  --profile "$OG_PROFILE" \
-  --tenant "$OG_TENANT" \
-  --jurisdiction EU \
-  --tier REGULADO \
-  --retention-policy config/retention/eu-default.yaml
+# Simula: muestra cambios, efecto en todos los inquilinos, umbrales efectivos y la huella.
+python scripts/provision.py onboard --request alta.json --spec flujo.json \
+  --requester-client "$OG_REQUESTER_CLIENT" --reviewer-client "$OG_REVIEWER_CLIENT"
+
+# Aplica: recalcula y rechaza si algo cambió desde la simulación.
+python scripts/provision.py onboard --request alta.json --spec flujo.json \
+  --requester-client "$OG_REQUESTER_CLIENT" --reviewer-client "$OG_REVIEWER_CLIENT" \
+  --apply --plan "<huella>" --actor "<quién aplica>"
 ```
 
-> **Decisión requerida: tier de aislamiento del tenant.**
->
-> | Tier | Recursos | Cuándo |
-> |---|---|---|
-> | `STANDARD` | Pool completo, branch key propia | Caso general |
-> | `REGULADO` | Pool + branch key + CMK raíz de su jurisdicción | Entidad supervisada |
-> | `DEDICADO` | Tabla propia, bucket propio, **CMK propia**, cómputo con concurrencia reservada | El cliente exige segregación demostrable o poder revocar el acceso del operador |
->
-> **El tier no se cambia en caliente:** pasar de pool a silo exige migración de datos. Decídalo en el alta.
+Códigos de salida: 0 correcto, 1 bloqueado, 2 entrada inválida, 3 error de AWS.
 
-> **Decisión requerida: política de retención del tenant.**
->
-> 🔴 **Esta política la fija el cliente (responsable del tratamiento), no usted.** Seleccionarla unilateralmente es decidir sobre medios esenciales del tratamiento, con riesgo de reclasificación a corresponsable.
->
-> Obtenga por escrito, antes de aprovisionar:
-> - Plazo de retención del expediente KYC (dentro del rango legal de su jurisdicción).
-> - Si conserva plantilla biométrica y por cuánto (**por defecto: no**).
-> - Si conserva el vídeo completo de la sesión de liveness.
-> - El techo absoluto ante ausencia de notificación de fin de relación.
->
-> El validador **rechaza** políticas fuera del rango legal ([12](12-retencion-y-borrado.md) §7.2).
+La salida y la huella incluyen el destino (nube, región, tabla y `OG_DESTINATION_NAME`), de modo que una huella de `dev` no sirve en `prd` ni en otra cuenta con el mismo entorno y otro nombre declarado. Sin `OG_CLOUD_PROVIDER`, `--apply` se niega a ejecutar. `--actor` es declarativo: la identidad real es la del rol que ejecuta, que queda en CloudTrail. Antes de escribir se verifica el registro de cambios de la revisión vigente. La cadena completa se comprueba con `python scripts/provision.py verify-chain` (código 1 si algo no verifica). Si la aplicación se rechaza por ese registro, siga el procedimiento del [ADR-0020](adr/0020-alta-de-inquilinos-como-operacion-del-paquete.md) antes de usar `--acknowledge-chain-break "<motivo>"`.
 
-Verificación del grant de KMS:
+- **Bloquea** solo lo que empeora: una sesión que deja de poder crearse, una ambigüedad nueva, capacidades faltantes adicionales, un cliente ajeno o ausente del mapa, o una especificación pedida que no sería ejecutable.
+- **Bolivia:** si ampliar la cobertura dejaría a un inquilino `MIDDLEWARE` ejecutable allí, aunque sea por un corte a mitad, cambie antes el emisor (`--overwrite`, sin `providers` ni `--spec`).
+- **Nunca** borra, ni reactiva un inquilino o un proveedor sin `--reactivate` o `--reactivate-provider`.
+- Los principales que no figuran en el pedido (por ejemplo, un cliente rotado) conservan sus concesiones y se avisa; `--revoke-unlisted` los deja sin acciones.
+- Cambiar un valor guardado exige `--overwrite`; reordenar o quitar proveedores, `--replace-binding CAPACIDAD`; un mismo cliente como solicitante y revisor, `--allow-dual-role`.
+- **Corte a mitad:** las filas de catálogo pueden quedar escritas; vuelva a simular, que muestra solo lo que falta.
+- **Reversión:** publique una versión superior de la especificación o suspenda al inquilino. Las versiones no se borran y las filas de catálogo quedan.
+- **Instancias activas:** el registro de flujos se carga una vez por proceso. Después de publicar, renueve la función de la API.
 
-```bash
-aws kms list-grants --key-id "$OG_TENANT_CMK_ARN" --profile "$OG_PROFILE" \
-  | jq --arg t "$OG_TENANT" '.Grants[] | select(.Constraints.EncryptionContextSubset.tenant == $t)'
-```
+### 5.3 Identidad del tenant
 
-> ⚠️ **`CreateGrant` está limitado a 50 req/s**, cuota independiente de la de operaciones criptográficas. Los grants se crean **aquí**, en el aprovisionamiento, **nunca en el flujo de una petición**. Si ve errores de límite de tasa de `CreateGrant` en producción, es un defecto de código, no un problema de capacidad.
-
-### 5.1 Identidad del tenant: cliente de aplicación
+El token lleva `tenant_id` porque el disparador de pre-generación consulta el mapa cliente→inquilino que escribe Terraform; si el cliente no figura, no se emite token ([05 §3.1](05-multitenancy-y-aislamiento.md)). Quien pide altas no resuelve sus revisiones: son dos clientes distintos.
 
 Terraform crea dos clientes `client_credentials` por cada entrada de `tenants`, el solicitante (pide altas) y el revisor (las resuelve), y escribe en la tabla `core` qué inquilino corresponde a cada uno; no se crean clientes ni ítems a mano. Los identificadores salen así:
 
@@ -650,44 +657,22 @@ aws lambda update-function-code \
 
 ## 7. Carga de la primera especificación de flujo
 
+La API no publica especificaciones: su rol tiene denegada la escritura de plataforma. Hay dos vías, ambas del operador:
+
 ```bash
-# Toda llamada salvo la de salud lleva, además del token, la clave de API del inquilino
-# (`OG_API_KEY`, entregada por el operador).
-# 1. Validar antes de publicar (no crea nada)
-curl -sS -X POST "https://${OG_API_HOST}/v1/flows:validate" \
-  -H "Authorization: Bearer ${OG_ADMIN_TOKEN}" -H "x-api-key: ${OG_API_KEY}" \
-  -H "Content-Type: application/yaml" \
-  --data-binary @config/flows/acme-eu-passport-ial2.yaml | jq .
+# 1. Validar el documento (no escribe nada ni usa credenciales)
+python scripts/validate_flow_spec.py flujo.json
 
-# Respuesta esperada:
-# { "valid": true, "resolved_capabilities": [...], "warnings": [] }
-
-# 2. Publicar
-curl -sS -X POST "https://${OG_API_HOST}/v1/flows" \
-  -H "Authorization: Bearer ${OG_ADMIN_TOKEN}" -H "x-api-key: ${OG_API_KEY}" \
-  -H "Content-Type: application/yaml" \
-  --data-binary @config/flows/acme-eu-passport-ial2.yaml | jq .
-
-# 3. Verificar la resolución
-curl -sS "https://${OG_API_HOST}/v1/flows:resolve?country=ES&document=PASAPORTE&tier=IAL2" \
-  -H "Authorization: Bearer ${OG_TENANT_TOKEN}" -H "x-api-key: ${OG_API_KEY}" | jq '{clave, version, hash_contenido}'
+# 2a. Para un solo inquilino: se publica junto con el alta (§5.2, --spec)
+# 2b. Para todos (metadata.tenant = GLOBAL): simular y luego aplicar con la huella
+python scripts/provision.py publish-global --spec flujo.json
+python scripts/provision.py publish-global --spec flujo.json \
+  --apply --plan "<huella>" --actor "<quién aplica>"
 ```
 
-**Errores frecuentes de validación:**
+Una especificación `GLOBAL` puede cambiar el flujo de otro inquilino que sigue funcionando: la simulación muestra cada cambio con el valor anterior y el nuevo, y confirmar la huella es aceptarlos. Lo que deje a alguien sin servicio siempre se bloquea. Publicada una versión, es inmutable.
 
-| Error | Causa | Solución |
-|---|---|---|
-| `CapabilityNotFound` | La capacidad o el rango de versión no resuelve | `GET /v1/capabilities` para ver las disponibles |
-| `CapabilityNotProvisioned` | El tenant no tiene proveedor configurado para esa capacidad | Complete el paso 5 del aprovisionamiento |
-| `CapabilityNotApplicable` | El proveedor no cubre el país o documento | Revise la aplicabilidad; recuerde que los procesadores de identidad gestionados cubren esencialmente EE. UU. |
-| `CyclicDependency` | El grafo tiene un ciclo | Revise las dependencias |
-| `ContractMismatch` | Una referencia apunta a un campo que la capacidad origen no produce | Revise el esquema de salida |
-| `IncompletePolicy` | La política de veredicto no cubre alguna combinación | Añada regla o `por_defecto` |
-| `ComplianceViolation: BO requires SEÑALES_SOLAMENTE` | `emisor_del_veredicto: MIDDLEWARE` con Bolivia en el alcance | Es correcto que falle: el art. 32(II) del Instructivo UIF prohíbe delegar la DDC |
-
-> **Decisión requerida: ¿despliegue directo o canario?**
->
-> **Recomendación: canario para toda especificación que afecte a tráfico existente.** Publique al 5 %, observe durante 24 h las métricas de reversión ([04](04-motor-de-composicion.md) §8.2), y promueva. Una desviación de la tasa de rechazo **en cualquier dirección** superior al 20 % es motivo de reversión: una caída brusca puede significar que un paso está devolviendo éxito por defecto.
+Toda llamada a la API salvo la de salud lleva, además del token, la clave de API del inquilino (`OG_API_KEY`, entregada por el operador) en la cabecera `x-api-key`.
 
 ## 8. Verificación de humo
 
@@ -697,7 +682,7 @@ export OG_TOKEN="${OG_TENANT_TOKEN}"
 
 # 1. Salud (sin autenticación)
 curl -sS "${OG_API}/v1/healthz" | jq .
-# {"status":"ok","version":"1.0.0","cell":"prd-eu"}
+# {"status":"ok"}
 
 # 2. Fail-closed: sin token debe dar 401
 curl -sS -o /dev/null -w '%{http_code}\n' "${OG_API}/v1/sessions"
