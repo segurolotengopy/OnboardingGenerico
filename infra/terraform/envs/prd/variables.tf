@@ -203,6 +203,12 @@ variable "gcp_documentai_location" {
   default     = "us"
 }
 
+variable "gcp_client_subjects" {
+  description = "Mapa del `sub` (identificador unico) de la cuenta de servicio de cada comercio a su tenant_id."
+  type        = map(string)
+  default     = {}
+}
+
 variable "gcp_services" {
   description = "Definicion de los servicios de Cloud Run. Recuerde la relacion obligatoria entre CPU y memoria y que la concurrencia alta rompe los supuestos de una sesion de ONNX."
   type = map(object({

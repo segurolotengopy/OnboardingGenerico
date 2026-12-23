@@ -422,6 +422,7 @@ module "gcp_data" {
   tenants                       = { for k, v in var.tenants : k => { tier = v.tier } }
   tenant_service_account_emails = module.gcp_identity[0].tenant_service_account_emails
   cmek_key_name                 = module.gcp_kms[0].platform_key_id
+  client_subjects               = var.gcp_client_subjects
 
   # Apagada por decision del titular (23/12/2026): lo purgado debe desaparecer
   # de inmediato, sin la ventana de 7 dias de la recuperacion a un punto en el tiempo.

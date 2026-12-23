@@ -266,6 +266,20 @@ def test_gcp_session_aggregate_is_not_indexed_and_only_idempotency_expires() -> 
     assert '{"expires_at": datetime.now(UTC)' in _read(_GCP_ADAPTERS / "persistence.py")
 
 
+def test_gcp_client_map_documents_are_the_ones_the_code_will_read() -> None:
+    """`config.get("google/clients/{sub}/tenant_id")`, con `/` convertido en `:`."""
+    document = _block(_gcp("data"), 'resource "google_firestore_document" "client_tenant"')
+    assert _attribute(document, "for_each") == "var.client_subjects"
+    assert _attribute(document, "database") == "google_firestore_database.shared.name"
+    assert _attribute(document, "collection") == '"platform_config"'
+    assert _attribute(document, "document_id") == '"google:clients:${each.key}:tenant_id"'
+    assert _attribute(document, "fields") == "jsonencode({ value = { stringValue = each.value } })"
+    assert "contains(keys(var.tenants), each.value)" in document
+    for env in _ENVS:
+        body = _env_module(env, "gcp_data")
+        assert _attribute(body, "client_subjects") == "var.gcp_client_subjects", env
+
+
 def test_gcp_buckets_have_soft_delete_disabled() -> None:
     main = _gcp("storage")
     values = [
