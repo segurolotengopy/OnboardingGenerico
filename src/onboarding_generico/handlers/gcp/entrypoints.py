@@ -146,6 +146,10 @@ def create_app() -> Any:
     # siendo diferida: el módulo se importa sin fastapi.
     globals()["Request"] = fastapi.Request
     container = get_container()
+    if container.settings.cloud_provider == "gcp":
+        # Sin emisor, audiencia o JWKS todo se negaría y `/healthz` seguiría respondiendo: el
+        # despliegue parecería sano. Se falla al arrancar.
+        get_token_verifier()
 
     @app.middleware("http")
     async def authorization_middleware(request: Any, call_next: Any) -> Any:

@@ -19,6 +19,7 @@ from onboarding_generico.application import StartSession, StartSessionCommand
 from onboarding_generico.container import Container, provision_demo_tenant
 from onboarding_generico.domain.enums import SessionState
 from onboarding_generico.domain.value_objects import SessionId, TenantId
+from onboarding_generico.errors import ConfigurationError
 from onboarding_generico.handlers.aws import lambda_handlers as aws
 from onboarding_generico.handlers.gcp import entrypoints as gcp
 
@@ -453,3 +454,24 @@ def test_gcp_the_host_header_does_not_change_the_permission(
     headers = {**_auth(tenant, "solo-alta"), "host": "x/artifacts?"}
     status, payload = _gcp("/v1/sessions", _CREATE_BODY, headers)
     assert status == 201, payload
+
+
+@pytest.mark.parametrize("missing", ["oidc_issuer", "oidc_audience", "oidc_jwks_uri"])
+def test_gcp_does_not_start_without_identity_configuration(
+    missing: str, container: Container
+) -> None:
+    values = {
+        "oidc_issuer": "https://accounts.google.com",
+        "oidc_audience": "onboarding-generico",
+        "oidc_jwks_uri": "https://www.googleapis.com/oauth2/v3/certs",
+        missing: "",
+    }
+    settings = replace(container.settings, cloud_provider="gcp", gcp_project="p", **values)
+    gcp.reset_container(replace(container, settings=settings))
+    with pytest.raises(ConfigurationError):
+        gcp.create_app()
+
+
+def test_gcp_in_memory_development_starts_without_identity_configuration() -> None:
+    gcp.reset_token_verifier(None)
+    assert gcp.create_app() is not None
