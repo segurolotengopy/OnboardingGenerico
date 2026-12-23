@@ -20,6 +20,7 @@ from onboarding_generico.adapters.gcp.persistence import (
 )
 from onboarding_generico.config import Settings
 from onboarding_generico.domain.enums import (
+    ArtifactSlot,
     Capability,
     DocumentType,
     EventType,
@@ -740,6 +741,33 @@ def test_seal_reports_a_generation_it_could_not_delete(gcs: _Gcs) -> None:
     gcs.bucket("docs").denied.update(gcs.bucket("docs").objects)
     with pytest.raises(OnboardingError):
         store.seal_upload(ACME, "a/uno")
+
+
+def test_deleting_a_slot_takes_every_generation_from_both_buckets(gcs: _Gcs) -> None:
+    store, sid = _store(), "1" * 32
+    store.put(ACME, f"sessions/{sid}/SELFIE", b"uno")
+    store.put(ACME, f"sessions/{sid}/SELFIE", b"dos")
+    store.put(ACME, f"sessions/{sid}/SELFIE-1a2b", b"tres")
+    store.put(ACME, f"sessions/{sid}/DOC_FRONT", b"foto")
+    # Un objeto de la ranura que hubiera quedado en el otro depósito también se borra.
+    gcs.bucket("docs").blob(f"tenants/acme/sessions/{sid}/SELFIE-viejo").upload_from_string(
+        b"x", content_type="image/jpeg"
+    )
+
+    deleted = store.delete_session_slot(ACME, SessionId(sid), ArtifactSlot.SELFIE)
+
+    assert deleted == 4
+    assert gcs.names("bio") == []
+    assert gcs.names("docs") == [f"tenants/acme/sessions/{sid}/DOC_FRONT"]
+
+
+def test_a_slot_with_an_object_that_cannot_be_deleted_is_an_error(gcs: _Gcs) -> None:
+    store, sid = _store(), "1" * 32
+    store.put(ACME, f"sessions/{sid}/SELFIE", b"uno")
+    gcs.bucket("bio").denied.update(gcs.bucket("bio").objects)
+
+    with pytest.raises(OnboardingError):
+        store.delete_session_slot(ACME, SessionId(sid), ArtifactSlot.SELFIE)
 
 
 def test_signed_urls_use_the_configured_signer_without_a_local_key(gcs: _Gcs) -> None:

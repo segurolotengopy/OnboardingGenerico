@@ -245,7 +245,6 @@ Pendiente y límites conocidos:
 - Registro del fin de la relación (§5.1) y techo sin aviso (§5.2): PR posterior. Automatizar el cierre de la baja queda para ese segundo PR, con estas condiciones: solo con el comercio inactivo, y un alta nueva del comercio debe anular la baja pendiente.
 - **Bloqueo antes de datos reales:** el ciclo de vida del almacén cuenta desde la carga, no desde el fin de la relación, así que puede borrar un documento antes de su plazo, aunque el valor de producción ya no sea menor que el mayor plazo de la tabla (3653 días). Un plazo propio más largo tampoco se refleja en el ciclo de vida.
 - Los ciclos de vida de documentos de `dev` (30 días) y `stg` (180) solo valen **sin datos reales**.
-- El adaptador de Google todavía no borra por ranura: ante un expediente retenido informa `failed` y no registra el borrado.
 - El barrido y la baja leen todos los expedientes retenidos y bloqueados del inquilino: el puerto no tiene cursor.
 
 ## 6. Mecanismos de purga

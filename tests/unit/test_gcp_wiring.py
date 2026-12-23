@@ -371,6 +371,9 @@ def test_a_document_only_onboarding_from_start_to_purge(
     # Con el plazo vigente, la baja conserva el expediente decidido y la clave del inquilino.
     withheld = gcp.purge_job({"tenant_id": "acme", "shred_tenant_key": True})
     assert withheld["key_withheld"] is True and withheld["key_shredded"] is False
+    assert withheld["failed"] == [] and [r["session_id"] for r in withheld["retained"]] == [
+        session_id
+    ]
     assert not container.keys.is_shredded(ACME)
 
     # Vencido el plazo desde el fin de la relación, repetir la baja destruye la clave.

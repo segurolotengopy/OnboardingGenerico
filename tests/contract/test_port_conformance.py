@@ -762,11 +762,17 @@ def test_review_the_queue_goes_by_priority_and_counts_by_state(review: HumanRevi
         _open(review, priority=-1)
 
 
-@pytest.fixture(params=["memoria", "s3"])
+@pytest.fixture(params=["memoria", "s3", "gcs"])
 def slot_storage(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> Any:
-    """Google todavía no implementa el borrado por ranura."""
+    """Los tres almacenes; los de nube, con dos depósitos."""
     if request.param == "memoria":
         return inmemory.InMemoryObjectStorage()
+    if request.param == "gcs":
+        gcs = _Gcs()
+        monkeypatch.setattr(gcp_persistence, "storage_client", lambda project: gcs)
+        return gcp_persistence.GcsObjectStorage(
+            Settings(artifact_bucket=DOCS, biometrics_bucket=BIO)
+        )
     fake = _FakeS3()
     monkeypatch.setattr(dynamo_persistence, "client", lambda service, region: fake)
     return dynamo_persistence.S3ObjectStorage(
