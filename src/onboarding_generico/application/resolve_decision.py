@@ -250,6 +250,8 @@ class ResolveDecision:
                 session.session_id,
                 reasons=decision.reason_codes,
                 priority=_priority(decision),
+                # Referencias, nunca binarios: sin ellas el revisor decide a ciegas.
+                artifacts=tuple(artifact.ref for artifact in session.artifacts),
             )
             review_case_id = case.case_id
             audit.append(

@@ -3084,3 +3084,21 @@ def test_turning_the_switch_off_reaches_a_match_that_had_already_passed(
     assert decision.state == str(SessionState.PENDING_REVIEW)
     assert decision.review_case_id is not None
     assert "FACE_PORTRAIT_UNCONFIRMED" in {r["code"] for r in decision.reasons}
+
+
+def test_the_reviewer_receives_the_images_of_the_session(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id)
+    _selfie_on_scripted_faces(container, tenant, upload, session_id, [_FAR])
+    _resolve(container, tenant, session_id)
+    container.authorization.grant(TEST_PRINCIPAL, tenant, ["review:read"])
+    case = HandleManualReview(container).assign_next(
+        AssignCaseCommand(tenant_id=tenant.value, reviewer="ana", principal=TEST_PRINCIPAL)
+    )
+    assert case is not None
+    stored = container.sessions.get(tenant, SessionId(session_id))
+    keys = {artifact.ref.key for artifact in stored.artifacts}
+    assert len(keys) == len(case.artifact_urls) == 3
+    assert all(any(key in url for url in case.artifact_urls) for key in keys)
