@@ -241,8 +241,8 @@ sequenceDiagram
     R->>T: 2. entrega los destinos al frontend
     T->>OBJ: 3. PUT directo de los artefactos
     Note over T,OBJ: Ningún binario atraviesa la API
-    R->>API: 4. POST .../artifacts:commit
-    API-->>R: 202 aceptado
+    R->>API: 4. POST .../artifacts (documento) y .../selfie
+    API-->>R: 200 resultado de los pasos
     API->>R: 5. webhook firmado con el veredicto
     R->>API: 6. GET .../decision (verificación por consulta)
 ```

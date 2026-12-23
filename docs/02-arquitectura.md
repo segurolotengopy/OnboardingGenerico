@@ -388,7 +388,7 @@ sequenceDiagram
 
     Note over R,OBJ: El titular carga artefactos directamente. Ningún binario atraviesa la API.
     R->>OBJ: PUT documento_frontal / documento_reverso / selfie
-    R->>API: POST /v1/sessions/{id}/artifacts:commit
+    R->>API: POST /v1/sessions/{id}/artifacts (object_key, sha256)
     API->>DB: registrar Artifact (hash, tamaño, tipo) + transición COLLECTING→PROCESSING
     API->>SG: SendTaskSuccess (token de espera de captura)
 

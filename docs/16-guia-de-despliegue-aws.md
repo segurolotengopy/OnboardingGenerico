@@ -728,10 +728,10 @@ curl -sS -X PUT "$UPLOAD_URL" \
   -o /dev/null -w 'upload: %{http_code}\n'
 
 # 6. Confirmar
-curl -sS -X POST "${OG_API}/v1/sessions/${SESSION_ID}/artifacts:commit" \
+curl -sS -X POST "${OG_API}/v1/sessions/${SESSION_ID}/artifacts" \
   -H "Authorization: Bearer ${OG_TOKEN}" \
   -H "Content-Type: application/json" \
-  -d '{"slot":"DOC_FRONT","sha256":"'"$(sha256sum tests/fixtures/passport_front.jpg | cut -d' ' -f1)"'"}' | jq .
+  -d '{"slot":"DOC_FRONT","object_key":"sessions/'"${SESSION_ID}"'/DOC_FRONT","sha256":"'"$(sha256sum tests/fixtures/passport_front.jpg | cut -d' ' -f1)"'"}' | jq .
 
 # 7. Seguir el estado
 watch -n 5 "curl -sS '${OG_API}/v1/sessions/${SESSION_ID}' \
