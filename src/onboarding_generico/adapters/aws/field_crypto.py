@@ -7,7 +7,7 @@ Los inquilinos del plan dedicado (`OG_DEDICATED_KEY_TENANTS`) usan su CMK
 (`alias/og-{env}-tenant-<tid>`); el resto, la de la plataforma (`OG_STORAGE_KMS_KEY_ARN`).
 Si falta la que corresponde, es un error: nunca se recurre a la otra. También lo es un
 `tier` dedicado fuera de la lista y una clave vigente envuelta con una CMK que no es la
-del plan actual: hay que rotarla.
+del plan actual: hay que rotarla. La clave de la plataforma nunca se programa para borrado.
 
 El material se cachea en proceso como máximo `KEY_CACHE_MAX_TTL_SECONDS`, por lo que la
 destrucción es efectiva en todas las instancias pasado ese plazo.
@@ -312,8 +312,15 @@ class KmsBranchKeyProvider(KeyProvider):
         return metadata
 
     def _dedicated_metadata(self, tenant_id: TenantId) -> Mapping[str, Any]:
-        """CMK del alias dedicado."""
-        return self._describe(self._dedicated_alias(tenant_id))
+        """CMK del alias dedicado; nunca puede ser la de la plataforma."""
+        platform = self._platform_key()
+        metadata = self._describe(self._dedicated_alias(tenant_id))
+        if metadata["Arn"] == platform:
+            raise ConfigurationError(
+                "el alias dedicado apunta a la clave de la plataforma",
+                tenant_id=tenant_id.value,
+            )
+        return metadata
 
     def _plan_key(self, tenant_id: TenantId) -> str:
         """ARN de la CMK que corresponde al plan actual del inquilino."""

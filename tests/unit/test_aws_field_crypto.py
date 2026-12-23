@@ -355,3 +355,17 @@ def test_a_key_wrapped_for_another_plan_asks_for_rotation(aws: _Aws) -> None:
     }
     with pytest.raises(ConfigurationError, match="rótela"):
         _provider().current_key(TENANT)  # y al revés, si vuelve al plan compartido
+
+
+@pytest.mark.parametrize("platform", [ARN, "arn:aws:kms:us-east-1:111122223333:alias/plataforma"])
+def test_the_platform_key_is_never_used_as_dedicated_nor_deleted(aws: _Aws, platform: str) -> None:
+    aws.aliases["arn:aws:kms:us-east-1:111122223333:alias/plataforma"] = ARN
+    aws.aliases["alias/og-dev-tenant-acme"] = ARN  # error de infraestructura
+    provider = _provider(dedicated_key_tenants=("acme",), storage_kms_key_arn=platform)
+    with pytest.raises(ConfigurationError, match="plataforma"):
+        provider.current_key(TENANT)
+    assert aws.items == {} and aws.calls == []
+    with pytest.raises(ConfigurationError, match="plataforma"):
+        provider.shred_tenant_key(TENANT)
+    assert aws.scheduled == []
+    assert aws.versions("acme") == ["DESTROYED"]  # los datos sí quedan ilegibles
