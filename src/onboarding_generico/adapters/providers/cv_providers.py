@@ -3,7 +3,8 @@
 **Notas de licencia — leerlas antes de desplegar.**
 
 - `fbieberly/document_warp` y `joellijo32/Document-Scanner-using-OpenCV` son
-  **MIT** y sirven como código de referencia para la rectificación.
+  **MIT** y sirven como código de referencia para la rectificación (hoy no se
+  rectifica: solo se mide la calidad).
   `YegorCherov/document-scanner` **no tiene licencia**: todos los derechos
   reservados, no se usa.
 - OpenCV se distribuye bajo **Apache-2.0** (versión 4.5.0 en adelante).
@@ -55,13 +56,17 @@ def _require(module_name: str, package_name: str, extra: str = EXTRA_CV) -> Any:
 
 
 class OpenCvAlignment(DocumentAlignmentPort):
-    """Rectificación de perspectiva y medida de calidad con OpenCV.
+    """Medida de calidad de captura con OpenCV, **sin enderezar** la imagen.
 
-    Mide tres cosas que el paso de calidad necesita: nitidez (varianza del
-    laplaciano), reflejo (proporción de píxeles saturados) y resolución
-    efectiva del documento **ya recortado**, que es la que importa; la
-    resolución de la foto completa no dice nada si el documento ocupa un
-    cuarto del encuadre.
+    No busca el documento ni corrige la perspectiva: devuelve la misma
+    referencia junto con la nitidez (varianza del laplaciano), el reflejo
+    (proporción de píxeles saturados) y la resolución (lado menor de la foto).
+    `detected=True` significa solo que la imagen se pudo leer. El encuadre se
+    mide por la resolución de la foto completa: no se sabe qué parte de ella
+    ocupa el documento.
+
+    Necesita el almacén para leer la imagen, porque el puerto entrega una
+    referencia y no los bytes.
     """
 
     __slots__ = ("_storage",)
@@ -86,31 +91,21 @@ class OpenCvAlignment(DocumentAlignmentPort):
         grey = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
         sharpness = float(cv2.Laplacian(grey, cv2.CV_64F).var())
         glare = float((grey > 245).sum()) / float(grey.size)
-
-        edges = cv2.Canny(cv2.GaussianBlur(grey, (5, 5), 0), 60, 180)
-        contours, _ = cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
-        quad = _largest_quadrilateral(cv2, contours)
-        if quad is None:
-            return AlignmentResult(
-                aligned=ref,
-                detected=False,
-                sharpness=_normalize_sharpness(sharpness),
-                glare=glare,
-                resolution_px=int(min(image.shape[:2])),
-                provider_id=self.PROVIDER_ID,
-            )
-
-        raise NotImplementedError(
-            "Falta decidir la relación de aspecto de destino de la rectificación. ISO/IEC 7810 "
-            "ID-1 (85,60 x 53,98 mm) sirve para la mayoría de las tarjetas, pero el pasaporte es "
-            "ID-3 y varios documentos LATAM no cumplen ninguno de los dos. Forzar ID-1 a un "
-            "documento que no lo es deforma el retrato y degrada la comparación facial, así que "
-            "la relación tiene que venir del catálogo por país y tipo de documento."
+        return AlignmentResult(
+            aligned=ref,
+            detected=True,
+            sharpness=_normalize_sharpness(sharpness),
+            glare=glare,
+            resolution_px=int(min(image.shape[:2])),
+            provider_id=self.PROVIDER_ID,
         )
 
 
 class InsightFaceMatch(FaceMatchPort):
     """Comparación facial 1:1 con InsightFace sobre ONNX Runtime.
+
+    **No apto para uso comercial** con los pesos `buffalo_l`: no debe elegirse
+    por defecto. En AWS se usa `RekognitionFaceMatch`.
 
     Umbrales de referencia (SP 800-63A-4, operación 1:1): FMR objetivo
     ≤ 1:10.000 y FNMR objetivo ≤ 1:100. El umbral de similitud se calibra por
@@ -274,21 +269,6 @@ class TesseractOcr(OcrPort):
             language=self._languages,
             warnings=("proveedor de último recurso: precisión inferior a la de los gestionados",),
         )
-
-
-def _largest_quadrilateral(cv2: Any, contours: Any) -> Any:
-    """Mayor contorno de cuatro vértices, candidato al borde del documento."""
-    best = None
-    best_area = 0.0
-    for contour in contours:
-        perimeter = cv2.arcLength(contour, True)
-        approx = cv2.approxPolyDP(contour, 0.02 * perimeter, True)
-        if len(approx) != 4:
-            continue
-        area = float(cv2.contourArea(approx))
-        if area > best_area:
-            best, best_area = approx, area
-    return best
 
 
 def _normalize_sharpness(laplacian_variance: float) -> float:
