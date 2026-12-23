@@ -1,20 +1,19 @@
 """Dobles de Cloud KMS y de transacciones de Firestore para las claves de campo.
 
 No deben ser más permisivos que el servicio: KMS exige el mismo nombre y dato autenticado, no
-descifra con versiones destruidas ni destruye dos veces; la transacción se reejecuta si otro
-escritor cambió datos antes de confirmar (más estricto que Firestore, que solo mira lo leído).
+descifra con versiones destruidas ni destruye dos veces. Las transacciones son las del doble
+común de Firestore.
 """
 
 from __future__ import annotations
 
-import copy
 import secrets
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import IntEnum
 from typing import Any
 
-from gcp_firestore_fake import Aborted, AlreadyExists, FakeFirestore, FakeTransaction
+from gcp_firestore_fake import FakeFirestore
 
 RING = "projects/p/locations/us-central1/keyRings/og-dev-keyring"
 
@@ -118,28 +117,11 @@ class FakeKms:
 
 
 class ContendedFirestore(FakeFirestore):
-    def __init__(self) -> None:
-        super().__init__()
-        #: Se ejecuta una vez, entre las lecturas y la confirmación de una transacción.
-        self.interleave: Callable[[], Any] | None = None
+    @property
+    def interleave(self) -> Callable[[], Any] | None:
+        """Se ejecuta una vez, entre las lecturas y la confirmación de una transacción."""
+        return self.before_commit
 
-    def run(self, fn: Callable[[Any], None], tx: FakeTransaction) -> None:
-        for _ in range(5):
-            self.runs += 1
-            tx.writes = []
-            tx.created = set()
-            seen = copy.deepcopy(self.docs)
-            fn(tx)
-            if self.interleave is not None:
-                hook, self.interleave = self.interleave, None
-                hook()
-            if self.always_abort or (tx.writes and self.docs != seen):
-                continue
-            if any(path in self.docs for path in tx.created):
-                raise AlreadyExists("create sobre un documento existente")
-            for ref, data in tx.writes:
-                self.docs[ref.path] = copy.deepcopy(data)
-            return
-        error = ValueError("exceeded 5 attempts")
-        error.__cause__ = Aborted()
-        raise error
+    @interleave.setter
+    def interleave(self, hook: Callable[[], Any] | None) -> None:
+        self.before_commit = hook
