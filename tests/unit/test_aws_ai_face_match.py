@@ -216,7 +216,6 @@ def test_a_malformed_response_breaks_the_contract(
 @pytest.mark.parametrize(
     ("failure", "expected"),
     [
-        (_ServiceError("InvalidParameterException"), ProviderUnavailableError),
         (_ServiceError("InternalServerError"), ProviderUnavailableError),
         (_ServiceError("InvalidS3ObjectException"), ProviderUnavailableError),
         (RuntimeError("sin red"), ProviderUnavailableError),
@@ -230,6 +229,15 @@ def test_service_errors(
     _install(monkeypatch, failure)
     with pytest.raises(expected):
         _compare()
+
+
+def test_an_invalid_parameter_reports_no_faces_and_never_matches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install(monkeypatch, _ServiceError("InvalidParameterException"))
+    result = _compare()
+    assert result.matched is False and result.partial_match is False
+    assert result.similarity == 0.0 and result.target_faces == ()
 
 
 def test_another_tenants_object_is_rejected_before_calling(monkeypatch: pytest.MonkeyPatch) -> None:
