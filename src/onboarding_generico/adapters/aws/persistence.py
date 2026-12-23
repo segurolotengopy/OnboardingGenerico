@@ -1034,6 +1034,9 @@ class S3ObjectStorage(ObjectStorage):
             "ContentType": content_type,
             "ServerSideEncryption": "aws:kms",
             "SSEKMSKeyId": self._kms_key_arn(),
+            # Una sola escritura: una segunda carga a la misma clave recibe 412. La cabecera
+            # queda firmada, así que el cliente no puede omitirla.
+            "IfNoneMatch": "*",
         }
         url: str = client("s3", self._settings.region).generate_presigned_url(
             "put_object", Params=params, ExpiresIn=ttl_seconds

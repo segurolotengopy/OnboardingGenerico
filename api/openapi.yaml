@@ -543,7 +543,14 @@ components:
             required: [slot, url, max_bytes, mime_types, expires_in_seconds]
             properties:
               slot: { $ref: '#/components/schemas/ArtifactSlot' }
-              url: { type: string, description: Destino de carga directa al almacenamiento de objetos. }
+              url:
+                type: string
+                description: >-
+                  Destino de carga directa al almacenamiento de objetos (`PUT`), de una sola
+                  escritura: una segunda carga a la misma clave se rechaza con 412. Además de
+                  `Content-Type`, el cliente debe enviar la condición firmada en la URL:
+                  `If-None-Match: *` junto con las cabeceras de cifrado SSE-KMS en AWS, o
+                  `x-goog-if-generation-match: 0` en Google.
               max_bytes: { type: integer }
               mime_types: { type: array, items: { type: string } }
               expires_in_seconds: { type: integer }

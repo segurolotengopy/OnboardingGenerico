@@ -656,6 +656,8 @@ class GcsObjectStorage(ObjectStorage):
                 expiration=timedelta(seconds=ttl_seconds),
                 method="PUT",
                 content_type=content_type,
+                # Una sola escritura (generación 0: el objeto no existe). Queda firmada.
+                headers={"x-goog-if-generation-match": "0"},
             )
         )
         return url

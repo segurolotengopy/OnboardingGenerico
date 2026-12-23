@@ -28,7 +28,7 @@ dependencies = []
 
 [project.optional-dependencies]
 aws = [
-  "boto3>=1.34",
+  "boto3>=1.35.2",
   # NOTA: aqui figuraba "aws-database-encryption-sdk>=3.1", un paquete que NO
   # existe en PyPI con ese nombre. No hay paquete de Python utilizable del
   # DB-ESDK: el cifrado de campos es propio (AES-256-GCM, ver

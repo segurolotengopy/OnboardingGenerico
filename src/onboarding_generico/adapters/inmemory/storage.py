@@ -22,7 +22,13 @@ from dataclasses import dataclass
 from typing import Any
 
 from ...domain.value_objects import ObjectRef, TenantId
-from ...errors import IntegrityError, ObjectNotFoundError, TenantIsolationError
+from ...errors import (
+    AuthorizationError,
+    ConcurrencyError,
+    IntegrityError,
+    ObjectNotFoundError,
+    TenantIsolationError,
+)
 from ...ports.object_storage import ObjectStorage
 
 SCHEME: str = "mem"
@@ -177,6 +183,21 @@ class InMemoryObjectStorage(ObjectStorage):
         return len(targets)
 
     # -- Utilidades de prueba ---------------------------------------------
+
+    def upload_presigned(self, url: str, data: bytes) -> None:
+        """Carga de cliente con una URL prefirmada: una sola escritura por clave."""
+        key = self.resolve_presigned(url)
+        if key is None or "&op=put" not in url:
+            raise AuthorizationError("la URL prefirmada de carga no es válida o venció")
+        with self._lock:
+            if key in self._objects:
+                raise ConcurrencyError("ya existe un objeto en esa clave", key=key)
+            self._objects[key] = _StoredObject(
+                data=bytes(data),
+                content_type=url.split("&ct=", 1)[1].split("&", 1)[0],
+                metadata={},
+                sha256=hashlib.sha256(data).hexdigest(),
+            )
 
     def resolve_presigned(self, url: str) -> str | None:
         """Valida una URL prefirmada emulada y devuelve la clave, o `None`."""

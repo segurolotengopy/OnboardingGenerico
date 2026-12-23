@@ -718,6 +718,9 @@ UPLOAD_URL=$(echo "$SESSION" | jq -r '.upload_targets[] | select(.slot=="DOC_FRO
 curl -sS -X PUT "$UPLOAD_URL" \
   --upload-file tests/fixtures/passport_front.jpg \
   -H "Content-Type: image/jpeg" \
+  -H "If-None-Match: *" \
+  -H "x-amz-server-side-encryption: aws:kms" \
+  -H "x-amz-server-side-encryption-aws-kms-key-id: ${OG_STORAGE_KMS_KEY_ARN}" \
   -o /dev/null -w 'upload: %{http_code}\n'
 
 # 6. Confirmar
