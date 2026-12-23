@@ -144,6 +144,21 @@ class ProvisioningChangeSet:
     actor: str
     plan_hash: str
     changes: tuple[ProvisioningChange, ...]
+    #: Motivo del operador para escribir aunque el último registro no verifique.
+    acknowledged_break: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class HistoryReport:
+    """Resultado de verificar el registro de cambios completo."""
+
+    destination: str
+    revision: int
+    records: int
+    #: Rupturas que un operador aceptó, con su motivo.
+    acknowledged: tuple[str, ...] = ()
+    #: Lo que no verifica y nadie reconoció.
+    problems: tuple[str, ...] = ()
 
 
 class ProvisioningRepository(abc.ABC):
@@ -161,7 +176,14 @@ class ProvisioningRepository(abc.ABC):
         anterior no coincide. Lo propio del inquilino se activa todo o nada; las filas de
         catálogo pueden quedar escritas si se corta, y repetir la operación la completa.
         Nunca borra.
+
+        Antes de escribir comprueba el último registro de cambios y, si no verifica, lanza
+        `IntegrityError` salvo que `changes.acknowledged_break` traiga el motivo.
         """
+
+    @abc.abstractmethod
+    def verify_history(self) -> HistoryReport:
+        """Verifica el registro de cambios completo. No escribe."""
 
 
 __all__ = [
@@ -169,6 +191,7 @@ __all__ = [
     "CoverageChange",
     "CoverageRow",
     "GrantChange",
+    "HistoryReport",
     "ProviderBinding",
     "ProvisioningChange",
     "ProvisioningChangeSet",

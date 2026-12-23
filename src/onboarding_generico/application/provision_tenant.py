@@ -59,6 +59,7 @@ from .provisioning_impact import (
 ACCESS_WARNING = "ATENCIÓN: "
 #: Prefijo de los incumplimientos de la regla de Bolivia que ya existían antes del plan.
 DELEGATION_WARNING = "ATENCIÓN Bolivia: "
+_MAX_REASON = 500
 _PROVIDER_TOKEN = re.compile(r"[A-Za-z0-9_.\-]{1,64}")
 _COUNTRY = re.compile(r"[A-Z]{2}|\*")
 _DOCUMENT_TYPES = frozenset(str(member) for member in DocumentType) | {"*"}
@@ -267,9 +268,22 @@ class ApplyProvisioningPlan:
     def __init__(self, repository: ProvisioningRepository) -> None:
         self._repository = repository
 
-    def execute(self, plan: ProvisioningPlan, *, confirmed_hash: str, actor: str) -> int:
+    def execute(
+        self,
+        plan: ProvisioningPlan,
+        *,
+        confirmed_hash: str,
+        actor: str,
+        acknowledge_chain_break: str | None = None,
+    ) -> int:
         if not actor.strip():
             raise ValidationError("falta quién aplica el cambio", field="actor")
+        reason = (acknowledge_chain_break or "").strip()
+        if acknowledge_chain_break is not None and not 0 < len(reason) <= _MAX_REASON:
+            raise ValidationError(
+                f"el motivo exige entre 1 y {_MAX_REASON} caracteres",
+                field="acknowledge_chain_break",
+            )
         if confirmed_hash != plan.plan_hash:
             raise ConcurrencyError("la huella no coincide con el plan actual: vuelva a simular")
         if not plan.accepted:
@@ -277,7 +291,12 @@ class ApplyProvisioningPlan:
         if not plan.changes:
             return plan.revision
         return self._repository.apply(
-            ProvisioningChangeSet(actor=actor, plan_hash=plan.plan_hash, changes=plan.changes),
+            ProvisioningChangeSet(
+                actor=actor,
+                plan_hash=plan.plan_hash,
+                changes=plan.changes,
+                acknowledged_break=reason,
+            ),
             expected_revision=plan.revision,
         )
 

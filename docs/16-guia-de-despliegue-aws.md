@@ -524,7 +524,7 @@ python scripts/provision.py onboard --request alta.json --spec flujo.json \
 
 Códigos de salida: 0 correcto, 1 bloqueado, 2 entrada inválida, 3 error de AWS.
 
-La salida y la huella incluyen el destino (nube, región y tabla), de modo que una huella de `dev` no sirve en `prd`. Sin `OG_CLOUD_PROVIDER`, `--apply` se niega a ejecutar. `--actor` es declarativo: la identidad real es la del rol que ejecuta, que queda en CloudTrail. Antes de escribir se verifica la cadena del registro de cambios.
+La salida y la huella incluyen el destino (nube, región y tabla), de modo que una huella de `dev` no sirve en `prd`. Sin `OG_CLOUD_PROVIDER`, `--apply` se niega a ejecutar. `--actor` es declarativo: la identidad real es la del rol que ejecuta, que queda en CloudTrail. Antes de escribir se verifica el último registro de cambios. La cadena completa se comprueba con `python scripts/provision.py verify-chain` (código 1 si algo no verifica). Si la aplicación se rechaza por el último registro, siga el procedimiento del [ADR-0020](adr/0020-alta-de-inquilinos-como-operacion-del-paquete.md) antes de usar `--acknowledge-chain-break "<motivo>"`.
 
 - **Bloquea** solo lo que empeora: una sesión que deja de poder crearse, una ambigüedad nueva, capacidades faltantes adicionales, un cliente ajeno o ausente del mapa, o una especificación pedida que no sería ejecutable.
 - **Nunca** borra, ni reactiva un inquilino o un proveedor sin `--reactivate` o `--reactivate-provider`.

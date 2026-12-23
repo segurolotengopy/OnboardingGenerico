@@ -446,7 +446,11 @@ def test_provisioning_port_exposes_no_dynamodb_primitives() -> None:
         name: sorted(inspect.signature(getattr(ProvisioningRepository, name)).parameters)
         for name in ProvisioningRepository.__abstractmethods__
     }
-    assert surface == {"snapshot": ["self"], "apply": ["changes", "expected_revision", "self"]}
+    assert surface == {
+        "snapshot": ["self"],
+        "apply": ["changes", "expected_revision", "self"],
+        "verify_history": ["self"],
+    }
 
 
 def test_field_policy_forbids_pii_in_index_keys() -> None:

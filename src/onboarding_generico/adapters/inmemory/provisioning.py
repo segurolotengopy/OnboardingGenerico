@@ -9,12 +9,13 @@ from dataclasses import replace
 from typing import Any
 
 from ...domain.value_objects import TenantId
-from ...errors import ConcurrencyError
+from ...errors import ConcurrencyError, ValidationError
 from ...ports.provisioning import (
     BindingChange,
     CoverageChange,
     CoverageRow,
     GrantChange,
+    HistoryReport,
     ProvisioningChange,
     ProvisioningChangeSet,
     ProvisioningRepository,
@@ -64,7 +65,17 @@ class InMemoryProvisioningRepository(ProvisioningRepository):
                 destination="inmemory",
             )
 
+    def verify_history(self) -> HistoryReport:
+        """En memoria no hay nada que alterar por fuera: solo se cuentan los cambios."""
+        with self._lock:
+            return HistoryReport("inmemory", self._revision, len(self.log))
+
     def apply(self, changes: ProvisioningChangeSet, *, expected_revision: int) -> int:
+        if changes.acknowledged_break:
+            raise ValidationError(
+                "no hay ninguna ruptura del registro que reconocer",
+                field="acknowledge_chain_break",
+            )
         with self._lock:
             if self._revision != expected_revision:
                 raise ConcurrencyError("la revisión cambió: vuelva a simular")

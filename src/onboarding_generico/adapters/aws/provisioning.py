@@ -33,6 +33,7 @@ from ...ports.provisioning import (
     CoverageChange,
     CoverageRow,
     GrantChange,
+    HistoryReport,
     ProviderBinding,
     ProvisioningChange,
     ProvisioningChangeSet,
@@ -124,7 +125,7 @@ class DynamoDbProvisioningRepository(ProvisioningRepository):
             coverage=coverage,
             specs=specs,
             client_tenants=clients,
-            destination=f"aws:{self._settings.region}:{self._settings.resource_name('core')}",
+            destination=self._destination(),
         )
 
     def _tenant(self, tenant_id: TenantId, registered: bool) -> TenantRecord:
@@ -199,7 +200,19 @@ class DynamoDbProvisioningRepository(ProvisioningRepository):
         revision, previous_hash = self._revision()
         if revision != expected_revision:
             raise ConcurrencyError("la revisión cambió: vuelva a simular")
-        self._verify_chain(revision, previous_hash)
+        following, broken = self._check_last_record(revision, previous_hash)
+        acknowledged = changes.acknowledged_break
+        if broken is not None and not acknowledged:
+            raise IntegrityError(
+                "el último registro de cambios no coincide con la revisión: no se escribió nada. "
+                "Revise con 'verify-chain' quién modificó PLATFORM#PROVISIONING; para continuar "
+                "de todos modos, use --acknowledge-chain-break con el motivo"
+            )
+        if broken is None and acknowledged:
+            raise ValidationError(
+                "no hay ninguna ruptura del registro que reconocer",
+                field="acknowledge_chain_break",
+            )
         coverage = [c for c in changes.changes if isinstance(c, CoverageChange)]
         rest = [c for c in changes.changes if not isinstance(c, CoverageChange)]
         # Todo se valida antes de la primera escritura.
@@ -224,36 +237,84 @@ class DynamoDbProvisioningRepository(ProvisioningRepository):
         if final:
             batches.append(final)
         for batch in batches:
-            previous_hash = self._commit(batch, changes, revision, previous_hash)
-            revision += 1
+            previous_hash = self._commit(
+                batch, changes, revision, previous_hash, following=following, broken=broken
+            )
+            revision, following, broken = following, following + 1, None
         return revision
 
-    def _verify_chain(self, revision: int, head: str) -> None:
-        """Todo el registro, desde el primer cambio, tiene que encadenar hasta la revisión.
+    def _destination(self) -> str:
+        return f"aws:{self._settings.region}:{self._settings.resource_name('core')}"
 
-        Detecta un registro alterado, borrado o añadido por fuera. No detecta que alguien con
-        permiso de escritura reescriba la cadena entera y la revisión.
+    def _check_last_record(self, revision: int, head: str) -> tuple[int, dict[str, str] | None]:
+        """Número del registro siguiente y, si el último no verifica, en qué no coincide.
+
+        Lee un solo registro, de modo que el costo no crece con el historial. La cadena completa la
+        recorre `verify_history`.
         """
-        records = self._query("core", _CONTROL, "CHANGE#")
-        previous = ""
-        intact = len(records) == revision
-        for number, stored in enumerate(records, start=1):
-            body = {name: value for name, value in stored.items() if name != "change_hash"}
-            body["revision"] = int(body.get("revision", 0))
-            intact = (
-                intact
-                and stored.get("SK") == f"CHANGE#{number:010d}"
-                and body.get("previous_hash") == previous
-                and stored.get("change_hash") == _digest(body)
-            )
-            previous = str(stored.get("change_hash", ""))
-        if intact and previous == head:
-            return
+        records = self._records(last_only=True)
+        if not records:
+            if revision == 0:
+                return 1, None
+            return revision + 1, {"expected_hash": head, "found_hash": ""}
+        last = records[0]
+        number = _number(last)
+        found = str(last.get("change_hash", ""))
+        if (
+            number == revision
+            and _sound(last)
+            and int(last.get("revision", 0)) == revision
+            and found == head
+        ):
+            return revision + 1, None
         if self._revision()[0] != revision:
             raise ConcurrencyError("otro cambio se aplicó a la vez: vuelva a simular")
-        raise IntegrityError(
-            "el registro de cambios no verifica su cadena de hash: no se escribió nada; "
-            "investigue quién modificó PLATFORM#PROVISIONING antes de continuar"
+        # El número siguiente salta los registros añadidos por fuera: no se sobrescribe ninguno.
+        return max(revision, number) + 1, {"expected_hash": head, "found_hash": found}
+
+    def _records(self, *, last_only: bool = False) -> list[Mapping[str, Any]]:
+        if not last_only:
+            return self._query("core", _CONTROL, "CHANGE#")
+        response = self._table("core").query(
+            KeyConditionExpression="PK = :pk AND begins_with(SK, :prefix)",
+            ExpressionAttributeValues={":pk": _CONTROL, ":prefix": "CHANGE#"},
+            ScanIndexForward=False,
+            Limit=1,
+            ConsistentRead=True,
+        )
+        return list(response.get("Items", []))
+
+    def verify_history(self) -> HistoryReport:
+        """Recorre todo el registro desde el primer cambio. No escribe.
+
+        Detecta un registro alterado, borrado o añadido por fuera. No detecta que alguien con
+        permiso de escritura reescriba la cadena entera y la revisión, ni que borre los últimos
+        registros y devuelva el ítem de revisión a uno anterior.
+        """
+        revision, head = self._revision()
+        records = self._records()
+        problems: list[str] = []
+        acknowledged: list[str] = []
+        previous, expected = "", 1
+        for stored in records:
+            sort_key = str(stored.get("SK", ""))
+            number = _number(stored)
+            if not _sound(stored) or int(stored.get("revision", 0)) != number:
+                problems.append(f"{sort_key}: el contenido no coincide con su hash")
+            if "chain_break" in stored:
+                reason = json.loads(str(stored["chain_break"])).get("reason", "")
+                acknowledged.append(f"{sort_key}: {reason}")
+            elif number != expected or stored.get("previous_hash") != previous:
+                problems.append(f"{sort_key}: no encadena con el registro anterior")
+            previous, expected = str(stored.get("change_hash", "")), number + 1
+        if revision != expected - 1 or head != previous:
+            problems.append("el ítem de revisión no coincide con el último registro")
+        return HistoryReport(
+            destination=self._destination(),
+            revision=revision,
+            records=len(records),
+            acknowledged=tuple(acknowledged),
+            problems=tuple(problems),
         )
 
     def _commit(
@@ -262,8 +323,10 @@ class DynamoDbProvisioningRepository(ProvisioningRepository):
         changes: ProvisioningChangeSet,
         revision: int,
         previous_hash: str,
+        *,
+        following: int,
+        broken: Mapping[str, str] | None,
     ) -> str:
-        following = revision + 1
         record: dict[str, Any] = {
             "PK": _CONTROL,
             "SK": f"CHANGE#{following:010d}",
@@ -275,6 +338,10 @@ class DynamoDbProvisioningRepository(ProvisioningRepository):
             "occurred_at": datetime.now(UTC).isoformat(),
             "changes": json.dumps([_summary(change) for change, _ in batch], sort_keys=True),
         }
+        if broken is not None:
+            record["chain_break"] = json.dumps(
+                {"reason": changes.acknowledged_break, **broken}, sort_keys=True
+            )
         change_hash = _digest(record)
         guard: dict[str, Any] = (
             {"ConditionExpression": "attribute_not_exists(SK)"}
@@ -396,6 +463,21 @@ def _digest(record: Mapping[str, Any]) -> str:
     """Hash de un registro de cambio sin su propio `change_hash`."""
     encoded = json.dumps(dict(record), sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _number(record: Mapping[str, Any]) -> int:
+    """Número de un `CHANGE#`; 0 si la clave no tiene esa forma."""
+    sort_key = str(record.get("SK", ""))
+    number = sort_key.removeprefix("CHANGE#")
+    well_formed = len(number) == 10 and number.isascii() and number.isdigit()
+    return int(number) if well_formed else 0
+
+
+def _sound(record: Mapping[str, Any]) -> bool:
+    """El registro coincide con su propio hash."""
+    body = {name: value for name, value in record.items() if name != "change_hash"}
+    body["revision"] = int(body.get("revision", 0))
+    return record.get("change_hash") == _digest(body)
 
 
 def _absent() -> dict[str, Any]:

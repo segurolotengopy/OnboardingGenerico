@@ -88,6 +88,13 @@ def _parser() -> argparse.ArgumentParser:
         help="Solo para pruebas: permite --apply sobre el adaptador en memoria.",
     )
 
+    common.add_argument(
+        "--acknowledge-chain-break",
+        metavar="MOTIVO",
+        help="Aplica aunque el último registro de cambios no verifique; el motivo queda escrito. "
+        "No incluya datos personales.",
+    )
+
     parser = argparse.ArgumentParser(
         description="Alta de inquilinos y publicación de especificaciones globales."
     )
@@ -111,6 +118,7 @@ def _parser() -> argparse.ArgumentParser:
         "publish-global", parents=[common], help="Publica una especificación GLOBAL."
     )
     publish.add_argument("--spec", required=True, type=Path)
+    commands.add_parser("verify-chain", help="Verifica el registro de cambios completo. Solo lee.")
     return parser
 
 
@@ -266,7 +274,31 @@ def render(plan: ProvisioningPlan) -> str:
     return "\n".join(lines)
 
 
+def _verify(repository: ProvisioningRepository) -> int:
+    report = repository.verify_history()
+    print(f"Destino: {report.destination}")
+    print(f"Revisión: {report.revision}. Registros: {report.records}.")
+    for title, body in (
+        ("Rupturas reconocidas", report.acknowledged),
+        ("Problemas", report.problems),
+    ):
+        if body:
+            print(f"\n{title}")
+            for line in body:
+                print(f"  {line}")
+    if report.problems:
+        return BLOCKED
+    print("\nEl registro de cambios verifica.")
+    return OK
+
+
 def _run(args: argparse.Namespace) -> int:
+    if args.command == "verify-chain":
+        return _verify(build_provisioning(load_settings()))
+    if args.acknowledge_chain_break is not None and not args.apply:
+        raise ValidationError(
+            "--acknowledge-chain-break solo se usa con --apply", field="acknowledge_chain_break"
+        )
     if args.apply and not (args.plan and args.actor):
         raise ValidationError("--apply exige --plan y --actor", field="apply")
     settings = load_settings()
@@ -286,7 +318,10 @@ def _run(args: argparse.Namespace) -> int:
         print("\nSimulación: no se escribió nada. Para aplicar: --apply --plan <huella> --actor")
         return OK
     revision = ApplyProvisioningPlan(repository).execute(
-        plan, confirmed_hash=args.plan, actor=args.actor
+        plan,
+        confirmed_hash=args.plan,
+        actor=args.actor,
+        acknowledge_chain_break=args.acknowledge_chain_break,
     )
     print(f"\nAplicado. Revisión: {revision}")
     if any(isinstance(change, SpecPublication) for change in plan.changes):

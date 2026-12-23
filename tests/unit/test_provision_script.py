@@ -138,3 +138,12 @@ def test_unknown_stored_fields_are_named_but_never_printed(
     script.main(onboard)
     captured = capsys.readouterr()
     assert "valor-que-no-se-muestra" not in captured.out + captured.err
+
+
+def test_verify_chain_only_reads_and_the_acknowledgement_needs_apply(
+    script: ModuleType, repository: Any, onboard: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert script.main(["verify-chain"]) == 0
+    assert "El registro de cambios verifica." in capsys.readouterr().out
+    assert repository.log == []
+    assert script.main([*onboard, "--acknowledge-chain-break", "motivo"]) == 2

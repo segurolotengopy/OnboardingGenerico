@@ -58,7 +58,10 @@ Se fija además:
 
 - **Directorio de inquilinos** (`PLATFORM#TENANTS` / `TENANT#<id>`), escrito en la misma transacción que la configuración. La foto lo une con el mapa cliente→inquilino y con los ámbitos de las especificaciones publicadas.
 - **Revisión** (`PLATFORM#PROVISIONING` / `REVISION`): cada transacción exige la revisión leída y la incrementa.
-- **Registro de cambios encadenado** (`CHANGE#<revisión>`), solo de agregado, con el actor declarado, la huella del plan, los valores anteriores y nuevos de la configuración no secreta y el hash del cambio anterior. Antes de escribir se verifica la cadena completa. El actor (`declared_actor`) es declarativo: la identidad real es la del rol que ejecuta, que queda en CloudTrail.
+- **Registro de cambios encadenado** (`CHANGE#<revisión>`), solo de agregado, con el actor declarado, la huella del plan, los valores anteriores y nuevos de la configuración no secreta y el hash del cambio anterior. El actor (`declared_actor`) es declarativo: la identidad real es la del rol que ejecuta, que queda en CloudTrail.
+- **Verificación al aplicar, de costo constante:** el ítem de revisión guarda el hash del último registro; antes de escribir se lee solo el último `CHANGE#` y se comprueba que coincide con su propio hash, con ese hash y con la revisión. Si no coincide, no se escribe.
+- **Verificación completa** (`provision.py verify-chain`, solo lectura): recorre toda la cadena. Detecta un registro alterado, borrado o añadido por fuera, incluido uno antiguo que la verificación al aplicar no mira. **No detecta** una reescritura total de la cadena y la revisión, ni el borrado de los últimos registros con el ítem de revisión devuelto a uno anterior.
+- **Procedimiento ante una ruptura:** ejecutar `verify-chain`; averiguar en CloudTrail quién modificó `PLATFORM#PROVISIONING`; revisar en la simulación que el estado guardado sea el esperado; y solo entonces aplicar con `--acknowledge-chain-break "<motivo>"` (sin datos personales). El registro nuevo guarda el motivo, el hash que se esperaba y el que se encontró, sin sobrescribir ningún registro; `verify-chain` lo lista como ruptura reconocida. Lo dañado antes sigue informándose.
 - **Alcance de la negación de Terraform:** `META` y `GRANT#` viven bajo la partición del inquilino (`TENANT#<tid>`), fuera de la negación de escritura de plataforma (`PLATFORM#*` y `SPEC#*`). Que la API no pueda escribirlos depende de las políticas acotadas por inquilino, no de esa negación.
 - **Simulación previa:** el plan compara la resolución de todos los inquilinos antes y después y solo bloquea lo que empeora. Escribir exige confirmar la huella del plan.
 - **Ámbitos separados:** el alta publica en el ámbito del inquilino; publicar `GLOBAL` es una operación aparte.
@@ -75,7 +78,8 @@ No cubre: la creación de clientes de identidad, claves de API, planes de uso ni
 ### Negativas
 
 - El operador del aprovisionamiento puede leer la configuración de todos los inquilinos.
-- La cadena no detecta que alguien con permiso de escritura la reescriba entera junto con la revisión.
+- La cadena no detecta una reescritura total ni el borrado de los últimos registros con ajuste de la revisión.
+- Una alteración de un registro antiguo solo se ve al ejecutar `verify-chain`.
 - Los métodos de aprovisionamiento de los adaptadores que no pasan por este puerto no incrementan la revisión.
 - La foto completa crece con el número de inquilinos.
 

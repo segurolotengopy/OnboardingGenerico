@@ -40,6 +40,7 @@ from onboarding_generico.ports.provisioning import (
     BindingChange,
     CoverageChange,
     GrantChange,
+    HistoryReport,
     ProvisioningChangeSet,
     ProvisioningRepository,
     ProvisioningSnapshot,
@@ -52,6 +53,9 @@ CLIENTS = {"req": "acme", "rev": "acme", "ajeno": "globex"}
 
 
 class _Stub(ProvisioningRepository):
+    def verify_history(self) -> HistoryReport:
+        return HistoryReport("stub", 0, 0)
+
     def __init__(self, state: ProvisioningSnapshot) -> None:
         self.state = state
         self.applied: list[tuple[ProvisioningChangeSet, int]] = []

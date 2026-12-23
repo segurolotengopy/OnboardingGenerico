@@ -73,6 +73,10 @@ class _Table:
             for key in self.items
             if key[0] == values[":pk"] and key[1].startswith(values.get(":prefix", ""))
         )
+        if not kw.get("ScanIndexForward", True):
+            keys.reverse()
+        if "Limit" in kw:
+            keys = keys[: kw["Limit"]]
         if "ExclusiveStartKey" in kw:
             keys = [k for k in keys if k > tuple(kw["ExclusiveStartKey"])]
         response: dict[str, Any] = {"Items": [copy.deepcopy(self.items[k]) for k in keys[:2]]}

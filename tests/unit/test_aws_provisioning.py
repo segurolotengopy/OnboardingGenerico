@@ -170,23 +170,81 @@ def test_the_record_keeps_the_values_that_changed(aws: Aws) -> None:
     assert entry["after"]["thresholds"]["liveness_min"] == 0.5
 
 
-@pytest.mark.parametrize("tamper", ["first", "deleted", "appended", "head"])
-def test_a_broken_chain_stops_the_next_change(aws: Aws, tamper: str) -> None:
+_FIRST = ("PLATFORM#PROVISIONING", "CHANGE#0000000001")
+_HEAD = ("PLATFORM#PROVISIONING", "REVISION")
+
+
+def _tamper(aws: Aws, how: str) -> None:
+    table = aws.tables["og-dev-core"]
+    last = max(key for key in table if key[1].startswith("CHANGE#"))
+    if how == "last":
+        table[last]["declared_actor"] = "otro"
+    elif how == "deleted":
+        del table[last]
+    elif how == "appended":
+        added = {**table[last], "SK": "CHANGE#0000000099"}
+        table["PLATFORM#PROVISIONING", "CHANGE#0000000099"] = added
+    elif how == "head":
+        table[_HEAD]["change_hash"] = "0" * 64
+    else:
+        table[_FIRST]["declared_actor"] = "otro"
+
+
+def _apply_next(acknowledge: str | None = None) -> int:
+    repository = _repository()
+    plan = PlanTenantOnboarding(repository).execute(_command("initech"))
+    assert plan.accepted, plan.blockers
+    return ApplyProvisioningPlan(repository).execute(
+        plan, confirmed_hash=plan.plan_hash, actor="op", acknowledge_chain_break=acknowledge
+    )
+
+
+@pytest.mark.parametrize("how", ["last", "deleted", "appended", "head"])
+def test_a_broken_last_record_stops_the_next_change(aws: Aws, how: str) -> None:
     _onboard("acme")
     _onboard("globex")
-    table = aws.tables["og-dev-core"]
-    first = ("PLATFORM#PROVISIONING", "CHANGE#0000000001")
-    if tamper == "first":
-        table[first]["declared_actor"] = "otro"
-    elif tamper == "deleted":
-        del table[first]
-    elif tamper == "appended":
-        table["PLATFORM#PROVISIONING", "CHANGE#9999999999"] = dict(table[first])
-    else:
-        table["PLATFORM#PROVISIONING", "REVISION"]["change_hash"] = "0" * 64
+    _tamper(aws, how)
     writes = aws.writes
     with pytest.raises(IntegrityError):
-        _onboard("initech")
+        _apply_next()
+    assert aws.writes == writes
+    assert _repository().verify_history().problems
+
+
+@pytest.mark.parametrize("how", ["last", "deleted", "appended", "head"])
+def test_an_acknowledged_break_is_written_and_the_chain_goes_on(aws: Aws, how: str) -> None:
+    _onboard("acme")
+    _onboard("globex")
+    _tamper(aws, how)
+    revision = _apply_next("restauración desde copia")
+    record = aws.tables["og-dev-core"]["PLATFORM#PROVISIONING", f"CHANGE#{revision:010d}"]
+    broken = json.loads(record["chain_break"])
+    assert broken["reason"] == "restauración desde copia"
+    assert {"expected_hash", "found_hash"} <= set(broken)
+    report = _repository().verify_history()
+    assert report.acknowledged == (f"CHANGE#{revision:010d}: restauración desde copia",)
+    # El cambio siguiente ya no pide reconocimiento.
+    _onboard("initech", config={"thresholds": {"liveness_min": 0.5}}, overwrite=True)
+
+
+def test_an_old_tampered_record_is_found_only_by_the_full_verification(aws: Aws) -> None:
+    _onboard("acme")
+    _onboard("globex")
+    assert _repository().verify_history().problems == ()
+    _tamper(aws, "first")
+    _apply_next()
+    (problem,) = _repository().verify_history().problems
+    assert problem.startswith("CHANGE#0000000001")
+
+
+@pytest.mark.parametrize("reason", ["motivo", "  ", "x" * 501])
+def test_a_break_is_only_acknowledged_when_there_is_one_and_with_a_reason(
+    aws: Aws, reason: str
+) -> None:
+    _onboard("acme")
+    writes = aws.writes
+    with pytest.raises(ValidationError):
+        _apply_next(reason)
     assert aws.writes == writes
 
 
