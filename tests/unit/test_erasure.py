@@ -531,13 +531,18 @@ def test_offboarding_keeps_the_key_while_a_decided_file_remains(
     _force(approved, state)
     before = approved.session()
 
-    for dry_run in (True, False):
-        result = _offboard(approved, dry_run=dry_run)
-        assert result.key_withheld is True and result.key_shredded is False
+    dry = _offboard(approved, dry_run=True)
+    assert dry.key_withheld is True and approved.session() == before
+
+    result = _offboard(approved)
+
+    assert result.key_withheld is True and result.key_shredded is False
     assert result.failed == ()
     assert result.as_dict()["key_withheld"] is True
     assert result.as_dict()["retained"] == [dict(r) for r in result.retained]
-    assert approved.session() == before
+    if state is SessionState.BLOCKED:
+        # Limitación sin pedido de borrado: no se toca (pendiente de decidir).
+        assert approved.session() == before
     # La clave sigue disponible: los datos cifrados todavía se pueden leer.
     assert approved.c.keys.shred_tenant_key(approved.tenant) is True
 
@@ -621,3 +626,33 @@ def test_a_storage_that_cannot_erase_a_slot_never_records_the_erasure(approved: 
     session = approved.session()
     assert "biometrics_erased_at" not in session.attributes
     assert ArtifactSlot.SELFIE in [a.slot for a in session.artifacts]
+
+
+@pytest.mark.parametrize("state", [SessionState.RETAINED, SessionState.DECIDED])
+def test_offboarding_erases_the_biometrics_of_every_retained_file(
+    approved: _Client, state: SessionState
+) -> None:
+    _force(approved, state)
+
+    result = _offboard(approved)
+
+    assert result.failed == () and result.sessions_purged == ()
+    assert [r["session_id"] for r in result.retained] == [approved.session_id]
+    assert result.key_withheld is True and result.key_shredded is False
+    _assert_minimized(approved)
+    claims = approved.c.idempotency.result_for(approved.tenant, CLAIMS_SCOPE, approved.session_id)
+    assert claims is not None and claims["encrypted"] is not None
+
+
+@pytest.mark.parametrize("state", [SessionState.RETAINED, SessionState.DECIDED])
+def test_an_exempt_merchant_keeps_neither_files_nor_key_after_offboarding(
+    approved: _Client, state: SessionState
+) -> None:
+    _configure(approved, jurisdiction="MX", retention={"regulated_entity": False})
+    _force(approved, state)
+
+    result = _offboard(approved)
+
+    assert result.sessions_purged == (approved.session_id,)
+    assert result.key_withheld is False and result.key_shredded is True
+    assert approved.c.storage.object_count(approved.tenant) == 0

@@ -180,6 +180,9 @@ class PurgeTenantData:
 
     def _run(self, tenant_id: TenantId, command: PurgeCommand) -> PurgeResult:
         now = utc_now()
+        offboarding = command.shred_tenant_key
+        # Hay pedido de borrado sobre los expedientes: por sesión o por baja del inquilino.
+        requested = command.session_id is not None or offboarding
         purged: list[str] = []
         blocked: list[str] = []
         already_purged: list[str] = []
@@ -204,6 +207,14 @@ class PurgeTenantData:
                 if not command.dry_run:
                     self._erase_derived_data(tenant_id, session.session_id)
                 continue
+            if session.state is SessionState.DECIDED and requested:
+                # Sin sellar no conserva biometría: se sella y sigue como los demás.
+                try:
+                    session = self._seal(tenant_id, session, command)
+                except ConcurrencyError:
+                    _logger.warning("conflicto de escritura al sellar el expediente")
+                    failed.append(session.session_id.value)
+                    continue
             if session.state in {SessionState.RETAINED, SessionState.BLOCKED}:
                 # Se evalúa antes de reservar la purga. Ante cualquier duda sobre el plazo se
                 # conserva el expediente, pero la biometría se borra igual.
@@ -221,18 +232,16 @@ class PurgeTenantData:
                     )
                     policy, unevaluated = None, True
                 expired = deadline is not None and deadline <= now
-                # Un comercio no obligado borra todo solo ante un pedido sobre esa sesión.
-                exempt = (
-                    policy is not None and not policy.regulated and command.session_id is not None
-                )
+                # Un comercio no obligado borra todo ante un pedido; el barrido no basta.
+                exempt = policy is not None and not policy.regulated and requested
                 if not (expired or exempt):
-                    # Un pedido sobre la sesión borra la biometría; el barrido y la baja solo
-                    # retoman un borrado ya pedido que quedó a medias.
+                    # Un pedido (también la baja) borra la biometría; el barrido solo retoma un
+                    # borrado ya pedido que quedó a medias.
                     interrupted = (
                         session.state is SessionState.BLOCKED
                         and "biometrics_erased_at" not in session.attributes
                     )
-                    if not command.dry_run and (command.session_id or interrupted):
+                    if not command.dry_run and (requested or interrupted):
                         try:
                             deleted, complete = self._minimize(
                                 tenant_id,
@@ -403,6 +412,22 @@ class PurgeTenantData:
             if not fresh or command.dry_run or not command.shred_tenant_key:
                 return
 
+    def _seal(
+        self, tenant_id: TenantId, session: OnboardingSession, command: PurgeCommand
+    ) -> OnboardingSession:
+        """`DECIDED -> RETAINED` con su evento; en un simulacro no escribe."""
+        sealed = session.seal()
+        if command.dry_run:
+            return sealed
+        audit = PendingAudit(self._c.sessions, tenant_id, session.session_id)
+        audit.append(
+            EventType.RETENTION_APPLIED,
+            actor=command.principal,
+            attributes={"retention_state": str(SessionState.RETAINED)},
+        )
+        audit.commit(sealed, expected_version=session.version)
+        return sealed
+
     def _minimize(
         self,
         tenant_id: TenantId,
@@ -502,6 +527,11 @@ class PurgeTenantData:
         # los vencidos ni quedar fuera del informe.
         for state in (SessionState.RETAINED, SessionState.BLOCKED):
             candidates.extend(self._c.sessions.list_by_state(tenant_id, state, limit=_UNBOUNDED))
+        if offboarding:
+            # En la baja también los decididos sin sellar pierden la biometría.
+            candidates.extend(
+                self._c.sessions.list_by_state(tenant_id, SessionState.DECIDED, limit=_UNBOUNDED)
+            )
         return candidates
 
 
