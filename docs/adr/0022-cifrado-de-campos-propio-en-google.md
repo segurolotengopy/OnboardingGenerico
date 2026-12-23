@@ -58,6 +58,7 @@ Se adopta la opción C. En Google se cifra con `AesGcmFieldCipher` (AES-256-GCM 
 - A diferencia de AWS, **todos los inquilinos usan su propia llave de KMS**, no solo los del plan dedicado: es lo que aprovisiona Terraform, y la identidad de ejecución no tiene permiso sobre la llave de plataforma, que queda para el cifrado en reposo de los servicios gestionados. El proveedor nunca envuelve con ella ni programa su destrucción.
 - El plan dedicado conserva de ADR-0019 la vigencia máxima en caché de 60 s y la comprobación de coherencia: un `tier` dedicado que falte en `OG_DEDICATED_KEY_TENANTS` es un error.
 - La destrucción escribe primero una lápida, borra las versiones de Firestore y programa la destrucción de todas las versiones de la llave de KMS del inquilino.
+- `is_shredded` significa «irrecuperable por lápida y claves borradas»: responde que sí aunque la destrucción en KMS haya fallado. Esa destrucción se completa repitiendo `shred_tenant_key`. El orden, la lápida primero, es deliberado.
 
 Respecto de [ADR-0006](0006-hierarchical-keyring-en-lugar-de-cachingcryptomaterialsmanager.md) no se sustituye nada: para Google ya exigía una caché con carga atómica, y se usa la misma del núcleo, sin una caché adicional. Lo que se abandona es el diseño sobre Tink, que no figuraba como decisión de un ADR.
 

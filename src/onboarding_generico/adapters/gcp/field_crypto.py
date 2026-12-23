@@ -320,6 +320,11 @@ class FirestoreKeyProvider(KeyProvider):
         return True
 
     def is_shredded(self, tenant_id: TenantId) -> bool:
+        """Irrecuperable por lápida y claves borradas.
+
+        No mira Cloud KMS: responde que sí aunque su destrucción haya fallado. Esa parte se
+        completa repitiendo `shred_tenant_key`.
+        """
         return bool(self._keys(tenant_id).document(TOMBSTONE).get().exists)
 
     # -- Interno -----------------------------------------------------------

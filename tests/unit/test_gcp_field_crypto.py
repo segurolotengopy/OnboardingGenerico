@@ -273,6 +273,26 @@ def test_destruction_can_be_repeated_after_a_partial_failure(
     assert len(gcp.kms.destroyed) == 1
 
 
+def test_repeating_the_destruction_completes_it_after_a_kms_failure(
+    gcp: _Gcp, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    provider = _provider()
+    provider.current_key(TENANT)
+    with monkeypatch.context() as patch:
+
+        def fail(request: dict[str, Any]) -> None:
+            raise RuntimeError("KMS no responde")
+
+        patch.setattr(gcp.kms, "destroy_crypto_key_version", fail)
+        with pytest.raises(RuntimeError):
+            provider.shred_tenant_key(TENANT)
+    assert provider.is_shredded(TENANT)  # ya irrecuperable, con KMS pendiente
+    assert gcp.kms.destroyed == []
+    assert gcp.versions("acme") == ["DESTROYED"]  # solo queda la lápida
+    assert provider.shred_tenant_key(TENANT)
+    assert len(gcp.kms.destroyed) == 1
+
+
 def test_dedicated_tenants_have_a_shorter_ttl(gcp: _Gcp) -> None:
     clock = _Clock()
     provider = _provider(clock, tier="premium", dedicated_key_tenants=("acme",))
