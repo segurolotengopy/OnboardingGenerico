@@ -14,7 +14,7 @@ from onboarding_generico.application.purge_tenant_data import PurgeTenantData
 from onboarding_generico.container import Container, provision_demo_tenant
 from onboarding_generico.domain.enums import SessionState
 from onboarding_generico.domain.value_objects import SessionId, TenantId, utc_now
-from onboarding_generico.errors import ValidationError
+from onboarding_generico.errors import OnboardingError, ValidationError
 from onboarding_generico.handlers.gcp import entrypoints as gcp
 from onboarding_generico.handlers.gcp import jobs
 
@@ -161,3 +161,34 @@ def test_the_arguments_of_a_bad_command_are_not_printed(
     assert caught.value.code == 2
     captured = capsys.readouterr()
     assert "valor-secreto" not in captured.out + captured.err
+
+
+def test_a_file_kept_by_law_does_not_fail_the_purge_jobs(
+    monkeypatch: pytest.MonkeyPatch, container: Container, tenant: TenantId
+) -> None:
+    session_id = _session(container, tenant, SessionState.RETAINED)
+    monkeypatch.setenv("OG_TENANT_IDS", tenant.value)
+    command = ["purge", "--tenant-id", tenant.value, "--session-id", session_id.value]
+
+    # Conservar por ley no es un error: ni el pedido ni el barrido deben reintentarse.
+    assert jobs.main(command) == 0
+    assert jobs.main(["retention-sweep"]) == 0
+
+    outcome = gcp.purge_job({"tenant_id": tenant.value, "session_id": session_id.value})
+    assert outcome["failed"] == []
+    assert [r["session_id"] for r in outcome["retained"]] == [session_id.value]
+    assert _state(container, tenant, session_id) is SessionState.BLOCKED
+
+
+def test_a_retained_file_with_biometrics_left_behind_fails_the_purge_job(
+    monkeypatch: pytest.MonkeyPatch, container: Container, tenant: TenantId
+) -> None:
+    session_id = _session(container, tenant, SessionState.RETAINED)
+
+    def _down(*args: Any) -> int:
+        raise OnboardingError("caído")
+
+    monkeypatch.setattr(type(container.storage), "delete_session_slot", _down)
+
+    command = ["purge", "--tenant-id", tenant.value, "--session-id", session_id.value]
+    assert jobs.main(command) == 1

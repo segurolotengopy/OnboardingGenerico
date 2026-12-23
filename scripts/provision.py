@@ -9,6 +9,10 @@ Uso:
         --requester-client <id> --reviewer-client <id> [--apply --plan <huella> --actor <quién>]
     python scripts/provision.py publish-global --spec flujo.json [--apply ...]
 
+Retención legal en `config` (plazos sin verificar con asesoría legal): rige el mayor entre el
+del país y `retention.kyc_file_retention_days`; `retention.regulated_entity: false` solo con
+instrucción escrita del responsable. Una jurisdicción sin ninguno de los dos plazos se rechaza.
+
 `alta.json`:
     {"tenant_id": "acme",
      "config": {"jurisdiction": "BO", "tier": "standard", "thresholds": {}},

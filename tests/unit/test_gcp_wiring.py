@@ -14,6 +14,7 @@ import hashlib
 import json
 from collections.abc import Iterator, Mapping
 from dataclasses import replace
+from datetime import timedelta
 from types import SimpleNamespace
 from typing import Any
 
@@ -44,6 +45,7 @@ from onboarding_generico.adapters.inmemory import (  # noqa: E402
     InMemoryMrzReader,
     InMemoryOcrProvider,
 )
+from onboarding_generico.application import purge_tenant_data  # noqa: E402
 from onboarding_generico.config import load_settings  # noqa: E402
 from onboarding_generico.container import Container, build_container  # noqa: E402
 from onboarding_generico.domain.enums import Capability, SessionState  # noqa: E402
@@ -53,6 +55,7 @@ from onboarding_generico.domain.value_objects import (  # noqa: E402
     ProviderRef,
     SessionId,
     TenantId,
+    utc_now,
 )
 from onboarding_generico.handlers.gcp import entrypoints as gcp  # noqa: E402
 
@@ -295,7 +298,7 @@ def test_every_tenant_has_its_own_kms_key_whatever_its_tier(
 
 
 def test_a_document_only_onboarding_from_start_to_purge(
-    cloud: _Cloud, flow_spec_document: dict[str, Any]
+    cloud: _Cloud, flow_spec_document: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _seed(flow_spec_document)
     container = _with_local_providers(build_container())
@@ -365,7 +368,26 @@ def test_a_document_only_onboarding_from_start_to_purge(
     assert "ERIKSSON" not in persisted and "D23145890" not in persisted
     assert "tenants/acme/keys/0000000001" in cloud.db.docs
 
-    # El expediente decidido se conserva; la baja del inquilino destruye su clave.
+    # Con el plazo vigente, la baja conserva el expediente decidido y la clave del inquilino.
+    withheld = gcp.purge_job({"tenant_id": "acme", "shred_tenant_key": True})
+    assert withheld["key_withheld"] is True and withheld["key_shredded"] is False
+    assert withheld["failed"] == [] and [r["session_id"] for r in withheld["retained"]] == [
+        session_id
+    ]
+    assert not container.keys.is_shredded(ACME)
+
+    # Vencido el plazo desde el fin de la relación, repetir la baja destruye la clave.
+    current = container.sessions.get(ACME, SessionId(session_id))
+    container.sessions.save(
+        replace(
+            current,
+            attributes={**current.attributes, "relationship_ended_at": utc_now().isoformat()},
+            version=current.version + 1,
+        ),
+        expected_version=current.version,
+    )
+    later = utc_now() + timedelta(days=4_000)
+    monkeypatch.setattr(purge_tenant_data, "utc_now", lambda: later)
     assert gcp.purge_job({"tenant_id": "acme", "shred_tenant_key": True})["key_shredded"]
     assert container.keys.is_shredded(ACME)
     versions = cloud.kms.versions[f"{RING}/cryptoKeys/tenant-acme"]

@@ -29,7 +29,7 @@ module "storage" {
 
   evidence_object_lock_mode = "COMPLIANCE" # solo en prd
   evidence_retention_years  = 7
-  document_retention_days   = 2555
+  document_retention_days   = 3653
 }
 ```
 

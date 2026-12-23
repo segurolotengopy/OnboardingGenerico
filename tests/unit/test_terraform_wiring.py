@@ -14,11 +14,13 @@ tópico y flujo, orquestador apagado y quién puede invocar Cloud Run.
 from __future__ import annotations
 
 import ast
+import math
 import re
 from pathlib import Path
 
 import pytest
 
+from onboarding_generico.domain.retention import UNVERIFIED_KYC_FILE_YEARS
 from onboarding_generico.domain.tenancy import DEDICATED_TIERS
 
 _ROOT = Path(__file__).resolve().parents[2]
@@ -1300,3 +1302,25 @@ def test_aws_every_tenant_reaches_the_modules(env: str) -> None:
         ("aws_identity", "toset(keys(var.tenants))"),
     ):
         assert _attribute(_env_module(env, module), "tenant_ids") == expected, module
+
+
+# ---------------------------------------------------------------------------
+# Retención legal
+# ---------------------------------------------------------------------------
+
+
+def test_the_document_lifecycle_is_not_shorter_than_the_longest_retention_period() -> None:
+    """Plazos sin verificar con asesoría legal. El ciclo de vida cuenta desde la carga."""
+    floor = math.ceil(max(UNVERIFIED_KYC_FILE_YEARS.values()) * 365.25)
+    example = _read(_TERRAFORM / "envs" / "prd" / "terraform.tfvars.example")
+    declared = re.search(r"(?m)^document_retention_days\s*=\s*(\d+)", example)
+    assert declared and int(declared.group(1)) >= floor
+
+    for cloud in ("aws", "gcp"):
+        text = _read(_TERRAFORM / "modules" / cloud / "storage" / "variables.tf")
+        body = _block(text, 'variable "document_retention_days"')
+        assert int(_attribute(body, "default").split()[0]) >= floor
+
+    variables = _read(_TERRAFORM / "envs" / "prd" / "variables.tf")
+    body = _block(variables, 'variable "document_retention_days"')
+    assert f"var.document_retention_days >= {floor}" in body
