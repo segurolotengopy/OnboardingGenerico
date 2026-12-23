@@ -24,16 +24,28 @@ los LSI, pero **no los GSI**.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from datetime import datetime
-from typing import Any
+import json
+import operator
+from collections.abc import Callable, Mapping, Sequence
+from datetime import UTC, datetime
+from functools import partial
+from typing import Any, Final
 
 from ...config import Settings
-from ...domain.enums import Capability, SessionState
+from ...domain.enums import ArtifactSlot, Capability, SessionState
 from ...domain.events import AuditEvent
 from ...domain.session import OnboardingSession
 from ...domain.value_objects import ObjectRef, ProviderRef, SessionId, TenantId
-from ...errors import ConfigurationError, DecryptionError
+from ...errors import (
+    AuditSequenceConflictError,
+    ConcurrencyError,
+    ConfigurationError,
+    DecryptionError,
+    OnboardingError,
+    SessionNotFoundError,
+    TenantIsolationError,
+    ValidationError,
+)
 from ...ports.crypto import FieldCipher, KeyProvider
 from ...ports.object_storage import ObjectStorage
 from ...ports.repository import (
@@ -44,12 +56,37 @@ from ...ports.repository import (
     SessionRepository,
 )
 from ...ports.secrets import SecretsProvider
+from ..session_codec import (
+    audit_event_from_document,
+    audit_event_to_document,
+    session_from_document,
+    session_to_document,
+)
 from ._client import client, resource
+
+#: Tope del JSON del agregado. DynamoDB admite 400 KB por ítem; el resto es margen para
+#: claves, índices y atributos de cabecera.
+MAX_AGGREGATE_BYTES: Final[int] = 350_000
 
 
 def _pk(tenant_id: TenantId) -> str:
     """Clave de partición del dominio. **Nunca lleva PII.**"""
     return f"TENANT#{tenant_id.value}"
+
+
+def _sortable(moment: datetime) -> str:
+    """Fecha UTC de ancho fijo: su orden de texto es el orden cronológico."""
+    return moment.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _error_code(exc: Exception) -> str:
+    """Código de error de AWS (`ClientError.response["Error"]["Code"]`), o vacío."""
+    response = getattr(exc, "response", None)
+    if isinstance(response, Mapping):
+        error = response.get("Error")
+        if isinstance(error, Mapping):
+            return str(error.get("Code", ""))
+    return ""
 
 
 class DynamoDbSessionRepository(SessionRepository):
@@ -79,8 +116,6 @@ class DynamoDbSessionRepository(SessionRepository):
     def get(self, tenant_id: TenantId, session_id: SessionId) -> OnboardingSession:
         session = self.find(tenant_id, session_id)
         if session is None:
-            from ...errors import SessionNotFoundError
-
             raise SessionNotFoundError(
                 "la sesión no existe dentro del alcance del tenant",
                 tenant_id=tenant_id.value,
@@ -89,63 +124,64 @@ class DynamoDbSessionRepository(SessionRepository):
         return session
 
     def find(self, tenant_id: TenantId, session_id: SessionId) -> OnboardingSession | None:
-        from boto3.dynamodb.conditions import Key
-
-        response = self._table().query(
-            KeyConditionExpression=Key("PK").eq(_pk(tenant_id))
-            & Key("SK").begins_with(f"SESSION#{session_id.value}"),
+        """PA-04: `GetItem` con lectura consistente de la cabecera, que lleva el agregado."""
+        response = self._table().get_item(
+            Key={"PK": _pk(tenant_id), "SK": f"SESSION#{session_id.value}"},
             ConsistentRead=True,
         )
-        items = response.get("Items", [])
-        if not items:
+        item = response.get("Item")
+        if not item:
             return None
-        raise NotImplementedError(
-            "Falta decidir la forma exacta de rehidratación del agregado desde los ítems "
-            "(cabecera + pasos + artefactos + evidencias) y qué campos se descifran de forma "
-            "perezosa. Es una decisión de coste: descifrar todo en cada lectura multiplica las "
-            "llamadas de descifrado por sesión."
-        )
+        return session_from_document(json.loads(str(item["aggregate"])), tenant_id=tenant_id)
 
     def save(
         self, session: OnboardingSession, *, expected_version: int | None = None
     ) -> OnboardingSession:
-        """Escritura con bloqueo optimista sobre `version` (PA-05)."""
-        table = self._table()
-        item = {
+        """Escritura con bloqueo optimista sobre `version` (PA-05).
+
+        La sesión completa viaja en un solo ítem: el atributo `aggregate` es el JSON del
+        códec (texto, porque el recurso de boto3 rechaza `float`). Las demás columnas son
+        solo claves e índices. `expires_at` **no** se escribe: es el atributo de TTL de la
+        tabla y un ítem de expediente nunca debe expirar solo.
+        """
+        document = session_to_document(session)
+        aggregate = json.dumps(document, separators=(",", ":"), sort_keys=True)
+        if len(aggregate.encode("utf-8")) > MAX_AGGREGATE_BYTES:
+            raise ValidationError(
+                "la sesión supera el tamaño máximo que cabe en un ítem de DynamoDB",
+                field="aggregate",
+                max_bytes=MAX_AGGREGATE_BYTES,
+            )
+        tenant = session.tenant_id.value
+        item: dict[str, Any] = {
             "PK": _pk(session.tenant_id),
             "SK": f"SESSION#{session.session_id.value}",
             "state": str(session.state),
             "version": session.version,
-            "country": session.country,
-            "document_type": str(session.document_type),
-            "tier": session.tier,
-            "spec_key": session.spec_ref.key,
-            "spec_version": session.spec_ref.version,
-            "spec_hash": session.spec_ref.content_hash,
-            "created_at": session.created_at.isoformat(),
-            "expires_at": session.expires_at.isoformat() if session.expires_at else None,
+            "created_at": document["created_at"],
+            "session_expires_at": document["expires_at"],
             # GSI1: trabajo por estado. El tenant va en la PK del índice o
             # queda fuera del perímetro de `LeadingKeys`.
-            "GSI1PK": f"TENANT#{session.tenant_id.value}#STATE#{session.state}",
-            "GSI1SK": f"{session.created_at.isoformat()}#{session.session_id.value}",
+            "GSI1PK": f"TENANT#{tenant}#STATE#{session.state}",
+            "GSI1SK": f"{_sortable(session.created_at)}#{session.session_id.value}",
+            "aggregate": aggregate,
         }
         if session.external_ref:
-            item["GSI2PK"] = f"TENANT#{session.tenant_id.value}#EXTREF"
+            item["GSI2PK"] = f"TENANT#{tenant}#EXTREF"
             item["GSI2SK"] = session.external_ref
 
         kwargs: dict[str, Any] = {"Item": item}
         if expected_version is not None:
-            kwargs["ConditionExpression"] = (
-                "attribute_not_exists(SK)" if expected_version == 0 else "version = :v"
-            )
-            if expected_version != 0:
+            if expected_version == 0:
+                kwargs["ConditionExpression"] = "attribute_not_exists(SK)"
+            else:
+                kwargs["ConditionExpression"] = "#v = :v"
+                kwargs["ExpressionAttributeNames"] = {"#v": "version"}
                 kwargs["ExpressionAttributeValues"] = {":v": expected_version}
         try:
-            table.put_item(**kwargs)
+            self._table().put_item(**kwargs)
         except Exception as exc:
-            from ...errors import ConcurrencyError
-
-            if type(exc).__name__ == "ConditionalCheckFailedException":
+            if _error_code(exc) == "ConditionalCheckFailedException":
                 raise ConcurrencyError("otro escritor avanzó la versión de la sesión") from exc
             raise
         return session
@@ -158,94 +194,156 @@ class DynamoDbSessionRepository(SessionRepository):
         limit: int = 50,
         older_than: datetime | None = None,
     ) -> tuple[OnboardingSession, ...]:
-        """PA-09: `Query` sobre GSI1 con `TENANT#<tid>#STATE#<estado>`."""
-        from boto3.dynamodb.conditions import Key
+        """PA-09: `Query` paginada sobre GSI1, de la más antigua a la más reciente.
 
-        self._table().query(
-            IndexName="GSI1",
-            KeyConditionExpression=Key("GSI1PK").eq(f"TENANT#{tenant_id.value}#STATE#{state}"),
-            Limit=limit,
-            ScanIndexForward=True,
-        )
-        raise NotImplementedError(
-            "Falta decidir si esta consulta rehidrata el agregado completo (caro) o devuelve una "
-            "proyección ligera. La purga solo necesita identificador y fechas; la cola de revisión "
-            "necesita más. Probablemente haya que separar el método en dos."
-        )
+        El índice solo da identificadores: cada sesión se relee con `find` (lectura
+        consistente) y se descarta si ya cambió de estado o desapareció, porque un GSI
+        es eventualmente consistente.
+        """
+        if limit <= 0:
+            return ()
+        names: dict[str, str] = {"#pk": "GSI1PK"}
+        values: dict[str, Any] = {":pk": f"TENANT#{tenant_id.value}#STATE#{state}"}
+        condition = "#pk = :pk"
+        if older_than is not None:
+            if older_than.tzinfo is None:
+                raise ValidationError("older_than debe tener zona horaria", field="older_than")
+            names["#sk"] = "GSI1SK"
+            values[":older"] = _sortable(older_than)
+            condition += " AND #sk < :older"
+        found: list[OnboardingSession] = []
+        start_key: dict[str, Any] | None = None
+        while len(found) < limit:
+            kwargs: dict[str, Any] = {
+                "IndexName": "GSI1",
+                "KeyConditionExpression": condition,
+                "ExpressionAttributeNames": names,
+                "ExpressionAttributeValues": values,
+                "ScanIndexForward": True,
+                "Limit": limit - len(found),
+            }
+            if start_key is not None:
+                kwargs["ExclusiveStartKey"] = start_key
+            response = self._table().query(**kwargs)
+            for item in response.get("Items", []):
+                session = self.find(tenant_id, SessionId(str(item["SK"]).split("#", 1)[1]))
+                if session is not None and session.state is state:
+                    found.append(session)
+            start_key = response.get("LastEvaluatedKey")
+            if not start_key:
+                break
+        return tuple(found[:limit])
 
     def find_by_external_ref(
         self, tenant_id: TenantId, external_ref: str
     ) -> OnboardingSession | None:
         """PA-10: `Query` sobre GSI2 con la referencia del requirente."""
-        from boto3.dynamodb.conditions import Key
-
         response = self._table().query(
             IndexName="GSI2",
-            KeyConditionExpression=Key("GSI2PK").eq(f"TENANT#{tenant_id.value}#EXTREF")
-            & Key("GSI2SK").eq(external_ref),
+            KeyConditionExpression="GSI2PK = :pk AND GSI2SK = :ref",
+            ExpressionAttributeValues={
+                ":pk": f"TENANT#{tenant_id.value}#EXTREF",
+                ":ref": external_ref,
+            },
             Limit=1,
         )
-        if not response.get("Items"):
+        items = response.get("Items", [])
+        if not items:
             return None
-        return self.find(tenant_id, SessionId(str(response["Items"][0]["SK"]).split("#", 1)[1]))
+        session = self.find(tenant_id, SessionId(str(items[0]["SK"]).split("#", 1)[1]))
+        if session is None or session.external_ref != external_ref:
+            return None
+        return session
 
     def append_audit_event(self, event: AuditEvent) -> AuditEvent:
-        """PA-08: `PutItem` condicional. La política IAM **no concede `UpdateItem`**."""
-        audit_sort_key = (
-            f"AUDIT#{event.session_id}#{event.occurred_at.isoformat()}#{event.sequence:06d}"
-        )
-        self._table().put_item(
-            Item={
-                "PK": f"TENANT#{event.tenant_id}",
-                "SK": audit_sort_key,
-                "event_id": event.event_id,
-                "event_type": str(event.event_type),
-                "actor": event.actor,
-                "sequence": event.sequence,
-                "previous_hash": event.previous_hash,
-                "event_hash": event.event_hash,
-                "attributes": dict(event.attributes),
-            },
-            ConditionExpression="attribute_not_exists(SK)",
-        )
+        """PA-08: `PutItem` condicional. La política IAM **no concede `UpdateItem`**.
+
+        La clave `AUDIT#<sid>#<seq:010d>` no lleva fecha: dos escritores con la misma
+        secuencia chocan en la misma clave y el perdedor recibe
+        `AuditSequenceConflictError`, en vez de crear un eslabón bifurcado.
+        """
+        item: dict[str, Any] = {
+            **audit_event_to_document(event),
+            "PK": f"TENANT#{event.tenant_id}",
+            "SK": f"AUDIT#{event.session_id}#{event.sequence:010d}",
+        }
+        try:
+            self._table().put_item(Item=item, ConditionExpression="attribute_not_exists(SK)")
+        except Exception as exc:
+            if _error_code(exc) == "ConditionalCheckFailedException":
+                raise AuditSequenceConflictError(
+                    "otro escritor ya ocupó esa secuencia de auditoría",
+                    sequence=event.sequence,
+                ) from exc
+            raise
         return event
 
     def audit_trail(self, tenant_id: TenantId, session_id: SessionId) -> tuple[AuditEvent, ...]:
-        """PA-16: `Query` con `begins_with(SK,'AUDIT#<sid>#')`, en orden natural."""
-        from boto3.dynamodb.conditions import Key
+        """PA-16: `Query` paginada con `begins_with(SK,'AUDIT#<sid>#')`, ordenada por secuencia.
 
-        self._table().query(
-            KeyConditionExpression=Key("PK").eq(_pk(tenant_id))
-            & Key("SK").begins_with(f"AUDIT#{session_id.value}#"),
-            ScanIndexForward=True,
-        )
-        raise NotImplementedError(
-            "Falta decidir el criterio de paginación de trazas muy largas y si se verifica la "
-            "cadena de hash en cada lectura o solo al sellar el expediente. Verificar siempre es "
-            "correcto pero multiplica el coste de lectura."
-        )
+        El relleno con ceros de la secuencia hace que el orden de la clave sea el orden
+        numérico. No verifica la cadena de hash: eso lo hace quien sella el expediente.
+        """
+        events: list[AuditEvent] = []
+        start_key: dict[str, Any] | None = None
+        while True:
+            kwargs: dict[str, Any] = {
+                "KeyConditionExpression": "PK = :pk AND begins_with(SK, :prefix)",
+                "ExpressionAttributeValues": {
+                    ":pk": _pk(tenant_id),
+                    ":prefix": f"AUDIT#{session_id.value}#",
+                },
+                "ScanIndexForward": True,
+                "ConsistentRead": True,
+            }
+            if start_key is not None:
+                kwargs["ExclusiveStartKey"] = start_key
+            response = self._table().query(**kwargs)
+            events.extend(audit_event_from_document(item) for item in response.get("Items", []))
+            start_key = response.get("LastEvaluatedKey")
+            if not start_key:
+                break
+        events.sort(key=lambda e: e.sequence)
+        return tuple(events)
 
     def delete_session_data(self, tenant_id: TenantId, session_id: SessionId) -> int:
-        """Borra el expediente con `BatchWriteItem`, **sin tocar los `AUDIT#`**."""
-        raise NotImplementedError(
-            "Falta decidir si el borrado usa TTL (asíncrono, hasta 48 h de retraso, incompatible "
-            "con un SLA de supresión) o BatchWriteItem inmediato con su coste de WCU. La respuesta "
-            "depende del SLA que se comprometa con el responsable del tratamiento."
-        )
+        """Borra la cabecera (el agregado) y **no toca los `AUDIT#`**, como el adaptador en memoria.
+
+        La marca de purga que reemplazará este borrado se decide aparte (W8).
+        """
+        try:
+            self._table().delete_item(
+                Key={"PK": _pk(tenant_id), "SK": f"SESSION#{session_id.value}"},
+                ConditionExpression="attribute_exists(SK)",
+            )
+        except Exception as exc:
+            if _error_code(exc) == "ConditionalCheckFailedException":
+                return 0
+            raise
+        return 1
 
     def list_session_ids(self, tenant_id: TenantId, *, limit: int = 1000) -> tuple[SessionId, ...]:
-        from boto3.dynamodb.conditions import Key
-
-        response = self._table().query(
-            KeyConditionExpression=Key("PK").eq(_pk(tenant_id)) & Key("SK").begins_with("SESSION#"),
-            ProjectionExpression="SK",
-            Limit=limit,
-        )
-        return tuple(
-            SessionId(str(item["SK"]).split("#", 1)[1])
-            for item in response.get("Items", [])
-            if "#STEP#" not in str(item["SK"])
-        )
+        """Identificadores de sesión: solo las cabeceras `SESSION#<sid>`, paginado."""
+        ids: list[SessionId] = []
+        start_key: dict[str, Any] | None = None
+        while len(ids) < limit:
+            kwargs: dict[str, Any] = {
+                "KeyConditionExpression": "PK = :pk AND begins_with(SK, :prefix)",
+                "ExpressionAttributeValues": {":pk": _pk(tenant_id), ":prefix": "SESSION#"},
+                "ProjectionExpression": "SK",
+            }
+            if start_key is not None:
+                kwargs["ExclusiveStartKey"] = start_key
+            response = self._table().query(**kwargs)
+            for item in response.get("Items", []):
+                sort_key = str(item["SK"])
+                if "#" in sort_key.split("#", 1)[1]:
+                    continue  # ítem hijo (paso, artefacto…), no una cabecera
+                ids.append(SessionId(sort_key.split("#", 1)[1]))
+            start_key = response.get("LastEvaluatedKey")
+            if not start_key:
+                break
+        return tuple(ids[:limit])
 
 
 class DynamoDbCapabilityRegistry(CapabilityRegistryRepository):
@@ -555,6 +653,16 @@ class DynamoDbFlowSpecRepository(FlowSpecRepository):
         return tuple(str(item["SK"]).rsplit("#v", 1)[-1] for item in response.get("Items", []))
 
 
+#: Ranuras biométricas (valores de `ArtifactSlot`); el resto va al depósito de documentos.
+_BIOMETRIC_SLOTS: Final[frozenset[str]] = frozenset(
+    {
+        str(ArtifactSlot.SELFIE),
+        str(ArtifactSlot.LIVENESS_VIDEO),
+        str(ArtifactSlot.LIVENESS_REFERENCE),
+    }
+)
+
+
 class S3ObjectStorage(ObjectStorage):
     """Artefactos en S3 con prefijo de tenant y cifrado en reposo con KMS."""
 
@@ -563,8 +671,25 @@ class S3ObjectStorage(ObjectStorage):
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
 
-    def _bucket(self) -> str:
+    def _bucket_for_key(self, key: str) -> str:
+        """Depósito de un objeto según la ranura que dice su clave.
+
+        Regla: se toma el último segmento de la clave, se corta en el primer ``-`` (el
+        intento de la foto de referencia: ``LIVENESS_REFERENCE-2``) y, si el resultado es
+        ``SELFIE``, ``LIVENESS_VIDEO`` o ``LIVENESS_REFERENCE``, el objeto es biométrico y va
+        al depósito de biometría. Todo lo demás (frente, dorso, comprobante) va al de
+        documentos. La misma función sirve a escritura, lectura, URL prefirmada y borrado, y
+        depende solo de la clave, así que no puede diverger entre operaciones.
+        """
+        slot = key.rstrip("/").rsplit("/", 1)[-1].split("-", 1)[0]
+        if slot in _BIOMETRIC_SLOTS:
+            return self._settings.biometrics_bucket_name
         return self._settings.artifact_bucket
+
+    def _all_buckets(self) -> tuple[str, ...]:
+        """Los depósitos del adaptador, sin repetir (pueden ser el mismo)."""
+        names = (self._settings.artifact_bucket, self._settings.biometrics_bucket_name)
+        return tuple(dict.fromkeys(names))
 
     def _kms_key_arn(self) -> str:
         """ARN que la política del bucket exige en `SSEKMSKeyId`; un alias es rechazado."""
@@ -582,6 +707,19 @@ class S3ObjectStorage(ObjectStorage):
         cleaned = key.lstrip("/")
         return cleaned if cleaned.startswith(prefix) else prefix + cleaned
 
+    @staticmethod
+    def _in_scope(tenant_id: TenantId, key: str) -> bool:
+        """La clave está bajo `tenants/<t>/` y no tiene segmentos `..` ni `.`."""
+        if not key.startswith(f"tenants/{tenant_id.value}/"):
+            return False
+        return not any(part in {"..", "."} for part in key.replace("\\", "/").split("/"))
+
+    def _require_scope(self, tenant_id: TenantId, key: str) -> None:
+        if not self._in_scope(tenant_id, key):
+            raise TenantIsolationError(
+                "la referencia apunta fuera del alcance del tenant", tenant_id=tenant_id.value
+            )
+
     def put(
         self,
         tenant_id: TenantId,
@@ -595,8 +733,9 @@ class S3ObjectStorage(ObjectStorage):
 
         scoped = self._scoped(tenant_id, key)
         digest = hashlib.sha256(data).hexdigest()
+        bucket = self._bucket_for_key(scoped)
         client("s3", self._settings.region).put_object(
-            Bucket=self._bucket(),
+            Bucket=bucket,
             Key=scoped,
             Body=data,
             ContentType=content_type,
@@ -608,7 +747,7 @@ class S3ObjectStorage(ObjectStorage):
         )
         return ObjectRef.build(
             scheme="s3",
-            bucket=self._bucket(),
+            bucket=bucket,
             key=scoped,
             sha256=digest,
             size_bytes=len(data),
@@ -618,15 +757,12 @@ class S3ObjectStorage(ObjectStorage):
     def get(self, tenant_id: TenantId, ref: ObjectRef) -> bytes:
         import hashlib
 
-        from ...errors import IntegrityError, ObjectNotFoundError, TenantIsolationError
+        from ...errors import IntegrityError, ObjectNotFoundError
 
-        if not ref.key.startswith(f"tenants/{tenant_id.value}/"):
-            raise TenantIsolationError(
-                "la referencia apunta fuera del alcance del tenant", tenant_id=tenant_id.value
-            )
+        self._require_scope(tenant_id, ref.key)
         try:
             response = client("s3", self._settings.region).get_object(
-                Bucket=ref.bucket, Key=ref.key
+                Bucket=self._bucket_for_key(ref.key), Key=ref.key
             )
         except Exception as exc:
             raise ObjectNotFoundError("el objeto no existe", key=ref.key) from exc
@@ -638,10 +774,12 @@ class S3ObjectStorage(ObjectStorage):
         return data
 
     def exists(self, tenant_id: TenantId, ref: ObjectRef) -> bool:
-        if not ref.key.startswith(f"tenants/{tenant_id.value}/"):
+        if not self._in_scope(tenant_id, ref.key):
             return False
         try:
-            client("s3", self._settings.region).head_object(Bucket=ref.bucket, Key=ref.key)
+            client("s3", self._settings.region).head_object(
+                Bucket=self._bucket_for_key(ref.key), Key=ref.key
+            )
         except Exception:
             return False
         return True
@@ -655,9 +793,10 @@ class S3ObjectStorage(ObjectStorage):
         content_type: str = "application/octet-stream",
         max_bytes: int | None = None,
     ) -> str:
+        scoped_key = self._scoped(tenant_id, key)
         params: dict[str, Any] = {
-            "Bucket": self._bucket(),
-            "Key": self._scoped(tenant_id, key),
+            "Bucket": self._bucket_for_key(scoped_key),
+            "Key": scoped_key,
             "ContentType": content_type,
             "ServerSideEncryption": "aws:kms",
             "SSEKMSKeyId": self._kms_key_arn(),
@@ -668,28 +807,103 @@ class S3ObjectStorage(ObjectStorage):
         return url
 
     def presign_get(self, tenant_id: TenantId, ref: ObjectRef, *, ttl_seconds: int = 900) -> str:
+        self._require_scope(tenant_id, ref.key)
         url: str = client("s3", self._settings.region).generate_presigned_url(
-            "get_object", Params={"Bucket": ref.bucket, "Key": ref.key}, ExpiresIn=ttl_seconds
+            "get_object",
+            Params={"Bucket": self._bucket_for_key(ref.key), "Key": ref.key},
+            ExpiresIn=ttl_seconds,
         )
         return url
 
     def delete_many(self, tenant_id: TenantId, refs: Sequence[ObjectRef]) -> int:
-        in_scope = [r for r in refs if r.key.startswith(f"tenants/{tenant_id.value}/")]
-        if not in_scope:
-            return 0
-        response = client("s3", self._settings.region).delete_objects(
-            Bucket=self._bucket(),
-            Delete={"Objects": [{"Key": r.key} for r in in_scope], "Quiet": True},
-        )
-        return len(in_scope) - len(response.get("Errors", []))
+        """Borra **todas las versiones y marcadores** de cada clave pedida (y solo de ella).
+
+        Devuelve cuántas claves quedaron sin ningún error de borrado. Las claves fuera del
+        alcance del tenant se omiten.
+        """
+        s3 = client("s3", self._settings.region)
+        done = 0
+        for key in dict.fromkeys(r.key for r in refs if self._in_scope(tenant_id, r.key)):
+            _, failed = self._purge_versions(
+                s3, self._bucket_for_key(key), key, partial(operator.eq, key)
+            )
+            done += 0 if failed else 1
+        return done
+
+    @staticmethod
+    def _purge_versions(
+        s3: Any, bucket: str, prefix: str, keep: Callable[[str], bool]
+    ) -> tuple[int, int]:
+        """Borra versiones y marcadores bajo `prefix` cuya clave cumpla `keep`.
+
+        Devuelve `(borrados, con_error)`. Pagina el listado y borra en lotes de 1000.
+        """
+        deleted = 0
+        failed = 0
+        key_marker: str | None = None
+        version_marker: str | None = None
+        while True:
+            kwargs: dict[str, Any] = {"Bucket": bucket, "Prefix": prefix}
+            if key_marker is not None:
+                kwargs["KeyMarker"] = key_marker
+            if version_marker is not None:
+                kwargs["VersionIdMarker"] = version_marker
+            page = s3.list_object_versions(**kwargs)
+            entries = [
+                {"Key": e["Key"], "VersionId": e["VersionId"]}
+                for e in (*page.get("Versions", []), *page.get("DeleteMarkers", []))
+                if keep(str(e["Key"]))
+            ]
+            for start in range(0, len(entries), 1000):
+                batch = entries[start : start + 1000]
+                response = s3.delete_objects(
+                    Bucket=bucket, Delete={"Objects": batch, "Quiet": True}
+                )
+                errors = response.get("Errors", [])
+                failed += len(errors)
+                deleted += len(batch) - len(errors)
+            if not page.get("IsTruncated"):
+                break
+            key_marker = page.get("NextKeyMarker")
+            version_marker = page.get("NextVersionIdMarker")
+        return deleted, failed
 
     def delete_prefix(self, tenant_id: TenantId, prefix: str) -> int:
-        raise NotImplementedError(
-            "Falta decidir si el borrado por prefijo se hace síncrono con paginación de "
-            "list_objects_v2 + delete_objects (coste y tiempo proporcionales al volumen) o con "
-            "una regla de ciclo de vida de S3 (asíncrona, sin garantía de plazo). Un SLA de "
-            "supresión del art. 17 obliga a la primera opción."
-        )
+        """Borra bajo un prefijo del tenant **todas las versiones y marcadores de borrado**.
+
+        Recorre los dos depósitos (documentos y biometría; uno solo si son el mismo). Un
+        prefijo con un segmento ``..`` o ``.`` se rechaza; uno vacío equivale a
+        ``tenants/<t>/``, nunca a la raíz del depósito. Si queda algún error de borrado
+        lanza `OnboardingError`: no devuelve un conteo parcial. Devuelve cuántas
+        versiones y marcadores se eliminaron.
+        """
+        if any(part in {"..", "."} for part in prefix.replace("\\", "/").split("/")):
+            raise TenantIsolationError(
+                "el prefijo no puede salir del alcance del tenant", tenant_id=tenant_id.value
+            )
+        scoped = self._scoped(tenant_id, prefix)
+        tenant_root = f"tenants/{tenant_id.value}/"
+        if not scoped.startswith(tenant_root):  # defensa en profundidad
+            raise TenantIsolationError(
+                "el prefijo no puede salir del alcance del tenant", tenant_id=tenant_id.value
+            )
+        s3 = client("s3", self._settings.region)
+        deleted = 0
+        failed = 0
+        for bucket in self._all_buckets():
+            done, errors = self._purge_versions(
+                s3, bucket, scoped, lambda candidate: candidate.startswith(tenant_root)
+            )
+            deleted += done
+            failed += errors
+        if failed:
+            raise OnboardingError(
+                "no se pudieron borrar todos los objetos del prefijo",
+                tenant_id=tenant_id.value,
+                failed=failed,
+                deleted=deleted,
+            )
+        return deleted
 
 
 class HierarchicalKeyProvider(KeyProvider):

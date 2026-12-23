@@ -1,0 +1,329 @@
+"""`DynamoDbSessionRepository` contra una tabla de DynamoDB hecha a mano (sin `boto3`)."""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import pytest
+
+from onboarding_generico.adapters.aws import persistence
+from onboarding_generico.adapters.aws.persistence import (
+    MAX_AGGREGATE_BYTES,
+    DynamoDbSessionRepository,
+)
+from onboarding_generico.adapters.session_codec import SCHEMA_VERSION
+from onboarding_generico.config import Settings
+from onboarding_generico.domain.enums import (
+    Capability,
+    DocumentType,
+    EventType,
+    SessionState,
+)
+from onboarding_generico.domain.events import AuditChain, AuditEvent, verify_chain
+from onboarding_generico.domain.session import OnboardingSession, Step
+from onboarding_generico.domain.value_objects import FlowSpecRef, SessionId, SubjectRef, TenantId
+from onboarding_generico.errors import (
+    AuditSequenceConflictError,
+    ConcurrencyError,
+    SessionNotFoundError,
+    TenantIsolationError,
+    ValidationError,
+)
+
+S1 = "a" * 32
+S2 = "b" * 32
+TENANT = TenantId("acme")
+OTHER = TenantId("otro")
+
+
+class _ClientError(Exception):
+    """Doble de `botocore.exceptions.ClientError`: lleva `response["Error"]["Code"]`."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.response = {"Error": {"Code": code}}
+
+
+class _FakeTable:
+    """Tabla con las únicas expresiones que usa el adaptador, interpretadas como texto."""
+
+    def __init__(self, page_size: int = 2) -> None:
+        self.items: dict[tuple[str, str], dict[str, Any]] = {}
+        self.page_size = page_size
+        self.queries: list[dict[str, Any]] = []
+        self.puts: list[dict[str, Any]] = []
+
+    def get_item(self, **kw: Any) -> dict[str, Any]:
+        assert kw["ConsistentRead"] is True
+        item = self.items.get((kw["Key"]["PK"], kw["Key"]["SK"]))
+        return {"Item": dict(item)} if item else {}
+
+    def put_item(self, **kw: Any) -> dict[str, Any]:
+        self.puts.append(kw)
+        item = kw["Item"]
+        key = (item["PK"], item["SK"])
+        cond = kw.get("ConditionExpression")
+        current = self.items.get(key)
+        if cond == "attribute_not_exists(SK)" and current is not None:
+            raise _ClientError("ConditionalCheckFailedException")
+        if cond is not None and cond.startswith("#"):
+            attr, value = re.fullmatch(r"(#\w+) = (:\w+)", cond).groups()  # type: ignore[union-attr]
+            name = kw["ExpressionAttributeNames"][attr]
+            if current is None or current[name] != kw["ExpressionAttributeValues"][value]:
+                raise _ClientError("ConditionalCheckFailedException")
+        else:
+            # Una palabra reservada sin alias haría fallar la expresión en DynamoDB real.
+            assert cond is None or "version" not in cond
+        assert not any(isinstance(v, float) for v in item.values())
+        self.items[key] = dict(item)
+        return {}
+
+    def delete_item(self, **kw: Any) -> dict[str, Any]:
+        key = (kw["Key"]["PK"], kw["Key"]["SK"])
+        if kw.get("ConditionExpression") == "attribute_exists(SK)" and key not in self.items:
+            raise _ClientError("ConditionalCheckFailedException")
+        self.items.pop(key, None)
+        return {}
+
+    def query(self, **kw: Any) -> dict[str, Any]:
+        self.queries.append(kw)
+        expr: str = kw["KeyConditionExpression"]
+        assert isinstance(expr, str)
+        names = kw.get("ExpressionAttributeNames", {})
+        values = kw["ExpressionAttributeValues"]
+        index = kw.get("IndexName")
+        pk_attr, sk_attr = (index + "PK", index + "SK") if index else ("PK", "SK")
+        matches = re.findall(r"(#?\w+) = (:\w+)", expr)
+        pk_value = values[matches[0][1]]
+        rows = [i for i in self.items.values() if i.get(pk_attr) == pk_value]
+        if m := re.search(r"begins_with\(SK, (:\w+)\)", expr):
+            rows = [i for i in rows if str(i[sk_attr]).startswith(values[m.group(1)])]
+        elif m := re.search(r"(#?\w+) < (:\w+)", expr):
+            assert names[m.group(1)] == sk_attr
+            rows = [i for i in rows if str(i[sk_attr]) < values[m.group(2)]]
+        elif len(matches) > 1:
+            rows = [i for i in rows if i.get(sk_attr) == values[matches[1][1]]]
+        rows.sort(key=lambda i: str(i[sk_attr]), reverse=not kw.get("ScanIndexForward", True))
+        start = 0
+        if "ExclusiveStartKey" in kw:
+            ks = kw["ExclusiveStartKey"]
+            start = (
+                next(n for n, r in enumerate(rows) if (r["PK"], r["SK"]) == (ks["PK"], ks["SK"]))
+                + 1
+            )
+        size = min(self.page_size, kw.get("Limit", self.page_size))
+        page = rows[start : start + size]
+        out: dict[str, Any] = {"Items": [dict(r) for r in page]}
+        if start + size < len(rows) and len(page) == size:
+            out["LastEvaluatedKey"] = {"PK": page[-1]["PK"], "SK": page[-1]["SK"]}
+        return out
+
+
+class _FakeResource:
+    def __init__(self, table: _FakeTable) -> None:
+        self.table = table
+
+    def Table(self, name: str) -> _FakeTable:  # noqa: N802 - nombre de la API de boto3
+        return self.table
+
+
+@pytest.fixture()
+def table(monkeypatch: pytest.MonkeyPatch) -> _FakeTable:
+    fake = _FakeTable()
+    monkeypatch.setattr(persistence, "resource", lambda service, region: _FakeResource(fake))
+    return fake
+
+
+@pytest.fixture()
+def repo(table: _FakeTable) -> DynamoDbSessionRepository:
+    return DynamoDbSessionRepository(Settings())
+
+
+def _session(
+    tenant: TenantId = TENANT, ext: str | None = "ext-1", created: datetime | None = None
+) -> OnboardingSession:
+    session = OnboardingSession.start(
+        tenant_id=tenant,
+        subject=SubjectRef("sujeto-1"),
+        country="BO",
+        document_type=next(iter(DocumentType)),
+        tier="IAL2",
+        spec_ref=FlowSpecRef(key="k", version="3", content_hash="sha256:" + "a" * 64),
+        steps=(Step(step_id="liveness", capability=Capability.BIOMETRICS_LIVENESS),),
+        ttl_seconds=3600,
+        external_ref=ext,
+    )
+    return replace(session, created_at=created) if created else session
+
+
+def test_session_is_one_item_with_the_final_shape(
+    repo: DynamoDbSessionRepository, table: _FakeTable
+) -> None:
+    session = _session(created=datetime(2026, 1, 1, 12, 0, tzinfo=UTC))
+    repo.save(session, expected_version=0)
+    (item,) = table.items.values()
+    assert item["PK"] == "TENANT#acme"
+    assert item["SK"] == f"SESSION#{session.session_id.value}"
+    assert "expires_at" not in item  # atributo de TTL de la tabla
+    assert item["session_expires_at"] == session.expires_at.isoformat()  # type: ignore[union-attr]
+    assert item["created_at"] == "2026-01-01T12:00:00+00:00"
+    assert item["GSI1PK"] == f"TENANT#acme#STATE#{session.state}"
+    assert item["GSI1SK"].startswith("2026-01-01T12:00:00.000000Z#")
+    assert (item["GSI2PK"], item["GSI2SK"]) == ("TENANT#acme#EXTREF", "ext-1")
+    assert json.loads(item["aggregate"])["schema"] == SCHEMA_VERSION
+    assert item["version"] == session.version and item["state"] == str(session.state)
+
+
+def test_find_get_roundtrip_and_tenant_scope(repo: DynamoDbSessionRepository) -> None:
+    session = _session()
+    repo.save(session, expected_version=0)
+    assert repo.find(TENANT, session.session_id) == session
+    assert repo.get(TENANT, session.session_id) == session
+    assert repo.find(OTHER, session.session_id) is None
+    with pytest.raises(SessionNotFoundError):
+        repo.get(OTHER, session.session_id)
+
+
+def test_optimistic_locking(repo: DynamoDbSessionRepository) -> None:
+    session = _session()
+    repo.save(session, expected_version=0)
+    with pytest.raises(ConcurrencyError):
+        repo.save(session, expected_version=0)
+    advanced = session.start_step("liveness", persistence.ProviderRef("p", "1"))
+    repo.save(advanced, expected_version=session.version)
+    with pytest.raises(ConcurrencyError):
+        repo.save(advanced, expected_version=session.version)
+    assert repo.get(TENANT, session.session_id).version == advanced.version
+
+
+def test_oversized_aggregate_is_a_validation_error(
+    repo: DynamoDbSessionRepository, table: _FakeTable
+) -> None:
+    big = replace(_session(), attributes={"blob": "x" * (MAX_AGGREGATE_BYTES + 1)})
+    with pytest.raises(ValidationError):
+        repo.save(big)
+    assert table.items == {}
+
+
+def test_list_by_state_paginates_orders_and_filters(
+    repo: DynamoDbSessionRepository, table: _FakeTable
+) -> None:
+    base = datetime(2026, 1, 1, tzinfo=UTC)
+    sessions = [_session(ext=f"e{n}", created=base + timedelta(hours=n)) for n in range(5)]
+    for s in sessions:
+        repo.save(s)
+    repo.save(_session(OTHER, ext="x", created=base))  # otro inquilino: no aparece
+    found = repo.list_by_state(TENANT, sessions[0].state, limit=4)
+    assert [s.session_id for s in found] == [s.session_id for s in sessions[:4]]
+    assert len(table.queries) >= 2  # varias páginas
+    older = repo.list_by_state(TENANT, sessions[0].state, older_than=base + timedelta(hours=2))
+    assert [s.external_ref for s in older] == ["e0", "e1"]  # estricto: e2 no entra
+    assert repo.list_by_state(TENANT, SessionState.PURGED) == ()
+    assert repo.list_by_state(TENANT, sessions[0].state, limit=0) == ()
+
+
+def test_list_by_state_drops_stale_index_entries(
+    repo: DynamoDbSessionRepository, table: _FakeTable
+) -> None:
+    session = _session()
+    repo.save(session)
+    key = ("TENANT#acme", f"SESSION#{session.session_id.value}")
+    stale = dict(table.items[key])
+    repo.delete_session_data(TENANT, session.session_id)
+    table.items[key] = stale  # índice viejo; la relectura lo contradice
+    moved = json.loads(stale["aggregate"])
+    moved["state"] = str(SessionState.PURGED)
+    table.items[key]["aggregate"] = json.dumps(moved)
+    assert repo.list_by_state(TENANT, session.state) == ()
+
+
+def test_find_by_external_ref(repo: DynamoDbSessionRepository) -> None:
+    session = _session(ext="ref-9")
+    repo.save(session)
+    repo.save(_session(OTHER, ext="ref-9"))
+    assert repo.find_by_external_ref(TENANT, "ref-9") == session
+    assert repo.find_by_external_ref(TENANT, "nada") is None
+    assert repo.find_by_external_ref(OTHER, "ref-9") is not None
+
+
+def _chain(sid: str, tenant: str = "acme", n: int = 5) -> list[AuditEvent]:
+    chain = AuditChain(tenant, sid)
+    for i in range(n):
+        chain.append(
+            event_type=next(iter(EventType)), actor="sistema", attributes={"n": i, "r": 0.1 + 0.2}
+        )
+    return list(chain.events)
+
+
+def test_audit_trail_is_ordered_paginated_and_intact(
+    repo: DynamoDbSessionRepository, table: _FakeTable
+) -> None:
+    events = _chain(S1, n=12)
+    for event in reversed(events):  # fuera de orden: la clave ordena por secuencia
+        repo.append_audit_event(event)
+    for event in _chain(S2, n=2):
+        repo.append_audit_event(event)
+    trail = repo.audit_trail(TENANT, SessionId(S1))
+    assert trail == tuple(events)
+    verify_chain(trail)  # lanza si la cadena no es válida
+    assert all(e.is_intact() for e in trail)
+    assert any(k[1] == f"AUDIT#{S1}#0000000011" for k in table.items)
+    audit_item = table.items[("TENANT#acme", f"AUDIT#{S1}#0000000000")]
+    assert audit_item["occurred_at"] == events[0].occurred_at.isoformat()
+    assert isinstance(audit_item["attributes_json"], str)
+    assert repo.audit_trail(OTHER, SessionId(S1)) == ()
+
+
+def test_same_sequence_conflicts(repo: DynamoDbSessionRepository) -> None:
+    first = _chain(S1, n=1)[0]
+    repo.append_audit_event(first)
+    rival = AuditEvent.create(
+        tenant_id="acme", session_id=S1, event_type=first.event_type, actor="otro"
+    )
+    assert rival.sequence == first.sequence
+    with pytest.raises(AuditSequenceConflictError):
+        repo.append_audit_event(rival)
+    assert len(repo.audit_trail(TENANT, SessionId(S1))) == 1
+
+
+def test_delete_session_data_keeps_audit(repo: DynamoDbSessionRepository) -> None:
+    session = _session()
+    repo.save(session)
+    for event in _chain(session.session_id.value, n=2):
+        repo.append_audit_event(event)
+    assert repo.delete_session_data(TENANT, session.session_id) == 1
+    assert repo.delete_session_data(TENANT, session.session_id) == 0
+    assert repo.find(TENANT, session.session_id) is None
+    assert len(repo.audit_trail(TENANT, session.session_id)) == 2
+
+
+def test_list_session_ids_only_headers_and_paginated(
+    repo: DynamoDbSessionRepository, table: _FakeTable
+) -> None:
+    sessions = [_session(ext=f"e{n}") for n in range(4)]
+    for s in sessions:
+        repo.save(s)
+        table.items[("TENANT#acme", f"SESSION#{s.session_id.value}#STEP#liveness")] = {
+            "PK": "TENANT#acme",
+            "SK": f"SESSION#{s.session_id.value}#STEP#liveness",
+        }
+    ids = repo.list_session_ids(TENANT)
+    assert sorted(i.value for i in ids) == sorted(s.session_id.value for s in sessions)
+    assert len(repo.list_session_ids(TENANT, limit=3)) == 3
+
+
+def test_foreign_document_is_never_interpreted(
+    repo: DynamoDbSessionRepository, table: _FakeTable
+) -> None:
+    session = _session()
+    repo.save(session)
+    (key,) = table.items
+    doc = json.loads(table.items[key]["aggregate"])
+    doc["tenant_id"] = "otro"
+    table.items[key]["aggregate"] = json.dumps(doc)
+    with pytest.raises(TenantIsolationError):
+        repo.find(TENANT, session.session_id)

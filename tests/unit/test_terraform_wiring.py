@@ -20,11 +20,9 @@ _TERRAFORM = _ROOT / "infra" / "terraform"
 _COMPUTE = _TERRAFORM / "modules" / "aws" / "compute" / "main.tf"
 _CONFIG = _ROOT / "src" / "onboarding_generico" / "config.py"
 
-#: Variables que Terraform pasa y que `config.py` todavía no lee porque las agrega otro
-#: trabajo (W5: depósito de biometría separado). Es una lista explícita y cerrada; no
-#: relaja la regla general de que toda variable `OG_*` debe existir en `config.py`.
-#: Quítela de aquí cuando `config.py` la lea.
-_VARIABLES_ADDED_BY_W5 = frozenset({"OG_BIOMETRICS_BUCKET"})
+#: Variables que Terraform pasa y que `config.py` todavía no lee. Lista explícita y cerrada;
+#: hoy está vacía: toda variable `OG_*` que Terraform pasa debe existir en `config.py`.
+_VARIABLES_PENDING_IN_CONFIG: frozenset[str] = frozenset()
 
 
 def _common_environment_keys() -> list[str]:
@@ -57,7 +55,7 @@ def test_every_common_environment_key_starts_with_og() -> None:
 
 
 def test_every_og_variable_terraform_passes_is_read_by_the_code() -> None:
-    known = _config_variables() | _VARIABLES_ADDED_BY_W5
+    known = _config_variables() | _VARIABLES_PENDING_IN_CONFIG
     assert "OG_ARTIFACT_BUCKET" in known, "no se pudo leer la lista de variables de config.py"
     unknown = [
         key for key in _common_environment_keys() if key.startswith("OG_") and key not in known

@@ -102,6 +102,9 @@ class Settings:
 
     # Almacenamiento de objetos
     artifact_bucket: str = "og-dev-artifacts"
+    #: Depósito de datos biométricos (selfie, video y foto de referencia). Vacío: se usa el
+    #: de artefactos (compatibilidad local); ver `biometrics_bucket_name`.
+    biometrics_bucket: str = ""
     presign_ttl_seconds: int = 900
 
     # Sesión
@@ -164,7 +167,13 @@ class Settings:
 
     @property
     def is_production(self) -> bool:
-        return self.environment in {"prod", "production"}
+        # `prd` es el nombre del entorno en Terraform (`envs/prd`).
+        return self.environment in {"prd", "prod", "production"}
+
+    @property
+    def biometrics_bucket_name(self) -> str:
+        """Depósito efectivo de biometría: el propio, o el de artefactos si no se definió."""
+        return self.biometrics_bucket or self.artifact_bucket
 
     def resource_name(self, component: str) -> str:
         """Nomenclatura obligatoria del proyecto: ``og-{env}-{componente}``."""
@@ -190,6 +199,7 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         redact_pii=_get_bool(source, "REDACT_PII", True),
         telemetry_enabled=_get_bool(source, "TELEMETRY_ENABLED", True),
         artifact_bucket=_get(source, "ARTIFACT_BUCKET", "og-dev-artifacts"),
+        biometrics_bucket=_get(source, "BIOMETRICS_BUCKET", ""),
         presign_ttl_seconds=_get_int(
             source, "PRESIGN_TTL_SECONDS", 900, minimum=60, maximum=43_200
         ),
