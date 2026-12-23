@@ -1,0 +1,56 @@
+# =============================================================================
+# Imagen para las funciones Lambda que Terraform declara como contenedor
+# (`var.container_functions` del módulo `infra/terraform/modules/aws/compute`).
+# Las funciones zip no usan este archivo: ver `scripts/build_lambda_zip.py`.
+#
+# Construcción (la arquitectura debe coincidir con `architecture` de la función;
+# el valor por defecto en Terraform es x86_64):
+#
+#   docker build --platform linux/amd64 -f deploy/docker/Dockerfile.lambda \
+#       --build-arg HANDLER=api_sessions -t onboarding-generico/lambda:local .
+#
+# `HANDLER` es el nombre de una función de
+# `onboarding_generico.handlers.aws.lambda_handlers`. El módulo de Terraform no
+# fija `image_config`, así que el manejador queda horneado en la imagen.
+# =============================================================================
+
+FROM public.ecr.aws/lambda/python:3.14 AS builder
+
+ENV PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+
+WORKDIR /build
+
+COPY pyproject.toml README.md ./
+COPY src/ ./src/
+
+# Solo el extra `aws`: ni herramientas de desarrollo ni el SDK de la otra nube.
+RUN python -m pip install --target /opt/package ".[aws]"
+
+# -----------------------------------------------------------------------------
+
+# La imagen base de Lambda trae su propio comprobador de vida: no hay HEALTHCHECK.
+#checkov:skip=CKV_DOCKER_2:Lambda no usa HEALTHCHECK
+FROM public.ecr.aws/lambda/python:3.14 AS runtime
+
+LABEL org.opencontainers.image.title="onboarding-generico-lambda" \
+      org.opencontainers.image.source="https://github.com/segurolotengopy/OnboardingGenerico" \
+      org.opencontainers.image.licenses="Apache-2.0"
+
+ARG HANDLER=api_sessions
+
+COPY --from=builder /opt/package ${LAMBDA_TASK_ROOT}
+
+# `app.handler` es un alias del manejador elegido. La importación falla en la
+# construcción si el nombre no existe, en vez de fallar en la primera invocación.
+RUN printf 'from onboarding_generico.handlers.aws.lambda_handlers import %s as handler\n' \
+        "${HANDLER}" > ${LAMBDA_TASK_ROOT}/app.py \
+    && cd ${LAMBDA_TASK_ROOT} \
+    && PYTHONDONTWRITEBYTECODE=1 python -c "import app; assert callable(app.handler)" \
+    && chmod -R a+rX ${LAMBDA_TASK_ROOT}
+
+# Usuario sin privilegios (Lambda ejecuta las imágenes con un usuario propio; esto
+# cubre además la ejecución local).
+USER 10001
+
+CMD ["app.handler"]
