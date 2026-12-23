@@ -196,6 +196,54 @@ def test_bolivia_never_delegates_the_decision() -> None:
     assert any("Bolivia" in reason for reason in plan.blockers)
 
 
+def _delegating(**countries: Any) -> ProvisioningSnapshot:
+    """Un inquilino `MIDDLEWARE` que hoy solo opera en México."""
+    record = tenant_record("acme")
+    config = {**(record.config or {}), "decision_issuer": "MIDDLEWARE"}
+    return _state(
+        replace(record, config=config),
+        specs=(spec_document(countries=("MX",)),),
+        coverage=rows(countries=("*",)),
+    )
+
+
+def _bolivia(plan: ProvisioningPlan) -> bool:
+    return any(
+        reason.startswith("Bolivia") and reason.endswith(": acme") for reason in plan.blockers
+    )
+
+
+def test_bolivia_is_blocked_with_wildcard_providers_and_spec() -> None:
+    plan = _plan(
+        _state(),
+        config={"decision_issuer": "MIDDLEWARE"},
+        spec_document=spec_document(name="Acme", countries=("*",)),
+    )
+    assert _bolivia(plan)
+
+
+def test_bolivia_is_blocked_when_only_the_issuer_changes() -> None:
+    state = _state(tenant_record("acme"), specs=(spec_document(),), coverage=rows())
+    plan = _plan(
+        state,
+        config={"decision_issuer": "MIDDLEWARE"},
+        providers=(),
+        spec_document=None,
+        overwrite=True,
+    )
+    assert _bolivia(plan)
+
+
+def test_bolivia_is_blocked_when_a_global_publication_reaches_it() -> None:
+    state = _delegating()
+    harmless = PlanGlobalPublication(_Stub(state)).execute(spec_document(version="1.1.0"))
+    assert _bolivia(harmless)  # la versión nueva declara BO y MX
+    only_mx = spec_document(version="1.1.0", countries=("MX",))
+    assert PlanGlobalPublication(_Stub(state)).execute(only_mx).accepted
+    bolivia = spec_document(name="Bolivia", countries=("BO",))
+    assert _bolivia(PlanGlobalPublication(_Stub(state)).execute(bolivia))
+
+
 def test_invalid_input_is_rejected() -> None:
     for config in ({"active": False}, {"tier": "oro"}, {"thresholds": {"liveness_min": "1"}}):
         with pytest.raises(ValidationError):

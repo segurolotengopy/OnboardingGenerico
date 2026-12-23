@@ -45,7 +45,14 @@ from ..ports.provisioning import (
     TenantRecord,
     TenantRegistration,
 )
-from .provisioning_impact import Impact, OutcomeKind, compare, evaluate, key_space
+from .provisioning_impact import (
+    Impact,
+    OutcomeKind,
+    ResolutionKey,
+    compare,
+    evaluate,
+    key_space,
+)
 
 _PROVIDER_TOKEN = re.compile(r"[A-Za-z0-9_.\-]{1,64}")
 _COUNTRY = re.compile(r"[A-Z]{2}|\*")
@@ -185,11 +192,11 @@ class PlanTenantOnboarding:
         _plan_coverage(command, snapshot, changes, blockers, notes)
         _plan_bindings(command, record, changes, notes)
         spec = self._plan_spec(command, tenant_id, snapshot, changes, blockers, notes)
-        _check_delegation(command, config, spec, blockers)
 
         after = _project(snapshot, changes)
         impacts = compare(snapshot, after)
         blockers.extend(_blocking_reasons(impacts))
+        blockers.extend(_delegation_blockers(after, onboarded=tenant_id))
         if spec is not None:
             blockers.extend(_requested_keys_blockers(spec, tenant_id, after))
         return _plan(snapshot, changes, impacts, blockers, notes, config["thresholds"])
@@ -235,8 +242,10 @@ class PlanGlobalPublication:
         notes: list[str] = []
         changes: list[ProvisioningChange] = []
         _plan_publication(copy.deepcopy(dict(document)), snapshot, changes, blockers, notes)
-        impacts = compare(snapshot, _project(snapshot, changes))
+        after = _project(snapshot, changes)
+        impacts = compare(snapshot, after)
         blockers.extend(_blocking_reasons(impacts))
+        blockers.extend(_delegation_blockers(after))
         return _plan(snapshot, changes, impacts, blockers, notes, {})
 
 
@@ -489,21 +498,33 @@ def _published_hash(entry: PublishedSpec) -> str:
         return ""
 
 
-def _check_delegation(
-    command: OnboardingCommand,
-    config: Mapping[str, Any],
-    spec: FlowSpec | None,
-    blockers: list[str],
-) -> None:
-    """Art. 32(II) del Instructivo UIF: en Bolivia la Debida Diligencia no se delega."""
-    if config.get("decision_issuer") != DecisionIssuer.MIDDLEWARE.value:
-        return
-    countries = {country for request in command.providers for country in request.countries}
-    countries.add(str(config.get("jurisdiction")))
-    if spec is not None:
-        countries.update(spec.resolution.countries)
-    if _DELEGATION_PROHIBITED in countries:
-        blockers.append("Bolivia no admite 'MIDDLEWARE' como emisor del veredicto")
+def _delegation_blockers(after: ProvisioningSnapshot, onboarded: str = "") -> list[str]:
+    """Art. 32(II) del Instructivo UIF: en Bolivia la Debida Diligencia no se delega.
+
+    Se juzga sobre la foto simulada: ningún inquilino cuyo emisor sea `MIDDLEWARE` puede quedar
+    con sesiones ejecutables en Bolivia, venga el cambio de donde venga.
+    """
+    delegating = {
+        name: record.config
+        for name, record in sorted(after.tenants.items())
+        if record.config is not None
+        and record.config.get("decision_issuer") == DecisionIssuer.MIDDLEWARE.value
+    }
+    if not delegating:
+        return []
+    tiers = sorted({key.tier for key in key_space(after)})
+    keys = [
+        ResolutionKey(_DELEGATION_PROHIBITED, str(document_type), tier)
+        for document_type in DocumentType
+        for tier in tiers
+    ]
+    result = evaluate(after, keys=keys, tenants=list(delegating))
+    return [
+        f"Bolivia no admite 'MIDDLEWARE' como emisor del veredicto: {name}"
+        for name, config in delegating.items()
+        if (name == onboarded and config.get("jurisdiction") == _DELEGATION_PROHIBITED)
+        or any(result[name, key].kind is OutcomeKind.EXECUTABLE for key in keys)
+    ]
 
 
 def _blocking_reasons(impacts: Sequence[Impact]) -> list[str]:
