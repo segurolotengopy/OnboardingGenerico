@@ -189,6 +189,7 @@ class InMemoryObjectStorage(ObjectStorage):
     def seal_upload(self, tenant_id: TenantId, key: str) -> None:
         scoped = self._scoped_key(tenant_id, key)
         with self._lock:
+            # Sin versiones: la marca reemplaza el contenido y otro sellado deja otra marca.
             self._objects[scoped] = _StoredObject(
                 data=b"",
                 content_type="application/octet-stream",
