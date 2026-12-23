@@ -31,7 +31,7 @@ from onboarding_generico.domain.value_objects import (
     SubjectRef,
     TenantId,
 )
-from onboarding_generico.errors import AuditSequenceConflictError, InvalidStateTransitionError
+from onboarding_generico.errors import AuditSequenceConflictError
 
 TENANT = TenantId("acme")
 PRINCIPAL = "svc-gdpr"
@@ -183,15 +183,17 @@ def test_an_exhausted_audit_conflict_is_reported_and_the_sweep_continues(
 
 
 @pytest.mark.parametrize("dry_run", [False, True])
-def test_a_decided_unsealed_session_is_rejected_before_deleting_anything(
+def test_a_decided_unsealed_session_keeps_its_document_and_claims(
     container: Container, dry_run: bool
 ) -> None:
+    """Bajo retención: se sella y pierde solo la biometría."""
     sid = _session(container, expired=False)
     ref = container.storage.put(TENANT, f"sessions/{sid}/DOC_FRONT", b"imagen")
     session = container.sessions.get(TENANT, SessionId(sid))
     container.sessions.save(dataclasses.replace(session, state=SessionState.DECIDED))
-    with pytest.raises(InvalidStateTransitionError):
-        _purge(container, sid, dry_run=dry_run)
+    result = _purge(container, sid, dry_run=dry_run)
+    assert result.sessions_purged == () and result.failed == ()
+    assert [entry["session_id"] for entry in result.retained] == [sid]
     assert container.storage.exists(TENANT, ref)
     assert "secreto" in str(container.idempotency.result_for(TENANT, "claims", sid))
 
