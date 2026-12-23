@@ -1014,10 +1014,99 @@ def test_purge_removes_expired_sessions_and_keeps_the_audit_trail(
     )
     assert session_id in result.sessions_purged
     assert result.objects_deleted >= 1
-    assert container.sessions.find(tenant, SessionId(session_id)) is None
+    # Queda la marca de purga, no la sesión.
+    marker = container.sessions.find(tenant, SessionId(session_id))
+    assert marker is not None and marker.state is SessionState.PURGED
     # La constancia de que la sesión existió y fue purgada sobrevive.
     trail = container.sessions.audit_trail(tenant, SessionId(session_id))
     assert any(str(event.event_type) == "PURGE_COMPLETED" for event in trail)
+    verify_chain(trail)
+
+
+def _expired_session(container: Container, tenant: TenantId, **start: Any) -> str:
+    from datetime import timedelta
+
+    session_id = _start(container, **start).session_id
+    session = container.sessions.get(tenant, SessionId(session_id))
+    container.sessions.save(
+        dataclasses.replace(
+            session.transition_to(SessionState.EXPIRED),
+            created_at=session.created_at - timedelta(days=30),
+        )
+    )
+    return session_id
+
+
+def test_purge_leaves_a_marker_without_personal_data(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    session_id = _expired_session(container, tenant, external_ref="ref-externa-1")
+    before = container.sessions.get(tenant, SessionId(session_id))
+    PurgeTenantData(container).execute(
+        PurgeCommand(tenant_id=tenant.value, principal=TEST_PRINCIPAL)
+    )
+    marker = container.sessions.get(tenant, SessionId(session_id))
+    assert marker.subject.value == "purged" and marker.external_ref is None
+    assert (marker.steps, marker.artifacts, marker.evidences) == ((), (), ())
+    assert set(marker.attributes) == {"purged_at"}
+    assert marker.state is SessionState.PURGED
+    assert marker.created_at == before.created_at and marker.tenant_id == before.tenant_id
+    assert container.sessions.find_by_external_ref(tenant, "ref-externa-1") is None
+    listed = container.sessions.list_by_state(tenant, SessionState.PURGED)
+    assert [s.session_id.value for s in listed] == [session_id]
+    trail = container.sessions.audit_trail(tenant, SessionId(session_id))
+    kinds = [str(e.event_type) for e in trail]
+    assert kinds.index("PURGE_REQUESTED") < kinds.index("PURGE_COMPLETED")
+    verify_chain(trail)
+
+
+def test_a_second_purge_is_a_no_op_and_keeps_the_chain_valid(
+    container: Container, tenant: TenantId
+) -> None:
+    session_id = _expired_session(container, tenant)
+    command = PurgeCommand(tenant_id=tenant.value, principal=TEST_PRINCIPAL, session_id=session_id)
+    PurgeTenantData(container).execute(command)
+    trail = container.sessions.audit_trail(tenant, SessionId(session_id))
+    again = PurgeTenantData(container).execute(command)
+    assert again.sessions_purged == () and again.skipped_purged == (session_id,)
+    assert container.sessions.audit_trail(tenant, SessionId(session_id)) == trail
+    verify_chain(trail)
+
+
+def test_two_purges_racing_on_one_session_close_it_once(
+    container: Container, tenant: TenantId
+) -> None:
+    session_id = _expired_session(container, tenant)
+    real = container.sessions
+    command = PurgeCommand(tenant_id=tenant.value, principal=TEST_PRINCIPAL, session_id=session_id)
+
+    class _OtherPurgeFirst:
+        fired = False
+
+        def save_with_audit(self, session: Any, events: Any, **kwargs: Any) -> Any:
+            if not self.fired:
+                self.fired = True
+                object.__setattr__(container, "sessions", real)
+                try:
+                    # Sin pasar por el mutex: el de la purga exterior sigue tomado.
+                    PurgeTenantData(container)._run(tenant, command)
+                finally:
+                    object.__setattr__(container, "sessions", self)
+            return real.save_with_audit(session, events, **kwargs)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(real, name)
+
+    hook = _OtherPurgeFirst()
+    object.__setattr__(container, "sessions", hook)
+    try:
+        result = PurgeTenantData(container).execute(command)
+    finally:
+        object.__setattr__(container, "sessions", real)
+    assert hook.fired
+    assert result.sessions_purged == () and result.skipped_purged == (session_id,)
+    trail = container.sessions.audit_trail(tenant, SessionId(session_id))
+    assert [str(e.event_type) for e in trail].count("PURGE_COMPLETED") == 1
     verify_chain(trail)
 
 

@@ -414,22 +414,6 @@ class DynamoDbSessionRepository(SessionRepository):
         events.sort(key=lambda e: e.sequence)
         return tuple(events)
 
-    def delete_session_data(self, tenant_id: TenantId, session_id: SessionId) -> int:
-        """Borra la cabecera (el agregado) y **no toca los `AUDIT#`**, como el adaptador en memoria.
-
-        La marca de purga que reemplazará este borrado se decide aparte (W8).
-        """
-        try:
-            self._table().delete_item(
-                Key={"PK": _pk(tenant_id), "SK": f"SESSION#{session_id.value}"},
-                ConditionExpression="attribute_exists(SK)",
-            )
-        except Exception as exc:
-            if _error_code(exc) == "ConditionalCheckFailedException":
-                return 0
-            raise
-        return 1
-
     def list_session_ids(self, tenant_id: TenantId, *, limit: int = 1000) -> tuple[SessionId, ...]:
         """Identificadores de sesión: solo las cabeceras `SESSION#<sid>`, paginado."""
         ids: list[SessionId] = []

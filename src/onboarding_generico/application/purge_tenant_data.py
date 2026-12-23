@@ -12,7 +12,8 @@ Tres realidades legales que este caso de uso codifica:
    tratamiento queda restringido a cumplir la obligación legal.
 3. **La constancia de que la sesión existió sobrevive.** El log de auditoría
    no se borra: se conserva sin PII. Borrarlo destruiría la prueba de que la
-   supresión se ejecutó.
+   supresión se ejecutó. La sesión misma queda como una marca mínima (`PURGED`,
+   sin sujeto ni referencia externa); purgar de nuevo una marca no tiene efecto.
 
 El crypto-shredding es el mecanismo que hace efectivo el borrado cuando el
 borrado físico no lo es (copias de seguridad, réplicas, almacenamiento
@@ -29,10 +30,10 @@ from typing import TYPE_CHECKING, Any
 
 from ..crypto.material_cache import tenant_cache_prefix
 from ..domain.enums import EventType, SessionState
-from ..domain.events import AuditChain
 from ..domain.value_objects import SessionId, TenantId, utc_now
-from ..errors import LockAcquisitionError, ValidationError
+from ..errors import ConcurrencyError, LockAcquisitionError, ValidationError
 from ..observability import correlation_scope, get_logger
+from .pending_audit import PendingAudit
 
 if TYPE_CHECKING:  # pragma: no cover
     from ..container import Container
@@ -77,6 +78,8 @@ class PurgeResult:
     key_shredded: bool
     skipped_blocked: tuple[str, ...]
     dry_run: bool
+    #: Sesiones que ya eran una marca de purga (o que otra purga cerró a la vez).
+    skipped_purged: tuple[str, ...] = ()
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -87,6 +90,7 @@ class PurgeResult:
             "key_shredded": self.key_shredded,
             "skipped_blocked": list(self.skipped_blocked),
             "dry_run": self.dry_run,
+            "skipped_purged": list(self.skipped_purged),
         }
 
 
@@ -121,6 +125,7 @@ class PurgeTenantData:
         candidates = self._candidates(tenant_id, command, now)
         purged: list[str] = []
         blocked: list[str] = []
+        already_purged: list[str] = []
         objects_deleted = 0
         records_deleted = 0
 
@@ -129,36 +134,43 @@ class PurgeTenantData:
                 # Limitación del tratamiento (art. 18 GDPR): no se borra.
                 blocked.append(session.session_id.value)
                 continue
+            if session.state is SessionState.PURGED:
+                # Ya es la marca de purga: no hay nada que borrar ni que auditar.
+                already_purged.append(session.session_id.value)
+                continue
             if command.dry_run:
                 purged.append(session.session_id.value)
                 continue
 
-            objects_deleted += self._c.storage.delete_prefix(
+            audit = PendingAudit(self._c.sessions, tenant_id, session.session_id)
+            # La intención queda constando antes de borrar los objetos.
+            audit.append(
+                EventType.PURGE_REQUESTED,
+                actor=command.principal,
+                attributes={"previous_state": str(session.state)},
+            )
+            audit.flush()
+            deleted = self._c.storage.delete_prefix(
                 tenant_id, f"sessions/{session.session_id.value}/"
             )
-            chain = AuditChain(
-                tenant_id.value,
-                session.session_id.value,
-                self._c.sessions.audit_trail(tenant_id, session.session_id),
+            objects_deleted += deleted
+            # La marca reemplaza al expediente con el guardado normal, junto con el último
+            # evento: sin la constancia la marca no se guarda y la purga se puede repetir.
+            audit.append(
+                EventType.PURGE_COMPLETED,
+                actor=command.principal,
+                attributes={"objects_deleted": deleted},
             )
-            self._c.sessions.append_audit_event(
-                chain.append(
-                    EventType.PURGE_REQUESTED,
-                    actor=command.principal,
-                    attributes={"previous_state": str(session.state)},
-                )
-            )
-            purged_session = session.purge()
-            self._c.sessions.save(purged_session, expected_version=None)
-            records_deleted += self._c.sessions.delete_session_data(tenant_id, session.session_id)
-            # El log de auditoría **no** se borra: es la prueba de la supresión.
-            self._c.sessions.append_audit_event(
-                chain.append(
-                    EventType.PURGE_COMPLETED,
-                    actor=command.principal,
-                    attributes={"objects_deleted": objects_deleted},
-                )
-            )
+            try:
+                audit.commit(session.purge(), expected_version=session.version)
+            except ConcurrencyError:
+                current = self._c.sessions.find(tenant_id, session.session_id)
+                if current is None or current.state is not SessionState.PURGED:
+                    raise
+                # Otra purga cerró la misma sesión mientras esta borraba los objetos.
+                already_purged.append(session.session_id.value)
+                continue
+            records_deleted += 1
             purged.append(session.session_id.value)
 
         key_shredded = False
@@ -179,6 +191,7 @@ class PurgeTenantData:
             key_shredded=key_shredded,
             skipped_blocked=tuple(blocked),
             dry_run=command.dry_run,
+            skipped_purged=tuple(already_purged),
         )
 
     def _candidates(self, tenant_id: TenantId, command: PurgeCommand, now: datetime) -> list[Any]:

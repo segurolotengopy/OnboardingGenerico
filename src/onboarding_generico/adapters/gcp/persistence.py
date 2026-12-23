@@ -295,16 +295,6 @@ class FirestoreSessionRepository(SessionRepository):
         events.sort(key=lambda e: e.sequence)
         return tuple(events)
 
-    def delete_session_data(self, tenant_id: TenantId, session_id: SessionId) -> int:
-        """Borra el expediente y **conserva** la auditoría (la marca de purga es de W8)."""
-        document = (
-            _tenant_root(self._db(), tenant_id).collection("sessions").document(session_id.value)
-        )
-        if not document.get().exists:
-            return 0
-        document.delete()
-        return 1
-
     def list_session_ids(self, tenant_id: TenantId, *, limit: int = 1000) -> tuple[SessionId, ...]:
         db = self._db()
         documents = (

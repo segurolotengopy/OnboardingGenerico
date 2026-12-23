@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+from dataclasses import replace
 from datetime import timedelta
 
 import pytest
@@ -18,6 +20,7 @@ from onboarding_generico.domain.enums import (
 )
 from onboarding_generico.domain.session import (
     ALLOWED_TRANSITIONS,
+    PURGED_SUBJECT,
     TERMINAL_STATES,
     OnboardingSession,
     Step,
@@ -275,12 +278,23 @@ def test_purge_clears_payload_but_keeps_identity() -> None:
         .transition_to(SessionState.DECIDED)
         .seal()
     )
+    session = replace(session, external_ref="ext-secreta")
     purged = session.purge()
     assert purged.state is SessionState.PURGED
     assert purged.artifacts == ()
     assert purged.evidences == ()
     assert purged.session_id == session.session_id
     assert purged.tenant_id == session.tenant_id
+    assert purged.created_at == session.created_at and purged.expires_at == session.expires_at
+    assert purged.subject.value == PURGED_SUBJECT
+    assert purged.external_ref is None and purged.steps == ()
+    assert set(purged.attributes) == {"purged_at"}
+    # El documento que se persiste (códec) no lleva el sujeto original ni la referencia externa.
+    from onboarding_generico.adapters.session_codec import session_to_document
+
+    document = json.dumps(session_to_document(purged))
+    assert session.subject.value not in document
+    assert "ext-secreta" not in document
 
 
 def test_is_expired() -> None:
