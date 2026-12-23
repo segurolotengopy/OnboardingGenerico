@@ -30,7 +30,7 @@ Spanner (el único con change streams reales: orden garantizado y replay de
 from __future__ import annotations
 
 import operator
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import UTC, datetime
 from functools import partial
 from typing import Any, Final
@@ -53,6 +53,7 @@ from ...errors import (
 )
 from ...ports.crypto import FieldCipher, KeyProvider
 from ...ports.object_storage import ObjectStorage, PresignedUpload
+from ...ports.provisioning import PublishedSpec
 from ...ports.repository import (
     CLAIMS_SCOPE,
     CapabilityRegistryRepository,
@@ -598,12 +599,35 @@ class FirestoreFlowSpecRepository(FlowSpecRepository):
         document = (snapshot.to_dict() or {}).get("document")
         return dict(document) if isinstance(document, dict) else None
 
-    def list_all(self) -> tuple[Mapping[str, Any], ...]:
+    def published(self) -> Iterator[PublishedSpec]:
+        """Specs publicadas; `load` lee cada documento y comprueba su hash."""
         db = _firestore(self._settings)
-        return tuple(
-            dict((snapshot.to_dict() or {}).get("document", {}))
-            for snapshot in db.collection("flow_specs").stream()
-        )
+        for snapshot in db.collection("flow_specs").stream():
+            data = snapshot.to_dict() or {}
+            key = str(data.get("key", ""))
+            version = str(data.get("version", ""))
+            document = data.get("document")
+            yield PublishedSpec(
+                key=key,
+                version=version,
+                resolution=document.get("resolution") if isinstance(document, Mapping) else None,
+                load=partial(self._load, key, version, str(data.get("content_hash", ""))),
+            )
+
+    def _load(self, key: str, version: str, content_hash: str) -> Mapping[str, Any]:
+        """Lee el documento y comprueba que es el que se publicó; si no, no se sirve."""
+        from ...composer.spec import FlowSpec
+        from ...errors import IntegrityError
+
+        document = self.get_version(key, version)
+        if document is None:
+            raise IntegrityError("falta el documento de una spec publicada", key=key)
+        if FlowSpec.parse(document).content_hash != content_hash:
+            raise IntegrityError("el contenido de la spec no coincide con el publicado", key=key)
+        return document
+
+    def list_all(self) -> tuple[Mapping[str, Any], ...]:
+        return tuple(entry.load() for entry in self.published())
 
     def list_versions(self, key: str) -> tuple[str, ...]:
         from ...composer.registry import parse_semver
