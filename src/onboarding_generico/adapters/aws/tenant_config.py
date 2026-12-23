@@ -16,21 +16,17 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterable, Mapping
-from typing import Any, Final
+from typing import Any
 
 from ...config import Settings
 from ...domain.enums import DecisionIssuer
+from ...domain.tenancy import DEDICATED_TIERS, DEFAULT_TENANT_CONFIG, KNOWN_TIERS
 from ...domain.value_objects import TenantId
 from ...errors import AuthorizationError, ConfigurationError, TenantIsolationError
 from ...ports.config_port import AuthorizationProvider, ConfigProvider
-from ..inmemory.security import DEFAULT_TENANT_CONFIG, InMemoryAuthorizationProvider
+from ..inmemory.security import InMemoryAuthorizationProvider
 from ._client import resource
 from .persistence import _pk
-
-#: Planes admitidos en `tier`. La CMK propia la decide `OG_DEDICATED_KEY_TENANTS`; aquí solo se
-#: rechaza un valor mal escrito, para que no pase por plan compartido.
-DEDICATED_TIERS: Final[frozenset[str]] = frozenset({"premium", "dedicated", "dedicado"})
-KNOWN_TIERS: Final[frozenset[str]] = DEDICATED_TIERS | {"standard", "regulado", "regulated"}
 
 
 def require_known_tier(tenant_id: TenantId, config: Mapping[str, Any]) -> None:
@@ -169,4 +165,9 @@ class DynamoDbAuthorizationProvider(_CoreTable, AuthorizationProvider):
         )
 
 
-__all__ = ["DynamoDbAuthorizationProvider", "DynamoDbConfigProvider"]
+__all__ = [
+    "DEDICATED_TIERS",
+    "KNOWN_TIERS",
+    "DynamoDbAuthorizationProvider",
+    "DynamoDbConfigProvider",
+]

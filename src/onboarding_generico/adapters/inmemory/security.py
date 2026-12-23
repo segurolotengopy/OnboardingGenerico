@@ -14,26 +14,11 @@ from collections.abc import Mapping
 from typing import Any
 
 from ...domain.enums import DecisionIssuer
+from ...domain.tenancy import DEFAULT_TENANT_CONFIG, TENANT_ACTIONS
 from ...domain.value_objects import TenantId
 from ...errors import AuthorizationError, ConfigurationError
 from ...ports.config_port import AuthorizationProvider, ConfigProvider
 from ...ports.secrets import SecretsProvider
-
-#: Configuración por defecto de un tenant nuevo. Deliberadamente conservadora:
-#: `SIGNALS_ONLY` es el único emisor compatible con todas las jurisdicciones.
-DEFAULT_TENANT_CONFIG: dict[str, Any] = {
-    "active": True,
-    "jurisdiction": "MX",
-    "decision_issuer": DecisionIssuer.SIGNALS_ONLY.value,
-    "thresholds": {
-        "face_match_min": 0.82,
-        "face_match_grey_band_low": 0.74,
-        "liveness_min": 0.90,
-        "ocr_min_field_confidence": 0.85,
-        "forgery_max_score": 0.30,
-    },
-    "retention": {"inherits_from": "jurisdiction", "min_years": 5},
-}
 
 
 class InMemorySecretsProvider(SecretsProvider):
@@ -144,18 +129,7 @@ class InMemoryAuthorizationProvider(AuthorizationProvider):
     __slots__ = ("_grants", "_lock")
 
     #: Acciones del contrato de API.
-    ACTIONS: frozenset[str] = frozenset(
-        {
-            "session:create",
-            "session:read",
-            "session:submit_artifact",
-            "session:decide",
-            "review:read",
-            "review:resolve",
-            "tenant:purge",
-            "flow:publish",
-        }
-    )
+    ACTIONS: frozenset[str] = TENANT_ACTIONS
 
     def __init__(self, grants: Mapping[str, Mapping[str, Any]] | None = None) -> None:
         self._grants: dict[str, dict[str, set[str]]] = {}

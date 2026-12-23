@@ -1,0 +1,83 @@
+"""Reglas de tenencia: configuración por defecto, planes y acciones que se pueden conceder.
+
+Las comparten los adaptadores y el alta de inquilinos; no dependen de ningún proveedor.
+"""
+
+from __future__ import annotations
+
+import copy
+from collections.abc import Mapping
+from typing import Any, Final
+
+from .enums import DecisionIssuer
+
+#: Configuración por defecto de un tenant nuevo. Deliberadamente conservadora:
+#: `SIGNALS_ONLY` es el único emisor compatible con todas las jurisdicciones.
+DEFAULT_TENANT_CONFIG: dict[str, Any] = {
+    "active": True,
+    "jurisdiction": "MX",
+    "decision_issuer": DecisionIssuer.SIGNALS_ONLY.value,
+    "thresholds": {
+        "face_match_min": 0.82,
+        "face_match_grey_band_low": 0.74,
+        "liveness_min": 0.90,
+        "ocr_min_field_confidence": 0.85,
+        "forgery_max_score": 0.30,
+    },
+    "retention": {"inherits_from": "jurisdiction", "min_years": 5},
+}
+
+#: Planes admitidos en `tier`. La CMK propia la decide `OG_DEDICATED_KEY_TENANTS`; aquí solo se
+#: rechaza un valor mal escrito, para que no pase por plan compartido.
+DEDICATED_TIERS: Final[frozenset[str]] = frozenset({"premium", "dedicated", "dedicado"})
+KNOWN_TIERS: Final[frozenset[str]] = DEDICATED_TIERS | {"standard", "regulado", "regulated"}
+
+#: Acciones del contrato de API.
+TENANT_ACTIONS: Final[frozenset[str]] = frozenset(
+    {
+        "session:create",
+        "session:read",
+        "session:submit_artifact",
+        "session:decide",
+        "review:read",
+        "review:resolve",
+        "tenant:purge",
+        "flow:publish",
+    }
+)
+
+#: Quien pide altas no resuelve sus revisiones: son dos clientes distintos.
+REQUESTER_ACTIONS: Final[frozenset[str]] = frozenset(
+    {"session:create", "session:read", "session:submit_artifact", "session:decide"}
+)
+REVIEWER_ACTIONS: Final[frozenset[str]] = frozenset({"review:read", "review:resolve"})
+
+#: Principal interno de la purga y del vencimiento de sesiones.
+PURGE_PRINCIPAL: Final[str] = "svc-gdpr"
+PURGE_ACTIONS: Final[frozenset[str]] = frozenset({"tenant:purge"})
+
+
+def merge_tenant_config(*layers: Mapping[str, Any]) -> dict[str, Any]:
+    """Combina la configuración por defecto con las capas dadas, de menor a mayor prioridad.
+
+    Los umbrales se combinan clave a clave: un juego parcial no reemplaza a los demás.
+    """
+    merged: dict[str, Any] = copy.deepcopy(DEFAULT_TENANT_CONFIG)
+    for layer in layers:
+        thresholds = {**merged.get("thresholds", {}), **dict(layer.get("thresholds") or {})}
+        merged.update(copy.deepcopy(dict(layer)))
+        merged["thresholds"] = thresholds
+    return merged
+
+
+__all__ = [
+    "DEDICATED_TIERS",
+    "DEFAULT_TENANT_CONFIG",
+    "KNOWN_TIERS",
+    "PURGE_ACTIONS",
+    "PURGE_PRINCIPAL",
+    "REQUESTER_ACTIONS",
+    "REVIEWER_ACTIONS",
+    "TENANT_ACTIONS",
+    "merge_tenant_config",
+]
