@@ -447,9 +447,9 @@ class FirestoreCapabilityRegistry(CapabilityRegistryRepository):
 class FirestoreMutexLock(MutexLock):
     """Mutex con transacción y token de vallado.
 
-    Firestore no tiene escritura condicional, así que la exclusión se logra
-    con `create()` (falla si existe) y la expiración se comprueba dentro de
-    una transacción.
+    Firestore no tiene escritura condicional: tomar y liberar leen y escriben dentro de una
+    misma transacción, así que de dos llamadas simultáneas solo una gana. El token es
+    aleatorio y solo quien lo recibió puede liberar.
     """
 
     __slots__ = ("_settings",)
@@ -457,38 +457,63 @@ class FirestoreMutexLock(MutexLock):
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
 
-    def _document(self, tenant_id: TenantId, resource: str) -> Any:
-        db = _firestore(self._settings)
+    def _document(self, db: Any, tenant_id: TenantId, resource: str) -> Any:
         return _tenant_root(db, tenant_id).collection("locks").document(resource)
 
     def acquire(self, tenant_id: TenantId, resource: str, *, ttl_seconds: int = 60) -> str:
         import time
+        from uuid import uuid4
 
-        now = int(time.time())
-        token = f"{now}-{tenant_id.value}"
-        document = self._document(tenant_id, resource)
-        snapshot = document.get()
-        if snapshot.exists and int((snapshot.to_dict() or {}).get("expires_at", 0)) > now:
-            raise LockAcquisitionError(
+        db = _firestore(self._settings)
+        document = self._document(db, tenant_id, resource)
+        token = uuid4().hex
+
+        def busy() -> LockAcquisitionError:
+            return LockAcquisitionError(
                 "el recurso está bloqueado por otro titular",
                 tenant_id=tenant_id.value,
                 resource=resource,
             )
-        document.set({"fence_token": token, "expires_at": now + ttl_seconds})
+
+        def _run(tx: Any) -> None:
+            snapshot = document.get(transaction=tx)
+            now = int(time.time())
+            if snapshot.exists and int((snapshot.to_dict() or {}).get("expires_at", 0)) > now:
+                raise busy()
+            tx.set(document, {"fence_token": token, "expires_at": now + ttl_seconds})
+
+        try:
+            firestore_transactional(_run)(db.transaction())
+        except LockAcquisitionError:
+            raise
+        except Exception as exc:
+            if _has_class_name(exc, "Aborted"):
+                raise busy() from exc  # contención: otro lo está tomando
+            raise
         return token
 
     def release(self, tenant_id: TenantId, resource: str, token: str) -> bool:
-        document = self._document(tenant_id, resource)
-        snapshot = document.get()
-        if not snapshot.exists or (snapshot.to_dict() or {}).get("fence_token") != token:
-            return False
-        document.delete()
-        return True
+        db = _firestore(self._settings)
+        document = self._document(db, tenant_id, resource)
+
+        def _run(tx: Any) -> bool:
+            snapshot = document.get(transaction=tx)
+            if not snapshot.exists or (snapshot.to_dict() or {}).get("fence_token") != token:
+                return False
+            tx.delete(document)
+            return True
+
+        try:
+            return bool(firestore_transactional(_run)(db.transaction()))
+        except Exception as exc:
+            if _has_class_name(exc, "Aborted"):
+                return False  # no se liberó: vence solo
+            raise
 
     def is_held(self, tenant_id: TenantId, resource: str) -> bool:
         import time
 
-        snapshot = self._document(tenant_id, resource).get()
+        snapshot = self._document(_firestore(self._settings), tenant_id, resource).get()
         return bool(
             snapshot.exists
             and int((snapshot.to_dict() or {}).get("expires_at", 0)) > int(time.time())
@@ -520,7 +545,10 @@ class FirestoreIdempotencyStore(IdempotencyStore):
             self._document(tenant_id, scope, key).create(
                 {"expires_at": datetime.now(UTC) + timedelta(seconds=ttl_seconds)}
             )
-        except Exception:
+        except Exception as exc:
+            # Solo «ya existe» significa reservada; cualquier otro fallo se propaga.
+            if not _has_class_name(exc, "AlreadyExists"):
+                raise
             return False
         return True
 
