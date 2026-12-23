@@ -18,7 +18,7 @@ Uso:
 La configuración del proceso sale de las variables `OG_*` (`OG_CLOUD_PROVIDER=aws`,
 `OG_ENVIRONMENT`, `OG_REGION`, `OG_SPECS_BUCKET`).
 
-Códigos de salida: 0 correcto, 1 bloqueado, 2 entrada inválida, 3 error de AWS.
+Códigos de salida: 0 correcto, 1 bloqueado, 2 entrada inválida, 3 error del proveedor de nube.
 """
 
 from __future__ import annotations
@@ -68,7 +68,7 @@ from onboarding_generico.ports.provisioning import (
     TenantRegistration,
 )
 
-OK, BLOCKED, INVALID, AWS_ERROR = 0, 1, 2, 3
+OK, BLOCKED, INVALID, CLOUD_ERROR = 0, 1, 2, 3
 #: Tope de cada archivo de entrada, holgado para una especificación.
 MAX_INPUT_BYTES = 1_000_000
 
@@ -352,13 +352,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         return INVALID
     except OnboardingError as exc:
         print(f"Error ({exc.code}): {exc.message}", file=sys.stderr)
-        return AWS_ERROR
+        return CLOUD_ERROR
     except Exception as exc:
         # El mensaje del SDK puede traer identificadores de cuenta: solo el código.
         response = getattr(exc, "response", None)
         error = response.get("Error", {}) if isinstance(response, Mapping) else {}
-        print(f"Error de AWS: {error.get('Code') or type(exc).__name__}", file=sys.stderr)
-        return AWS_ERROR
+        code = error.get("Code") or type(exc).__name__
+        print(f"Error del proveedor de nube: {code}", file=sys.stderr)
+        return CLOUD_ERROR
 
 
 if __name__ == "__main__":

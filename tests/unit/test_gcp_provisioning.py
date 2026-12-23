@@ -667,3 +667,22 @@ def test_the_script_works_on_google(
 
     assert script.main(["verify-chain"]) == 0
     assert "Revisión: 2. Registros: 2." in capsys.readouterr().out
+
+
+def test_the_script_does_not_blame_aws_for_a_google_error(
+    db: ProvisioningFirestore,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    class PermissionDenied(Exception):  # noqa: N818 - imita el nombre de google.api_core
+        pass
+
+    def fail(*args: Any) -> None:
+        raise PermissionDenied("projects/proj/databases/(default)")
+
+    monkeypatch.setenv("OG_CLOUD_PROVIDER", "gcp")
+    monkeypatch.setenv("OG_GCP_PROJECT", "proj")
+    monkeypatch.setattr(provisioning, "firestore_client", fail)
+    assert _script().main(["verify-chain"]) == 3
+    error = capsys.readouterr().err
+    assert error.strip() == "Error del proveedor de nube: PermissionDenied"
