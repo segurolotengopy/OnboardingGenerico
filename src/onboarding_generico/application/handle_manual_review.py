@@ -16,15 +16,16 @@ Distinciones que el modelo mantiene a propósito:
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from ..domain.enums import DecisionOutcome, EventType, SessionState
-from ..domain.events import AuditChain
 from ..domain.value_objects import SessionId, TenantId
-from ..errors import DomainError, ValidationError
+from ..errors import ConcurrencyError, DomainError, ValidationError
 from ..observability import correlation_scope, get_logger
 from ..ports.saga import ResumeToken
+from .pending_audit import PendingAudit
 
 if TYPE_CHECKING:  # pragma: no cover
     from ..container import Container
@@ -127,9 +128,27 @@ class HandleManualReview:
             session_id = SessionId(case.session_id)
             session = self._c.sessions.find(tenant_id, session_id)
             if session is not None and session.state is SessionState.PENDING_REVIEW:
-                self._c.sessions.save(
-                    session.transition_to(SessionState.IN_REVIEW), expected_version=session.version
+                audit = PendingAudit(self._c.sessions, tenant_id, session_id)
+                audit.append(
+                    EventType.SESSION_STATE_CHANGED,
+                    actor=command.reviewer,
+                    attributes={
+                        "previous_state": str(session.state),
+                        "state": str(SessionState.IN_REVIEW),
+                        "reason": "review_assigned",
+                        "case_id": case.case_id,
+                    },
                 )
+                try:
+                    audit.commit(
+                        session.transition_to(SessionState.IN_REVIEW),
+                        expected_version=session.version,
+                    )
+                except ConcurrencyError:
+                    # La sesión cambió (por ejemplo, se purgó): no se entrega el caso.
+                    with contextlib.suppress(DomainError):
+                        self._c.human_review.release_case(tenant_id, case.case_id)
+                    raise
 
             # URLs prefirmadas de corta vida: el revisor mira, no descarga
             # copias permanentes de datos biométricos.
@@ -163,44 +182,57 @@ class HandleManualReview:
             case = self._c.human_review.get_case(tenant_id, command.case_id)
             if case is None:
                 raise DomainError("caso de revisión inexistente", case_id=command.case_id)
+            session_id = SessionId(case.session_id)
+            # La sesión se lee antes de comprobar el caso: lo que cambie después (una
+            # asignación, una purga) hace fallar el guardado por versión.
+            session = self._c.sessions.get(tenant_id, session_id)
+            case = self._c.human_review.get_case(tenant_id, command.case_id)
+            if case is None:
+                raise ConcurrencyError("el caso se descartó mientras se resolvía")
             if case.assigned_to not in {command.reviewer, None}:
                 raise DomainError(
                     "el caso está asignado a otro revisor",
                     case_id=command.case_id,
                 )
+            if case.state == "RESOLVED":
+                raise DomainError("el caso ya fue resuelto", case_id=command.case_id)
+            if session.state not in {SessionState.PENDING_REVIEW, SessionState.IN_REVIEW}:
+                raise DomainError(
+                    "la sesión ya no admite una resolución de revisión",
+                    state=str(session.state),
+                )
 
-            resolution = self._c.human_review.resolve(
-                tenant_id,
-                command.case_id,
-                outcome=outcome,
-                reviewer=command.reviewer,
-                notes_digest=command.notes_digest,
-            )
-
-            session_id = SessionId(case.session_id)
-            session = self._c.sessions.get(tenant_id, session_id)
-            chain = AuditChain(
-                tenant_id.value,
-                session_id.value,
-                self._c.sessions.audit_trail(tenant_id, session_id),
-            )
+            read_version = session.version
             if session.state is SessionState.PENDING_REVIEW:
                 session = session.transition_to(SessionState.IN_REVIEW)
-            if session.state is SessionState.IN_REVIEW:
-                session = session.transition_to(SessionState.DECIDED).seal()
-            self._c.sessions.save(session, expected_version=None)
-
-            self._c.sessions.append_audit_event(
-                chain.append(
-                    EventType.REVIEW_RESOLVED,
-                    actor=command.reviewer,
-                    attributes={
-                        "case_id": command.case_id,
-                        "outcome": str(outcome),
-                        "notes_digest": resolution.notes_digest,
-                    },
-                )
+            session = session.transition_to(SessionState.DECIDED).seal()
+            audit = PendingAudit(self._c.sessions, tenant_id, session_id)
+            audit.append(
+                EventType.REVIEW_RESOLVED,
+                actor=command.reviewer,
+                attributes={
+                    "case_id": command.case_id,
+                    "outcome": str(outcome),
+                    "notes_digest": command.notes_digest,
+                },
             )
+            # Primero el guardado con versión: quien pierde la carrera no escribe nada.
+            audit.commit(session, expected_version=read_version)
+            try:
+                self._c.human_review.resolve(
+                    tenant_id,
+                    command.case_id,
+                    outcome=outcome,
+                    reviewer=command.reviewer,
+                    notes_digest=command.notes_digest,
+                )
+            except Exception as exc:
+                # La decisión ya consta: el caso queda abierto y no admite otra resolución.
+                _logger.warning(
+                    "decisión guardada con el caso sin cerrar",
+                    case_id=command.case_id,
+                    code=str(getattr(exc, "code", type(exc).__name__)),
+                )
 
             resumed = False
             token = command.resume_token
