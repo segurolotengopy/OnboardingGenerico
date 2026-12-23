@@ -661,8 +661,9 @@ class RekognitionFaceMatch(FaceMatchPort):
         """Referencia a la versión del objeto cuyo contenido coincide con `ref.sha256`."""
         self._storage._require_scope(tenant_id, ref.key)
         bucket = self._storage._bucket_for_key(ref.key)
+        # Fuera del `try`: si falta el SDK debe verse `MissingDependencyError`, no «no existe».
+        s3 = client("s3", self._settings.region)
         try:
-            s3 = client("s3", self._settings.region)
             version = str(s3.head_object(Bucket=bucket, Key=ref.key).get("VersionId") or "")
             data = (
                 s3.get_object(Bucket=bucket, Key=ref.key, VersionId=version)["Body"].read()
@@ -683,8 +684,9 @@ class RekognitionFaceMatch(FaceMatchPort):
         self, source: Mapping[str, Any], target: Mapping[str, Any]
     ) -> tuple[list[tuple[float, float, BoundingBox]], list[BoundingBox]]:
         """`(similitud, nitidez, caja)` de las coincidencias y cajas de las demás."""
+        rekognition = client("rekognition", self._settings.region)
         try:
-            response = client("rekognition", self._settings.region).compare_faces(
+            response = rekognition.compare_faces(
                 SourceImage=source,
                 TargetImage=target,
                 # Con 0, `FaceMatches` trae los rostros del destino con su similitud, por baja

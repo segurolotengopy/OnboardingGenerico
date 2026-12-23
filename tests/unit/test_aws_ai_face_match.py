@@ -15,6 +15,7 @@ from onboarding_generico.domain.value_objects import ObjectRef, TenantId
 from onboarding_generico.errors import (
     ConfigurationError,
     IntegrityError,
+    MissingDependencyError,
     ObjectNotFoundError,
     ProviderContractViolationError,
     ProviderThrottledError,
@@ -272,6 +273,17 @@ def test_a_missing_object_is_reported(monkeypatch: pytest.MonkeyPatch) -> None:
     fake = _install(monkeypatch)
     monkeypatch.setattr(fake, "head_object", lambda **kwargs: {}["no existe"])
     with pytest.raises(ObjectNotFoundError):
+        _compare()
+
+
+def test_a_missing_sdk_is_not_reported_as_a_missing_object(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def missing(service: str, region: str) -> Any:
+        raise MissingDependencyError("boto3", "aws")
+
+    monkeypatch.setattr(ai, "client", missing)
+    with pytest.raises(MissingDependencyError):
         _compare()
 
 
