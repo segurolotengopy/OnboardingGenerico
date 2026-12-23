@@ -46,7 +46,7 @@ def require_aesgcm() -> Any:
     try:
         from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     except ImportError as exc:  # pragma: no cover - depende del entorno
-        raise MissingDependencyError("cryptography", "aws") from exc
+        raise MissingDependencyError("cryptography", "aws o gcp") from exc
     return AESGCM
 
 
