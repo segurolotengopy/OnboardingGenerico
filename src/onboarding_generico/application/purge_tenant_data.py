@@ -169,6 +169,7 @@ class PurgeTenantData:
                 self._c.idempotency.record_result(
                     tenant_id, CLAIMS_SCOPE, session.session_id.value, {"encrypted": None}
                 )
+                self._c.human_review.discard_session_cases(tenant_id, session.session_id)
                 # La marca reemplaza al expediente con el guardado normal, junto con el último
                 # evento: sin la constancia la marca no se guarda y la purga se puede repetir.
                 audit.append(

@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .composer.compiler import FlowCompiler
-from .composer.registry import FlowSpecRegistry, build_registry_from_documents
+from .composer.registry import FlowSpecRegistry
 from .composer.validator import CapabilityCatalog, FlowSpecValidator
 from .config import Settings, load_settings
 from .crypto.envelope import EnvelopeCipher, EnvelopeFieldCipher, LocalKeyProvider, SystemRandom
@@ -240,6 +240,7 @@ def build_aws_container(settings: Settings) -> Container:
         S3ObjectStorage,
         SecretsManagerProvider,
     )
+    from .adapters.aws.spec_registry import load_flow_spec_registry
     from .adapters.aws.tenant_config import DynamoDbAuthorizationProvider, DynamoDbConfigProvider
     from .adapters.inmemory import InMemoryTelemetry
     from .adapters.providers.cv_providers import InsightFaceMatch, OpenCvAlignment, TruForForgery
@@ -263,9 +264,7 @@ def build_aws_container(settings: Settings) -> Container:
     # Sin `OG_SPECS_BUCKET` no hay specs publicadas que cargar y el registro queda vacío.
     flow_specs = DynamoDbFlowSpecRepository(settings)
     spec_registry = (
-        build_registry_from_documents(flow_specs.list_all())
-        if settings.specs_bucket
-        else FlowSpecRegistry()
+        load_flow_spec_registry(flow_specs) if settings.specs_bucket else FlowSpecRegistry()
     )
 
     return Container(

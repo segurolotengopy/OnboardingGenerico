@@ -2,17 +2,12 @@
 
 from __future__ import annotations
 
-import json
-from io import BytesIO
 from typing import Any
 
 import pytest
 
 from onboarding_generico.adapters.aws import persistence
-from onboarding_generico.adapters.aws.persistence import (
-    DynamoDbCapabilityRegistry,
-    DynamoDbFlowSpecRepository,
-)
+from onboarding_generico.adapters.aws.persistence import DynamoDbCapabilityRegistry
 from onboarding_generico.adapters.inmemory import InMemoryCapabilityRegistry
 from onboarding_generico.config import Settings
 from onboarding_generico.domain.enums import Capability
@@ -118,25 +113,3 @@ def test_registering_again_replaces_the_previous_registration(
     _register(registry, "a", ("BO",), version="2.0.0")
     assert registry.list_providers(OCR, country="MX") == ()
     assert [p.version for p in registry.list_providers(OCR)] == ["2.0.0"]
-
-
-class _S3:
-    """Dos páginas de claves."""
-
-    def list_objects_v2(self, **kw: Any) -> dict[str, Any]:
-        if "ContinuationToken" not in kw:
-            return {
-                "Contents": [{"Key": "k/1.json"}],
-                "IsTruncated": True,
-                "NextContinuationToken": "t",
-            }
-        return {"Contents": [{"Key": "k/2.json"}, {"Key": "k/notas.txt"}]}
-
-    def get_object(self, **kw: Any) -> dict[str, Any]:
-        return {"Body": BytesIO(json.dumps({"clave": kw["Key"]}).encode())}
-
-
-def test_list_all_reads_every_page(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(persistence, "client", lambda service, region: _S3())
-    repo = DynamoDbFlowSpecRepository(Settings(specs_bucket="specs"))
-    assert repo.list_all() == ({"clave": "k/1.json"}, {"clave": "k/2.json"})

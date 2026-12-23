@@ -51,14 +51,28 @@ class _Table:
         key = (item["PK"], item["SK"])
         current = self.items.get(key)
         condition = kw.get("ConditionExpression")
-        if (condition == "attribute_not_exists(SK)" and current is not None) or (
-            condition == "#v = :v"
-            and (current is None or current["version"] != kw["ExpressionAttributeValues"][":v"])
-        ):
+        failed = condition == "attribute_not_exists(SK)" and current is not None
+        if condition is not None and condition.startswith("#v = :v"):
+            values = kw["ExpressionAttributeValues"]
+            failed = current is None or current["version"] != values[":v"]
+            if condition.endswith(" AND #a = :a"):
+                failed = failed or current is None or current.get("assigned_to") != values[":a"]
+        if failed:
             raise _ClientError("ConditionalCheckFailedException")
         self.items[key] = dict(item)
 
+    def delete_item(self, **kw: Any) -> None:
+        self.items.pop((kw["Key"]["PK"], kw["Key"]["SK"]), None)
+
     def query(self, **kw: Any) -> dict[str, Any]:
+        if "IndexName" not in kw:
+            values = kw["ExpressionAttributeValues"]
+            keys = sorted(
+                key
+                for key in self.items
+                if key[0] == values[":pk"] and key[1].startswith(values[":prefix"])
+            )
+            return {"Items": [{"SK": sk} for _, sk in keys]}
         assert kw["IndexName"] == "GSI1"
         pk = kw["ExpressionAttributeValues"][":pk"]
         rows = sorted(
@@ -144,6 +158,8 @@ def test_review_cycle(review: HumanReviewPort) -> None:
     assert taken is not None and taken.case_id == high.case_id
     assert (taken.state, taken.assigned_to, taken.artifacts) == ("IN_REVIEW", "ana", (ref,))
     assert review.release_case(TENANT, high.case_id).assigned_to is None
+    again = review.next_case(TENANT, "ana")
+    assert again is not None and again.case_id == high.case_id
     review.resolve(TENANT, high.case_id, outcome=DecisionOutcome.APPROVED, reviewer="ana")
     with pytest.raises(DomainError):
         review.resolve(TENANT, high.case_id, outcome=DecisionOutcome.REJECTED, reviewer="bea")
@@ -153,6 +169,7 @@ def test_review_cycle(review: HumanReviewPort) -> None:
 def test_a_resolved_case_cannot_be_released(table: _Table) -> None:
     review = DynamoDbHumanReview(Settings())
     case = review.open_case(TENANT, SESSION, reasons=["R1"])
+    review.next_case(TENANT, "ana")
     review.resolve(TENANT, case.case_id, outcome=DecisionOutcome.APPROVED, reviewer="ana")
     with pytest.raises(DomainError):
         review.release_case(TENANT, case.case_id)
@@ -175,3 +192,54 @@ def test_the_aws_container_uses_the_persisted_adapters() -> None:
     assert described["config"] == "DynamoDbConfigProvider"
     assert described["authorization"] == "DynamoDbAuthorizationProvider"
     assert described["human_review"] == "DynamoDbHumanReview"
+
+
+@pytest.mark.parametrize(
+    "actions",
+    ["tenant:purge-disabled", "tenant:purge", {"tenant:purge": False}, ["tenant:purge", 1], None],
+)
+def test_a_malformed_grant_grants_nothing(table: _Table, actions: Any) -> None:
+    authorization = DynamoDbAuthorizationProvider(Settings())
+    authorization.put_grant("svc", TENANT, ["tenant:purge"])
+    table.items[("TENANT#acme", "GRANT#svc")]["actions"] = actions
+    assert not authorization.authorize("svc", TENANT, "tenant:purge")
+
+
+def test_a_string_set_grant_is_accepted(table: _Table) -> None:
+    authorization = DynamoDbAuthorizationProvider(Settings())
+    authorization.put_grant("svc", TENANT, [])
+    table.items[("TENANT#acme", "GRANT#svc")]["actions"] = {"tenant:purge"}
+    assert authorization.authorize("svc", TENANT, "tenant:purge")
+
+
+@pytest.mark.parametrize("active", ["false", "true", 1, None, False])
+def test_only_a_real_true_keeps_a_tenant_active(table: _Table, active: Any) -> None:
+    config = DynamoDbConfigProvider(Settings())
+    config.put_tenant_config(TENANT, {"active": active})
+    assert not config.is_tenant_active(TENANT)
+
+
+def test_only_the_assignee_resolves_even_if_the_read_was_stale(table: _Table) -> None:
+    review = DynamoDbHumanReview(Settings())
+    case = review.open_case(TENANT, SESSION, reasons=["R1"])
+    with pytest.raises(DomainError):  # todavía sin asignar
+        review.resolve(TENANT, case.case_id, outcome=DecisionOutcome.APPROVED, reviewer="ana")
+    review.next_case(TENANT, "ana")
+    with pytest.raises(DomainError):
+        review.resolve(TENANT, case.case_id, outcome=DecisionOutcome.APPROVED, reviewer="bea")
+    # La condición de escritura rechaza un asignado distinto aunque la versión coincida.
+    stored = table.items[("TENANT#acme", f"REVIEW#{case.case_id}")]
+    stored["assigned_to"] = "bea"
+    with pytest.raises(ConcurrencyError):
+        review.resolve(TENANT, case.case_id, outcome=DecisionOutcome.APPROVED, reviewer="ana")
+
+
+def test_discarding_a_session_removes_its_cases_only(review: HumanReviewPort) -> None:
+    other = SessionId("b" * 32)
+    mine = review.open_case(TENANT, SESSION, reasons=["R1"])
+    kept = review.open_case(TENANT, other, reasons=["R1"])
+    assert review.discard_session_cases(OTHER, SESSION) == 0
+    assert review.discard_session_cases(TENANT, SESSION) == 1
+    assert review.discard_session_cases(TENANT, SESSION) == 0
+    assert review.get_case(TENANT, mine.case_id) is None
+    assert review.get_case(TENANT, kept.case_id) is not None

@@ -25,7 +25,12 @@ from onboarding_generico.domain.enums import (
     SessionState,
 )
 from onboarding_generico.domain.session import OnboardingSession, Step
-from onboarding_generico.domain.value_objects import FlowSpecRef, SubjectRef, TenantId
+from onboarding_generico.domain.value_objects import (
+    FlowSpecRef,
+    SessionId,
+    SubjectRef,
+    TenantId,
+)
 from onboarding_generico.errors import AuditSequenceConflictError, InvalidStateTransitionError
 
 TENANT = TenantId("acme")
@@ -182,3 +187,13 @@ def test_an_active_session_is_rejected_before_deleting_anything(
         _purge(container, sid, dry_run=dry_run)
     assert container.storage.exists(TENANT, ref)
     assert "secreto" in str(container.idempotency.result_for(TENANT, "claims", sid))
+
+
+def test_purge_deletes_the_review_cases_of_the_session(container: Container) -> None:
+    sid, other = _session(container), _session(container)
+    review = container.human_review
+    mine = review.open_case(TENANT, SessionId(sid), reasons=["R1"])
+    kept = review.open_case(TENANT, SessionId(other), reasons=["R1"])
+    _purge(container, sid)
+    assert review.get_case(TENANT, mine.case_id) is None
+    assert review.get_case(TENANT, kept.case_id) is not None

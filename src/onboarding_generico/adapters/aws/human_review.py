@@ -34,6 +34,10 @@ RESOLVED: Final[str] = "RESOLVED"
 _MAX_PRIORITY: Final[int] = 999_999_999
 
 
+def _case_prefix(tenant_id: TenantId, session_id: SessionId) -> str:
+    return f"rev-{tenant_id.value}-{session_id.value}-"
+
+
 class DynamoDbHumanReview(HumanReviewPort):
     """Revisión humana persistida, visible desde cualquier función."""
 
@@ -62,7 +66,8 @@ class DynamoDbHumanReview(HumanReviewPort):
             raise ValidationError("prioridad fuera de rango", field="priority")
         now = utc_now()
         case = ReviewCase(
-            case_id=f"rev-{tenant_id.value}-{uuid.uuid4().hex}",
+            # La sesión va en el identificador para poder borrar sus casos en la purga.
+            case_id=f"{_case_prefix(tenant_id, session_id)}{uuid.uuid4().hex}",
             tenant_id=tenant_id.value,
             session_id=session_id.value,
             priority=priority,
@@ -111,6 +116,8 @@ class DynamoDbHumanReview(HumanReviewPort):
         notes_digest: str = "",
     ) -> ReviewResolution:
         case, version = self._require_open(tenant_id, case_id)
+        if case.assigned_to != reviewer:
+            raise DomainError("el caso no está asignado a este revisor", case_id=case_id)
         resolution = ReviewResolution(
             case_id=case_id,
             outcome=outcome,
@@ -122,12 +129,36 @@ class DynamoDbHumanReview(HumanReviewPort):
             replace(case, state=RESOLVED, assigned_to=reviewer),
             version=version + 1,
             resolution=resolution,
+            assignee=reviewer,
         )
         return resolution
 
     def get_case(self, tenant_id: TenantId, case_id: str) -> ReviewCase | None:
         found = self._read(tenant_id, case_id)
         return found[0] if found else None
+
+    def discard_session_cases(self, tenant_id: TenantId, session_id: SessionId) -> int:
+        deleted = 0
+        start_key: dict[str, Any] | None = None
+        while True:
+            kwargs: dict[str, Any] = {
+                "KeyConditionExpression": "PK = :pk AND begins_with(SK, :prefix)",
+                "ExpressionAttributeValues": {
+                    ":pk": _pk(tenant_id),
+                    ":prefix": f"REVIEW#{_case_prefix(tenant_id, session_id)}",
+                },
+                "ProjectionExpression": "SK",
+                "ConsistentRead": True,
+            }
+            if start_key is not None:
+                kwargs["ExclusiveStartKey"] = start_key
+            response = self._table().query(**kwargs)
+            for item in response.get("Items", []):
+                self._table().delete_item(Key={"PK": _pk(tenant_id), "SK": item["SK"]})
+                deleted += 1
+            start_key = response.get("LastEvaluatedKey")
+            if not start_key:
+                return deleted
 
     def pending_count(self, tenant_id: TenantId) -> Mapping[str, int]:
         counts: dict[str, int] = {}
@@ -192,7 +223,12 @@ class DynamoDbHumanReview(HumanReviewPort):
         return ReviewCase(**document), int(item["version"])
 
     def _write(
-        self, case: ReviewCase, *, version: int, resolution: ReviewResolution | None = None
+        self,
+        case: ReviewCase,
+        *,
+        version: int,
+        resolution: ReviewResolution | None = None,
+        assignee: str | None = None,
     ) -> None:
         """Escribe el caso; la versión 1 exige que no exista y las demás, la anterior."""
         created = case.created_at or utc_now()
@@ -205,6 +241,8 @@ class DynamoDbHumanReview(HumanReviewPort):
             "GSI1SK": f"{_MAX_PRIORITY - case.priority:09d}#{_sortable(created)}#{case.case_id}",
             "case": json.dumps(asdict(case), default=datetime.isoformat),
         }
+        if case.assigned_to is not None:
+            item["assigned_to"] = case.assigned_to
         if resolution is not None:
             item["resolution"] = json.dumps(asdict(resolution), default=datetime.isoformat)
         condition: dict[str, Any] = {"ConditionExpression": "attribute_not_exists(SK)"}
@@ -214,6 +252,11 @@ class DynamoDbHumanReview(HumanReviewPort):
                 "ExpressionAttributeNames": {"#v": "version"},
                 "ExpressionAttributeValues": {":v": version - 1},
             }
+        if assignee is not None:
+            # La asignación se comprueba en la propia escritura, no solo en la lectura previa.
+            condition["ConditionExpression"] += " AND #a = :a"
+            condition["ExpressionAttributeNames"]["#a"] = "assigned_to"
+            condition["ExpressionAttributeValues"][":a"] = assignee
         try:
             self._table().put_item(Item=item, **condition)
         except Exception as exc:

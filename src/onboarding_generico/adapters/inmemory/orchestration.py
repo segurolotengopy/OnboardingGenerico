@@ -314,6 +314,17 @@ class InMemoryHumanReview(HumanReviewPort):
         with self._lock:
             return self._cases.get((tenant_id.value, case_id))
 
+    def discard_session_cases(self, tenant_id: TenantId, session_id: SessionId) -> int:
+        with self._lock:
+            targets = [
+                key
+                for key, case in self._cases.items()
+                if key[0] == tenant_id.value and case.session_id == session_id.value
+            ]
+            ids = {self._cases.pop(key).case_id for key in targets}
+            self._resolutions = [r for r in self._resolutions if r.case_id not in ids]
+        return len(targets)
+
     def pending_count(self, tenant_id: TenantId) -> Mapping[str, int]:
         with self._lock:
             counter: Counter[str] = Counter(

@@ -107,8 +107,8 @@ def test_bus_without_name_fails_when_used(aws: _Fake) -> None:
 
 
 def test_specs_use_the_configured_bucket(aws: _Fake) -> None:
-    aws_repo = DynamoDbFlowSpecRepository(Settings(specs_bucket="mis-specs"))
-    aws_repo.get_version("k", "1.0.0")
+    repo = DynamoDbFlowSpecRepository(Settings(specs_bucket="mis-specs"))
+    next(iter(repo.published()), None)
     assert aws.calls[0][1]["Bucket"] == "mis-specs"
 
 
@@ -139,3 +139,12 @@ def test_the_encryption_context_key_is_tenant(aws: _Fake) -> None:
     keys.unwrap(TENANT, b"c", purpose="ekyc-record")
     expected = {"tenant": "acme", "purpose": "ekyc-record"}
     assert [kwargs["EncryptionContext"] for _, kwargs in aws.calls] == [expected, expected]
+
+
+@pytest.mark.parametrize("tier", ["premiun", "dedicado ", "", 1, ["premium"]])
+def test_an_unknown_tier_never_falls_back_to_the_platform_key(aws: _Fake, tier: Any) -> None:
+    config = InMemoryConfigProvider()
+    config.register_tenant(TENANT, {"tier": tier})
+    with pytest.raises(ConfigurationError):
+        HierarchicalKeyProvider(Settings(), config).data_key_for(TENANT)
+    assert aws.calls == []

@@ -26,7 +26,8 @@ from __future__ import annotations
 
 import json
 import operator
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
 from typing import Any, Final
@@ -41,6 +42,7 @@ from ...errors import (
     ConcurrencyError,
     ConfigurationError,
     DecryptionError,
+    IntegrityError,
     OnboardingError,
     SessionNotFoundError,
     TenantIsolationError,
@@ -76,6 +78,9 @@ MAX_AUDIT_EVENTS_PER_TRANSACTION: Final[int] = 99
 #: Valores de `tier` que identifican el plan dedicado (clave KMS propia). Terraform usa
 #: `premium`; `docs/05` lo llama `DEDICADO`.
 DEDICATED_TIERS: Final[frozenset[str]] = frozenset({"premium", "dedicated", "dedicado"})
+
+#: Valores de `tier` que usan la clave de la plataforma. Cualquier otro texto es un error.
+SHARED_TIERS: Final[frozenset[str]] = frozenset({"standard", "regulado", "regulated"})
 
 
 def _version_condition(expected_version: int | None) -> dict[str, Any]:
@@ -734,6 +739,16 @@ class DynamoDbIdempotencyStore(IdempotencyStore):
         )
 
 
+@dataclass(frozen=True, slots=True)
+class PublishedSpec:
+    """Una spec publicada: identidad, criterios de resolución y lectura diferida."""
+
+    key: str
+    version: str
+    resolution: Any
+    load: Callable[[], Mapping[str, Any]]
+
+
 class DynamoDbFlowSpecRepository(FlowSpecRepository):
     """Specs publicadas: cabecera en DynamoDB, artefactos compilados en S3.
 
@@ -756,52 +771,89 @@ class DynamoDbFlowSpecRepository(FlowSpecRepository):
         return self._settings.specs_bucket
 
     def publish(self, document: Mapping[str, Any]) -> str:
+        """Publica una versión inmutable.
+
+        El objeto de S3 se nombra por su hash, así que una republicación rechazada por la
+        condición de la cabecera no toca el contenido publicado: queda un objeto huérfano
+        que ninguna lectura sirve.
+        """
         from ...composer.spec import FlowSpec
 
         spec = FlowSpec.parse(document)
-        import json
-
+        bucket = self._specs_bucket()
         client("s3", self._settings.region).put_object(
-            Bucket=self._specs_bucket(),
-            Key=f"{spec.key}/{spec.version}.json",
+            Bucket=bucket,
+            Key=self._object_key(spec.key, spec.version, spec.content_hash),
             Body=json.dumps(document).encode("utf-8"),
             ContentType="application/json",
         )
-        resource("dynamodb", self._settings.region).Table(
-            self._settings.resource_name("core")
-        ).put_item(
+        resolution = spec.resolution
+        self._table().put_item(
             Item={
                 "PK": f"SPEC#{spec.tenant}",
                 "SK": f"FLOW#{spec.key}#v{spec.version}",
                 "content_hash": spec.content_hash,
+                "resolution": {
+                    "countries": list(resolution.countries),
+                    "document_types": list(resolution.document_types),
+                    "tiers": list(resolution.tiers),
+                },
                 "state": "PUBLISHED",
             },
             ConditionExpression="attribute_not_exists(SK)",
         )
         return spec.content_hash
 
-    def get_version(self, key: str, version: str) -> Mapping[str, Any] | None:
-        import json
+    def _table(self) -> Any:
+        return resource("dynamodb", self._settings.region).Table(
+            self._settings.resource_name("core")
+        )
+
+    @staticmethod
+    def _object_key(key: str, version: str, content_hash: str) -> str:
+        return f"{key}/{version}/{content_hash}.json"
+
+    def _header(self, key: str, version: str) -> Mapping[str, Any] | None:
+        response = self._table().get_item(
+            Key={"PK": f"SPEC#{key.split(':', 1)[0]}", "SK": f"FLOW#{key}#v{version}"},
+            ConsistentRead=True,
+        )
+        item: Mapping[str, Any] | None = response.get("Item")
+        return item
+
+    def _load(self, key: str, version: str, content_hash: str) -> Mapping[str, Any]:
+        """Lee el documento y comprueba que es el que la cabecera dice; si no, no se sirve."""
+        from ...composer.spec import FlowSpec
 
         bucket = self._specs_bucket()
         try:
             response = client("s3", self._settings.region).get_object(
-                Bucket=bucket, Key=f"{key}/{version}.json"
+                Bucket=bucket, Key=self._object_key(key, version, content_hash)
             )
-        except Exception:
-            return None
-        parsed: dict[str, Any] = json.loads(response["Body"].read())
-        return parsed
+        except Exception as exc:
+            if _error_code(exc) == "NoSuchKey":
+                raise IntegrityError("falta el documento de una spec publicada", key=key) from exc
+            raise
+        document: dict[str, Any] = json.loads(response["Body"].read())
+        if FlowSpec.parse(document).content_hash != content_hash:
+            raise IntegrityError("el contenido de la spec no coincide con el publicado", key=key)
+        return document
 
-    def list_all(self) -> tuple[Mapping[str, Any], ...]:
-        """Todas las specs del depósito, paginadas.
+    def get_version(self, key: str, version: str) -> Mapping[str, Any] | None:
+        self._specs_bucket()
+        header = self._header(key, version)
+        if header is None:
+            return None
+        return self._load(key, version, str(header["content_hash"]))
+
+    def published(self) -> Iterator[PublishedSpec]:
+        """Specs publicadas, sin leer todavía su contenido (lo hace `load`).
 
         Se enumera S3 y no la tabla: las cabeceras están repartidas en una partición por
-        inquilino y `Scan` está denegado.
+        inquilino y `Scan` está denegado. Un objeto sin cabecera que lo nombre se ignora.
         """
         bucket = self._specs_bucket()
         s3 = client("s3", self._settings.region)
-        documents: list[Mapping[str, Any]] = []
         token: str | None = None
         while True:
             kwargs: dict[str, Any] = {"Bucket": bucket}
@@ -809,13 +861,25 @@ class DynamoDbFlowSpecRepository(FlowSpecRepository):
                 kwargs["ContinuationToken"] = token
             page = s3.list_objects_v2(**kwargs)
             for entry in page.get("Contents", []):
-                key = str(entry["Key"])
-                if key.endswith(".json"):
-                    body = s3.get_object(Bucket=bucket, Key=key)["Body"]
-                    documents.append(json.loads(body.read()))
+                parts = str(entry["Key"]).split("/")
+                if len(parts) != 3 or not parts[2].endswith(".json"):
+                    continue
+                key, version, content_hash = parts[0], parts[1], parts[2].removesuffix(".json")
+                header = self._header(key, version)
+                if header is None or header.get("content_hash") != content_hash:
+                    continue
+                yield PublishedSpec(
+                    key=key,
+                    version=version,
+                    resolution=header.get("resolution"),
+                    load=partial(self._load, key, version, content_hash),
+                )
             if not page.get("IsTruncated"):
-                return tuple(documents)
+                return
             token = str(page["NextContinuationToken"])
+
+    def list_all(self) -> tuple[Mapping[str, Any], ...]:
+        return tuple(entry.load() for entry in self.published())
 
     def list_versions(self, key: str) -> tuple[str, ...]:
         from boto3.dynamodb.conditions import Key
@@ -937,7 +1001,7 @@ class S3ObjectStorage(ObjectStorage):
     def get(self, tenant_id: TenantId, ref: ObjectRef) -> bytes:
         import hashlib
 
-        from ...errors import IntegrityError, ObjectNotFoundError
+        from ...errors import ObjectNotFoundError
 
         self._require_scope(tenant_id, ref.key)
         try:
@@ -1108,9 +1172,16 @@ class HierarchicalKeyProvider(KeyProvider):
         configurar hace fallar la llamada en vez de cifrar con la clave equivocada.
         """
         if self._config is not None:
-            tier = str(self._config.get_tenant_config(tenant_id).get("tier", "")).lower()
-            if tier in DEDICATED_TIERS:
-                return f"alias/{self._settings.resource_name('tenant')}-{tenant_id.value}"
+            tier = self._config.get_tenant_config(tenant_id).get("tier")
+            if tier is not None:
+                name = tier.lower() if isinstance(tier, str) else ""
+                if name in DEDICATED_TIERS:
+                    return f"alias/{self._settings.resource_name('tenant')}-{tenant_id.value}"
+                if name not in SHARED_TIERS:
+                    raise ConfigurationError(
+                        "plan del inquilino desconocido: no se elige una clave por omisión",
+                        tenant_id=tenant_id.value,
+                    )
         return self._settings.platform_kms_key_alias
 
     def data_key_for(self, tenant_id: TenantId, *, purpose: str = "field") -> tuple[bytes, bytes]:

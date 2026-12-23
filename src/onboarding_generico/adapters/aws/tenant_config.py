@@ -98,7 +98,8 @@ class DynamoDbConfigProvider(_CoreTable, ConfigProvider):
 
     def is_tenant_active(self, tenant_id: TenantId) -> bool:
         stored = self._stored(tenant_id)
-        return bool(stored is not None and stored.get("active", True))
+        # Solo un booleano real: `"false"` es verdadero como texto y no debe activar a nadie.
+        return stored is not None and stored.get("active", True) is True
 
     def put_tenant_config(
         self, tenant_id: TenantId, config: Mapping[str, Any] | None = None
@@ -123,7 +124,11 @@ class DynamoDbAuthorizationProvider(_CoreTable, AuthorizationProvider):
         item = self._tenant_item(tenant_id, f"GRANT#{principal}")
         if item is None or item.get("principal") != principal:
             return False
-        return action in item.get("actions", ())
+        # Un ítem mal formado (texto, mapa) no concede nada: `in` sobre texto es de subcadena.
+        actions = item.get("actions")
+        if not isinstance(actions, (list, set, frozenset)):
+            return False
+        return all(isinstance(a, str) for a in actions) and action in actions
 
     def assert_authorized(self, principal: str, tenant_id: TenantId, action: str) -> None:
         if not self.authorize(principal, tenant_id, action):
