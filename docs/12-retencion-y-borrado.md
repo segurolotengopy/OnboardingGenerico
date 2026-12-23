@@ -232,13 +232,14 @@ El plazo vence en `max(creación de la sesión, fin de la relación) + plazo` (u
 - Lo que queda bajo retención se informa en `retained` (`session_id`, `code: OG_RETENTION_ACTIVE`, `purgeable_from`, que es `null` sin fin registrado). No es un fallo: el lote no lo reintenta. **Nadie puede forzar el borrado total.**
 - Lo que no se pudo evaluar va a `failed`, con `code: OG_RETENTION_UNEVALUATED` en `failure_reasons`.
 - Un expediente `BLOCKED` no admite otra decisión ni nuevos artefactos.
-- La baja no destruye la clave del inquilino mientras quede un expediente `DECIDED`, `RETAINED` o `BLOCKED`, y lo informa con `key_withheld`. Deja constancia (ámbito `offboarding` del almacén de idempotencia: motivo, fecha del pedido y fecha estimada, si la hay). Un barrido posterior destruye la clave cuando no queda ningún expediente; un expediente creado después del pedido anula la baja pendiente. El inquilino debe seguir en `OG_TENANT_IDS`.
+- La baja no destruye la clave del inquilino mientras quede un expediente `DECIDED`, `RETAINED` o `BLOCKED`, y lo informa con `key_withheld`. Deja además una constancia sin datos personales (ámbito `offboarding` del almacén de idempotencia: motivo, fecha del pedido y fecha estimada, si la hay) que es **solo informativa**: nada actúa sobre ella.
+- **El barrido periódico nunca destruye claves.** Paso manual: quien opera **repite la baja** cuando vence el último plazo; esa repetición purga lo vencido y destruye la clave.
 
 **Pendiente de decidir antes de que algún código use `block()`:** un expediente `BLOCKED` por limitación del tratamiento (sin pedido de borrado) no se toca ante un pedido de borrado, ni siquiera su biometría. Se informa en `skipped_blocked` y la auditoría registra `OG_PROCESSING_RESTRICTED`.
 
 Pendiente y límites conocidos:
 
-- Registro del fin de la relación (§5.1) y techo sin aviso (§5.2): PR posterior. Sin lo primero, la baja pendiente de un comercio obligado no llega a completarse sola.
+- Registro del fin de la relación (§5.1) y techo sin aviso (§5.2): PR posterior. Automatizar el cierre de la baja queda para ese segundo PR, con estas condiciones: solo con el comercio inactivo, y un alta nueva del comercio debe anular la baja pendiente.
 - **Bloqueo antes de datos reales:** el ciclo de vida del almacén cuenta desde la carga, no desde el fin de la relación, así que puede borrar un documento antes de su plazo, aunque el valor de producción ya no sea menor que el mayor plazo de la tabla (3653 días). Un plazo propio más largo tampoco se refleja en el ciclo de vida.
 - El adaptador de Google todavía no borra por ranura: ante un expediente retenido informa `failed` y no registra el borrado.
 - El barrido y la baja leen todos los expedientes retenidos y bloqueados del inquilino: el puerto no tiene cursor.

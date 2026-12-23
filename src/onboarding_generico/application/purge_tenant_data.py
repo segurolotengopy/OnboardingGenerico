@@ -374,8 +374,6 @@ class PurgeTenantData:
                 self._record_offboarding(tenant_id, "completed")
         elif key_withheld and not command.dry_run:
             self._record_withheld_key(tenant_id, now, retained)
-        elif not requested and not command.dry_run and not failed:
-            key_shredded = self._complete_offboarding(tenant_id)
 
         self._c.telemetry.increment("sessions_purged", value=len(purged))
         return PurgeResult(
@@ -443,7 +441,11 @@ class PurgeTenantData:
     def _record_withheld_key(
         self, tenant_id: TenantId, now: datetime, retained: list[Mapping[str, str | None]]
     ) -> None:
-        """Constancia persistente, sin datos personales, de una baja con la clave retenida."""
+        """Constancia persistente, sin datos personales, de una baja con la clave retenida.
+
+        Es solo información para quien opera: nada actúa sobre ella. La clave se destruye
+        únicamente repitiendo la baja; el barrido periódico nunca destruye claves.
+        """
         deadlines = [entry["purgeable_from"] for entry in retained]
         known = [datetime.fromisoformat(d) for d in deadlines if d is not None]
         previous = self._pending_offboarding(tenant_id)
@@ -457,32 +459,6 @@ class PurgeTenantData:
             if known and len(known) == len(deadlines)
             else None,
         )
-
-    def _complete_offboarding(self, tenant_id: TenantId) -> bool:
-        """Desde el barrido: destruye la clave de una baja pendiente sin expedientes restantes.
-
-        Un expediente creado después de pedir la baja indica que el comercio volvió a operar:
-        la baja pendiente se anula y la clave se conserva.
-        """
-        record = self._pending_offboarding(tenant_id)
-        if record is None:
-            return False
-        requested_at = datetime.fromisoformat(str(record["requested_at"]))
-        remaining = False
-        for state in SessionState:
-            if state is SessionState.PURGED:
-                continue
-            sessions = self._c.sessions.list_by_state(tenant_id, state, limit=_UNBOUNDED)
-            if any(session.created_at > requested_at for session in sessions):
-                _logger.warning("baja pendiente anulada: hay expedientes posteriores")
-                self._record_offboarding(tenant_id, "cancelled")
-                return False
-            remaining = remaining or bool(sessions)
-        if remaining:
-            return False
-        shredded = self._shred_key(tenant_id)
-        self._record_offboarding(tenant_id, "completed")
-        return shredded
 
     def _record_skipped_request(
         self, tenant_id: TenantId, session_id: SessionId, actor: str

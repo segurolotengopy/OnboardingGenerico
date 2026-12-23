@@ -698,7 +698,7 @@ def _offboarding_record(client: _Client) -> Any:
     return client.c.idempotency.result_for(client.tenant, OFFBOARDING_SCOPE, client.tenant.value)
 
 
-def test_a_withheld_key_is_recorded_and_the_sweep_finishes_the_offboarding(
+def test_a_withheld_key_is_recorded_and_only_a_repeated_offboarding_destroys_it(
     approved: _Client, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     created = approved.session().created_at
@@ -710,10 +710,8 @@ def test_a_withheld_key_is_recorded_and_the_sweep_finishes_the_offboarding(
     assert record["status"] == "pending" and record["reason"] == "OG_RETENTION_ACTIVE"
     assert record["purgeable_from"] == limit.isoformat()
 
-    assert _purge(approved, sweep=True).key_shredded is False
-
     _clock(monkeypatch, limit)
-    result = _purge(approved, sweep=True)
+    result = _offboard(approved)
 
     assert result.sessions_purged == (approved.session_id,) and result.key_shredded is True
     assert _offboarding_record(approved)["status"] == "completed"
@@ -725,21 +723,41 @@ def test_a_withheld_key_without_an_end_date_has_no_estimate(approved: _Client) -
     assert _offboarding_record(approved)["purgeable_from"] is None
 
 
-def test_new_sessions_cancel_a_pending_offboarding(
-    approved: _Client, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("scenario", ["no_sessions", "pending_expired", "active", "exempt"])
+def test_the_periodic_sweep_never_destroys_a_key(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, scenario: str
 ) -> None:
-    created = approved.session().created_at
-    _set_attributes(approved, relationship_ended_at=created.isoformat())
-    _clock(monkeypatch, created - timedelta(days=1))
-    _offboard(approved)
-    _Client(approved.c, approved.tenant)
+    if scenario == "no_sessions":
+        container: Container = request.getfixturevalue("container")
+        tenant: TenantId = request.getfixturevalue("tenant")
+        container.authorization.grant(PRINCIPAL, tenant, "*")  # type: ignore[attr-defined]
+    else:
+        approved: _Client = request.getfixturevalue("approved")
+        container, tenant = approved.c, approved.tenant
+        created = approved.session().created_at
+        _set_attributes(approved, relationship_ended_at=created.isoformat())
+        if scenario == "exempt":
+            _configure(approved, jurisdiction="MX", retention={"regulated_entity": False})
+        if scenario == "pending_expired":
+            assert _offboard(approved).key_withheld is True
+        _clock(monkeypatch, created.replace(year=created.year + 10))
+    if scenario != "active":
+        # Una baja pendiente de hace mucho: el barrido no debe actuar sobre ella.
+        container.idempotency.record_result(
+            tenant,
+            OFFBOARDING_SCOPE,
+            tenant.value,
+            {"status": "pending", "requested_at": datetime.now(UTC).isoformat()},
+        )
+    failure = AssertionError("el barrido no destruye claves")
+    object.__setattr__(
+        container, "keys", _Cut(container.keys, "shred_tenant_key", 1, failure, False)
+    )
 
-    _clock(monkeypatch, created.replace(year=created.year + 10))
-    result = _purge(approved, sweep=True)
+    result = PurgeTenantData(container).execute(
+        PurgeCommand(tenant_id=tenant.value, principal=PRINCIPAL)
+    )
 
-    assert result.key_shredded is False
-    assert _offboarding_record(approved)["status"] == "cancelled"
-
-
-def test_the_sweep_never_shreds_the_key_without_a_requested_offboarding(client: _Client) -> None:
-    assert _purge(client, sweep=True).key_shredded is False
+    assert result.key_shredded is False and result.failed == ()
+    if scenario != "no_sessions":
+        assert len(result.sessions_purged) == 1
