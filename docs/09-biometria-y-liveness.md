@@ -49,6 +49,8 @@ flowchart LR
     H -->|"< umbral_inferior"| K["NO COINCIDE"]
 ```
 
+**El rostro debe estar dentro del documento** ([ADR-0021](adr/0021-ubicacion-del-retrato-en-el-documento.md)). El diagrama describe la comparación; su resultado no basta para aprobar. El caso de uso comprueba que los rostros del anverso caigan en la zona de los campos reconocidos por el OCR. Si hay coincidencia parcial, no hay retrato, falta geometría o el rostro queda fuera o con un tamaño implausible, decide una persona (`FACE_PORTRAIT_UNCONFIRMED`). Mientras `OG_DOCUMENT_FACE_AUTO_MATCH` esté apagado (el valor por defecto), toda coincidencia va a revisión humana. Es un filtro: no detecta una foto pegada sobre el retrato.
+
 Puntos que determinan la calidad del resultado y que suelen descuidarse:
 
 | Etapa | Riesgo si se hace mal |

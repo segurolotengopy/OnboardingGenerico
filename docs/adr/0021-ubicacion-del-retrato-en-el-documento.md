@@ -1,0 +1,86 @@
+# ADR-0021 — Ubicación del retrato en el documento: filtro por geometría del OCR y revisión humana
+
+| Campo | Valor |
+|---|---|
+| Estado | Aceptada |
+| Fecha | 2026-12-23 |
+| Decisores | Titular del producto y arquitectura de plataforma |
+| Documentos relacionados | [09 — Biometría y liveness](../09-biometria-y-liveness.md) · [ADR-0010](0010-revision-humana-construida-a-medida.md) |
+
+## Contexto
+
+La comparación facial enfrenta la foto verificada de la prueba de vida con los rostros que el servicio halla en la imagen del anverso. Si el retrato del documento está tapado o no se detecta, y en la imagen aparece el rostro de quien hace la prueba, el servicio ve un solo rostro, el propio, y da coincidencia: alguien podría darse de alta con el documento de otra persona. La verificación de falsificación (`FORGERY_DETECTION`) no se ejecuta en ningún caso de uso, así que nada más cubre este hueco.
+
+## Fuerzas en tensión
+
+| Fuerza | Implicación |
+|---|---|
+| Ningún alta debe aprobarse sola con un rostro ajeno al documento | Hace falta comprobar dónde está cada rostro |
+| El mismo control en todas las nubes | La regla va en el núcleo, no en un adaptador |
+| Sin datos personales en el estado ni en los registros | Solo pueden viajar coordenadas, sin texto, y no se registran |
+| Sin fotos reales para calibrar | Los parámetros son provisionales |
+
+## Opciones consideradas
+
+### Opción A — Región a partir de los campos reconocidos por el OCR
+
+**A favor**
+- Usa la geometría que ya entregan Textract y Document AI; imprimir texto cualquiera no agranda la región.
+
+**En contra**
+- No detecta una foto pegada sobre el retrato. Sin geometría o sin campos reconocidos, todo va a revisión.
+
+### Opción B — Detectar y enderezar el documento con OpenCV
+
+**A favor**
+- No depende del OCR.
+
+**En contra**
+- Otro cuadrilátero en la imagen lo engaña y contradice la decisión de no enderezar.
+
+### Opción C — Preguntar a un modelo de lenguaje multimodal
+
+**A favor**
+- Sin parámetros geométricos.
+
+**En contra**
+- Es manipulable con el contenido de la propia imagen.
+
+## Decisión
+
+Se adopta la opción A como **filtro**, con revisión humana.
+
+- La región es la envolvente de los bloques donde aparecen el número de documento, los nombres, los apellidos y las fechas de nacimiento y de caducidad. Un campo hallado en más de un bloque se descarta; con menos de tres campos no hay región. Se guarda con el anverso aceptado, como cuatro enteros en diezmilésimas.
+- Todos los rostros deben caer, al menos en un 95 % de su superficie, en la región ampliada en 0,6 veces su tamaño por cada lado, y el mayor debe ocupar entre el 1 % y el 25 % de esa región ampliada. Son constantes de plataforma **por calibrar con fotos reales**: ningún inquilino puede aflojarlas.
+- La regla la aplica el caso de uso, igual para todas las nubes.
+- Una coincidencia parcial, un documento sin rostro y una coincidencia sin ubicación confirmada quedan como inconclusas, con la razón `FACE_PORTRAIT_UNCONFIRMED`, y las decide una persona.
+- `OG_DOCUMENT_FACE_AUTO_MATCH` nace apagado (decisión del titular del 23/12/2026, opción «filtro y revisión humana»): con él apagado **toda** coincidencia va a revisión humana. Encenderlo aprueba las que superan el filtro y acepta los ataques que se listan abajo.
+
+Este control **no** acredita que el documento sea auténtico.
+
+## Consecuencias
+
+### Positivas
+
+- La cara a tamaño natural junto al documento, con el retrato tapado, ya no se aprueba.
+
+### Negativas
+
+- Una foto propia pegada sobre el retrato pasa el filtro, y también una cara pequeña o lejana junto al borde de la región.
+- Más revisiones legítimas: fechas con el mes en letras, nombres repartidos en varias líneas o repetidos en la zona de lectura mecánica.
+- En los flujos que no extraen los datos al aceptar el anverso (sin extracción, o con una extracción que espera al dorso) no hay región: el cotejo siempre va a revisión humana.
+- Con un proveedor que no informa los rostros (Google hoy) el cotejo siempre va a revisión humana.
+
+### Neutras
+
+- Las sesiones anteriores a este cambio no tienen región y van a revisión; no hay migración.
+
+## Criterios de revisión
+
+- Se dispone de fotos reales por tipo de documento para calibrar márgenes y proporciones, y para medir la tasa de revisión.
+- Se comprueba que el OCR y el comparador usan la misma orientación EXIF (requisito para encender el interruptor).
+- Se incorpora una verificación de falsificación activa en el flujo.
+
+## Referencias
+
+- [09 — Biometría y liveness, §2.1](../09-biometria-y-liveness.md)
