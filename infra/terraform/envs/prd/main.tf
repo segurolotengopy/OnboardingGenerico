@@ -242,6 +242,7 @@ module "aws_compute" {
   zip_functions         = var.aws_zip_functions
   container_functions   = var.aws_container_functions
   artifacts_bucket_name = var.aws_artifacts_bucket_name
+  vision_zip_s3_key     = var.aws_vision_zip_s3_key
   code_signing_policy   = "Enforce" # ADR-0018: sin firma valida no se despliega
 
   core_table_arn         = module.aws_data[0].core_table_arn
@@ -422,6 +423,7 @@ module "gcp_data" {
   tenants                       = { for k, v in var.tenants : k => { tier = v.tier } }
   tenant_service_account_emails = module.gcp_identity[0].tenant_service_account_emails
   cmek_key_name                 = module.gcp_kms[0].platform_key_id
+  client_subjects               = var.gcp_client_subjects
 
   # Apagada por decision del titular (23/12/2026): lo purgado debe desaparecer
   # de inmediato, sin la ventana de 7 dias de la recuperacion a un punto en el tiempo.
@@ -477,8 +479,18 @@ module "gcp_compute" {
   platform_kms_key_id     = module.gcp_kms[0].platform_key_id
   kms_key_ring_id         = module.gcp_kms[0].key_ring_id
 
+  # Los mismos valores que valida la pasarela (modulo gcp/api).
+  oidc_issuer   = var.gcp_oidc_issuer_uri
+  oidc_jwks_uri = var.gcp_jwks_uri
+  oidc_audience = var.gcp_oidc_audience
+
+  documentai_processor_id = var.gcp_documentai_processor_id
+  documentai_location     = var.gcp_documentai_location
+  tenant_ids              = keys(var.tenants)
+  dedicated_tenant_ids    = module.gcp_kms[0].dedicated_tenant_ids
+
   # La misma cuenta que recibe el modulo gcp/api.
-  gateway_service_account_email = module.gcp_identity[0].runtime_service_account_email
+  gateway_service_account_email = module.gcp_identity[0].gateway_service_account_email
 
   log_level                  = "INFO"
   enable_deletion_protection = true
@@ -522,7 +534,7 @@ module "gcp_api" {
   region     = var.gcp_region
 
   composer_service_url          = module.gcp_compute[0].service_urls["composer"]
-  gateway_service_account_email = module.gcp_identity[0].runtime_service_account_email
+  gateway_service_account_email = module.gcp_identity[0].gateway_service_account_email
 
   jwt_issuer   = var.gcp_oidc_issuer_uri
   jwt_jwks_uri = var.gcp_jwks_uri
@@ -557,7 +569,7 @@ module "gcp_gdpr" {
   env        = var.env
   region     = var.gcp_region
 
-  purge_image                     = "${module.gcp_compute[0].artifact_registry_host}/gdpr-purge:v1"
+  purge_image                     = module.gcp_compute[0].gateway_service_image
   purge_service_account_email     = module.gcp_identity[0].purge_service_account_email
   scheduler_service_account_email = module.gcp_identity[0].purge_service_account_email
   environment                     = module.gcp_compute[0].common_environment
@@ -571,7 +583,8 @@ module "gcp_gdpr" {
   dead_letter_topic_id     = module.gcp_orchestration[0].domain_events_dlq_topic_id
   notification_channel_ids = values(module.gcp_observability[0].notification_channel_ids)
 
-  # El job de purga aun no tiene punto de entrada.
+  # Apagado hasta que existan las concesiones de `svc-gdpr` en Firestore.
   enable_retention_sweep = false
+  enable_expiry_sweep    = false
   labels                 = local.common_labels
 }

@@ -494,6 +494,19 @@ def test_only_a_global_document_can_be_published_globally() -> None:
         PlanGlobalPublication(_Stub(_state())).execute(spec_document(tenant="acme"))
 
 
+@pytest.mark.parametrize("jurisdiction", ["bo", " BO "])
+def test_a_stored_delegation_in_bolivia_is_detected_in_any_spelling(jurisdiction: str) -> None:
+    """Sin proveedores que la hagan ejecutable, basta la jurisdicción declarada."""
+    record = tenant_record("globex", providers={})
+    config = {
+        **(record.config or {}),
+        "decision_issuer": "MIDDLEWARE",
+        "jurisdiction": jurisdiction,
+    }
+    state = _state(replace(record, config=config), specs=(spec_document(),), coverage=rows())
+    assert _warned(_plan(state, providers=()), "globex")
+
+
 # -- Retención legal ---------------------------------------------------------------
 
 

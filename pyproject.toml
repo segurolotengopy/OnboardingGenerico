@@ -44,7 +44,12 @@ gcp = [
   "google-cloud-workflows>=1.14",
   "google-cloud-documentai>=2.26",
   "google-cloud-secret-manager>=2.20",
-  "tink>=1.10",
+  "google-cloud-pubsub>=2.21",
+  "anthropic[vertex]>=0.40",
+  # Verificacion de los tokens OIDC de los comercios (RS256).
+  "PyJWT[crypto]>=2.10.1",
+  # Cifrado de campos (AES-256-GCM).
+  "cryptography>=51,<52",
 ]
 api = [
   "fastapi>=0.110",
@@ -58,6 +63,12 @@ cv = [
   "onnxruntime>=1.17",
   "numpy>=1.26",
   "Pillow>=10.2",
+]
+# Lo unico que usa `OpenCvAlignment` al medir calidad. Es el extra del zip Lambda con
+# vision (deploy/lambda/requirements-aws-vision-arm64.txt): las cotas son las de `cv`.
+aws-vision = [
+  "opencv-python-headless>=4.9",
+  "numpy>=1.26",
 ]
 dev = [
   "pytest>=8.0",
@@ -162,7 +173,6 @@ module = [
   "botocore.*",
   "google.*",
   "google.cloud.*",
-  "tink.*",
   "cryptography.*",
   "fastapi.*",
   "starlette.*",

@@ -40,6 +40,17 @@ locals {
       OG_FIRESTORE_DATABASE = var.firestore_database_name
       # Cuenta con la que se firman las URL (tiene tokenCreator sobre si misma).
       OG_SIGNER_SERVICE_ACCOUNT = var.runtime_service_account_email
+      # Tokens OIDC de los comercios: los mismos valores que valida la pasarela.
+      OG_OIDC_ISSUER   = var.oidc_issuer
+      OG_OIDC_JWKS_URI = var.oidc_jwks_uri
+      OG_OIDC_AUDIENCE = var.oidc_audience
+      # Procesador de Document AI para el OCR.
+      OG_DOCUMENTAI_PROCESSOR_ID = var.documentai_processor_id
+      OG_DOCUMENTAI_LOCATION     = var.documentai_location
+      # Inquilinos que recorren los trabajos por lotes (purga y vencimiento).
+      OG_TENANT_IDS = join(",", sort(var.tenant_ids))
+      # Inquilinos del plan dedicado: sin esto su cifrado falla.
+      OG_DEDICATED_KEY_TENANTS = join(",", sort(var.dedicated_tenant_ids))
     },
     var.extra_environment,
   )

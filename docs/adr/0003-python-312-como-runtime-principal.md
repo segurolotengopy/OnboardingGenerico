@@ -13,6 +13,8 @@
 > ADR-0016 cambia es la **versión**, de 3.12 a 3.14. Se conserva este documento porque el
 > razonamiento sobre el lenguaje, las opciones descartadas y la refutación de las cifras del
 > spec original siguen siendo la referencia.
+>
+> **Aviso (2026-12-23):** para Google, [ADR-0022](0022-cifrado-de-campos-propio-en-google.md) reemplaza lo que aquí se dice sobre Tink: se cifra con el mismo cifrador propio que en AWS.
 
 ## Contexto
 

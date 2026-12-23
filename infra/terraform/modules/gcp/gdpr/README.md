@@ -9,10 +9,13 @@
 - **Trigger de Eventarc** sobre la coleccion de solicitudes de supresion, con topico de mensajes
   fallidos como transporte.
 - **Barrido programado** con Cloud Scheduler.
+- **Job de vencimiento de sesiones** (`expire`) y su disparador.
 
-El trigger y el barrido estan **apagados por defecto** (`enable_eventarc_trigger`,
-`enable_retention_sweep`): el job de purga todavia no tiene punto de entrada en el codigo. El job recibe
-las mismas variables `OG_*` que Cloud Run (`environment`) y usa la cuenta `og-{env}-purge`.
+El trigger y los dos barridos estan **apagados por defecto** (`enable_eventarc_trigger`,
+`enable_retention_sweep`, `enable_expiry_sweep`). Los jobs ejecutan
+`python -m onboarding_generico.handlers.gcp.jobs` (`retention-sweep` y `expire`) con la imagen de la API,
+reciben las mismas variables `OG_*` que Cloud Run (`environment`) y usan la cuenta `og-{env}-purge`. Los
+barridos exigen en Firestore la concesion `tenant:purge` de `svc-gdpr` en cada inquilino.
 - **Metrica y dos politicas de alerta** de cumplimiento.
 
 ## Advertencias
@@ -21,9 +24,9 @@ las mismas variables `OG_*` que Cloud Run (`environment`) y usa la cuenta `og-{e
   modulo `gcp/storage` lo desactiva de forma explicita. Si alguien lo reactiva, un borrado deja de ser
   un borrado **y nada falla**: el incumplimiento es silencioso. Verifiquelo en cada auditoria.
 - 🔴 **Firestore con Eventarc no permite reproducir el stream.** Si el trigger falla, o no existia
-  cuando se creo la solicitud, no hay forma de rebobinar: hay que iterar la coleccion. Por eso el
-  **barrido programado no es un extra**, es parte del mecanismo. En AWS, DynamoDB Streams si permite
-  reproceso dentro de su ventana de 24 horas.
+  cuando se creo la solicitud, no hay forma de rebobinar: habria que iterar la coleccion. **Pendiente:**
+  la aplicacion no expone `/internal/erasure-requested` y el barrido programado no lee solicitudes de
+  supresion; hoy una supresion se atiende ejecutando el job con `purge`.
 - 🔴 **La evidencia bajo Bucket Lock no puede borrarse.** La unica via es el **crypto-shredding** de la
   llave del tenant, y Cloud KMS **no permite destruccion inmediata**: la version queda restaurable
   durante `destroy_scheduled_duration` (30 dias por defecto). Cualquier promesa contractual de borrado

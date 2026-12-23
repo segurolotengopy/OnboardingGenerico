@@ -131,6 +131,33 @@ resource "google_project_iam_member" "runtime_database_access" {
 }
 
 # ---------------------------------------------------------------------------
+# Mapa cliente -> inquilino
+#
+# Cada comercio se identifica con una cuenta de servicio de Google; el `sub` de
+# su token es el identificador unico de esa cuenta. La aplicacion resuelve el
+# inquilino con la clave de configuracion `google/clients/<sub>/tenant_id`, que
+# en Firestore es este documento. No guarda secretos. Un `sub` sin documento no
+# tiene inquilino.
+# ---------------------------------------------------------------------------
+
+resource "google_firestore_document" "client_tenant" {
+  for_each = var.client_subjects
+
+  project     = var.project_id
+  database    = google_firestore_database.shared.name
+  collection  = "platform_config"
+  document_id = "google:clients:${each.key}:tenant_id"
+  fields      = jsonencode({ value = { stringValue = each.value } })
+
+  lifecycle {
+    precondition {
+      condition     = contains(keys(var.tenants), each.value)
+      error_message = "client_subjects nombra un inquilino que no figura en tenants."
+    }
+  }
+}
+
+# ---------------------------------------------------------------------------
 # Politica de TTL
 #
 # Un solo campo TTL por grupo de colecciones; maximo 1.000 configuraciones a
@@ -196,6 +223,30 @@ resource "google_firestore_index" "audit_by_session" {
 
   fields {
     field_path = "sequence"
+    order      = "ASCENDING"
+  }
+}
+
+# Cola de revision humana: `state ==`, orden por `priority` descendente y
+# `created_at` ascendente.
+resource "google_firestore_index" "reviews_queue" {
+  project     = var.project_id
+  database    = google_firestore_database.shared.name
+  collection  = "reviews"
+  query_scope = "COLLECTION"
+
+  fields {
+    field_path = "state"
+    order      = "ASCENDING"
+  }
+
+  fields {
+    field_path = "priority"
+    order      = "DESCENDING"
+  }
+
+  fields {
+    field_path = "created_at"
     order      = "ASCENDING"
   }
 }

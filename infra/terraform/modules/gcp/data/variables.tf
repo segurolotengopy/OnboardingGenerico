@@ -29,6 +29,12 @@ variable "tenants" {
   default = {}
 }
 
+variable "client_subjects" {
+  description = "Mapa del `sub` (identificador unico) de la cuenta de servicio de cada comercio a su tenant_id."
+  type        = map(string)
+  default     = {}
+}
+
 variable "tenant_service_account_emails" {
   description = "Mapa de tenant_id a correo de su cuenta de servicio dedicada. Lo produce el modulo gcp/identity."
   type        = map(string)

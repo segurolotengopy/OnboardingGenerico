@@ -1233,6 +1233,9 @@ class S3ObjectStorage(ObjectStorage):
                 "el prefijo no puede salir del alcance del tenant", tenant_id=tenant_id.value
             )
         scoped = self._scoped(tenant_id, prefix)
+        # El prefijo es un directorio: `a/b` no alcanza a `a/bc`.
+        if not scoped.endswith("/"):
+            scoped += "/"
         tenant_root = f"tenants/{tenant_id.value}/"
         if not scoped.startswith(tenant_root):  # defensa en profundidad
             raise TenantIsolationError(

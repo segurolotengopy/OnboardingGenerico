@@ -126,7 +126,7 @@ def test_purge_erases_the_encrypted_claims(
     table = _Table()
     monkeypatch.setattr(persistence, "resource", lambda service, region: table)
     firestore = _Firestore()
-    monkeypatch.setattr(gcp_persistence, "firestore_client", lambda project: firestore)
+    monkeypatch.setattr(gcp_persistence, "firestore_client", lambda *a: firestore)
     idempotency = {
         "memoria": InMemoryIdempotencyStore,
         "dynamodb": lambda: DynamoDbIdempotencyStore(Settings()),

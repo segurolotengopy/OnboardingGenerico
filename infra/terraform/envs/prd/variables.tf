@@ -99,7 +99,7 @@ variable "aws_zip_functions" {
   type = map(object({
     description             = string
     handler                 = string
-    s3_key                  = string
+    s3_key                  = optional(string)
     memory_mb               = optional(number, 512)
     timeout_seconds         = optional(number, 30)
     reserved_concurrency    = optional(number, -1)
@@ -108,6 +108,12 @@ variable "aws_zip_functions" {
     environment             = optional(map(string), {})
   }))
   default = {}
+}
+
+variable "aws_vision_zip_s3_key" {
+  description = "Clave del zip FIRMADO con vision (OpenCV), del mismo deposito de artefactos. La usan las funciones que miden la calidad de la foto del documento, que no declaran s3_key."
+  type        = string
+  default     = null
 }
 
 variable "aws_container_functions" {
@@ -189,6 +195,24 @@ variable "gcp_jwks_uri" {
   description = "URI del conjunto de claves publicas del emisor, usado por API Gateway para verificar la firma del token."
   type        = string
   default     = ""
+}
+
+variable "gcp_documentai_processor_id" {
+  description = "Identificador del procesador de Document AI. Vacio mientras no exista uno."
+  type        = string
+  default     = ""
+}
+
+variable "gcp_documentai_location" {
+  description = "Ubicacion del procesador de Document AI."
+  type        = string
+  default     = "us"
+}
+
+variable "gcp_client_subjects" {
+  description = "Mapa del `sub` (identificador unico) de la cuenta de servicio de cada comercio a su tenant_id."
+  type        = map(string)
+  default     = {}
 }
 
 variable "gcp_services" {

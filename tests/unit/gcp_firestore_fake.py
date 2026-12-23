@@ -1,0 +1,208 @@
+"""Doble de Firestore hecho a mano (sin el SDK), compartido por las pruebas de Google.
+
+No debe ser más permisivo que el servicio: rechaza lecturas después de una escritura y
+`create` sobre un documento que ya existe. Solo las lecturas hechas **dentro** de una
+transacción participan de su detección de conflictos: si uno de esos documentos cambió antes de
+confirmar, la transacción se reejecuta.
+"""
+
+from __future__ import annotations
+
+import copy
+from collections.abc import Callable, Iterator
+from typing import Any
+
+#: Tope de intentos por defecto del SDK.
+_MAX_ATTEMPTS = 5
+
+
+class AlreadyExists(Exception):  # noqa: N818 - imita el nombre de google.api_core
+    pass
+
+
+class Aborted(Exception):  # noqa: N818
+    pass
+
+
+class NotFound(Exception):  # noqa: N818
+    pass
+
+
+# ----------------------------------------------------------------------------
+# Firestore falso
+# ----------------------------------------------------------------------------
+
+
+class Snapshot:
+    def __init__(self, ref: Ref, data: dict[str, Any] | None) -> None:
+        self.id = ref.id
+        self.exists = data is not None
+        self._data = data
+
+    def to_dict(self) -> dict[str, Any] | None:
+        return copy.deepcopy(self._data)
+
+
+class Ref:
+    def __init__(self, db: FakeFirestore, path: str) -> None:
+        self._db = db
+        self.path = path
+        self.id = path.rsplit("/", 1)[-1]
+
+    def collection(self, name: str) -> Collection:
+        return Collection(self._db, f"{self.path}/{name}")
+
+    def get(self, transaction: FakeTransaction | None = None) -> Snapshot:
+        if transaction is not None:
+            transaction.note_read()
+            transaction.remember(self.path)
+        return Snapshot(self, self._db.docs.get(self.path))
+
+    def create(self, data: dict[str, Any]) -> None:
+        if self.path in self._db.docs:
+            raise AlreadyExists(self.path)
+        self._db.docs[self.path] = copy.deepcopy(data)
+
+    def set(self, data: dict[str, Any], merge: bool = False) -> None:
+        previous = self._db.docs.get(self.path, {}) if merge else {}
+        self._db.docs[self.path] = {**previous, **copy.deepcopy(data)}
+
+    def delete(self) -> None:
+        self._db.docs.pop(self.path, None)
+
+
+class Query:
+    def __init__(self, db: FakeFirestore, collection: str) -> None:
+        self._db = db
+        self._collection = collection
+        self._filters: list[tuple[str, str, Any]] = []
+        self._order: str | None = None
+        self._fields: list[str] | None = None
+        self._limit: int | None = None
+
+    def where(self, field: str, op: str, value: Any) -> Query:
+        self._filters.append((field, op, value))
+        return self
+
+    def order_by(self, field: str) -> Query:
+        self._order = field
+        return self
+
+    def select(self, fields: list[str]) -> Query:
+        self._fields = list(fields)
+        return self
+
+    def limit(self, n: int) -> Query:
+        self._limit = n
+        return self
+
+    def _snapshot(self, ref: Ref, data: dict[str, Any]) -> Snapshot:
+        """Con `select`, solo los campos pedidos; `select([])` no trae ninguno."""
+        if self._fields is not None:
+            data = {name: data[name] for name in self._fields if name in data}
+        return Snapshot(ref, data)
+
+    def stream(self, transaction: FakeTransaction | None = None) -> Iterator[Snapshot]:
+        if transaction is not None:
+            transaction.note_read()
+        prefix = self._collection + "/"
+        rows = [
+            (path, data)
+            for path, data in self._db.docs.items()
+            if path.startswith(prefix) and "/" not in path[len(prefix) :]
+        ]
+        for field, op, value in self._filters:
+            rows = [
+                (p, d) for p, d in rows if (d[field] == value if op == "==" else d[field] < value)
+            ]
+        order = self._order
+        if order is not None:
+            rows.sort(key=lambda row: row[1][order])
+        if self._limit is not None:
+            rows = rows[: self._limit]
+        for path, data in rows:
+            if transaction is not None:
+                transaction.remember(path)
+            yield self._snapshot(Ref(self._db, path), data)
+
+
+class Collection(Query):
+    def __init__(self, db: FakeFirestore, path: str) -> None:
+        super().__init__(db, path)
+        self._path = path
+
+    def document(self, doc_id: str) -> Ref:
+        return Ref(self._db, f"{self._path}/{doc_id}")
+
+
+class FakeTransaction:
+    def __init__(self, db: FakeFirestore) -> None:
+        self._db = db
+        self.writes: list[tuple[Ref, dict[str, Any]]] = []
+        self.created: set[str] = set()
+        self.deletes: set[str] = set()
+        self.reads: dict[str, dict[str, Any] | None] = {}
+
+    def reset(self) -> None:
+        self.writes, self.created, self.deletes, self.reads = [], set(), set(), {}
+
+    def remember(self, path: str) -> None:
+        self.reads.setdefault(path, copy.deepcopy(self._db.docs.get(path)))
+
+    def stale(self) -> bool:
+        return any(self._db.docs.get(path) != data for path, data in self.reads.items())
+
+    def note_read(self) -> None:
+        # Regla de Firestore: todas las lecturas van antes de cualquier escritura.
+        assert not self.writes, "lectura después de una escritura en la transacción"
+
+    def set(self, ref: Ref, data: dict[str, Any], **kwargs: Any) -> None:
+        assert not kwargs, "no se admite merge"
+        self.writes.append((ref, data))
+
+    def create(self, ref: Ref, data: dict[str, Any]) -> None:
+        self.created.add(ref.path)
+        self.writes.append((ref, data))
+
+    def delete(self, ref: Ref) -> None:
+        self.deletes.add(ref.path)
+        self.writes.append((ref, {}))
+
+
+class FakeFirestore:
+    def __init__(self) -> None:
+        self.docs: dict[str, dict[str, Any]] = {}
+        self.runs = 0
+        self.abort_times = 0
+        self.always_abort = False
+        self.before_commit: Callable[[], None] | None = None
+
+    def collection(self, name: str) -> Collection:
+        return Collection(self, name)
+
+    def transaction(self) -> FakeTransaction:
+        return FakeTransaction(self)
+
+    def run(self, fn: Callable[[Any], Any], tx: FakeTransaction) -> Any:
+        """Imita `firestore.transactional`: reejecuta ante conflicto y aplica al final."""
+        for _ in range(_MAX_ATTEMPTS):
+            self.runs += 1
+            tx.reset()
+            result = fn(tx)
+            if self.always_abort or self.abort_times > 0:
+                self.abort_times = max(0, self.abort_times - 1)
+                continue
+            if self.before_commit is not None:
+                hook, self.before_commit = self.before_commit, None
+                hook()  # otro escritor confirma justo antes que esta transacción
+            if tx.stale():
+                continue
+            if any(path in self.docs for path in tx.created):
+                raise AlreadyExists("create sobre un documento existente")  # al confirmar
+            for ref, data in tx.writes:
+                if ref.path in tx.deletes:
+                    self.docs.pop(ref.path, None)
+                else:
+                    self.docs[ref.path] = copy.deepcopy(data)
+            return result
+        raise ValueError("se agotaron los intentos") from Aborted()

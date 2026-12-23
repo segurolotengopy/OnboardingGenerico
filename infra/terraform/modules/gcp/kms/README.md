@@ -28,18 +28,10 @@ Esa es la propiedad que hace portable el multi-tenancy a GCP. Trátela como requ
 
 ## Advertencias
 
-- 🔴 **No existe equivalente al AWS Database Encryption SDK.** Tink cubre el cifrado de sobre y el AAD,
-  pero **no** la firma del registro completo, **ni** los atributos firmados-pero-no-cifrados, **ni** los
-  beacons de busqueda sobre campos cifrados. Si el diseno de AWS consulta por campos cifrados usando
-  beacons, **ese patron no se porta**: hay que reimplementarlo con un indice HMAC determinista con
-  clave por tenant, asumiendo el analisis de fuga de frecuencia.
-- 🔴 **Tink no trae cache de material criptografico.** Hay un problema de rendimiento conocido con
-  Envelope AEAD sobre Cloud KMS por la latencia de la llamada por operacion. **La cache no es opcional,
-  es requisito de viabilidad**: cachee el objeto `Aead` derivado por tenant en memoria del proceso, con
-  TTL y limite de mensajes y bytes.
-- 🔴 **Tink no tiene version JavaScript/TypeScript mantenida.** Si algun componente fuera Node.js, seria
-  un bloqueante real: haria falta un sidecar en Go o Java, o implementar el sobre directamente contra
-  la API de Cloud KMS. (Este proyecto es Python, donde Tink si esta soportado.)
+- **El cifrado de campos es propio**, el mismo de AWS (ADR-0022): AES-256-GCM campo a campo con firma
+  del registro. La clave de cada tenant se guarda en Firestore envuelta por su llave de KMS y se cachea en
+  proceso, como maximo 300 s (60 s en el plan dedicado).
+- **Cada tenant tiene su propia llave de KMS**, tambien los del plan estandar.
 - 🔴 **Crypto-shredding no es inmediato.** Cloud KMS **no permite destruccion inmediata**: se programa y
   la version queda restaurable durante `destroy_scheduled_duration`, con **30 dias por defecto**.
   **PENDIENTE DE VERIFICAR:** el minimo configurable no aparece en la documentacion de destruccion y
