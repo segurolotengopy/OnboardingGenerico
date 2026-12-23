@@ -19,10 +19,12 @@ instrucción escrita del responsable. Una jurisdicción sin ninguno de los dos p
      "providers": [{"capability": "ocr.document.v1", "provider_id": "textract_ocr",
                     "version": "1.0.0", "countries": ["BO"], "document_types": ["*"]}]}
 
-La configuración del proceso sale de las variables `OG_*` (`OG_CLOUD_PROVIDER=aws`,
-`OG_ENVIRONMENT`, `OG_REGION`, `OG_SPECS_BUCKET`).
+La configuración del proceso sale de las variables `OG_*`. En AWS: `OG_CLOUD_PROVIDER=aws`,
+`OG_ENVIRONMENT`, `OG_REGION`, `OG_SPECS_BUCKET` y, para aplicar, `OG_DESTINATION_NAME`. En
+Google: `OG_CLOUD_PROVIDER=gcp`, `OG_GCP_PROJECT` y, si no es la base por defecto,
+`OG_FIRESTORE_DATABASE`.
 
-Códigos de salida: 0 correcto, 1 bloqueado, 2 entrada inválida, 3 error de AWS.
+Códigos de salida: 0 correcto, 1 bloqueado, 2 entrada inválida, 3 error del proveedor de nube.
 """
 
 from __future__ import annotations
@@ -72,7 +74,7 @@ from onboarding_generico.ports.provisioning import (
     TenantRegistration,
 )
 
-OK, BLOCKED, INVALID, AWS_ERROR = 0, 1, 2, 3
+OK, BLOCKED, INVALID, CLOUD_ERROR = 0, 1, 2, 3
 #: Tope de cada archivo de entrada, holgado para una especificación.
 MAX_INPUT_BYTES = 1_000_000
 
@@ -308,7 +310,7 @@ def _run(args: argparse.Namespace) -> int:
     settings = load_settings()
     if args.apply and settings.cloud_provider == "inmemory" and not args.allow_inmemory:
         raise ValidationError(
-            "OG_CLOUD_PROVIDER es 'inmemory': nada se guardaría. Defina OG_CLOUD_PROVIDER=aws "
+            "OG_CLOUD_PROVIDER es 'inmemory': nada se guardaría. Defina OG_CLOUD_PROVIDER=aws o gcp "
             "(o use --allow-inmemory solo para pruebas)",
             field="apply",
         )
@@ -356,13 +358,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         return INVALID
     except OnboardingError as exc:
         print(f"Error ({exc.code}): {exc.message}", file=sys.stderr)
-        return AWS_ERROR
+        return CLOUD_ERROR
     except Exception as exc:
         # El mensaje del SDK puede traer identificadores de cuenta: solo el código.
         response = getattr(exc, "response", None)
         error = response.get("Error", {}) if isinstance(response, Mapping) else {}
-        print(f"Error de AWS: {error.get('Code') or type(exc).__name__}", file=sys.stderr)
-        return AWS_ERROR
+        code = error.get("Code") or type(exc).__name__
+        print(f"Error del proveedor de nube: {code}", file=sys.stderr)
+        return CLOUD_ERROR
 
 
 if __name__ == "__main__":

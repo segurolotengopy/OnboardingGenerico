@@ -7,6 +7,7 @@ from dataclasses import fields
 import pytest
 from provisioning_support import PROVIDERS, spec_document
 
+from onboarding_generico.adapters.gcp.provisioning import FirestoreProvisioningRepository
 from onboarding_generico.adapters.inmemory.provisioning import InMemoryProvisioningRepository
 from onboarding_generico.application.provision_tenant import (
     ApplyProvisioningPlan,
@@ -17,7 +18,7 @@ from onboarding_generico.application.provision_tenant import (
 from onboarding_generico.config import Settings
 from onboarding_generico.container import Container, build_provisioning
 from onboarding_generico.domain.value_objects import TenantId
-from onboarding_generico.errors import ConcurrencyError, ConfigurationError
+from onboarding_generico.errors import ConcurrencyError
 from onboarding_generico.ports.provisioning import ProvisioningChangeSet, TenantRegistration
 
 COMMAND = OnboardingCommand(
@@ -57,8 +58,8 @@ def test_stale_revision_and_stale_value_write_nothing() -> None:
 def test_only_build_provisioning_chooses_the_adapter() -> None:
     built = build_provisioning(Settings())
     assert isinstance(built, InMemoryProvisioningRepository)
-    with pytest.raises(ConfigurationError):
-        build_provisioning(Settings(cloud_provider="gcp", gcp_project="p"))
+    on_gcp = build_provisioning(Settings(cloud_provider="gcp", gcp_project="p"))
+    assert isinstance(on_gcp, FirestoreProvisioningRepository)
 
 
 def test_the_runtime_container_does_not_get_the_provisioning_port() -> None:

@@ -11,21 +11,17 @@ Solo usa `Query` y `GetItem` con lectura consistente (`Scan` está denegado).
 
 from __future__ import annotations
 
-import hashlib
 import json
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict
 from datetime import UTC, datetime
 from typing import Any, Final
 
 from ...config import Settings
 from ...domain.enums import Capability
-from ...domain.tenancy import PUBLIC_CONFIG_FIELDS
 from ...domain.value_objects import TenantId
 from ...errors import (
     ConcurrencyError,
     IntegrityError,
-    OnboardingError,
     TenantIsolationError,
     ValidationError,
 )
@@ -39,11 +35,16 @@ from ...ports.provisioning import (
     ProvisioningChangeSet,
     ProvisioningRepository,
     ProvisioningSnapshot,
-    PublishedSpec,
     SpecPublication,
     TenantConfigChange,
     TenantRecord,
     TenantRegistration,
+)
+from ..provisioning_common import (
+    break_reason,
+    change_summary,
+    materialized,
+    record_digest,
 )
 from ._client import client, resource
 from .persistence import (
@@ -97,7 +98,7 @@ class DynamoDbProvisioningRepository(ProvisioningRepository):
             for item in self._query("core", "PLATFORM#CONFIG", _CLIENT_PREFIX)
             if str(item["SK"]).endswith(_CLIENT_SUFFIX)
         }
-        specs = tuple(_materialized(entry) for entry in self._specs.published())
+        specs = tuple(materialized(entry) for entry in self._specs.published())
         scopes = {entry.key.split(":", 1)[0] for entry in specs}
         tenants: dict[str, TenantRecord] = {}
         for name in sorted(registered | set(clients.values()) | scopes):
@@ -298,8 +299,11 @@ class DynamoDbProvisioningRepository(ProvisioningRepository):
             if not _sound(stored) or int(stored.get("revision", 0)) != number:
                 problems.append(f"{sort_key}: el contenido no coincide con su hash")
             if "chain_break" in stored:
-                reason = json.loads(str(stored["chain_break"])).get("reason", "")
-                acknowledged.append(f"{sort_key}: {reason}")
+                reason = break_reason(stored["chain_break"])
+                if reason is None:
+                    problems.append(f"{sort_key}: el motivo de la ruptura no se puede leer")
+                else:
+                    acknowledged.append(f"{sort_key}: {reason}")
             elif number != expected or stored.get("previous_hash") != previous:
                 problems.append(f"{sort_key}: no encadena con el registro anterior")
             previous, expected = str(stored.get("change_hash", "")), number + 1
@@ -332,13 +336,13 @@ class DynamoDbProvisioningRepository(ProvisioningRepository):
             "plan_hash": changes.plan_hash,
             "previous_hash": previous_hash,
             "occurred_at": datetime.now(UTC).isoformat(),
-            "changes": json.dumps([_summary(change) for change, _ in batch], sort_keys=True),
+            "changes": json.dumps([change_summary(change) for change, _ in batch], sort_keys=True),
         }
         if broken is not None:
             record["chain_break"] = json.dumps(
                 {"reason": changes.acknowledged_break, **broken}, sort_keys=True
             )
-        change_hash = _digest(record)
+        change_hash = record_digest(record)
         guard: dict[str, Any] = (
             {"ConditionExpression": "attribute_not_exists(SK)"}
             if revision == 0
@@ -455,12 +459,6 @@ class DynamoDbProvisioningRepository(ProvisioningRepository):
         }
 
 
-def _digest(record: Mapping[str, Any]) -> str:
-    """Hash de un registro de cambio sin su propio `change_hash`."""
-    encoded = json.dumps(dict(record), sort_keys=True, separators=(",", ":"), default=str)
-    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
-
-
 def _number(record: Mapping[str, Any]) -> int:
     """Número de un `CHANGE#`; 0 si la clave no tiene esa forma."""
     sort_key = str(record.get("SK", ""))
@@ -473,7 +471,7 @@ def _sound(record: Mapping[str, Any]) -> bool:
     """El registro coincide con su propio hash."""
     body = {name: value for name, value in record.items() if name != "change_hash"}
     body["revision"] = int(body.get("revision", 0))
-    return record.get("change_hash") == _digest(body)
+    return record.get("change_hash") == record_digest(body)
 
 
 def _absent() -> dict[str, Any]:
@@ -509,52 +507,6 @@ def _require_owner(item: Mapping[str, Any], tenant_id: TenantId) -> None:
         raise TenantIsolationError(
             "el ítem leído pertenece a otro inquilino", tenant_id=tenant_id.value
         )
-
-
-def _materialized(entry: PublishedSpec) -> PublishedSpec:
-    """Lee el documento una sola vez; un fallo de la spec se repite en cada lectura."""
-    try:
-        document = entry.load()
-    except (OnboardingError, ValueError, KeyError, TypeError, AttributeError) as exc:
-        failure = exc
-
-        def load() -> Mapping[str, Any]:
-            raise failure.with_traceback(None)
-
-    else:
-
-        def load() -> Mapping[str, Any]:
-            return document
-
-    return PublishedSpec(entry.key, entry.version, entry.resolution, load)
-
-
-def _summary(change: ProvisioningChange) -> dict[str, Any]:
-    """Lo que queda en el registro: identidades, versiones y valores; nunca el documento."""
-    if isinstance(change, SpecPublication):
-        return {
-            "type": type(change).__name__,
-            "key": change.key,
-            "version": change.version,
-            "content_hash": change.content_hash,
-        }
-    if isinstance(change, TenantConfigChange):
-        before = change.before or {}
-        differing = sorted(
-            name
-            for name in set(before) | set(change.after)
-            if before.get(name) != change.after.get(name)
-        )
-        public = [name for name in differing if name in PUBLIC_CONFIG_FIELDS]
-        return {
-            "type": type(change).__name__,
-            "tenant_id": change.tenant_id,
-            # De lo que no es un campo conocido queda solo el nombre.
-            "fields": differing,
-            "before": {name: before.get(name) for name in public},
-            "after": {name: change.after.get(name) for name in public},
-        }
-    return {"type": type(change).__name__, **asdict(change)}
 
 
 __all__ = ["TRANSACTION_LIMIT", "DynamoDbProvisioningRepository"]

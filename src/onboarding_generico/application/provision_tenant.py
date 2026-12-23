@@ -16,7 +16,7 @@ from dataclasses import dataclass, field, fields, is_dataclass, replace
 from typing import Any
 
 from ..composer.registry import GLOBAL_TENANT, parse_semver
-from ..composer.spec import FlowSpec
+from ..composer.spec import FlowSpec, compact_spec_json
 from ..composer.validator import CapabilityCatalog, FlowSpecValidator
 from ..domain.enums import Capability, DecisionIssuer, DocumentType
 from ..domain.retention import RetentionPolicy
@@ -597,6 +597,9 @@ def _plan_publication(
     spec = FlowSpec.parse(document)
     report = FlowSpecValidator(CapabilityCatalog()).validate(spec)
     blockers.extend(f"especificación inválida: {issue}" for issue in report.errors)
+    limit = snapshot.max_spec_bytes
+    if limit is not None and len(compact_spec_json(document).encode("utf-8")) > limit:
+        blockers.append(f"la especificación supera los {limit} bytes que admite el destino")
     published = next(
         (e for e in snapshot.specs if (e.key, e.version) == (spec.key, spec.version)), None
     )

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import pytest
@@ -37,7 +38,10 @@ def test_published_entries_load_and_feed_the_registry(
 
     assert isinstance(entry, PublishedSpec)
     assert (entry.key, entry.version) == (spec.key, spec.version)
-    assert entry.resolution == flow_spec_document["resolution"]
+    declared = flow_spec_document["resolution"]
+    assert entry.resolution == {
+        name: declared[name] for name in ("countries", "document_types", "tiers")
+    }
     assert FlowSpec.parse(entry.load()).content_hash == content_hash
     assert repo.list_all() == (flow_spec_document,)
     resolved = load_published_specs(repo.published()).resolve(
@@ -71,6 +75,8 @@ def test_get_version_does_not_serve_a_tampered_document(
     spec = FlowSpec.parse(flow_spec_document)
     assert repo.get_version(spec.key, spec.version) == flow_spec_document
     (stored,) = db.docs.values()
-    stored["document"]["resolution"]["priority"] += 1
+    document = json.loads(stored["document"])
+    document["resolution"]["priority"] += 1
+    stored["document"] = json.dumps(document)
     with pytest.raises(IntegrityError):
         repo.get_version(spec.key, spec.version)
