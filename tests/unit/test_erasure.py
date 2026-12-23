@@ -21,6 +21,7 @@ from onboarding_generico.application import (
     SubmitSelfieCommand,
     purge_tenant_data,
 )
+from onboarding_generico.application.purge_tenant_data import OFFBOARDING_SCOPE
 from onboarding_generico.composer.spec import FlowSpec
 from onboarding_generico.container import Container
 from onboarding_generico.domain.enums import ArtifactSlot, EventType, SessionState
@@ -691,3 +692,54 @@ def test_an_unsealed_decision_keeps_no_biometrics_after_a_request(approved: _Cli
 
     assert result.failed == () and result.sessions_purged == ()
     _assert_minimized(approved)
+
+
+def _offboarding_record(client: _Client) -> Any:
+    return client.c.idempotency.result_for(client.tenant, OFFBOARDING_SCOPE, client.tenant.value)
+
+
+def test_a_withheld_key_is_recorded_and_the_sweep_finishes_the_offboarding(
+    approved: _Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    created = approved.session().created_at
+    _set_attributes(approved, relationship_ended_at=created.isoformat())
+    limit = created.replace(year=created.year + 10)
+
+    assert _offboard(approved).key_withheld is True
+    record = _offboarding_record(approved)
+    assert record["status"] == "pending" and record["reason"] == "OG_RETENTION_ACTIVE"
+    assert record["purgeable_from"] == limit.isoformat()
+
+    assert _purge(approved, sweep=True).key_shredded is False
+
+    _clock(monkeypatch, limit)
+    result = _purge(approved, sweep=True)
+
+    assert result.sessions_purged == (approved.session_id,) and result.key_shredded is True
+    assert _offboarding_record(approved)["status"] == "completed"
+
+
+def test_a_withheld_key_without_an_end_date_has_no_estimate(approved: _Client) -> None:
+    _offboard(approved)
+
+    assert _offboarding_record(approved)["purgeable_from"] is None
+
+
+def test_new_sessions_cancel_a_pending_offboarding(
+    approved: _Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    created = approved.session().created_at
+    _set_attributes(approved, relationship_ended_at=created.isoformat())
+    _clock(monkeypatch, created - timedelta(days=1))
+    _offboard(approved)
+    _Client(approved.c, approved.tenant)
+
+    _clock(monkeypatch, created.replace(year=created.year + 10))
+    result = _purge(approved, sweep=True)
+
+    assert result.key_shredded is False
+    assert _offboarding_record(approved)["status"] == "cancelled"
+
+
+def test_the_sweep_never_shreds_the_key_without_a_requested_offboarding(client: _Client) -> None:
+    assert _purge(client, sweep=True).key_shredded is False

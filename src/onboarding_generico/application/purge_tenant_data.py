@@ -96,6 +96,10 @@ RETENTION_UNEVALUATED_CODE: str = "OG_RETENTION_UNEVALUATED"
 #: Motivo, sin datos personales, de un pedido omitido por la limitación del tratamiento.
 RESTRICTED_CODE: str = "OG_PROCESSING_RESTRICTED"
 
+#: Ámbito del almacén de idempotencia donde consta una baja con la clave retenida. Los
+#: resultados sin reserva no llevan caducidad en DynamoDB.
+OFFBOARDING_SCOPE: str = "offboarding"
+
 #: Recurso del mutex distribuido de la purga.
 PURGE_LOCK_RESOURCE: str = "gdpr-purge"
 
@@ -364,13 +368,14 @@ class PurgeTenantData:
                 retained_sessions=len(retained),
             )
         # Destruir la clave con sesiones sin purgar dejaría datos cifrados a medio borrar.
-        if command.shred_tenant_key and not command.dry_run and not failed and not key_withheld:
-            key_shredded = self._c.keys.shred_tenant_key(tenant_id)
-            self._c.key_cache.invalidate_prefix(tenant_cache_prefix(tenant_id.value))
-            _logger.warning(
-                "material de clave del tenant destruido: los datos cifrados son irrecuperables",
-                key_shredded=key_shredded,
-            )
+        if offboarding and not command.dry_run and not failed and not key_withheld:
+            key_shredded = self._shred_key(tenant_id)
+            if self._pending_offboarding(tenant_id) is not None:
+                self._record_offboarding(tenant_id, "completed")
+        elif key_withheld and not command.dry_run:
+            self._record_withheld_key(tenant_id, now, retained)
+        elif not requested and not command.dry_run and not failed:
+            key_shredded = self._complete_offboarding(tenant_id)
 
         self._c.telemetry.increment("sessions_purged", value=len(purged))
         return PurgeResult(
@@ -416,6 +421,68 @@ class PurgeTenantData:
             seen.update(session.session_id.value for session in fresh)
             if not fresh or command.dry_run or not command.shred_tenant_key:
                 return
+
+    def _shred_key(self, tenant_id: TenantId) -> bool:
+        shredded = self._c.keys.shred_tenant_key(tenant_id)
+        self._c.key_cache.invalidate_prefix(tenant_cache_prefix(tenant_id.value))
+        _logger.warning(
+            "material de clave del tenant destruido: los datos cifrados son irrecuperables",
+            key_shredded=shredded,
+        )
+        return shredded
+
+    def _pending_offboarding(self, tenant_id: TenantId) -> Mapping[str, Any] | None:
+        record = self._c.idempotency.result_for(tenant_id, OFFBOARDING_SCOPE, tenant_id.value)
+        return record if record and record.get("status") == "pending" else None
+
+    def _record_offboarding(self, tenant_id: TenantId, status: str, **details: str | None) -> None:
+        self._c.idempotency.record_result(
+            tenant_id, OFFBOARDING_SCOPE, tenant_id.value, {"status": status, **details}
+        )
+
+    def _record_withheld_key(
+        self, tenant_id: TenantId, now: datetime, retained: list[Mapping[str, str | None]]
+    ) -> None:
+        """Constancia persistente, sin datos personales, de una baja con la clave retenida."""
+        deadlines = [entry["purgeable_from"] for entry in retained]
+        known = [datetime.fromisoformat(d) for d in deadlines if d is not None]
+        previous = self._pending_offboarding(tenant_id)
+        self._record_offboarding(
+            tenant_id,
+            "pending",
+            reason=RETENTION_ACTIVE_CODE,
+            requested_at=previous["requested_at"] if previous else now.isoformat(),
+            # Sin fecha si algún expediente no la tiene: no hay estimación que dar.
+            purgeable_from=max(known).isoformat()
+            if known and len(known) == len(deadlines)
+            else None,
+        )
+
+    def _complete_offboarding(self, tenant_id: TenantId) -> bool:
+        """Desde el barrido: destruye la clave de una baja pendiente sin expedientes restantes.
+
+        Un expediente creado después de pedir la baja indica que el comercio volvió a operar:
+        la baja pendiente se anula y la clave se conserva.
+        """
+        record = self._pending_offboarding(tenant_id)
+        if record is None:
+            return False
+        requested_at = datetime.fromisoformat(str(record["requested_at"]))
+        remaining = False
+        for state in SessionState:
+            if state is SessionState.PURGED:
+                continue
+            sessions = self._c.sessions.list_by_state(tenant_id, state, limit=_UNBOUNDED)
+            if any(session.created_at > requested_at for session in sessions):
+                _logger.warning("baja pendiente anulada: hay expedientes posteriores")
+                self._record_offboarding(tenant_id, "cancelled")
+                return False
+            remaining = remaining or bool(sessions)
+        if remaining:
+            return False
+        shredded = self._shred_key(tenant_id)
+        self._record_offboarding(tenant_id, "completed")
+        return shredded
 
     def _record_skipped_request(
         self, tenant_id: TenantId, session_id: SessionId, actor: str
@@ -556,6 +623,7 @@ __all__ = [
     "BIOMETRIC_SLOTS",
     "CLAIMS_SCOPE",
     "INCOMPLETE_STATES",
+    "OFFBOARDING_SCOPE",
     "PURGE_LOCK_RESOURCE",
     "RESTRICTED_CODE",
     "RETENTION_ACTIVE_CODE",
