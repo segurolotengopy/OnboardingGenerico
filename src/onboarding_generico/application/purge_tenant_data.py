@@ -82,6 +82,13 @@ _SEALED_BIOMETRIC_SLOTS: tuple[ArtifactSlot, ...] = (
 #: Máximo de expedientes retenidos que revisa un barrido.
 _RETAINED_LIMIT: int = 500
 
+#: Estados con decisión: mientras quede un expediente en ellos, la clave no se destruye.
+_DECIDED_STATES: tuple[SessionState, ...] = (
+    SessionState.DECIDED,
+    SessionState.RETAINED,
+    SessionState.BLOCKED,
+)
+
 #: Recurso del mutex distribuido de la purga.
 PURGE_LOCK_RESOURCE: str = "gdpr-purge"
 
@@ -119,6 +126,8 @@ class PurgeResult:
     failed: tuple[str, ...] = ()
     #: Expedientes bajo retención legal (`session_id`, `code`, `purgeable_from`). No son fallos.
     retained: tuple[Mapping[str, str | None], ...] = ()
+    #: `True` si la baja no destruye la clave porque quedan expedientes decididos.
+    key_withheld: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -131,6 +140,8 @@ class PurgeResult:
             "dry_run": self.dry_run,
             "skipped_purged": list(self.skipped_purged),
             "failed": list(self.failed),
+            "retained": [dict(entry) for entry in self.retained],
+            "key_withheld": self.key_withheld,
         }
 
 
@@ -301,8 +312,17 @@ class PurgeTenantData:
             purged.append(session.session_id.value)
 
         key_shredded = False
+        # Sin la clave, un expediente que se debe conservar quedaría ilegible.
+        key_withheld = command.shred_tenant_key and (
+            bool(retained) or self._has_decided_files(tenant_id, purged, command.dry_run)
+        )
+        if key_withheld:
+            _logger.warning(
+                "la clave del tenant no se destruye: quedan expedientes decididos",
+                retained_sessions=len(retained),
+            )
         # Destruir la clave con sesiones sin purgar dejaría datos cifrados a medio borrar.
-        if command.shred_tenant_key and not command.dry_run and not failed:
+        if command.shred_tenant_key and not command.dry_run and not failed and not key_withheld:
             key_shredded = self._c.keys.shred_tenant_key(tenant_id)
             self._c.key_cache.invalidate_prefix(tenant_cache_prefix(tenant_id.value))
             _logger.warning(
@@ -322,6 +342,17 @@ class PurgeTenantData:
             skipped_purged=tuple(already_purged),
             failed=tuple(failed),
             retained=tuple(retained),
+            key_withheld=key_withheld,
+        )
+
+    def _has_decided_files(self, tenant_id: TenantId, purged: list[str], dry_run: bool) -> bool:
+        """`True` si queda algún expediente decidido (en un simulacro, sin contar los purgables)."""
+        # El simulacro no borra nada: hay que descartar los que la purga habría eliminado.
+        limit = 500 if dry_run else 1
+        return any(
+            session.session_id.value not in purged
+            for state in _DECIDED_STATES
+            for session in self._c.sessions.list_by_state(tenant_id, state, limit=limit)
         )
 
     def _sessions_to_purge(

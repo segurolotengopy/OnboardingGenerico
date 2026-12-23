@@ -457,3 +457,44 @@ def test_the_sweep_only_takes_retained_files_that_could_have_expired(
     # En el límite exacto el barrido ya lo toma y lo purga.
     _clock(monkeypatch, created.replace(year=created.year + 10))
     assert _purge(approved, sweep=True).sessions_purged == (approved.session_id,)
+
+
+def _offboard(client: _Client, **options: Any) -> Any:
+    return _purge(client, sweep=True, shred_tenant_key=True, **options)
+
+
+@pytest.mark.parametrize("ended", [False, True])
+@pytest.mark.parametrize(
+    "state", [SessionState.DECIDED, SessionState.RETAINED, SessionState.BLOCKED]
+)
+def test_offboarding_keeps_the_key_while_a_decided_file_remains(
+    approved: _Client, state: SessionState, ended: bool
+) -> None:
+    if ended:
+        _set_attributes(approved, relationship_ended_at=datetime.now(UTC).isoformat())
+    _force(approved, state)
+    before = approved.session()
+
+    for dry_run in (True, False):
+        result = _offboard(approved, dry_run=dry_run)
+        assert result.key_withheld is True and result.key_shredded is False
+    assert result.failed == ()
+    assert result.as_dict()["key_withheld"] is True
+    assert result.as_dict()["retained"] == [dict(r) for r in result.retained]
+    assert approved.session() == before
+    # La clave sigue disponible: los datos cifrados todavía se pueden leer.
+    assert approved.c.keys.shred_tenant_key(approved.tenant) is True
+
+
+def test_offboarding_after_the_period_purges_and_shreds(
+    approved: _Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    created = approved.session().created_at
+    _set_attributes(approved, relationship_ended_at=created.isoformat())
+    _clock(monkeypatch, created.replace(year=created.year + 10))
+
+    assert _offboard(approved, dry_run=True).key_withheld is False
+    result = _offboard(approved)
+
+    assert result.sessions_purged == (approved.session_id,)
+    assert result.key_withheld is False and result.key_shredded is True
