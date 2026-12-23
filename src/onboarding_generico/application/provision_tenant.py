@@ -616,6 +616,12 @@ def _plan(
     notes: Sequence[str],
     thresholds: Mapping[str, float],
 ) -> ProvisioningPlan:
+    registered = {c.tenant_id for c in changes if isinstance(c, TenantRegistration)}
+    unlisted = [
+        f"{name} tiene configuración pero no figura en el directorio; se evalúa igual"
+        for name, record in sorted(snapshot.tenants.items())
+        if record.config is not None and not record.registered and name not in registered
+    ]
     body = {
         "revision": snapshot.revision,
         "changes": _canonical(list(changes)),
@@ -627,7 +633,7 @@ def _plan(
         changes=tuple(changes),
         impacts=impacts,
         blockers=tuple(dict.fromkeys(blockers)),
-        notes=tuple(dict.fromkeys(notes)),
+        notes=tuple(dict.fromkeys([*notes, *unlisted])),
         effective_thresholds=dict(thresholds),
         plan_hash=hashlib.sha256(encoded.encode("utf-8")).hexdigest(),
     )

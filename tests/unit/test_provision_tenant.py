@@ -250,6 +250,7 @@ def test_a_global_publication_that_breaks_an_unlisted_tenant_blocks() -> None:
     state = _state(unlisted, specs=(spec_document(),), coverage=rows())
     tied = PlanGlobalPublication(_Stub(state)).execute(spec_document(name="Tied"))
     assert not tied.accepted
+    assert any(note.startswith("globex tiene configuración") for note in tied.notes)
     stronger = spec_document(name="Signals", priority=200)
     stronger["steps"].append(
         {
