@@ -15,7 +15,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 from typing import Any
 
-from ..composer.registry import GLOBAL_TENANT
+from ..composer.registry import GLOBAL_TENANT, parse_semver
 from ..composer.spec import FlowSpec
 from ..composer.validator import CapabilityCatalog, FlowSpecValidator
 from ..domain.enums import Capability, DecisionIssuer, DocumentType
@@ -528,6 +528,16 @@ def _plan_publication(
         )
     else:
         notes.append(f"{spec.key} {spec.version} ya estaba publicada")
+    newer = [
+        entry.version
+        for entry in snapshot.specs
+        if entry.key == spec.key and parse_semver(entry.version) > parse_semver(spec.version)
+    ]
+    if newer:
+        notes.append(
+            f"{spec.key} {spec.version} queda inerte: ya está publicada la "
+            f"{max(newer, key=parse_semver)}, que es la que se resuelve"
+        )
     return spec
 
 

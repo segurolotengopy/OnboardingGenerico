@@ -313,6 +313,12 @@ def test_two_versions_of_a_provider_in_one_request_are_rejected() -> None:
         _plan(_state(), providers=twice)
 
 
+def test_publishing_a_lower_version_warns_that_it_is_inert() -> None:
+    state = _state(specs=(spec_document(version="2.0.0"),), coverage=rows())
+    plan = PlanGlobalPublication(_Stub(state)).execute(spec_document(version="1.0.0"))
+    assert any("queda inerte" in note for note in plan.notes)
+
+
 def test_a_published_version_is_immutable() -> None:
     state = _state(specs=(spec_document(name="Acme", tenant="acme"),))
     same = _plan(state)
