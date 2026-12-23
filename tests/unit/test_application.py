@@ -3128,3 +3128,33 @@ def test_no_area_is_kept_when_the_read_image_is_not_the_bound_one(
     stored = container.sessions.get(tenant, SessionId(session_id))
     assert stored.document_image is not None and stored.document_image.key == ref.key
     assert stored.document_text_area is None
+
+
+@pytest.mark.parametrize("outcome", ["APPROVED", "REJECTED"])
+def test_with_the_switch_off_a_person_settles_the_match(
+    container: Container, tenant: TenantId, upload: Any, outcome: str
+) -> None:
+    off = dataclasses.replace(container.settings, document_face_auto_match=False)
+    object.__setattr__(container, "settings", off)
+    session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id)
+    _submit_selfie(container, tenant, upload, session_id)
+    opened = _resolve(container, tenant, session_id)
+    assert opened.state == str(SessionState.PENDING_REVIEW)
+    container.authorization.grant(TEST_PRINCIPAL, tenant, ["review:read", "review:resolve"])
+    review = HandleManualReview(container)
+    case = review.assign_next(
+        AssignCaseCommand(tenant_id=tenant.value, reviewer="ana", principal=TEST_PRINCIPAL)
+    )
+    assert case is not None and case.case_id == opened.review_case_id
+    resolution = review.resolve(
+        ResolveCaseCommand(
+            tenant_id=tenant.value,
+            case_id=case.case_id,
+            reviewer="ana",
+            outcome=outcome,
+            principal=TEST_PRINCIPAL,
+        )
+    )
+    assert resolution.outcome == outcome
+    assert resolution.session_state == str(SessionState.RETAINED)
