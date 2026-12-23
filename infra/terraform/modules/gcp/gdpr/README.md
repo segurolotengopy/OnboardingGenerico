@@ -9,10 +9,13 @@
 - **Trigger de Eventarc** sobre la coleccion de solicitudes de supresion, con topico de mensajes
   fallidos como transporte.
 - **Barrido programado** con Cloud Scheduler.
+- **Job de vencimiento de sesiones** (`expire`) y su disparador.
 
-El trigger y el barrido estan **apagados por defecto** (`enable_eventarc_trigger`,
-`enable_retention_sweep`): el job de purga todavia no tiene punto de entrada en el codigo. El job recibe
-las mismas variables `OG_*` que Cloud Run (`environment`) y usa la cuenta `og-{env}-purge`.
+El trigger y los dos barridos estan **apagados por defecto** (`enable_eventarc_trigger`,
+`enable_retention_sweep`, `enable_expiry_sweep`). Los jobs ejecutan
+`python -m onboarding_generico.handlers.gcp.jobs` (`retention-sweep` y `expire`) con la imagen de la API,
+reciben las mismas variables `OG_*` que Cloud Run (`environment`) y usan la cuenta `og-{env}-purge`. Los
+barridos exigen en Firestore la concesion `tenant:purge` de `svc-gdpr` en cada inquilino.
 - **Metrica y dos politicas de alerta** de cumplimiento.
 
 ## Advertencias

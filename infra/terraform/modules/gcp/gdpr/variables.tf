@@ -130,3 +130,15 @@ variable "enable_retention_sweep" {
   type        = bool
   default     = false
 }
+
+variable "enable_expiry_sweep" {
+  description = "Crea el disparador que vence las sesiones sin decidir. Apagado por defecto; activelo cuando cada inquilino tenga la concesion de `svc-gdpr`."
+  type        = bool
+  default     = false
+}
+
+variable "expiry_sweep_schedule" {
+  description = "Expresion cron del barrido de vencimiento."
+  type        = string
+  default     = "*/15 * * * *"
+}

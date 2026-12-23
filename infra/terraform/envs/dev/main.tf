@@ -553,5 +553,6 @@ module "gcp_gdpr" {
 
   # Apagado hasta que existan las concesiones de `svc-gdpr` en Firestore.
   enable_retention_sweep = false
+  enable_expiry_sweep    = false
   labels                 = local.common_labels
 }

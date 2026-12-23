@@ -504,7 +504,16 @@ def test_gcp_batch_jobs_run_the_job_entry_point_with_the_api_image() -> None:
     assert _attribute(job, "args") == (
         '["-m", "onboarding_generico.handlers.gcp.jobs", "retention-sweep"]'
     )
+    expire = _block(_gcp("gdpr"), 'resource "google_cloud_run_v2_job" "expire"')
+    assert _attribute(expire, "command") == '["python"]'
+    assert _attribute(expire, "args") == '["-m", "onboarding_generico.handlers.gcp.jobs", "expire"]'
+    assert "for_each = var.environment" in expire
+    scheduler = _block(_gcp("gdpr"), 'resource "google_cloud_scheduler_job" "expiry_sweep"')
+    assert _attribute(scheduler, "count") == "var.enable_expiry_sweep ? 1 : 0"
+    variable = _block(_gcp("gdpr", "variables.tf"), 'variable "enable_expiry_sweep"')
+    assert _attribute(variable, "default") == "false"
     for env in _ENVS:
+        assert _attribute(_env_module(env, "gcp_gdpr"), "enable_expiry_sweep") == "false", env
         image = _attribute(_env_module(env, "gcp_gdpr"), "purge_image")
         assert image == "module.gcp_compute[0].gateway_service_image", env
 

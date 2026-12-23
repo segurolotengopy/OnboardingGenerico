@@ -220,6 +220,95 @@ resource "google_cloud_scheduler_job" "retention_sweep" {
 }
 
 # ---------------------------------------------------------------------------
+# Vencimiento de sesiones
+#
+# Sin este barrido un alta abandonada no pasa a EXPIRED y la purga no la trata
+# como incompleta. Usa la misma imagen, identidad y variables que la purga; solo
+# lee y escribe en Firestore. El disparador queda apagado por defecto.
+# ---------------------------------------------------------------------------
+
+resource "google_cloud_run_v2_job" "expire" {
+  name     = "${local.name}-expire"
+  project  = var.project_id
+  location = var.region
+
+  deletion_protection = var.enable_deletion_protection
+
+  template {
+    task_count  = 1
+    parallelism = 1
+
+    template {
+      service_account = var.purge_service_account_email
+      timeout         = "3600s"
+      max_retries     = var.purge_max_retries
+
+      containers {
+        image   = var.purge_image
+        command = ["python"]
+        args    = ["-m", "onboarding_generico.handlers.gcp.jobs", "expire"]
+
+        resources {
+          limits = {
+            cpu    = "1"
+            memory = "2Gi"
+          }
+        }
+
+        dynamic "env" {
+          for_each = var.environment
+          content {
+            name  = env.key
+            value = env.value
+          }
+        }
+      }
+    }
+  }
+
+  labels = merge(var.labels, { "data-classification" = "restricted" })
+}
+
+resource "google_cloud_run_v2_job_iam_member" "expiry_invoker" {
+  count = var.enable_expiry_sweep ? 1 : 0
+
+  project  = var.project_id
+  location = var.region
+  name     = google_cloud_run_v2_job.expire.name
+  role     = "roles/run.invoker"
+  member   = "serviceAccount:${var.scheduler_service_account_email}"
+}
+
+resource "google_cloud_scheduler_job" "expiry_sweep" {
+  count = var.enable_expiry_sweep ? 1 : 0
+
+  name        = "${local.name}-expiry-sweep"
+  project     = var.project_id
+  region      = var.region
+  description = "Vence las sesiones sin decidir."
+  schedule    = var.expiry_sweep_schedule
+  time_zone   = var.retention_sweep_timezone
+
+  attempt_deadline = "320s"
+
+  retry_config {
+    retry_count          = 3
+    min_backoff_duration = "10s"
+    max_backoff_duration = "300s"
+  }
+
+  http_target {
+    http_method = "POST"
+    uri         = "https://${var.region}-run.googleapis.com/apis/run.googleapis.com/v1/namespaces/${var.project_id}/jobs/${google_cloud_run_v2_job.expire.name}:run"
+
+    oauth_token {
+      service_account_email = var.scheduler_service_account_email
+      scope                 = "https://www.googleapis.com/auth/cloud-platform"
+    }
+  }
+}
+
+# ---------------------------------------------------------------------------
 # Alertas de cumplimiento
 #
 # Una purga que falla en silencio es un incumplimiento normativo, no un
