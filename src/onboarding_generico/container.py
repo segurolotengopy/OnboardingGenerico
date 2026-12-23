@@ -254,7 +254,7 @@ def build_aws_container(settings: Settings) -> Container:
     )
     config = DynamoDbConfigProvider(settings)
     # Sin `CachedKeyProvider`: el proveedor usa esta misma caché, la que la purga invalida.
-    keys: Any = KmsBranchKeyProvider(settings, key_cache)
+    keys: Any = KmsBranchKeyProvider(settings, key_cache, config)
     field_policy = default_policy()
 
     # Una sola instancia de almacenamiento, compartida con el adaptador de liveness.

@@ -5,7 +5,9 @@
 
 Los inquilinos del plan dedicado (`OG_DEDICATED_KEY_TENANTS`) usan su CMK
 (`alias/og-{env}-tenant-<tid>`); el resto, la de la plataforma (`OG_STORAGE_KMS_KEY_ARN`).
-Si falta la que corresponde, es un error: nunca se recurre a la otra.
+Si falta la que corresponde, es un error: nunca se recurre a la otra. También lo es un
+`tier` dedicado fuera de la lista y una clave vigente envuelta con una CMK que no es la
+del plan actual: hay que rotarla.
 
 El material se cachea en proceso como máximo `KEY_CACHE_MAX_TTL_SECONDS`, por lo que la
 destrucción es efectiva en todas las instancias pasado ese plazo.
@@ -24,10 +26,12 @@ from ...crypto.envelope import build_aad, hkdf_sha256
 from ...crypto.material_cache import AtomicMaterialCache, tenant_cache_key, tenant_cache_prefix
 from ...domain.value_objects import TenantId
 from ...errors import ConcurrencyError, ConfigurationError, DecryptionError, KeyDestroyedError
+from ...ports.config_port import ConfigProvider
 from ...ports.crypto import KeyProvider
 from ..aead import FORMAT, KEY_BYTES, NONCE_BYTES, TenantKey, key_info, require_aesgcm
 from ._client import client, resource
 from .persistence import _error_code
+from .tenant_config import DEDICATED_TIERS, require_known_tier
 
 TOMBSTONE: Final[str] = "DESTROYED"
 #: Vigencia máxima en caché para inquilinos con CMK propia.
@@ -66,9 +70,12 @@ def _context(tenant_id: TenantId) -> dict[str, str]:
 class KmsBranchKeyProvider(KeyProvider):
     """Proveedor de claves de AWS: KMS protege una clave versionada por inquilino."""
 
-    __slots__ = ("_cache", "_settings")
+    __slots__ = ("_cache", "_config", "_settings")
 
-    def __init__(self, settings: Settings, cache: AtomicMaterialCache[bytes]) -> None:
+    def __init__(
+        self, settings: Settings, cache: AtomicMaterialCache[bytes], config: ConfigProvider
+    ) -> None:
+        self._config = config
         self._settings = settings
         self._cache = cache
 
@@ -106,16 +113,29 @@ class KmsBranchKeyProvider(KeyProvider):
             items = self._live_items(tenant_id)
             if not items:
                 raise ConcurrencyError("no se pudo crear la clave del inquilino")
-        return self._open(tenant_id, max(items, key=_version_of))
+        return self._open(tenant_id, self._checked_current(tenant_id, items))
 
     def _load(self, tenant_id: TenantId, version: int) -> TenantKey:
-        item = self._get(tenant_id, _sort_key(version))
-        # La lápida se lee después: una destrucción simultánea no pasa inadvertida.
-        if self.is_shredded(tenant_id):
-            raise self._destroyed(tenant_id)
+        # Una sola lectura consistente: la lápida y las versiones se ven a la vez.
+        items = self._live_items(tenant_id)
+        item = next((i for i in items if i["version"] == _sort_key(version)), None)
         if item is None:
             raise DecryptionError("la versión de clave no existe", tenant_id=tenant_id.value)
+        # Las versiones anteriores solo se leen si la vigente ya corresponde al plan.
+        self._checked_current(tenant_id, items)
         return self._open(tenant_id, item)
+
+    def _checked_current(
+        self, tenant_id: TenantId, items: list[Mapping[str, Any]]
+    ) -> Mapping[str, Any]:
+        """Versión vigente, siempre que la envuelva la CMK del plan actual."""
+        newest = max(items, key=_version_of)
+        if newest["kms_key_id"] != self._plan_key(tenant_id):
+            raise ConfigurationError(
+                "la clave vigente del inquilino no está envuelta con la CMK de su plan: rótela",
+                tenant_id=tenant_id.value,
+            )
+        return newest
 
     def _open(self, tenant_id: TenantId, item: Mapping[str, Any]) -> TenantKey:
         try:
@@ -136,7 +156,7 @@ class KmsBranchKeyProvider(KeyProvider):
     def _create(self, tenant_id: TenantId, version: int) -> TenantKey | None:
         """Crea una versión si no hay lápida ni otra igual. `None` si no se pudo."""
         response = client("kms", self._settings.region).generate_data_key(
-            KeyId=self._kms_key(tenant_id),
+            KeyId=self._plan_key(tenant_id),
             KeySpec="AES_256",
             EncryptionContext=_context(tenant_id),
         )
@@ -275,31 +295,52 @@ class KmsBranchKeyProvider(KeyProvider):
     def _dedicated_alias(self, tenant_id: TenantId) -> str:
         return f"alias/{self._settings.resource_name('tenant')}-{tenant_id.value}"
 
-    def _kms_key(self, tenant_id: TenantId) -> str:
-        if self._is_dedicated(tenant_id):
-            return self._dedicated_alias(tenant_id)
+    def _platform_key(self) -> str:
         arn = self._settings.storage_kms_key_arn
         if not arn.startswith("arn:"):
             raise ConfigurationError(
                 "falta OG_STORAGE_KMS_KEY_ARN con el ARN de la clave de la plataforma",
                 variable="OG_STORAGE_KMS_KEY_ARN",
             )
+        if ":alias/" in arn:
+            return str(self._describe(arn)["Arn"])
         return arn
 
-    def _schedule_cmk_deletion(self, tenant_id: TenantId) -> None:
+    def _describe(self, key_id: str) -> Mapping[str, Any]:
         kms = client("kms", self._settings.region)
-        alias = self._dedicated_alias(tenant_id)
-        metadata = kms.describe_key(KeyId=alias)["KeyMetadata"]
+        metadata: Mapping[str, Any] = kms.describe_key(KeyId=key_id)["KeyMetadata"]
+        return metadata
+
+    def _dedicated_metadata(self, tenant_id: TenantId) -> Mapping[str, Any]:
+        """CMK del alias dedicado."""
+        return self._describe(self._dedicated_alias(tenant_id))
+
+    def _plan_key(self, tenant_id: TenantId) -> str:
+        """ARN de la CMK que corresponde al plan actual del inquilino."""
+        config = self._config.get_tenant_config(tenant_id)
+        require_known_tier(tenant_id, config)
+        if self._is_dedicated(tenant_id):
+            return str(self._dedicated_metadata(tenant_id)["Arn"])
+        if str(config.get("tier") or "").lower() in DEDICATED_TIERS:
+            raise ConfigurationError(
+                "el inquilino es de plan dedicado y falta en OG_DEDICATED_KEY_TENANTS",
+                tenant_id=tenant_id.value,
+                variable="OG_DEDICATED_KEY_TENANTS",
+            )
+        return self._platform_key()
+
+    def _schedule_cmk_deletion(self, tenant_id: TenantId) -> None:
+        metadata = self._dedicated_metadata(tenant_id)
         if metadata["KeyState"] == "PendingDeletion":
             return
         try:
-            kms.schedule_key_deletion(
+            client("kms", self._settings.region).schedule_key_deletion(
                 KeyId=metadata["Arn"], PendingWindowInDays=PENDING_WINDOW_DAYS
             )
         except Exception as exc:
             if (
                 _error_code(exc) == "KMSInvalidStateException"
-                and kms.describe_key(KeyId=alias)["KeyMetadata"]["KeyState"] == "PendingDeletion"
+                and self._describe(metadata["Arn"])["KeyState"] == "PendingDeletion"
             ):
                 return
             raise

@@ -29,12 +29,11 @@ from .persistence import _pk
 
 #: Planes admitidos en `tier`. La CMK propia la decide `OG_DEDICATED_KEY_TENANTS`; aquí solo se
 #: rechaza un valor mal escrito, para que no pase por plan compartido.
-KNOWN_TIERS: Final[frozenset[str]] = frozenset(
-    {"standard", "regulado", "regulated", "premium", "dedicated", "dedicado"}
-)
+DEDICATED_TIERS: Final[frozenset[str]] = frozenset({"premium", "dedicated", "dedicado"})
+KNOWN_TIERS: Final[frozenset[str]] = DEDICATED_TIERS | {"standard", "regulado", "regulated"}
 
 
-def _require_known_tier(tenant_id: TenantId, config: Mapping[str, Any]) -> None:
+def require_known_tier(tenant_id: TenantId, config: Mapping[str, Any]) -> None:
     tier = config.get("tier")
     if tier is not None and (not isinstance(tier, str) or tier.lower() not in KNOWN_TIERS):
         raise ConfigurationError("plan del inquilino desconocido", tenant_id=tenant_id.value)
@@ -88,7 +87,7 @@ class DynamoDbConfigProvider(_CoreTable, ConfigProvider):
         stored = self._stored(tenant_id)
         if stored is None:
             raise ConfigurationError("el tenant no está configurado", tenant_id=tenant_id.value)
-        _require_known_tier(tenant_id, stored)
+        require_known_tier(tenant_id, stored)
         return {**DEFAULT_TENANT_CONFIG, **stored}
 
     def get_thresholds(self, tenant_id: TenantId) -> Mapping[str, float]:
@@ -118,7 +117,7 @@ class DynamoDbConfigProvider(_CoreTable, ConfigProvider):
         self, tenant_id: TenantId, config: Mapping[str, Any] | None = None
     ) -> None:
         """Alta o reemplazo de la configuración (aprovisionamiento, fuera del puerto)."""
-        _require_known_tier(tenant_id, config or {})
+        require_known_tier(tenant_id, config or {})
         self._table().put_item(
             Item={
                 "PK": _pk(tenant_id),

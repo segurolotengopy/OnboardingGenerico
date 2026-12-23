@@ -11,6 +11,7 @@ import pytest
 from onboarding_generico.adapters.aead import AesGcmFieldCipher
 from onboarding_generico.adapters.aws import field_crypto
 from onboarding_generico.adapters.aws.field_crypto import KmsBranchKeyProvider
+from onboarding_generico.adapters.inmemory import InMemoryConfigProvider
 from onboarding_generico.config import Settings, load_settings
 from onboarding_generico.crypto.material_cache import AtomicMaterialCache
 from onboarding_generico.domain.value_objects import TenantId
@@ -69,7 +70,10 @@ class _Aws:
         return {"Plaintext": plaintext}
 
     def describe_key(self, **kw: Any) -> dict[str, Any]:
-        arn = self.aliases[kw["KeyId"]]
+        key_id = kw["KeyId"]
+        if key_id not in self.aliases and key_id not in self.aliases.values():
+            raise _ClientError("NotFoundException")
+        arn = self.aliases.get(key_id, key_id)
         return {"KeyMetadata": {"Arn": arn, "KeyState": self.states.get(arn, "Enabled")}}
 
     def schedule_key_deletion(self, **kw: Any) -> None:
@@ -137,9 +141,19 @@ class _Clock:
         return self.now
 
 
-def _provider(clock: _Clock | None = None, **settings: Any) -> KmsBranchKeyProvider:
+def _config(tier: Any = None) -> InMemoryConfigProvider:
+    config = InMemoryConfigProvider()
+    for tenant in (TENANT, OTHER):
+        config.register_tenant(tenant, {} if tier is None else {"tier": tier})
+    return config
+
+
+def _provider(
+    clock: _Clock | None = None, *, tier: Any = None, **settings: Any
+) -> KmsBranchKeyProvider:
     cache: AtomicMaterialCache[bytes] = AtomicMaterialCache(clock=clock or _Clock())
-    return KmsBranchKeyProvider(Settings(storage_kms_key_arn=ARN, **settings), cache)
+    settings.setdefault("storage_kms_key_arn", ARN)
+    return KmsBranchKeyProvider(Settings(**settings), cache, _config(tier))
 
 
 def test_first_use_creates_one_key_bound_to_the_tenant(aws: _Aws) -> None:
@@ -265,7 +279,7 @@ def test_a_missing_key_is_an_error_and_never_uses_the_other(aws: _Aws) -> None:
     assert aws.blobs == {} and aws.items == {}
     cache: AtomicMaterialCache[bytes] = AtomicMaterialCache()
     with pytest.raises(ConfigurationError, match="OG_STORAGE_KMS_KEY_ARN"):
-        KmsBranchKeyProvider(Settings(), cache).current_key(TENANT)
+        KmsBranchKeyProvider(Settings(), cache, _config()).current_key(TENANT)
 
 
 def test_no_key_material_in_errors_or_logs(aws: _Aws, caplog: pytest.LogCaptureFixture) -> None:
@@ -287,3 +301,57 @@ def test_dedicated_tenants_and_ttl_are_read_from_the_environment() -> None:
     for env in ({"OG_DEDICATED_KEY_TENANTS": "Mal Escrito"}, {"OG_KEY_CACHE_TTL_SECONDS": "301"}):
         with pytest.raises(ConfigurationError):
             load_settings(env)
+
+
+@pytest.mark.parametrize(
+    ("tier", "listed", "key_id"),
+    [
+        (None, False, ARN),
+        ("standard", False, ARN),
+        ("premium", True, "arn:aws:kms:x:1:key/acme"),
+        ("DEDICADO", True, "arn:aws:kms:x:1:key/acme"),
+    ],
+)
+def test_the_plan_decides_which_key_wraps(
+    aws: _Aws, tier: str | None, listed: bool, key_id: str
+) -> None:
+    _provider(tier=tier, dedicated_key_tenants=("acme",) if listed else ()).current_key(TENANT)
+    ((_, used, _),) = aws.blobs.values()
+    assert used == key_id
+
+
+@pytest.mark.parametrize("tier", ["premium", "dedicated", "Dedicado"])
+def test_a_dedicated_tier_missing_from_the_list_is_an_error(aws: _Aws, tier: str) -> None:
+    _provider().current_key(TENANT)  # clave anterior al cambio de plan
+    for provider in (_provider(tier=tier), _provider(tier=tier, storage_kms_key_arn=ARN)):
+        with pytest.raises(ConfigurationError, match="OG_DEDICATED_KEY_TENANTS"):
+            provider.current_key(TENANT)
+        with pytest.raises(ConfigurationError, match="OG_DEDICATED_KEY_TENANTS"):
+            provider.current_key(OTHER)
+    assert aws.versions("otro") == []
+
+
+@pytest.mark.parametrize("tier", ["premiun", "dedicado ", "", 1, ["premium"]])
+def test_an_unknown_tier_never_falls_back_to_the_platform_key(aws: _Aws, tier: Any) -> None:
+    with pytest.raises(ConfigurationError):
+        _provider(tier=tier).current_key(TENANT)
+    assert aws.items == {} and aws.calls == []
+
+
+def test_a_key_wrapped_for_another_plan_asks_for_rotation(aws: _Aws) -> None:
+    cipher = AesGcmFieldCipher(_provider())
+    old = cipher.encrypt_item(TENANT, {"id_number": "1"}, record_id="s")
+    upgraded = _provider(dedicated_key_tenants=("acme",))
+    for call in (
+        lambda: upgraded.current_key(TENANT),
+        lambda: upgraded.key_for_version(TENANT, 1),
+        lambda: upgraded.derive_key(TENANT, purpose="p"),
+    ):
+        with pytest.raises(ConfigurationError, match="rótela"):
+            call()
+    assert upgraded.rotate(TENANT) == "v2"
+    assert AesGcmFieldCipher(upgraded).decrypt_item(TENANT, old, record_id="s") == {
+        "id_number": "1"
+    }
+    with pytest.raises(ConfigurationError, match="rótela"):
+        _provider().current_key(TENANT)  # y al revés, si vuelve al plan compartido

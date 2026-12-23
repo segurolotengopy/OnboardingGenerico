@@ -56,7 +56,7 @@
 
 ## Decisión
 
-Se adopta la opción D. Cada inquilino tiene una clave de 256 bits versionada en `og-{env}-keystore`, envuelta por KMS con el contexto `{tenant, purpose}`. De ella se derivan con HKDF-SHA256 las claves de campo, firma, índice y envoltura. El registro se cifra campo a campo con AES-256-GCM y se firma con HMAC; `tenant_id`, el identificador del registro y el nombre del campo son datos asociados. La CMK es la de la plataforma, salvo para los inquilinos de `OG_DEDICATED_KEY_TENANTS`, que usan la suya.
+Se adopta la opción D. Cada inquilino tiene una clave de 256 bits versionada en `og-{env}-keystore`, envuelta por KMS con el contexto `{tenant, purpose}`. De ella se derivan con HKDF-SHA256 las claves de campo, firma, índice y envoltura. El registro se cifra campo a campo con AES-256-GCM y se firma con HMAC; `tenant_id`, el identificador del registro y el nombre del campo son datos asociados. La CMK es la de la plataforma, salvo para los inquilinos de `OG_DEDICATED_KEY_TENANTS`, que usan la suya. Un `tier` dedicado que falte en esa lista es un error, igual que una clave vigente envuelta con una CMK que no es la del plan: hay que rotarla. La clave de la plataforma nunca se programa para borrado.
 
 Sustituye de ADR-0006 el llavero de AWS. Se mantienen el veto al `CachingCryptoMaterialsManager` y la carga atómica de la caché.
 
