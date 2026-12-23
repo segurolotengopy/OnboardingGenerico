@@ -84,7 +84,7 @@ El proyecto declara extras opcionales para no arrastrar los SDK de ambas nubes e
 |---|---|---|
 | *(base)* | Núcleo: dominio, puertos, compositor, aplicación, criptografía, adaptadores en memoria | Siempre |
 | `[aws]` | SDK de AWS, biblioteca de cifrado de base de datos, utilidades | Trabajo en adaptadores de AWS |
-| `[gcp]` | SDK de GCP (Firestore, almacenamiento, KMS, workflows), Tink | Trabajo en adaptadores de GCP |
+| `[gcp]` | SDK de GCP (Firestore, almacenamiento, KMS, workflows), verificación de tokens y cifrado de campos | Trabajo en adaptadores de GCP |
 | `[cv]` | Visión por computador y ejecución de modelos | Trabajo en calidad de imagen o cotejo facial |
 | `[dev]` | `pytest`, `ruff`, `mypy`, `pytest-cov`, herramientas de arquitectura | Siempre en desarrollo |
 | `[all]` | Todo lo anterior | Integración completa |
