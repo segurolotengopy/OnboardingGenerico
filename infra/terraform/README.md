@@ -122,7 +122,7 @@ produccion, en una cuenta o proyecto **distinto** del entorno.
 | Aspecto | dev | stg | prd |
 |---|---|---|---|
 | Retencion de logs | 7 dias | 90 dias | 400 dias |
-| PITR / recuperacion a un punto en el tiempo | no | si | si |
+| PITR / recuperacion a un punto en el tiempo (AWS; en Firestore esta apagada en todos) | no | si | si |
 | Proteccion de borrado (servicio) | no | si | si |
 | `prevent_destroy` en datos y llaves | no | no | **si** |
 | Modo de Object Lock | GOVERNANCE | GOVERNANCE | **COMPLIANCE** |

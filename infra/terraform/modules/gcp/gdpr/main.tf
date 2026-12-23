@@ -74,7 +74,8 @@ resource "google_cloud_run_v2_job" "purge" {
 # ---------------------------------------------------------------------------
 # Permisos de la identidad de purga
 #
-# Son los unicos permisos de borrado de todo el sistema.
+# La destruccion de llaves es exclusiva de esta identidad. El borrado de objetos
+# y documentos no: el runtime tambien lo tiene (objectUser y datastore.user).
 # ---------------------------------------------------------------------------
 
 resource "google_storage_bucket_iam_member" "purge_object_admin" {
@@ -108,7 +109,9 @@ resource "google_project_iam_member" "purge_firestore" {
 # ilegible lo que no puede borrarse. El rol se concede solo sobre las llaves de
 # tenant, nunca sobre la de plataforma.
 resource "google_kms_crypto_key_iam_member" "purge_shredding" {
-  for_each = toset(var.tenant_key_ids)
+  # Las claves del mapa son los tenant_id, conocidos al planificar; los
+  # identificadores de llave no lo son.
+  for_each = var.tenant_key_ids
 
   crypto_key_id = each.value
   role          = "roles/cloudkms.admin"

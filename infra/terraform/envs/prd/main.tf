@@ -7,7 +7,8 @@
 #   - prevent_destroy en los datos y en las llaves (protect_from_destroy = true
 #     en el modulo de datos; las llaves de Cloud KMS lo llevan siempre porque el
 #     servicio no permite borrarlas).
-#   - PITR y proteccion de borrado en tablas y bases de datos.
+#   - PITR en las tablas de AWS (en Firestore esta apagada) y proteccion de
+#     borrado en tablas y bases de datos.
 #   - Object Lock en modo COMPLIANCE: la retencion no puede eludirla nadie, ni
 #     el root de la cuenta. Es irreversible por objeto.
 #   - Bucket Lock bloqueado en Cloud Storage: tambien irreversible.
@@ -497,6 +498,9 @@ module "gcp_observability" {
   project_id = var.gcp_project_id
   env        = var.env
 
+  # Mismo valor que en gcp_orchestration.
+  enable_saga = false
+
   audit_log_retention_days = 3650
   long_term_sink_bucket    = module.gcp_storage[0].evidence_bucket_name
   # Los audit configs los declara gcp/identity: dejar solo uno evita conflictos
@@ -522,7 +526,7 @@ module "gcp_gdpr" {
   firestore_database_name = module.gcp_data[0].shared_database_name
   erasable_bucket_names   = module.gcp_storage[0].tenant_scoped_bucket_names
   evidence_bucket_name    = module.gcp_storage[0].evidence_bucket_name
-  tenant_key_ids          = values(module.gcp_kms[0].tenant_key_ids)
+  tenant_key_ids          = module.gcp_kms[0].tenant_key_ids
 
   dead_letter_topic_id     = module.gcp_orchestration[0].domain_events_dlq_topic_id
   notification_channel_ids = values(module.gcp_observability[0].notification_channel_ids)

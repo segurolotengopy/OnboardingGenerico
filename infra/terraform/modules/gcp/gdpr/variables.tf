@@ -19,7 +19,7 @@ variable "purge_image" {
 }
 
 variable "purge_service_account_email" {
-  description = "Cuenta de servicio del job de purga. Recibe los unicos permisos de borrado del sistema y debe ser distinta de la del runtime."
+  description = "Cuenta de servicio del job de purga. Es la unica que puede destruir llaves de tenant y debe ser distinta de la del runtime."
   type        = string
 }
 
@@ -55,9 +55,9 @@ variable "evidence_bucket_name" {
 }
 
 variable "tenant_key_ids" {
-  description = "Identificadores completos de las llaves de tenant sobre las que la purga puede programar destruccion. Es el mecanismo de crypto-shredding."
-  type        = list(string)
-  default     = []
+  description = "Mapa de tenant_id a identificador completo de su llave, sobre la que la purga puede programar destruccion. Es el mecanismo de crypto-shredding."
+  type        = map(string)
+  default     = {}
 }
 
 variable "purge_timeout_seconds" {

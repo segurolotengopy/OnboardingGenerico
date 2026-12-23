@@ -71,15 +71,15 @@ graph TB
 >
 > **Recomendación: proyecto por célula**, con proyectos dedicados reservados a tenants que exijan aislamiento demostrable a nivel de plataforma. Requiere una fábrica de proyectos y Terraform generado; presupúntelo si lo va a ofrecer comercialmente.
 
-> **Decisión requerida: región de cada célula.**
+> **Región: una sola, `us-central1`** (decisión del titular del 23/12/2026): llavero, Firestore y buckets.
 >
-> Recomendación: `europe-west1` para la célula UE y `us-central1` para la LATAM. **`us-central1` es la región con mejor disponibilidad de GPU** (tanto L4 como la generación superior), lo que importa para el adaptador de cotejo facial.
+> ⚠️ **Límite conocido.** En el código, Document AI usa la ubicación `us` y Claude en Vertex `us-east5`. «Una sola región» vale para los datos en reposo (base, depósitos y claves), no para el procesamiento de IA.
 
 ### 2.3 Habilitación de servicios
 
 ```bash
-export OG_PROJECT=og-prd-eu
-export OG_REGION=europe-west1
+export OG_PROJECT=og-prd
+export OG_REGION=us-central1
 gcloud config set project "$OG_PROJECT"
 
 gcloud services enable \
@@ -89,6 +89,9 @@ gcloud services enable \
   firestore.googleapis.com \
   storage.googleapis.com \
   cloudkms.googleapis.com \
+  iamcredentials.googleapis.com \
+  pubsub.googleapis.com \
+  cloudscheduler.googleapis.com \
   secretmanager.googleapis.com \
   artifactregistry.googleapis.com \
   documentai.googleapis.com \

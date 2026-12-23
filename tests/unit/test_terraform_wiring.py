@@ -304,6 +304,13 @@ def test_gcp_orchestrator_and_triggers_are_off_by_default() -> None:
         'resource "google_eventarc_trigger" "firestore_case_written"',
     ):
         assert "var.enable_saga" in _attribute(_block(orchestration, header), "count"), header
+    alert = _block(
+        _gcp("observability"), 'resource "google_monitoring_alert_policy" "workflow_failures"'
+    )
+    assert _attribute(alert, "count") == "var.enable_saga ? 1 : 0"
+    for env in _ENVS:
+        saga = _attribute(_env_module(env, "gcp_orchestration"), "enable_saga")
+        assert _attribute(_env_module(env, "gcp_observability"), "enable_saga") == saga, env
     gdpr_variables = _gcp("gdpr", "variables.tf")
     for name in ("enable_eventarc_trigger", "enable_retention_sweep"):
         assert _attribute(_block(gdpr_variables, f'variable "{name}"'), "default") == "false"
@@ -338,7 +345,6 @@ def test_gcp_runtime_and_purge_identities_have_separate_roles() -> None:
     assert "cloudkms.admin" not in identity
     access = _block(_gcp("data"), 'resource "google_project_iam_member" "runtime_database_access"')
     assert _attribute(access, "role") == '"roles/datastore.user"'
-    assert "databases/${google_firestore_database.shared.name}" in access
     publisher = _block(
         _gcp("orchestration"), 'resource "google_pubsub_topic_iam_member" "runtime_publisher"'
     )
@@ -381,3 +387,55 @@ def test_gcp_everything_defaults_to_a_single_region() -> None:
     for path, name in defaults:
         value = _attribute(_block(_read(path), f'variable "{name}"'), "default")
         assert value == '"us-central1"', (path, name)
+
+
+def test_gcp_only_the_gateway_service_opens_its_ingress() -> None:
+    service = _block(_gcp("compute"), 'resource "google_cloud_run_v2_service" "this"')
+    assert _attribute(service, "ingress") == (
+        'each.key == var.gateway_service_key ? "INGRESS_TRAFFIC_ALL" : each.value.ingress'
+    )
+    # Ni un valor por defecto ni un ejemplo pueden abrir los demás servicios.
+    examples = [_TERRAFORM / "envs" / env / "terraform.tfvars.example" for env in _ENVS]
+    mentions = sum(
+        _read(path).count("INGRESS_TRAFFIC_ALL") for path in [*_terraform_files(), *examples]
+    )
+    assert mentions == 1
+
+
+def test_gcp_token_creator_is_granted_only_on_the_runtime_itself() -> None:
+    everything = "".join(_read(path) for path in sorted(_GCP.rglob("*.tf")))
+    assert everything.count("roles/iam.serviceAccountTokenCreator") == 1
+    grant = _block(
+        _gcp("identity"), 'resource "google_service_account_iam_member" "runtime_self_signer"'
+    )
+    assert _attribute(grant, "role") == '"roles/iam.serviceAccountTokenCreator"'
+    assert _attribute(grant, "service_account_id") == "google_service_account.runtime.name"
+    assert _attribute(grant, "member") == (
+        '"serviceAccount:${google_service_account.runtime.email}"'
+    )
+
+
+@pytest.mark.parametrize(
+    ("module", "resource", "database"),
+    [
+        ("data", "runtime_database_access", "${google_firestore_database.shared.name}"),
+        ("data", "tenant_database_access", "${local.name}-t-${each.key}"),
+        ("gdpr", "purge_firestore", "${var.firestore_database_name}"),
+    ],
+)
+def test_gcp_database_conditions_match_exactly_one_database(
+    module: str, resource: str, database: str
+) -> None:
+    """Con un prefijo sin límite, el inquilino `acme` alcanzaría la base de `acme-2`."""
+    grant = _block(_gcp(module), f'resource "google_project_iam_member" "{resource}"')
+    assert _attribute(_block(grant, "condition"), "expression") == (
+        f"\"resource.name == 'projects/${{var.project_id}}/databases/{database}'\""
+    )
+
+
+def test_gcp_purge_key_grants_have_keys_known_at_plan_time() -> None:
+    grant = _block(_gcp("gdpr"), 'resource "google_kms_crypto_key_iam_member" "purge_shredding"')
+    assert _attribute(grant, "for_each") == "var.tenant_key_ids"
+    for env in _ENVS:
+        passed = _attribute(_env_module(env, "gcp_gdpr"), "tenant_key_ids")
+        assert passed == "module.gcp_kms[0].tenant_key_ids", env

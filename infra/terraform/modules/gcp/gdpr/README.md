@@ -3,9 +3,9 @@
 ## Que crea
 
 - **Job de Cloud Run de purga**, con timeout largo y reintentos.
-- **Permisos de borrado** sobre los buckets suprimibles, Firestore y las llaves de tenant. Son los
-  unicos permisos de borrado de todo el sistema, y viven en una identidad **distinta** de la del
-  runtime.
+- **Permisos de borrado** sobre los buckets suprimibles, Firestore y las llaves de tenant. Viven en
+  una identidad **distinta** de la del runtime. Solo ella puede destruir llaves; el runtime tambien
+  puede borrar objetos y documentos (`storage.objectUser` y `datastore.user`).
 - **Trigger de Eventarc** sobre la coleccion de solicitudes de supresion, con topico de mensajes
   fallidos como transporte.
 - **Barrido programado** con Cloud Scheduler.

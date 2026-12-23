@@ -112,7 +112,8 @@ resource "google_project_iam_member" "tenant_database_access" {
   condition {
     title       = "solo-base-de-datos-del-tenant"
     description = "Limita el acceso a la base de datos dedicada del tenant ${each.key}."
-    expression  = "resource.name.startsWith('projects/${var.project_id}/databases/${local.name}-t-${each.key}')"
+    # Igualdad exacta: un prefijo daria a `acme` la base de `acme-2`.
+    expression = "resource.name == 'projects/${var.project_id}/databases/${local.name}-t-${each.key}'"
   }
 }
 

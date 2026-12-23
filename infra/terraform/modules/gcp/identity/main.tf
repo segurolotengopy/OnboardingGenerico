@@ -107,13 +107,15 @@ resource "google_service_account_iam_member" "runtime_self_signer" {
   member             = "serviceAccount:${google_service_account.runtime.email}"
 }
 
-# Cuenta propia de la purga. Los permisos de borrado los concede gcp/gdpr: el
-# runtime no los tiene.
+# Cuenta propia de la purga; sus permisos los concede gcp/gdpr. No es la unica
+# que puede borrar: el runtime tiene `roles/storage.objectUser` y
+# `roles/datastore.user`, que incluyen borrar objetos y documentos. Lo que el
+# runtime no tiene es el permiso para destruir llaves de tenant.
 resource "google_service_account" "purge" {
   project      = var.project_id
   account_id   = "${local.name}-purge"
   display_name = "Purga de datos personales (${var.env})"
-  description  = "Identidad del job de purga. Unica con permisos de borrado y de destruccion de llaves de tenant."
+  description  = "Identidad del job de purga. Puede programar la destruccion de llaves de tenant."
 }
 
 # Cuenta por tenant premium. Habilita el patron de base de datos Firestore

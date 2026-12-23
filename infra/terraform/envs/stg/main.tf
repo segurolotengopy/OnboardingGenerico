@@ -1,8 +1,9 @@
 # ---------------------------------------------------------------------------
 # Entorno stg.
 #
-# Perfil: espejo funcional de produccion con datos de prueba. PITR y proteccion
-# de borrado activas para poder ensayar procedimientos de recuperacion, pero
+# Perfil: espejo funcional de produccion con datos de prueba. PITR (solo en AWS;
+# en Firestore esta apagada) y proteccion de borrado activas para poder ensayar
+# procedimientos de recuperacion, pero
 # Object Lock sigue en GOVERNANCE y sin prevent_destroy: el entorno debe poder
 # reconstruirse. Retencion de logs intermedia.
 #
@@ -466,6 +467,9 @@ module "gcp_observability" {
   project_id = var.gcp_project_id
   env        = var.env
 
+  # Mismo valor que en gcp_orchestration.
+  enable_saga = false
+
   audit_log_retention_days = 90
   # Los audit configs los declara gcp/identity: dejar solo uno evita conflictos
   # de propiedad del recurso.
@@ -490,7 +494,7 @@ module "gcp_gdpr" {
   firestore_database_name = module.gcp_data[0].shared_database_name
   erasable_bucket_names   = module.gcp_storage[0].tenant_scoped_bucket_names
   evidence_bucket_name    = module.gcp_storage[0].evidence_bucket_name
-  tenant_key_ids          = values(module.gcp_kms[0].tenant_key_ids)
+  tenant_key_ids          = module.gcp_kms[0].tenant_key_ids
 
   dead_letter_topic_id     = module.gcp_orchestration[0].domain_events_dlq_topic_id
   notification_channel_ids = values(module.gcp_observability[0].notification_channel_ids)
