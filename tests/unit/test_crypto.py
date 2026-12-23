@@ -556,3 +556,17 @@ def test_cache_accepts_a_shorter_ttl_per_entry() -> None:
     cache.get_or_load("larga", lambda: b"1")
     now[0] = 61
     assert "corta" not in cache and "larga" in cache
+
+
+def test_a_record_id_binds_the_item_to_its_record(
+    field_cipher: EnvelopeFieldCipher, tenant: TenantId
+) -> None:
+    item = {"state": "CREATED", "id_number": "X"}
+    encrypted = field_cipher.encrypt_item(tenant, item, record_id="s-1")
+    assert field_cipher.decrypt_item(tenant, encrypted, record_id="s-1") == item
+    for record_id in ("s-2", None):
+        with pytest.raises(DecryptionError):
+            field_cipher.decrypt_item(tenant, encrypted, record_id=record_id)
+    unsigned = {k: v for k, v in encrypted.items() if k != "__og_signature"}
+    with pytest.raises(DecryptionError):
+        field_cipher.decrypt_item(tenant, unsigned, record_id="s-2")

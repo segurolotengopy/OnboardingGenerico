@@ -817,7 +817,9 @@ class TinkFieldCipher(FieldCipher):
         self._settings = settings
         self._keys = key_provider
 
-    def encrypt_item(self, tenant_id: TenantId, item: Mapping[str, Any]) -> dict[str, Any]:
+    def encrypt_item(
+        self, tenant_id: TenantId, item: Mapping[str, Any], *, record_id: str | None = None
+    ) -> dict[str, Any]:
         raise NotImplementedError(
             "Falta decidir cómo se firma el registro completo, que Tink no cubre. Las opciones "
             "son: (a) firmar el documento entero con una clave MAC por tenant, lo que obliga a "
@@ -826,7 +828,9 @@ class TinkFieldCipher(FieldCipher):
             "parciales de Firestore, que son el patrón normal aquí."
         )
 
-    def decrypt_item(self, tenant_id: TenantId, item: Mapping[str, Any]) -> dict[str, Any]:
+    def decrypt_item(
+        self, tenant_id: TenantId, item: Mapping[str, Any], *, record_id: str | None = None
+    ) -> dict[str, Any]:
         raise NotImplementedError(
             "Simétrico a encrypt_item: depende de la misma decisión sobre la firma del registro."
         )

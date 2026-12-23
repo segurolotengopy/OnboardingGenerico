@@ -1258,7 +1258,9 @@ class DbEsdkFieldCipher(FieldCipher):
         self._settings = settings
         self._keys = key_provider
 
-    def encrypt_item(self, tenant_id: TenantId, item: Mapping[str, Any]) -> dict[str, Any]:
+    def encrypt_item(
+        self, tenant_id: TenantId, item: Mapping[str, Any], *, record_id: str | None = None
+    ) -> dict[str, Any]:
         raise NotImplementedError(
             "Falta fijar la configuración de acciones por atributo (`AttributeActions`) definitiva "
             "y la lista de atributos firmados-pero-no-cifrados. Es una decisión de negocio: cada "
@@ -1266,7 +1268,9 @@ class DbEsdkFieldCipher(FieldCipher):
             "compensación la decide el responsable del tratamiento, no el middleware."
         )
 
-    def decrypt_item(self, tenant_id: TenantId, item: Mapping[str, Any]) -> dict[str, Any]:
+    def decrypt_item(
+        self, tenant_id: TenantId, item: Mapping[str, Any], *, record_id: str | None = None
+    ) -> dict[str, Any]:
         raise NotImplementedError(
             "Simétrico a encrypt_item: depende de la misma configuración de acciones por atributo."
         )

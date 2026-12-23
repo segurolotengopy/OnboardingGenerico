@@ -522,7 +522,7 @@ class SubmitDocument:
         self, tenant_id: TenantId, session_id: SessionId, data: Mapping[str, Any]
     ) -> None:
         """Persiste atributos de identidad **cifrados** con el AAD del tenant."""
-        encrypted = self._c.cipher.encrypt_item(tenant_id, dict(data))
+        encrypted = self._c.cipher.encrypt_item(tenant_id, dict(data), record_id=session_id.value)
         self._c.idempotency.record_result(
             tenant_id, "claims", session_id.value, {"encrypted": encrypted}
         )

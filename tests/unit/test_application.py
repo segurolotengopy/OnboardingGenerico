@@ -319,7 +319,9 @@ def test_submit_document_stores_claims_encrypted(
     stored = container.idempotency.result_for(tenant, "claims", session_id)
     assert stored is not None
     assert "D23145890" not in str(stored)
-    decrypted = container.cipher.decrypt_item(tenant, dict(stored["encrypted"]))
+    decrypted = container.cipher.decrypt_item(
+        tenant, dict(stored["encrypted"]), record_id=session_id
+    )
     assert decrypted["id_number"] == "D23145890"
 
 
