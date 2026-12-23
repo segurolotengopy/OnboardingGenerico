@@ -164,13 +164,20 @@ SESSION=$(curl -sS -X POST "$OG_API/v1/sessions" \
 SESSION_ID=$(echo "$SESSION" | jq -r .session_id)
 
 # 2. Subir artefactos (en local, la URL prefirmada apunta al propio servidor)
-UPLOAD=$(echo "$SESSION" | jq -r '.upload_targets[] | select(.slot=="DOC_FRONT") | .url')
-curl -sS -X PUT "$UPLOAD" --upload-file tests/fixtures/passport_front.jpg
+# La carga debe llevar tal cual las cabeceras de `required_headers`; cada clave admite una sola
+TARGET=$(echo "$SESSION" | jq -c '.upload_targets[] | select(.slot=="DOC_FRONT")')
+mapfile -t HEADERS < <(echo "$TARGET" | jq -r '.required_headers | to_entries[] | "\(.key): \(.value)"')
+curl -sS -X PUT "$(echo "$TARGET" | jq -r .url)" "${HEADERS[@]/#/-H}" \
+  --upload-file tests/fixtures/passport_front.jpg
 
 # 3. Confirmar
-curl -sS -X POST "$OG_API/v1/sessions/$SESSION_ID/artifacts:commit" \
+curl -sS -X POST "$OG_API/v1/sessions/$SESSION_ID/artifacts" \
   -H "Authorization: Bearer $OG_TOKEN" -H "Content-Type: application/json" \
-  -d "{\"slot\":\"DOC_FRONT\",\"sha256\":\"$(sha256sum tests/fixtures/passport_front.jpg | cut -d' ' -f1)\"}"
+  -d "{\"slot\":\"DOC_FRONT\",\"object_key\":\"sessions/$SESSION_ID/DOC_FRONT\",\"sha256\":\"$(sha256sum tests/fixtures/passport_front.jpg | cut -d' ' -f1)\"}"
+# Para otra captura se pide una dirección nueva (responde con `object_key`, `url` y cabeceras)
+curl -sS -X POST "$OG_API/v1/sessions/$SESSION_ID/uploads" \
+  -H "Authorization: Bearer $OG_TOKEN" -H "Content-Type: application/json" \
+  -d '{"slot":"DOC_FRONT"}'
 
 # 4. Avanzar el reloj y ejecutar la saga en proceso, paso a paso
 python -m onboarding_generico.tools.dev_saga --session "$SESSION_ID" --step-through

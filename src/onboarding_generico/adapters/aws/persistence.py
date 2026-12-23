@@ -275,11 +275,13 @@ class DynamoDbSessionRepository(SessionRepository):
                 raise ValidationError("el evento pertenece a otra sesión", field="events")
         if not events and session_data is None:
             return self.save(session, expected_version=expected_version)
-        if len(events) > MAX_AUDIT_EVENTS_PER_TRANSACTION - (session_data is not None):
+        # Los datos de sesión ocupan una posición de la transacción.
+        limit = MAX_AUDIT_EVENTS_PER_TRANSACTION - (session_data is not None)
+        if len(events) > limit:
             raise ValidationError(
                 "demasiados eventos de auditoría para una sola transacción",
                 field="events",
-                max_events=MAX_AUDIT_EVENTS_PER_TRANSACTION,
+                max_events=limit,
             )
         header: dict[str, Any] = {
             "TableName": self._table_name,

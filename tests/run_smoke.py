@@ -612,7 +612,9 @@ def _run_selfie(
         StartLivenessCommand(tenant_id=tenant.value, session_id=session_id, principal=PRINCIPAL)
     )
     container.liveness.script(liveness.provider_session_id, score=score, audited_image=ref)
-    container.face_match.script(ref, ref, similarity)
+    document = container.sessions.get(tenant, SessionId(session_id)).document_image
+    assert document is not None
+    container.face_match.script(ref, document, similarity)
     return SubmitSelfie(container).execute(
         SubmitSelfieCommand(
             tenant_id=tenant.value,

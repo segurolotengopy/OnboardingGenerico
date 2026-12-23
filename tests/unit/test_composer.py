@@ -238,13 +238,74 @@ def test_v4_accepts_face_match_that_reaches_liveness_transitively(
 ) -> None:
     document = copy.deepcopy(flow_spec_document)
     steps = {s["id"]: s for s in document["steps"]}
-    steps["semantic_extraction"]["depends_on"] = [
-        *steps["semantic_extraction"]["depends_on"],
-        "liveness_check",
-    ]
-    steps["biometric_matching"]["depends_on"] = ["semantic_extraction"]
+    # Intermedio que no lee el documento: los pasos del documento no dependen de la biometría.
+    document["steps"].append(
+        {
+            "id": "intermediate_check",
+            "capability": f"{Capability.FORGERY_DETECTION}@^1.0",
+            "depends_on": ["liveness_check"],
+        }
+    )
+    steps["biometric_matching"]["depends_on"] = ["intermediate_check"]
     report = FlowSpecValidator().validate(FlowSpec.parse(document))
     assert not any("liveness" in issue.message for issue in report.errors if issue.check == "V4")
+
+
+def _set_dependencies(document: dict[str, Any], step_id: str, *depends_on: str) -> None:
+    step = next(s for s in document["steps"] if s["id"] == step_id)
+    step["depends_on"] = list(depends_on)
+    step["inputs"] = {}
+
+
+@pytest.mark.parametrize(
+    ("step_id", "depends_on"),
+    [
+        ("data_extraction_ocr", "liveness_check"),
+        ("document_alignment", "data_extraction_ocr"),
+        ("semantic_extraction", "mrz_parse"),
+    ],
+)
+def test_v4_rejects_a_document_step_that_one_front_upload_cannot_run(
+    flow_spec_document: dict[str, Any], step_id: str, depends_on: str
+) -> None:
+    document = copy.deepcopy(flow_spec_document)
+    _set_dependencies(document, step_id, depends_on)
+    if step_id == "document_alignment":
+        _set_dependencies(document, "data_extraction_ocr")
+    report = FlowSpecValidator().validate(FlowSpec.parse(document))
+    assert any(i.check == "V4" and "documento anteriores" in i.message for i in report.errors)
+
+
+def test_v4_requires_face_match_with_document_and_liveness(
+    flow_spec_document: dict[str, Any],
+) -> None:
+    document = copy.deepcopy(flow_spec_document)
+    document["steps"] = [s for s in document["steps"] if s["id"] != "biometric_matching"]
+    document["decision_policy"]["rules"] = []
+    report = FlowSpecValidator().validate(FlowSpec.parse(document))
+    assert any("exige el paso de cotejo facial" in i.message for i in report.errors)
+
+
+def test_v4_requires_the_document_front_artifact(flow_spec_document: dict[str, Any]) -> None:
+    document = copy.deepcopy(flow_spec_document)
+    document["required_artifacts"] = [
+        a for a in document["required_artifacts"] if a["slot"] != "DOC_FRONT"
+    ]
+    for step in document["steps"]:
+        step["inputs"] = {}
+    report = FlowSpecValidator().validate(FlowSpec.parse(document))
+    assert any("exige 'DOC_FRONT'" in i.message for i in report.errors)
+
+
+def test_v4_rejects_two_steps_of_the_same_document_capability(
+    flow_spec_document: dict[str, Any],
+) -> None:
+    document = copy.deepcopy(flow_spec_document)
+    duplicate = copy.deepcopy(document["steps"][1])
+    duplicate["id"] = "second_ocr"
+    document["steps"].append(duplicate)
+    report = FlowSpecValidator().validate(FlowSpec.parse(document))
+    assert any("solo se admite un paso" in i.message for i in report.errors)
 
 
 def test_v5_rejects_reference_to_undeclared_output(flow_spec_document: dict[str, Any]) -> None:

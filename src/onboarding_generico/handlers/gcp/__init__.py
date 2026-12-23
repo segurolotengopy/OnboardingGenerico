@@ -2,6 +2,6 @@
 
 from __future__ import annotations
 
-from .entrypoints import create_app, get_container, purge_job, reset_container
+from .entrypoints import create_app, expire_sessions_job, get_container, purge_job, reset_container
 
-__all__ = ["create_app", "get_container", "purge_job", "reset_container"]
+__all__ = ["create_app", "expire_sessions_job", "get_container", "purge_job", "reset_container"]

@@ -20,6 +20,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from ..composer.spec import back_face_steps
 from ..domain.enums import ArtifactSlot, Capability, DocumentType, EventType, SessionState
 from ..domain.events import AuditChain
 from ..domain.session import OnboardingSession, Step
@@ -148,6 +149,16 @@ class StartSession:
                 steps=steps,
                 ttl_seconds=self._c.settings.session_ttl_seconds,
                 external_ref=command.external_ref,
+            )
+            session = session.with_capture_policy(
+                {
+                    str(artifact.slot): {
+                        "mime_types": list(artifact.mime_types),
+                        "max_bytes": min(artifact.max_bytes, self._c.settings.max_artifact_bytes),
+                    }
+                    for artifact in spec.required_artifacts
+                },
+                back_face_steps(spec.steps),
             )
             self._c.sessions.save(session, expected_version=0)
 

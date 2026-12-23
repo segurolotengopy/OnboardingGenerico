@@ -156,6 +156,8 @@ class Settings:
     storage_kms_key_arn: str = ""
     #: Inquilinos del plan dedicado, con CMK propia (`alias/og-{env}-tenant-<tid>`).
     dedicated_key_tenants: tuple[str, ...] = ()
+    #: Inquilinos que recorre el barrido de retención.
+    tenant_ids: tuple[str, ...] = ()
 
     # Decisión
     default_decision_issuer: str = "SIGNALS_ONLY"
@@ -271,6 +273,7 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         dedicated_key_tenants=_tenant_ids(
             "DEDICATED_KEY_TENANTS", _get(source, "DEDICATED_KEY_TENANTS", "")
         ),
+        tenant_ids=_tenant_ids("TENANT_IDS", _get(source, "TENANT_IDS", "")),
         default_decision_issuer=_get(source, "DEFAULT_DECISION_ISSUER", "SIGNALS_ONLY").upper(),
         face_match_min_similarity=_get_float(
             source, "FACE_MATCH_MIN_SIMILARITY", 0.82, minimum=0.0, maximum=1.0

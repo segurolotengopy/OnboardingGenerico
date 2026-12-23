@@ -91,6 +91,11 @@ TERMINAL_STATES: frozenset[SessionState] = frozenset(
     }
 )
 
+#: Estados desde los que una sesión vence (doc 03 §3): captura sin terminar ni decidir.
+EXPIRABLE_STATES: frozenset[SessionState] = frozenset(
+    {SessionState.CREATED, SessionState.COLLECTING, SessionState.AWAITING_SUBJECT}
+)
+
 #: Estados terminales de un paso.
 STEP_TERMINAL_STATES: frozenset[StepState] = frozenset(
     {
@@ -108,6 +113,11 @@ STEP_SATISFYING_STATES: frozenset[StepState] = frozenset(
 )
 
 
+#: Direcciones de subida nuevas que se entregan por ranura y por sesión. Las de la creación
+#: de la sesión no cuentan.
+MAX_UPLOAD_REQUESTS = 5
+
+
 #: Capacidades que algún caso de uso ejecuta. Un paso abierto de otra capacidad nadie lo
 #: cerrará, así que no cuenta como alcanzable (ver `OnboardingSession.is_reachable`).
 EXECUTABLE_CAPABILITIES: frozenset[Capability] = frozenset(
@@ -119,6 +129,17 @@ EXECUTABLE_CAPABILITIES: frozenset[Capability] = frozenset(
         Capability.VALIDATION_CROSSFIELD,
         Capability.BIOMETRICS_LIVENESS,
         Capability.BIOMETRICS_FACEMATCH,
+    }
+)
+
+
+_DOCUMENT_CAPABILITIES: frozenset[Capability] = frozenset(
+    {
+        Capability.DOCUMENT_ALIGNMENT,
+        Capability.OCR_DOCUMENT,
+        Capability.EXTRACTION_SEMANTIC,
+        Capability.MRZ_PARSE,
+        Capability.VALIDATION_CROSSFIELD,
     }
 )
 
@@ -203,6 +224,101 @@ class OnboardingSession:
             return False
         return (now or utc_now()) >= self.expires_at
 
+    def is_overdue(self, *, now: datetime | None = None) -> bool:
+        """`True` si la sesión venció y todavía no se la marcó `EXPIRED`."""
+        return self.state in EXPIRABLE_STATES and self.is_expired(now=now)
+
+    def assert_not_expired(self, *, now: datetime | None = None) -> None:
+        """Rechaza operar sobre una sesión vencida, la haya marcado el barrido o no."""
+        if self.state is SessionState.EXPIRED or self.is_overdue(now=now):
+            raise DomainError(
+                "la sesión venció: hay que iniciar un onboarding nuevo", state=str(self.state)
+            )
+
+    @property
+    def document_image(self) -> ObjectRef | None:
+        """Anverso que leyeron y validaron los pasos del documento; `None` si no hay ninguno.
+
+        Una sesión guardada antes de que existiera este dato, con el documento ya leído, no lo
+        tiene: no admite el cotejo y vence. No hay datos reales, así que no hay migración.
+        """
+        image = self.attributes.get("document_image")
+        return ObjectRef(**image) if isinstance(image, Mapping) else None
+
+    @property
+    def back_steps(self) -> frozenset[str]:
+        """Pasos de lectura que se hacen sobre el dorso, según el flujo."""
+        return frozenset(self.attributes.get("back_steps", ()))
+
+    def waits_for_back(self, step_id: str) -> bool:
+        """`True` si el paso lee el dorso o depende de uno que lo lee, directa o transitivamente."""
+        return step_id in self.back_steps or any(
+            self.waits_for_back(d) for d in self.step(step_id).depends_on
+        )
+
+    def upload_slot(self, slot: ArtifactSlot) -> Mapping[str, Any] | None:
+        """Tipos y tamaño máximo de la ranura según el flujo; `None` si no la declara."""
+        policy = self.attributes.get("upload_slots", {}).get(str(slot))
+        return policy if isinstance(policy, Mapping) else None
+
+    def upload_requests(self, slot: ArtifactSlot) -> int:
+        """Direcciones nuevas entregadas para la ranura."""
+        return len(self.attributes.get("upload_keys", {}).get(str(slot), ()))
+
+    def is_issued_upload(self, slot: ArtifactSlot, key: str) -> bool:
+        """`True` si el sistema entregó `key` (sin prefijo de inquilino) para la ranura."""
+        if self.upload_slot(slot) is None:
+            return False
+        first = f"sessions/{self.session_id.value}/{slot}"
+        return key == first or key in self.attributes.get("upload_keys", {}).get(str(slot), ())
+
+    def uploads_exhausted(self, slot: ArtifactSlot) -> bool:
+        return str(slot) in self.attributes.get("exhausted_slots", ())
+
+    def is_upload_closed(self, slot: ArtifactSlot) -> bool:
+        """`True` si la ranura ya está aceptada o cerrada: no admite otra captura."""
+        if slot is ArtifactSlot.DOC_FRONT:
+            return self.document_image is not None
+        if slot is ArtifactSlot.DOC_BACK:
+            return bool(self.back_steps) and all(self.step(i).is_terminal for i in self.back_steps)
+        if slot is ArtifactSlot.SELFIE:
+            liveness = Capability.BIOMETRICS_LIVENESS
+            declared = any(s.capability is liveness for s in self.steps)
+            return declared and not self.has_open_step(liveness)
+        return False
+
+    def steps_blocked_by(self, slot: ArtifactSlot) -> tuple[str, ...]:
+        """Pasos abiertos que ya no pueden completarse si la ranura no admite más capturas."""
+        if slot is ArtifactSlot.DOC_FRONT:
+            blocked = {
+                s.step_id
+                for s in self.steps
+                if s.capability in _DOCUMENT_CAPABILITIES
+                or s.capability is Capability.BIOMETRICS_FACEMATCH
+            }
+        elif slot is ArtifactSlot.DOC_BACK and self.back_steps:
+            # La validación cruzada espera la MRZ del dorso aunque no dependa de ella.
+            blocked = {
+                s.step_id
+                for s in self.steps
+                if self.waits_for_back(s.step_id)
+                or s.capability is Capability.VALIDATION_CROSSFIELD
+            }
+        elif slot is ArtifactSlot.SELFIE:
+            biometrics = {Capability.BIOMETRICS_LIVENESS, Capability.BIOMETRICS_FACEMATCH}
+            blocked = {s.step_id for s in self.steps if s.capability in biometrics}
+        else:
+            blocked = set()
+        return tuple(s.step_id for s in self.steps if s.step_id in blocked and not s.is_terminal)
+
+    def has_pending_document_dependency(self, step_id: str) -> bool:
+        """`True` si el paso espera un paso del documento que la persona todavía puede cerrar."""
+        return any(
+            (self.step(d).capability in _DOCUMENT_CAPABILITIES and self.is_reachable(d))
+            or self.has_pending_document_dependency(d)
+            for d in self.step(step_id).depends_on
+        )
+
     def can_run(self, step_id: str) -> bool:
         """Invariante I2: un paso solo corre si todas sus dependencias cerraron bien."""
         target = self.step(step_id)
@@ -212,6 +328,34 @@ class OnboardingSession:
             if not self.step(dependency_id).satisfies_dependency:
                 return False
         return True
+
+    def is_liveness_being_evaluated(
+        self, *, within: timedelta, now: datetime | None = None
+    ) -> bool:
+        """`True` si la prueba de vida se consumió hace menos de `within` y sigue en evaluación.
+
+        Es la ventana en la que `is_reachable` ya no la ve alcanzable (usada y sin liberar)
+        pero el resultado todavía puede llegar: los pasos de prueba de vida y de comparación
+        facial siguen abiertos (se cierran juntos, en el guardado final). Una atadura sin
+        `consumed_at`, anterior a ese dato, no cuenta como evaluación en curso.
+        """
+        binding = self.attributes.get("liveness")
+        if (
+            not isinstance(binding, Mapping)
+            or binding.get("consumed") is not True
+            or binding.get("released") is True
+            or not self.has_open_step(Capability.BIOMETRICS_LIVENESS)
+            or not (
+                self.has_open_step(Capability.BIOMETRICS_FACEMATCH)
+                # Cerrar una ranura puede cerrar el cotejo con la prueba todavía en curso.
+                or self.attributes.get("exhausted_slots")
+            )
+        ):
+            return False
+        consumed_at = binding.get("consumed_at")
+        if not isinstance(consumed_at, str):
+            return False
+        return (now or utc_now()) - datetime.fromisoformat(consumed_at) < within
 
     def is_reachable(self, step_id: str) -> bool:
         """`True` si el paso está abierto y la persona todavía puede completarlo.
@@ -324,6 +468,68 @@ class OnboardingSession:
             version=self.version + 1,
         )
 
+    def bind_document_image(self, ref: ObjectRef) -> OnboardingSession:
+        """Liga a la sesión el anverso aceptado: es la única candidata del cotejo facial.
+
+        Se liga una sola vez. Se guarda la referencia completa (con su `sha256`), no la
+        ranura: un envío posterior no puede cambiar contra qué se compara.
+        """
+        self._assert_mutable("ligar la imagen del documento")
+        if self.document_image is not None:
+            raise DomainError("el documento ya fue aceptado: no se admite otro anverso")
+        image = {
+            "uri": ref.uri,
+            "bucket": ref.bucket,
+            "key": ref.key,
+            "sha256": ref.sha256,
+            "size_bytes": ref.size_bytes,
+            "content_type": ref.content_type,
+        }
+        return replace(
+            self,
+            attributes={**self.attributes, "document_image": image},
+            version=self.version + 1,
+        )
+
+    def with_capture_policy(
+        self, upload_slots: Mapping[str, Mapping[str, Any]], back_steps: tuple[str, ...]
+    ) -> OnboardingSession:
+        """Fija al crear la sesión qué se puede cargar y qué pasos leen el dorso.
+
+        Se congela con la sesión: republicar el flujo no cambia las sesiones en curso.
+        """
+        return replace(
+            self,
+            attributes={
+                **self.attributes,
+                "upload_slots": dict(upload_slots),
+                "back_steps": list(back_steps),
+            },
+        )
+
+    def record_upload_key(self, slot: ArtifactSlot, key: str) -> OnboardingSession:
+        """Anota una clave nueva entregada para la ranura, hasta `MAX_UPLOAD_REQUESTS`."""
+        self._assert_mutable("pedir otra dirección de subida")
+        if self.upload_requests(slot) >= MAX_UPLOAD_REQUESTS:
+            raise DomainError("se agotaron las direcciones de subida de la ranura", slot=str(slot))
+        issued = self.attributes.get("upload_keys", {})
+        keys = {**issued, str(slot): [*issued.get(str(slot), ()), key]}
+        return replace(
+            self,
+            attributes={**self.attributes, "upload_keys": keys},
+            version=self.version + 1,
+        )
+
+    def mark_uploads_exhausted(self, slot: ArtifactSlot) -> OnboardingSession:
+        """Deja la ranura cerrada de forma definitiva."""
+        self._assert_mutable("cerrar la ranura")
+        exhausted = [*self.attributes.get("exhausted_slots", ()), str(slot)]
+        return replace(
+            self,
+            attributes={**self.attributes, "exhausted_slots": exhausted},
+            version=self.version + 1,
+        )
+
     def bind_liveness_session(
         self, provider_session_id: str, provider_id: str
     ) -> OnboardingSession:
@@ -355,7 +561,9 @@ class OnboardingSession:
             self, attributes={**self.attributes, "liveness": binding}, version=self.version + 1
         )
 
-    def consume_liveness_session(self, provider_session_id: str | None) -> OnboardingSession:
+    def consume_liveness_session(
+        self, provider_session_id: str | None, *, now: datetime | None = None
+    ) -> OnboardingSession:
         """Marca como usada la prueba de vida atada a esta sesión (uso único).
 
         Falta, no coincide o ya se usó: el mismo error, sin el identificador,
@@ -372,9 +580,13 @@ class OnboardingSession:
             raise ValidationError(
                 "la prueba de vida no es válida para este onboarding", field="liveness_session_id"
             )
+        consumed_at = (now or utc_now()).astimezone(UTC).isoformat()
         return replace(
             self,
-            attributes={**self.attributes, "liveness": {**binding, "consumed": True}},
+            attributes={
+                **self.attributes,
+                "liveness": {**binding, "consumed": True, "consumed_at": consumed_at},
+            },
             version=self.version + 1,
         )
 
@@ -569,6 +781,7 @@ def liveness_attempt_ref(provider_session_id: str) -> str:
 
 __all__ = [
     "ALLOWED_TRANSITIONS",
+    "EXPIRABLE_STATES",
     "PURGED_SUBJECT",
     "STEP_SATISFYING_STATES",
     "STEP_TERMINAL_STATES",

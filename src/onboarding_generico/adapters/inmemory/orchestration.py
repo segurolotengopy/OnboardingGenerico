@@ -314,6 +314,10 @@ class InMemoryHumanReview(HumanReviewPort):
         with self._lock:
             return self._cases.get((tenant_id.value, case_id))
 
+    def discard_case(self, tenant_id: TenantId, case_id: str) -> None:
+        with self._lock:
+            self._cases.pop((tenant_id.value, case_id), None)
+
     def discard_session_cases(self, tenant_id: TenantId, session_id: SessionId) -> int:
         with self._lock:
             targets = [

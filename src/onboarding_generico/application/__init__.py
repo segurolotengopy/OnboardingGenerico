@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+from .expire_stale_sessions import (
+    ExpireStaleSessions,
+    ExpireStaleSessionsCommand,
+    ExpireStaleSessionsResult,
+)
 from .handle_manual_review import (
     AssignCaseCommand,
     HandleManualReview,
@@ -10,6 +15,7 @@ from .handle_manual_review import (
     ReviewCaseView,
 )
 from .purge_tenant_data import PurgeCommand, PurgeResult, PurgeTenantData
+from .request_upload import RequestUploadCommand, RequestUploadResult, RequestUploadTarget
 from .resolve_decision import ResolveDecision, ResolveDecisionCommand, ResolveDecisionResult
 from .start_liveness import StartLiveness, StartLivenessCommand, StartLivenessResult
 from .start_session import StartSession, StartSessionCommand, StartSessionResult
@@ -18,10 +24,16 @@ from .submit_selfie import SubmitSelfie, SubmitSelfieCommand, SubmitSelfieResult
 
 __all__ = [
     "AssignCaseCommand",
+    "ExpireStaleSessions",
+    "ExpireStaleSessionsCommand",
+    "ExpireStaleSessionsResult",
     "HandleManualReview",
     "PurgeCommand",
     "PurgeResult",
     "PurgeTenantData",
+    "RequestUploadCommand",
+    "RequestUploadResult",
+    "RequestUploadTarget",
     "ResolveCaseCommand",
     "ResolveCaseResult",
     "ResolveDecision",

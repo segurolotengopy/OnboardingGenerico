@@ -18,7 +18,8 @@ from __future__ import annotations
 import dataclasses
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from datetime import timedelta
+from typing import TYPE_CHECKING, Any, Final
 
 from ..domain.decision import Decision, DecisionEngine, DecisionThresholds
 from ..domain.enums import (
@@ -43,6 +44,9 @@ if TYPE_CHECKING:  # pragma: no cover
     from ..container import Container
 
 _logger = get_logger("application.resolve_decision")
+
+#: Margen para que termine la evaluación de una prueba de vida recién consumida.
+LIVENESS_EVALUATION_GRACE: Final[timedelta] = timedelta(seconds=120)
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,17 +105,26 @@ class ResolveDecision:
             self._c.authorization.assert_authorized(command.principal, tenant_id, "session:decide")
             session = self._c.sessions.get(tenant_id, session_id)
             self._assert_single_decision(session)
+            self._assert_alive(session)
             self._assert_no_open_steps(session)
+            self._assert_not_evaluating(session)
             read_version = session.version
 
             tenant_thresholds = DecisionThresholds.from_mapping(
                 self._c.config.get_thresholds(tenant_id)
             )
-            # El umbral global es el piso: el inquilino puede exigir más, nunca menos.
+            # Los umbrales globales son el piso: el inquilino puede exigir más, nunca menos.
             thresholds = dataclasses.replace(
                 tenant_thresholds,
                 liveness_min=max(
                     self._c.settings.liveness_min_score, tenant_thresholds.liveness_min
+                ),
+                face_match_min=max(
+                    self._c.settings.face_match_min_similarity, tenant_thresholds.face_match_min
+                ),
+                face_match_grey_band_low=max(
+                    self._c.settings.face_match_grey_band_low,
+                    tenant_thresholds.face_match_grey_band_low,
                 ),
             )
             engine = DecisionEngine(
@@ -134,7 +147,12 @@ class ResolveDecision:
             session, review_case_id = self._apply(session, decision, command, audit)
             # Sesión y auditoría se guardan como un solo acto: sin eventos huérfanos ni
             # decisión sin constancia.
-            chain = audit.commit(session, expected_version=read_version)
+            try:
+                chain = audit.commit(session, expected_version=read_version)
+            except Exception:
+                if review_case_id is not None:
+                    self._discard_orphan_case(tenant_id, session_id, review_case_id)
+                raise
             self._publish(tenant_id, session, decision, chain)
 
             self._c.telemetry.increment(
@@ -172,6 +190,20 @@ class ResolveDecision:
             )
 
     @staticmethod
+    def _assert_alive(session: OnboardingSession) -> None:
+        """Una sesión vencida, abandonada o cancelada no se decide: su salida es la purga."""
+        if session.state in {
+            SessionState.EXPIRED,
+            SessionState.ABANDONED,
+            SessionState.CANCELLED,
+        }:
+            raise DomainError(
+                "la sesión se cerró sin decisión: hay que iniciar un onboarding nuevo",
+                state=str(session.state),
+            )
+        session.assert_not_expired()
+
+    @staticmethod
     def _assert_no_open_steps(session: OnboardingSession) -> None:
         """Exige cerrar los pasos requeridos que la persona todavía puede completar.
 
@@ -183,6 +215,15 @@ class ResolveDecision:
             raise DomainError(
                 "no se puede decidir: quedan pasos requeridos sin cerrar",
                 open_steps=open_steps,
+                state=str(session.state),
+            )
+
+    @staticmethod
+    def _assert_not_evaluating(session: OnboardingSession) -> None:
+        """No decide mientras la prueba de vida recién consumida se está evaluando."""
+        if session.is_liveness_being_evaluated(within=LIVENESS_EVALUATION_GRACE):
+            raise DomainError(
+                "no se puede decidir todavía: la prueba de vida se está evaluando",
                 state=str(session.state),
             )
 
@@ -237,6 +278,26 @@ class ResolveDecision:
                 attributes={"retention_state": str(SessionState.RETAINED)},
             )
         return session, review_case_id
+
+    def _discard_orphan_case(
+        self, tenant_id: TenantId, session_id: SessionId, case_id: str
+    ) -> None:
+        """Descarta el caso que abrió esta ejecución si su decisión no llegó a guardarse.
+
+        Sin esto, una purga simultánea dejaría un caso con el identificador de la sesión y los
+        motivos. Si la auditoría ya registra el caso, el guardado sí ocurrió aunque haya
+        informado un error: se conserva. Un fallo aquí no tapa el error original.
+        """
+        try:
+            trail = self._c.sessions.audit_trail(tenant_id, session_id)
+            if any(event.attributes.get("case_id") == case_id for event in trail):
+                return
+            self._c.human_review.discard_case(tenant_id, case_id)
+        except Exception as exc:
+            _logger.error(
+                "no se pudo descartar el caso de revisión huérfano",
+                code=str(getattr(exc, "code", type(exc).__name__)),
+            )
 
     def _publish(
         self,
