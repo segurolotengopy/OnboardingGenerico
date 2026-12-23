@@ -30,7 +30,7 @@ from typing import Any
 from ..domain.enums import ArtifactSlot, Capability, DecisionIssuer
 from ..errors import CapabilityNotProvisionedError, SpecValidationError
 from .registry import satisfies_range
-from .spec import FlowSpec, StepSpec
+from .spec import FlowSpec, StepSpec, back_face_steps
 
 #: Jurisdicciones donde el middleware **no puede** emitir el veredicto.
 #: Bolivia: art. 32(II) del Instructivo UIF — "El Sujeto Obligado no podrá
@@ -365,13 +365,21 @@ class FlowSpecValidator:
 
         by_id = {step.step_id: step for step in spec.steps}
         capabilities = [step.capability.capability for step in spec.steps]
+        back = set(back_face_steps(spec.steps))
+        ocr = Capability.OCR_DOCUMENT
+        ocr_faces = [s.step_id in back for s in spec.steps if s.capability.capability is ocr]
+        if ocr_faces.count(False) > 1 or ocr_faces.count(True) > 1:
+            fail(f"solo se admite un paso de '{ocr}' por cara del documento")
         for single in (
-            *DOCUMENT_CHAIN,
+            *(c for c in DOCUMENT_CHAIN if c is not ocr),
             Capability.BIOMETRICS_LIVENESS,
             Capability.BIOMETRICS_FACEMATCH,
         ):
             if capabilities.count(single) > 1:
                 fail(f"solo se admite un paso de '{single}'")
+
+        if back and not any(a.slot is ArtifactSlot.DOC_BACK for a in spec.required_artifacts):
+            fail("un paso que lee el dorso exige 'DOC_BACK'", "$.required_artifacts")
 
         for index, step in enumerate(spec.steps):
             capability = step.capability.capability
@@ -379,7 +387,12 @@ class FlowSpecValidator:
                 continue
             earlier = DOCUMENT_CHAIN[: DOCUMENT_CHAIN.index(capability)]
             for dependency in step.depends_on:
-                if dependency in by_id and by_id[dependency].capability.capability not in earlier:
+                if dependency not in by_id:
+                    continue
+                source = by_id[dependency].capability.capability
+                # El OCR del dorso puede esperar al del anverso, que se envía antes.
+                front_first = capability is ocr and source is ocr and dependency not in back
+                if source not in earlier and not (front_first and step.step_id in back):
                     fail(
                         f"el paso de documento '{step.step_id}' solo puede depender de pasos de "
                         f"documento anteriores, no de '{dependency}'",

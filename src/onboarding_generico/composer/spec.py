@@ -318,6 +318,48 @@ class StepSpec:
         return chain + tuple(p for p in self.fallback_provider if p != self.provider)
 
 
+def back_face_steps(steps: Sequence[StepSpec]) -> tuple[str, ...]:
+    """Pasos de lectura que se hacen sobre el dorso del documento.
+
+    Leen el dorso el OCR o la MRZ que lo declaran (``page: BACK`` o una referencia a
+    ``DOC_BACK``) y la MRZ que depende, directa o transitivamente, de un OCR del dorso.
+    """
+
+    def declares(step: StepSpec) -> bool:
+        readers = {Capability.OCR_DOCUMENT, Capability.MRZ_PARSE}
+        return step.capability.capability in readers and (
+            str(step.inputs.get("page", "")).upper() == "BACK"
+            or "artifacts.DOC_BACK" in str(step.inputs.get("artifact_ref", ""))
+        )
+
+    by_id = {step.step_id: step for step in steps}
+    back_ocr = {
+        s.step_id
+        for s in steps
+        if s.capability.capability is Capability.OCR_DOCUMENT and declares(s)
+    }
+
+    def reads_from_back_ocr(step_id: str, seen: set[str]) -> bool:
+        for dependency in by_id[step_id].depends_on:
+            if dependency in back_ocr:
+                return True
+            if dependency in by_id and dependency not in seen:
+                seen.add(dependency)
+                if reads_from_back_ocr(dependency, seen):
+                    return True
+        return False
+
+    return tuple(
+        s.step_id
+        for s in steps
+        if declares(s)
+        or (
+            s.capability.capability is Capability.MRZ_PARSE
+            and reads_from_back_ocr(s.step_id, set())
+        )
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class DecisionRule:
     """Regla de la política de veredicto."""

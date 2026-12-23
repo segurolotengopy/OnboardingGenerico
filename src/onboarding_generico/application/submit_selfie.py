@@ -23,6 +23,7 @@ Reglas que este caso de uso hace cumplir:
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -150,8 +151,11 @@ class SubmitSelfie:
             face_step = _find_step(session, Capability.BIOMETRICS_FACEMATCH)
             if (
                 face_step is not None
-                and session.document_image is None
                 and session.is_reachable(face_step)
+                and (
+                    session.document_image is None
+                    or session.has_pending_document_dependency(face_step)
+                )
             ):
                 # El cotejo todavía es posible, pero falta aceptar el documento: no se consume.
                 raise DomainError("el documento debe procesarse antes de la prueba de vida")
@@ -374,7 +378,8 @@ class SubmitSelfie:
         """
         key = _scoped_key(tenant_id, command.object_key)
         expected = _scoped_key(tenant_id, f"sessions/{session_id.value}/{ArtifactSlot.SELFIE}")
-        if key != expected:
+        # La primera carga usa la clave de la ranura; las siguientes, la que entregó el sistema.
+        if not re.fullmatch(re.escape(expected) + r"(-[0-9a-f]{16})?", key):
             raise ValidationError(
                 "la clave no es la de la selfie de esta sesión: use la URL prefirmada",
                 field="object_key",

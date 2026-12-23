@@ -152,6 +152,38 @@ paths:
         '409': { $ref: '#/components/responses/Conflict' }
         '422': { $ref: '#/components/responses/UnprocessableEntity' }
 
+  /sessions/{sessionId}/uploads:
+    parameters:
+      - $ref: '#/components/parameters/SessionId'
+    post:
+      tags: [Artefactos]
+      operationId: requestUpload
+      summary: Pide una dirección nueva de subida para una ranura
+      description: |
+        Las claves de subida son de una sola escritura: una captura distinta necesita una clave
+        nueva, por ejemplo tras una foto rechazada o cuando un proveedor falla siempre con la
+        misma imagen. El tipo de contenido y el tamaño máximo son los de la ranura según el
+        flujo. Admite 5 direcciones por ranura y por sesión; la petición siguiente cierra como
+        inconclusos los pasos que dependían de la ranura y la sesión va a revisión al decidir.
+      parameters:
+        - $ref: '#/components/parameters/CorrelationId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RequestUploadRequest' }
+      responses:
+        '201':
+          description: Dirección de subida y clave que hay que declarar al registrar el objeto.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/IssuedUploadTarget' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
   /sessions/{sessionId}/artifacts:
     parameters:
       - $ref: '#/components/parameters/SessionId'
@@ -569,6 +601,26 @@ components:
                   Pueden variar según el almacenamiento; no conviene fijarlas en el cliente.
         warnings: { type: array, items: { type: string } }
 
+    RequestUploadRequest:
+      type: object
+      required: [slot]
+      properties:
+        slot: { $ref: '#/components/schemas/ArtifactSlot' }
+
+    IssuedUploadTarget:
+      type: object
+      required: [slot, object_key, url, max_bytes, mime_types, expires_in_seconds, required_headers]
+      properties:
+        slot: { $ref: '#/components/schemas/ArtifactSlot' }
+        object_key: { type: string }
+        url: { type: string }
+        max_bytes: { type: integer }
+        mime_types: { type: array, items: { type: string } }
+        expires_in_seconds: { type: integer }
+        required_headers:
+          type: object
+          additionalProperties: { type: string }
+
     SessionState:
       type: string
       enum:
@@ -594,6 +646,9 @@ components:
       type: object
       required: [session_id, state, slot, steps, mrz, cross_check, evidence_ids, recapture_required]
       properties:
+        upload_target:
+          description: Solo si se pide recaptura y quedan direcciones para la ranura.
+          allOf: [{ $ref: '#/components/schemas/IssuedUploadTarget' }]
         session_id: { type: string }
         state: { $ref: '#/components/schemas/SessionState' }
         slot: { type: string }

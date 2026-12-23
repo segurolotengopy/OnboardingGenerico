@@ -21,6 +21,7 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 from ...application.purge_tenant_data import PurgeCommand, PurgeTenantData
+from ...application.request_upload import RequestUploadCommand, RequestUploadTarget
 from ...application.resolve_decision import ResolveDecision, ResolveDecisionCommand
 from ...application.start_liveness import StartLiveness, StartLivenessCommand
 from ...application.start_session import StartSession, StartSessionCommand
@@ -128,6 +129,21 @@ def create_app() -> Any:
         )
         return result.as_dict()
 
+    @app.post("/v1/sessions/{session_id}/uploads", status_code=201)
+    async def request_upload(
+        session_id: str, payload: dict[str, Any], request: Request
+    ) -> dict[str, Any]:
+        result = RequestUploadTarget(container).execute(
+            RequestUploadCommand(
+                tenant_id=request.state.tenant_id,
+                session_id=session_id,
+                slot=str(_required(payload, "slot")),
+                principal=request.state.principal,
+                correlation_id=request.state.correlation_id,
+            )
+        )
+        return result.as_dict()
+
     @app.post("/v1/sessions/{session_id}/artifacts")
     async def submit_artifact(
         session_id: str, payload: dict[str, Any], request: Request
@@ -206,7 +222,7 @@ def _required(payload: Mapping[str, Any], name: str) -> Any:
 def _action_for(method: str, path: str) -> str:
     if path.endswith("/sessions") and method == "POST":
         return "session:create"
-    if "/artifacts" in path or "/selfie" in path or "/liveness" in path:
+    if any(part in path for part in ("/artifacts", "/selfie", "/liveness", "/uploads")):
         return "session:submit_artifact"
     if "/decision" in path:
         return "session:decide"

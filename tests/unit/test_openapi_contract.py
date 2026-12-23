@@ -7,6 +7,7 @@ revisión y salud. Las rutas sin manejador no figuran en él.
 from __future__ import annotations
 
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -137,6 +138,7 @@ def test_paths_match_the_handlers(spec: dict[str, Any]) -> None:
     assert operations == {
         ("/sessions", "POST"),
         ("/sessions/{sessionId}/artifacts", "POST"),
+        ("/sessions/{sessionId}/uploads", "POST"),
         ("/sessions/{sessionId}/liveness", "POST"),
         ("/sessions/{sessionId}/selfie", "POST"),
         ("/sessions/{sessionId}/decision", "POST"),
@@ -210,8 +212,19 @@ def test_document_request_and_result(spec: dict[str, Any]) -> None:
     )
     schema = _schema(spec, "SubmitDocumentResult")
     payload = result.as_dict()
-    assert set(schema["properties"]) == set(payload)
+    assert set(schema["properties"]) - {"upload_target"} == set(payload)
     assert set(schema["required"]) == set(payload)
+    target = UploadTarget(
+        slot="DOC_FRONT",
+        url="u",
+        max_bytes=1,
+        mime_types=("image/jpeg",),
+        expires_in_seconds=60,
+        required_headers={},
+    )
+    issued = replace(result, upload_target=target, upload_object_key="k").as_dict()
+    assert set(schema["properties"]) == set(issued)
+    assert set(_schema(spec, "IssuedUploadTarget")["required"]) == set(issued["upload_target"])
     for nested in ("mrz", "cross_check"):
         assert set(schema["properties"][nested]["properties"]) == set(payload[nested])
 

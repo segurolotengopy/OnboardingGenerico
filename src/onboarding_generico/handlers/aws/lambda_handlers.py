@@ -42,6 +42,7 @@ from ...application.handle_manual_review import (
     ResolveCaseCommand,
 )
 from ...application.purge_tenant_data import PurgeCommand, PurgeTenantData
+from ...application.request_upload import RequestUploadCommand, RequestUploadTarget
 from ...application.resolve_decision import ResolveDecision, ResolveDecisionCommand
 from ...application.start_liveness import StartLiveness, StartLivenessCommand
 from ...application.start_session import StartSession, StartSessionCommand
@@ -165,7 +166,7 @@ def _policy(
 def _action_for(method: str, path: str) -> str:
     if path.endswith("/sessions") and method == "POST":
         return "session:create"
-    if "/artifacts" in path or "/selfie" in path or "/liveness" in path:
+    if any(part in path for part in ("/artifacts", "/selfie", "/liveness", "/uploads")):
         return "session:submit_artifact"
     if "/decision" in path:
         return "session:decide"
@@ -473,6 +474,18 @@ def api_sessions(event: Mapping[str, Any], context: Any) -> dict[str, Any]:
                     )
                 )
                 return _ok(result.as_dict(), status=201)
+
+            if method == "POST" and path.endswith("/uploads"):
+                upload_result = RequestUploadTarget(container).execute(
+                    RequestUploadCommand(
+                        tenant_id=tenant_id,
+                        session_id=_session_id_from_path(path),
+                        slot=str(body["slot"]),
+                        principal=principal,
+                        correlation_id=correlation_id,
+                    )
+                )
+                return _ok(upload_result.as_dict(), status=201)
 
             if method == "POST" and path.endswith("/artifacts"):
                 document_result = SubmitDocument(container).execute(
