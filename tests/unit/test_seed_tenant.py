@@ -6,7 +6,6 @@ import copy
 import importlib.util
 import json
 import sys
-import types
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -38,35 +37,24 @@ TENANT = TenantId("acme")
 SETTINGS = Settings(specs_bucket="specs")
 
 
-class _Key:
-    """Doble de `boto3.dynamodb.conditions.Key`: solo `eq` y `begins_with`."""
-
-    def __init__(self, name: str) -> None:
-        self.parts: dict[str, str] = {}
-        self.name = name
-
-    def eq(self, value: str) -> _Key:
-        self.parts[self.name] = value
-        return self
-
-    begins_with = eq
-
-    def __and__(self, other: _Key) -> _Key:
-        self.parts |= other.parts
-        return self
-
-
 class _Aws:
     def __init__(self) -> None:
         self.tables: dict[str, dict[tuple[str, str], dict[str, Any]]] = {}
         self.objects: dict[str, bytes] = {}
         self.writes = 0
+        #: Número de escrituras logradas tras las que la siguiente falla.
+        self.fail_at: int | None = None
+
+    def count(self) -> None:
+        if self.writes == self.fail_at:
+            raise RuntimeError("corte inyectado")
+        self.writes += 1
 
     def Table(self, name: str) -> _Table:  # noqa: N802 - nombre de la API de boto3
         return _Table(self, self.tables.setdefault(name, {}))
 
     def put_object(self, **kw: Any) -> None:
-        self.writes += 1
+        self.count()
         self.objects[kw["Key"]] = kw["Body"]
 
     def get_object(self, **kw: Any) -> dict[str, Any]:
@@ -88,7 +76,7 @@ class _Table:
         item = kw["Item"]
         key = (item["PK"], item["SK"])
         assert not ("ConditionExpression" in kw and key in self.items)
-        self.aws.writes += 1
+        self.aws.count()
         self.items[key] = copy.deepcopy(item)
 
     def delete_item(self, **kw: Any) -> None:
@@ -96,32 +84,28 @@ class _Table:
         self.items.pop((kw["Key"]["PK"], kw["Key"]["SK"]), None)
 
     def query(self, **kw: Any) -> dict[str, Any]:
-        condition = kw["KeyConditionExpression"]
-        if isinstance(condition, _Key):
-            pk, prefix = condition.parts["PK"], condition.parts["SK"]
-        else:
-            pk, prefix = kw["ExpressionAttributeValues"][":pk"], ""
+        pk = kw["ExpressionAttributeValues"][":pk"]
         return {
             "Items": [
                 copy.deepcopy(item)
-                for (item_pk, sk), item in sorted(self.items.items())
-                if item_pk == pk and sk.startswith(prefix)
+                for (item_pk, _), item in sorted(self.items.items())
+                if item_pk == pk
             ]
         }
 
 
-@pytest.fixture()
-def aws(monkeypatch: pytest.MonkeyPatch) -> _Aws:
+def _install(monkeypatch: pytest.MonkeyPatch) -> _Aws:
     fake = _Aws()
     monkeypatch.setattr(persistence, "client", lambda service, region: fake)
     for module in (persistence, tenant_config):
         monkeypatch.setattr(module, "resource", lambda service, region: fake)
-    conditions = types.ModuleType("boto3.dynamodb.conditions")
-    conditions.Key = _Key  # type: ignore[attr-defined]
-    for name in ("boto3", "boto3.dynamodb"):
-        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
-    monkeypatch.setitem(sys.modules, "boto3.dynamodb.conditions", conditions)
+    monkeypatch.setattr(seed, "resource", lambda service, region: fake)
     return fake
+
+
+@pytest.fixture()
+def aws(monkeypatch: pytest.MonkeyPatch) -> _Aws:
+    return _install(monkeypatch)
 
 
 @pytest.fixture()
@@ -186,7 +170,7 @@ def test_a_second_run_changes_nothing(aws: _Aws, request_: Any) -> None:
 def test_a_manual_change_is_not_overwritten_silently(aws: _Aws, request_: Any) -> None:
     _apply(request_)
     DynamoDbConfigProvider(SETTINGS).put_tenant_config(
-        TENANT, {"jurisdiction": "MX", "tier": "standard", "active": False, "nota": "x"}
+        TENANT, {"jurisdiction": "PY", "tier": "standard", "active": False, "nota": "x"}
     )
     DynamoDbAuthorizationProvider(SETTINGS).put_grant("client-a", TENANT, [])
     before = _snapshot(aws)
@@ -202,7 +186,8 @@ def test_a_manual_change_is_not_overwritten_silently(aws: _Aws, request_: Any) -
 
     assert _apply(request_, overwrite=True) == 2
     stored = DynamoDbConfigProvider(SETTINGS).get_tenant_config(TENANT)
-    assert stored["active"] is True and stored["nota"] == "x"
+    assert stored["jurisdiction"] == "MX" and stored["nota"] == "x"
+    assert stored["active"] is False
 
 
 def test_a_published_version_is_never_replaced(aws: _Aws, request_: Any) -> None:
@@ -215,13 +200,164 @@ def test_a_published_version_is_never_replaced(aws: _Aws, request_: Any) -> None
     assert _snapshot(aws) == before
 
 
-def test_the_platform_catalog_is_never_replaced(aws: _Aws, request_: Any) -> None:
+def _new_version(request: Any, countries: list[str]) -> None:
+    request.spec_document["metadata"]["version"] = "1.1.0"
+    request.spec_document["resolution"]["countries"] = countries
+
+
+def test_a_provider_gains_countries_without_losing_rows(aws: _Aws, request_: Any) -> None:
     _apply(request_)
-    request_.spec_document["metadata"]["version"] = "1.1.0"
-    request_.spec_document["resolution"]["countries"] = ["CO"]
+    catalog = aws.tables["og-dev-capability-registry"]
+    before = copy.deepcopy(catalog)
+    _new_version(request_, ["CO"])
     plan = seed.build_plan(SETTINGS, request_)
-    assert any(c.status == seed.BLOCKED and c.item.startswith("catálogo") for c in plan)
-    assert seed.conflicts(plan, overwrite=True)
+    assert {c.status for c in plan if c.item.startswith("catálogo")} == {seed.EXTEND}
+    seed.apply_plan(plan, overwrite=False)
+    assert all(catalog[key] == row for key, row in before.items())
+    assert len(catalog) > len(before)
+
+
+def test_an_inactive_provider_needs_its_own_option(aws: _Aws, request_: Any) -> None:
+    _apply(request_)
+    catalog = aws.tables["og-dev-capability-registry"]
+    off = [key for key, row in catalog.items() if row["provider_id"] == "local_mrz"]
+    for key in off:
+        catalog[key]["active"] = False
+    for version, countries in (("1.0.0", ["MX", "BO", "PY"]), ("1.1.0", ["CO"])):
+        request_.spec_document["metadata"]["version"] = version
+        request_.spec_document["resolution"]["countries"] = countries
+        plan = seed.build_plan(SETTINGS, request_)
+        assert any(c.status == seed.BLOCKED and "local_mrz" in c.item for c in plan)
+        assert seed.conflicts(plan, overwrite=True)
+    assert not any(catalog[key]["active"] for key in off)
+
+    request_.spec_document["metadata"]["version"] = "1.0.0"
+    request_.spec_document["resolution"]["countries"] = ["MX", "BO", "PY"]
+    _apply(seed.dataclasses.replace(request_, reactivate_providers=("local_mrz",)))
+    assert all(catalog[key]["active"] for key in off)
+
+
+def test_an_interrupted_run_is_completed_by_repeating_it(
+    request_: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clean = _install(monkeypatch)
+    _apply(request_)
+    total, expected = clean.writes, _snapshot(clean)
+    assert total > 20
+    for position in range(total):
+        broken = _install(monkeypatch)
+        broken.fail_at = position
+        with pytest.raises(RuntimeError):
+            _apply(request_)
+        broken.fail_at = None
+        _apply(request_)
+        assert _snapshot(broken) == expected, position
+
+
+def _second_tenant(request: Any) -> Any:
+    document = copy.deepcopy(request.spec_document)
+    document["metadata"]["name"] = "Otro-Flujo"
+    return seed.dataclasses.replace(
+        request,
+        spec_document=document,
+        tenant_id=TenantId("nuevo"),
+        clients=("client-n",),
+        reviewers=(),
+    )
+
+
+def _resolve(tenant: str) -> str:
+    repository = DynamoDbFlowSpecRepository(SETTINGS)
+    resolved = load_flow_spec_registry(repository).resolve(
+        tenant_id=tenant, country="MX", document_type="INE_2019"
+    )
+    registry = DynamoDbCapabilityRegistry(SETTINGS)
+    for step in resolved.spec.steps:
+        assert registry.resolve_provider(
+            TenantId(tenant), step.capability.capability, country="MX", document_type="INE_2019"
+        )
+    return str(resolved.spec.key)
+
+
+def test_by_default_the_spec_is_scoped_to_the_tenant(aws: _Aws, request_: Any) -> None:
+    _apply(request_)
+    _apply(_second_tenant(request_))
+    assert _resolve("acme") == "acme:Standard-eKYC-Latam"
+    assert _resolve("nuevo") == "nuevo:Otro-Flujo"
+
+
+def _global(request: Any) -> Any:
+    return seed.dataclasses.replace(request, global_spec=True, existing_tenants=("acme",))
+
+
+def test_an_ambiguous_global_spec_is_not_published(aws: _Aws, request_: Any) -> None:
+    _apply(_global(request_))
+    before = _snapshot(aws)
+    plan = seed.build_plan(SETTINGS, _second_tenant(_global(request_)))
+    assert any(c.status == seed.BLOCKED and "AMBIGUOUS" in c.note for c in plan)
+    with pytest.raises(OnboardingError):
+        seed.apply_plan(plan, overwrite=True)
+    assert _snapshot(aws) == before
+    assert _resolve("acme") == "GLOBAL:Standard-eKYC-Latam"
+
+
+def test_a_global_spec_that_breaks_a_tenant_is_not_published(aws: _Aws, request_: Any) -> None:
+    _apply(_global(request_))
+    second = _second_tenant(_global(request_))
+    second.spec_document["resolution"]["priority"] = 200
+    second.spec_document["steps"].append(
+        {
+            "id": "forgery",
+            "capability": "forgery.detection.v1",
+            "depends_on": ["document_alignment"],
+            "provider": "trufor_forgery",
+        }
+    )
+    before = _snapshot(aws)
+    plan = seed.build_plan(SETTINGS, second)
+    blocked = [c for c in plan if c.status == seed.BLOCKED]
+    assert blocked and all(" acme " in c.item for c in blocked)
+    assert "forgery" in blocked[0].note
+    with pytest.raises(OnboardingError):
+        seed.apply_plan(plan, overwrite=True)
+    assert _snapshot(aws) == before
+
+
+def test_a_global_spec_needs_the_list_of_tenants(aws: _Aws, request_: Any) -> None:
+    with pytest.raises(OnboardingError):
+        seed.build_plan(SETTINGS, seed.dataclasses.replace(request_, global_spec=True))
+    assert aws.writes == 0
+
+
+def test_overwrite_does_not_reactivate_a_suspended_tenant(aws: _Aws, request_: Any) -> None:
+    _apply(request_)
+    config = DynamoDbConfigProvider(SETTINGS)
+    config.put_tenant_config(TENANT, {"tier": "premium", "active": False})
+    _apply(request_, overwrite=True)
+    assert not config.is_tenant_active(TENANT)
+    assert config.get_tenant_config(TENANT)["tier"] == "standard"
+    assert "suspendido" in seed.build_plan(SETTINGS, request_)[-1].note
+
+    assert _apply(seed.dataclasses.replace(request_, reactivate=True)) == 1
+    assert config.is_tenant_active(TENANT)
+
+
+def test_the_grant_changes_are_listed(aws: _Aws, request_: Any) -> None:
+    _apply(request_)
+    DynamoDbAuthorizationProvider(SETTINGS).put_grant("client-a", TENANT, ["review:read"])
+    notes = {c.item: c.note for c in seed.build_plan(SETTINGS, request_)}
+    note = notes["TENANT#acme/GRANT#client-a"]
+    assert "+session:create" in note and "-review:read" in note
+
+
+def test_dual_role_needs_its_own_option(aws: _Aws, request_: Any) -> None:
+    dual = seed.dataclasses.replace(request_, reviewers=("client-a",))
+    with pytest.raises(OnboardingError):
+        seed.build_plan(SETTINGS, dual)
+    _apply(seed.dataclasses.replace(dual, allow_dual_role=True))
+    authorization = DynamoDbAuthorizationProvider(SETTINGS)
+    assert authorization.authorize("client-a", TENANT, "session:create")
+    assert authorization.authorize("client-a", TENANT, "review:resolve")
 
 
 def _invalid_spec(request: Any) -> None:
@@ -270,7 +406,7 @@ def test_the_command_line_only_writes_with_apply(
         assert seed.main(_argv(spec, *extra)) == 0
     assert aws.writes == 0
     output = capsys.readouterr().out
-    assert "cognito/clients/client-a/tenant_id" in output
+    assert "lo escribe Terraform" in output
     assert "OG_DEDICATED_KEY_TENANTS" in output
 
     assert seed.main(_argv(spec, "--apply")) == 0
