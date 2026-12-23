@@ -1110,6 +1110,45 @@ def test_two_purges_racing_on_one_session_close_it_once(
     verify_chain(trail)
 
 
+def test_a_session_changed_during_the_sweep_is_reported_and_the_rest_continue(
+    container: Container, tenant: TenantId
+) -> None:
+    first = _expired_session(container, tenant)
+    second = _expired_session(container, tenant)
+    real = container.sessions
+
+    class _ChangesFirst:
+        fired = False
+
+        def save_with_audit(self, session: Any, events: Any, **kwargs: Any) -> Any:
+            if not self.fired:
+                self.fired = True
+                other = real.get(tenant, session.session_id)
+                real.save(dataclasses.replace(other, version=other.version + 1))
+            return real.save_with_audit(session, events, **kwargs)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(real, name)
+
+    hook = _ChangesFirst()
+    object.__setattr__(container, "sessions", hook)
+    try:
+        result = PurgeTenantData(container).execute(
+            PurgeCommand(tenant_id=tenant.value, principal=TEST_PRINCIPAL, shred_tenant_key=True)
+        )
+    finally:
+        object.__setattr__(container, "sessions", real)
+    assert hook.fired
+    assert len(result.failed) == 1 and len(result.sessions_purged) == 1
+    assert set(result.failed) | set(result.sessions_purged) == {first, second}
+    assert result.as_dict()["failed"] == list(result.failed)
+    # Con una sesión sin purgar, la clave del inquilino no se destruye.
+    assert result.key_shredded is False
+    for sid in result.sessions_purged:
+        assert real.get(tenant, SessionId(sid)).state is SessionState.PURGED
+    verify_chain(real.audit_trail(tenant, SessionId(result.failed[0])))
+
+
 def test_purge_skips_blocked_sessions(container: Container, tenant: TenantId, upload: Any) -> None:
     """`BLOCKED` es limitación del tratamiento (art. 18 GDPR), no borrado."""
     session_id = _start(container).session_id
@@ -1759,7 +1798,7 @@ def test_a_void_attempt_with_a_concurrent_document_keeps_the_chain_valid(
     assert _attempt(container, tenant, upload, session_id, score=0.97).liveness_passed is True
 
 
-def test_a_decision_between_the_save_and_its_audit_keeps_the_chain_valid(
+def test_a_decision_right_after_the_atomic_save_keeps_the_chain_valid(
     container: Container, tenant: TenantId, upload: Any
 ) -> None:
     session_id = _start(container).session_id
@@ -2101,6 +2140,9 @@ def test_a_rejection_whose_audit_fails_stays_consumed_and_cannot_be_repeated(
     assert _events(container, tenant, session_id, "LIVENESS_ATTEMPT_VOID") == []
     with pytest.raises(ValidationError):
         SubmitSelfie(container).execute(command)
+    # Tampoco se puede abrir otra prueba de vida: el rechazo no se evade.
+    with pytest.raises(DomainError):
+        _start_liveness(container, tenant, session_id)
 
 
 # --------------------------------------------------------------------------

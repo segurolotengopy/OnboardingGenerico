@@ -170,6 +170,7 @@ class _FakeFirestore:
         self.runs = 0
         self.abort_times = 0
         self.always_abort = False
+        self.before_commit: Callable[[], None] | None = None
 
     def collection(self, name: str) -> _Collection:
         return _Collection(self, name)
@@ -193,6 +194,9 @@ class _FakeFirestore:
             if self.abort_times > 0 or self.always_abort:
                 self.abort_times = max(0, self.abort_times - 1)
                 continue
+            if self.before_commit is not None:
+                hook, self.before_commit = self.before_commit, None
+                hook()  # otro escritor confirma justo antes que esta transacción
             if any(path in self.docs for path in tx.created):
                 raise AlreadyExists("create sobre un documento existente")  # al confirmar
             for ref, data in tx.writes:
@@ -563,3 +567,23 @@ def test_save_with_audit_conflict_writes_nothing(
         repo.save_with_audit(advanced, [], expected_version=99)
     assert not isinstance(caught.value, AuditSequenceConflictError)
     assert db.docs == before
+
+
+def test_already_exists_at_commit_is_rechained_and_retried(
+    repo: FirestoreSessionRepository, db: _FakeFirestore
+) -> None:
+    from onboarding_generico.application.pending_audit import PendingAudit
+
+    session = _session()
+    repo.save(session, expected_version=0)
+    rival = _session_chain(session, 1)[0]
+    db.before_commit = lambda: repo.append_audit_event(rival)
+    audit = PendingAudit(repo, ACME, session.session_id)
+    audit.append(EventType.STEP_COMPLETED, actor="x", attributes={})
+    advanced = session.start_step("liveness", persistence.ProviderRef("p", "1"))
+    chain = audit.commit(advanced, expected_version=session.version)
+    assert len(chain) == 2
+    trail = repo.audit_trail(ACME, session.session_id)
+    assert [e.sequence for e in trail] == [0, 1]
+    verify_chain(trail)
+    assert repo.get(ACME, session.session_id) == advanced

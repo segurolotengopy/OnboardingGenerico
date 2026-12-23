@@ -200,7 +200,10 @@ class DynamoDbSessionRepository(SessionRepository):
         try:
             self._table().put_item(**kwargs)
         except Exception as exc:
-            if _error_code(exc) == "ConditionalCheckFailedException":
+            if _error_code(exc) in {
+                "ConditionalCheckFailedException",
+                "TransactionConflictException",
+            }:
                 raise ConcurrencyError("otro escritor avanzó la versión de la sesión") from exc
             raise
         return session
@@ -257,6 +260,11 @@ class DynamoDbSessionRepository(SessionRepository):
         de la posición 0 es un conflicto de versión; la de cualquier otra, una
         secuencia ya ocupada. Sin eventos equivale a `save`.
         """
+        for event in events:
+            if event.tenant_id != session.tenant_id.value:
+                raise TenantIsolationError("el evento no pertenece al inquilino de la sesión")
+            if event.session_id != session.session_id.value:
+                raise ValidationError("el evento pertenece a otra sesión", field="events")
         if not events:
             return self.save(session, expected_version=expected_version)
         if len(events) > MAX_AUDIT_EVENTS_PER_TRANSACTION:
@@ -295,6 +303,9 @@ class DynamoDbSessionRepository(SessionRepository):
                     "otro escritor ya ocupó esa secuencia de auditoría",
                     sequence=events[position - 1].sequence,
                 ) from exc
+            if "TransactionConflict" in reasons:
+                # Otra escritura concurrente tocó un ítem de la transacción: se reintenta.
+                raise ConcurrencyError("otro escritor modificó la sesión a la vez") from exc
             raise
         return session
 

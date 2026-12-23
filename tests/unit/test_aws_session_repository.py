@@ -475,3 +475,41 @@ def test_more_than_99_events_is_a_validation_error(
     assert table.items == {} and low_level.calls == []
     repo.save_with_audit(session, _chain(session.session_id.value, n=99))
     assert len(low_level.calls[0]) == 100
+
+
+def test_transaction_conflict_reason_is_a_concurrency_error(
+    repo: DynamoDbSessionRepository, low_level: _FakeLowLevelClient
+) -> None:
+    session = _session()
+    error = _ClientError("TransactionCanceledException")
+    error.response["CancellationReasons"] = [{"Code": "TransactionConflict"}, {"Code": "None"}]
+
+    def boom(**_kw: Any) -> None:
+        raise error
+
+    low_level.transact_write_items = boom  # type: ignore[method-assign,assignment]
+    with pytest.raises(ConcurrencyError) as caught:
+        repo.save_with_audit(session, _chain(session.session_id.value, n=1), expected_version=0)
+    assert not isinstance(caught.value, AuditSequenceConflictError)
+
+
+def test_transaction_conflict_exception_in_save_is_a_concurrency_error(
+    repo: DynamoDbSessionRepository, table: _FakeTable
+) -> None:
+    def boom(**_kw: Any) -> None:
+        raise _ClientError("TransactionConflictException")
+
+    table.put_item = boom  # type: ignore[method-assign,assignment]
+    with pytest.raises(ConcurrencyError):
+        repo.save(_session(), expected_version=0)
+
+
+def test_save_with_audit_rejects_events_of_another_session_or_tenant_before_calling_aws(
+    repo: DynamoDbSessionRepository, low_level: _FakeLowLevelClient
+) -> None:
+    session = _session()
+    with pytest.raises(ValidationError):
+        repo.save_with_audit(session, _chain("c" * 32, n=1))
+    with pytest.raises(TenantIsolationError):
+        repo.save_with_audit(session, _chain(session.session_id.value, tenant="otro", n=1))
+    assert low_level.calls == []

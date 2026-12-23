@@ -80,6 +80,8 @@ class PurgeResult:
     dry_run: bool
     #: Sesiones que ya eran una marca de purga (o que otra purga cerró a la vez).
     skipped_purged: tuple[str, ...] = ()
+    #: Sesiones que cambiaron durante el barrido y quedaron sin purgar; hay que repetir la purga.
+    failed: tuple[str, ...] = ()
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -91,6 +93,7 @@ class PurgeResult:
             "skipped_blocked": list(self.skipped_blocked),
             "dry_run": self.dry_run,
             "skipped_purged": list(self.skipped_purged),
+            "failed": list(self.failed),
         }
 
 
@@ -126,6 +129,7 @@ class PurgeTenantData:
         purged: list[str] = []
         blocked: list[str] = []
         already_purged: list[str] = []
+        failed: list[str] = []
         objects_deleted = 0
         records_deleted = 0
 
@@ -165,16 +169,20 @@ class PurgeTenantData:
                 audit.commit(session.purge(), expected_version=session.version)
             except ConcurrencyError:
                 current = self._c.sessions.find(tenant_id, session.session_id)
-                if current is None or current.state is not SessionState.PURGED:
-                    raise
-                # Otra purga cerró la misma sesión mientras esta borraba los objetos.
-                already_purged.append(session.session_id.value)
+                if current is not None and current.state is SessionState.PURGED:
+                    # Otra purga cerró la misma sesión mientras esta borraba los objetos.
+                    already_purged.append(session.session_id.value)
+                else:
+                    # Cambió de versión sin quedar purgada: se sigue con las demás y se informa.
+                    _logger.warning("la sesión cambió durante la purga: queda sin purgar")
+                    failed.append(session.session_id.value)
                 continue
             records_deleted += 1
             purged.append(session.session_id.value)
 
         key_shredded = False
-        if command.shred_tenant_key and not command.dry_run:
+        # Destruir la clave con sesiones sin purgar dejaría datos cifrados a medio borrar.
+        if command.shred_tenant_key and not command.dry_run and not failed:
             key_shredded = self._c.keys.shred_tenant_key(tenant_id)
             self._c.key_cache.invalidate_prefix(tenant_cache_prefix(tenant_id.value))
             _logger.warning(
@@ -192,6 +200,7 @@ class PurgeTenantData:
             skipped_blocked=tuple(blocked),
             dry_run=command.dry_run,
             skipped_purged=tuple(already_purged),
+            failed=tuple(failed),
         )
 
     def _candidates(self, tenant_id: TenantId, command: PurgeCommand, now: datetime) -> list[Any]:
