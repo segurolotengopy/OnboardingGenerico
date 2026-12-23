@@ -38,6 +38,8 @@ JWKS_MIN_REFRESH_SECONDS: Final[float] = 30.0
 #: La verificación ocurre dentro de la petición; la descarga no puede colgarla.
 JWKS_TIMEOUT_SECONDS: Final[float] = 3.0
 _JWKS_MAX_BYTES: Final[int] = 64 * 1024
+#: Tamaño mínimo de una clave RSA; una menor se descarta aunque el JWKS la publique.
+MIN_RSA_KEY_BITS: Final[int] = 2048
 #: Tolerancia de reloj para `exp`, `nbf` e `iat`.
 LEEWAY_SECONDS: Final[int] = 30
 #: Tamaño máximo del token; más allá no se decodifica.
@@ -212,11 +214,12 @@ class OidcTokenVerifier(abc.ABC):
     def _refresh(self, jwt: Any, now: float) -> None:
         try:
             document = self._fetch_jwks(self._jwks_url)
-            keys = {
+            loaded = {
                 str(jwk["kid"]): jwt.algorithms.RSAAlgorithm.from_jwk(dict(jwk))
                 for jwk in document["keys"]
                 if jwk.get("kty") == "RSA" and jwk.get("use", "sig") == "sig"
             }
+            keys = {kid: key for kid, key in loaded.items() if key.key_size >= MIN_RSA_KEY_BITS}
         except Exception:
             raise RejectedTokenError("keys_unavailable") from None
         self._keys = keys
@@ -229,6 +232,7 @@ __all__ = [
     "JWKS_TTL_SECONDS",
     "LEEWAY_SECONDS",
     "MAX_TOKEN_LENGTH",
+    "MIN_RSA_KEY_BITS",
     "AuthenticationError",
     "JwksFetcher",
     "OidcTokenVerifier",

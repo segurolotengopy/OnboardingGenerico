@@ -268,3 +268,13 @@ def test_a_rejection_logs_neither_the_token_nor_its_claims(logs: _Capture) -> No
     assert logs.records
     for secret in (token, "audiencia-ajena", "comercio@ejemplo.invalid", SUBJECT):
         assert secret not in logs.text
+
+
+def test_a_weak_rsa_key_is_rejected_even_if_the_jwks_publishes_it() -> None:
+    weak = rsa.generate_private_key(public_exponent=65537, key_size=1024)
+    jwks = _Jwks()
+    jwk = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(weak.public_key()))
+    jwks.keys = [{**jwk, "kid": KID, "alg": "RS256", "use": "sig"}]
+    config = _config()
+    _rejected(_verifier(jwks, config), _token(weak))
+    assert config.asked == []
