@@ -36,6 +36,8 @@ from onboarding_generico.domain.value_objects import (
 from onboarding_generico.errors import (
     AuditSequenceConflictError,
     ConcurrencyError,
+    ObjectNotFoundError,
+    OnboardingError,
     TenantIsolationError,
 )
 
@@ -344,7 +346,9 @@ def test_delete_prefix_cannot_leave_the_tenant(
 ) -> None:
     store, bucket = storage
     assert store.delete_prefix(ACME, "tenants/otro/s1/") == 0
-    assert store.delete_prefix(ACME, "../otro/") == 0
+    for prefix in ("../otro/", "s1/../../otro/", "s1/./", "s1\\..\\otro"):
+        with pytest.raises(TenantIsolationError):
+            store.delete_prefix(ACME, prefix)
     assert ("tenants/otro/s1/selfie", 4) in bucket.objects
     assert bucket.list_calls[0]["prefix"].startswith("tenants/acme/")
 
@@ -478,3 +482,178 @@ def test_a_stale_save_cannot_revive_a_purge_marker(
     with pytest.raises(ConcurrencyError):
         repo.save_with_audit(stale, _session_chain(session, 1), expected_version=session.version)
     assert db.docs == before
+
+
+# ----------------------------------------------------------------------------
+# Dos depósitos
+# ----------------------------------------------------------------------------
+
+
+class _ObjectBlob:
+    def __init__(self, bucket: _ObjectBucket, name: str) -> None:
+        self.bucket = bucket
+        self.name = name
+        self.metadata: dict[str, str] = {}
+        self.custom_time: Any = None
+        self.generation = 0
+        self.size = 0
+
+    def upload_from_string(self, data: bytes, *, content_type: str) -> None:
+        self.bucket.gcs.generation += 1
+        self.bucket.objects[(self.name, self.bucket.gcs.generation)] = data
+
+    def _live(self) -> bytes | None:
+        generations = [g for n, g in self.bucket.objects if n == self.name]
+        return self.bucket.objects[(self.name, max(generations))] if generations else None
+
+    def download_as_bytes(self) -> bytes:
+        data = self._live()
+        if data is None:
+            raise NotFound(self.name)
+        return data
+
+    def generate_signed_url(self, **kwargs: Any) -> str:
+        self.bucket.gcs.signed.append((self.bucket.name, self.name, kwargs))
+        return "https://example.invalid/u"
+
+
+class _ObjectBucket:
+    def __init__(self, gcs: _Gcs, name: str) -> None:
+        self.gcs = gcs
+        self.name = name
+        self.objects: dict[tuple[str, int], bytes] = {}
+        #: Generaciones cuyo borrado falla (p. ej. permiso denegado).
+        self.denied: set[tuple[str, int]] = set()
+
+    def blob(self, name: str) -> _ObjectBlob:
+        return _ObjectBlob(self, name)
+
+    def get_blob(self, name: str) -> _ObjectBlob | None:
+        blob = self.blob(name)
+        data = blob._live()
+        if data is None:
+            return None
+        blob.size = len(data)
+        return blob
+
+    def list_blobs(self, prefix: str, versions: bool) -> list[_ObjectBlob]:
+        assert versions, "el borrado debe ver todas las generaciones"
+        found = []
+        for (name, generation), data in sorted(self.objects.items()):
+            if name.startswith(prefix):
+                blob = self.blob(name)
+                blob.generation, blob.size = generation, len(data)
+                found.append(blob)
+        return found
+
+    def delete_blob(self, name: str, generation: int) -> None:
+        if (name, generation) in self.denied:
+            raise PermissionError(name)
+        if self.objects.pop((name, generation), None) is None:
+            raise NotFound(name)
+
+
+class _Gcs:
+    def __init__(self) -> None:
+        self.generation = 0
+        self.buckets: dict[str, _ObjectBucket] = {}
+        self.signed: list[tuple[str, str, dict[str, Any]]] = []
+
+    def bucket(self, name: str) -> _ObjectBucket:
+        return self.buckets.setdefault(name, _ObjectBucket(self, name))
+
+    def names(self, bucket: str) -> list[str]:
+        return sorted(name for name, _ in self.bucket(bucket).objects)
+
+
+@pytest.fixture()
+def gcs(monkeypatch: pytest.MonkeyPatch) -> _Gcs:
+    fake = _Gcs()
+    monkeypatch.setattr(persistence, "storage_client", lambda project: fake)
+    return fake
+
+
+def _store(**settings: Any) -> GcsObjectStorage:
+    return GcsObjectStorage(Settings(artifact_bucket="docs", biometrics_bucket="bio", **settings))
+
+
+@pytest.mark.parametrize(
+    ("slot", "bucket"),
+    [
+        ("SELFIE", "bio"),
+        ("SELFIE-0123456789abcdef", "bio"),
+        ("LIVENESS_VIDEO", "bio"),
+        ("LIVENESS_REFERENCE-2", "bio"),
+        ("DOC_FRONT", "docs"),
+        ("DOC_BACK-0123456789abcdef", "docs"),
+    ],
+)
+def test_every_operation_uses_the_bucket_of_the_slot(gcs: _Gcs, slot: str, bucket: str) -> None:
+    store = _store()
+    key = f"sessions/s1/{slot}"
+    ref = store.put(ACME, key, b"foto")
+    assert ref.bucket == bucket and gcs.names(bucket) == [f"tenants/acme/{key}"]
+    assert store.get(ACME, ref) == b"foto" and store.exists(ACME, ref)
+    store.seal_upload(ACME, key)
+    assert list(gcs.bucket(bucket).objects.values()) == [b""]
+    assert not store.exists(ACME, ref)
+    other = "docs" if bucket == "bio" else "bio"
+    assert gcs.names(other) == []
+
+
+def test_delete_prefix_walks_both_buckets(gcs: _Gcs) -> None:
+    store = _store()
+    for key in ("sessions/s1/SELFIE", "sessions/s1/DOC_FRONT", "sessions/s2/SELFIE"):
+        store.put(ACME, key, b"x")
+    store.put(OTRO, "sessions/s1/SELFIE", b"x")
+    assert store.delete_prefix(ACME, "sessions/s1/") == 2
+    assert gcs.names("docs") == []
+    assert gcs.names("bio") == [
+        "tenants/acme/sessions/s2/SELFIE",
+        "tenants/otro/sessions/s1/SELFIE",
+    ]
+
+
+def test_delete_prefix_raises_instead_of_returning_a_partial_count(gcs: _Gcs) -> None:
+    store = _store()
+    store.put(ACME, "sessions/s1/SELFIE", b"x")
+    store.put(ACME, "sessions/s1/DOC_FRONT", b"x")
+    gcs.bucket("docs").denied.update(gcs.bucket("docs").objects)
+    with pytest.raises(OnboardingError):
+        store.delete_prefix(ACME, "sessions/s1/")
+    assert gcs.names("bio") == []  # lo demás se intenta igual
+
+
+def test_get_of_a_missing_object(gcs: _Gcs) -> None:
+    store = _store()
+    ref = ObjectRef.build(
+        scheme="gs", bucket="docs", key="tenants/acme/s1/doc", sha256="c" * 64, size_bytes=1
+    )
+    with pytest.raises(ObjectNotFoundError):
+        store.get(ACME, ref)
+    assert not store.exists(ACME, ref)
+
+
+@pytest.mark.parametrize("key", ["tenants/otro/s1/doc", "tenants/acme/../otro/doc"])
+def test_references_outside_the_tenant_are_refused(gcs: _Gcs, key: str) -> None:
+    store = _store()
+    ref = ObjectRef.build(scheme="gs", bucket="docs", key=key, sha256="c" * 64, size_bytes=1)
+    gcs.bucket("docs").objects[(key, 1)] = b"x"
+    with pytest.raises(TenantIsolationError):
+        store.get(ACME, ref)
+    with pytest.raises(TenantIsolationError):
+        store.presign_get(ACME, ref)
+    assert not store.exists(ACME, ref)
+    assert store.delete_many(ACME, [ref]) == 0
+    assert gcs.names("docs") == [key] and gcs.signed == []
+
+
+def test_writes_refuse_dot_segments(gcs: _Gcs) -> None:
+    store = _store()
+    with pytest.raises(TenantIsolationError):
+        store.put(ACME, "../../otro/1", b"x")
+    with pytest.raises(TenantIsolationError):
+        store.presign_put(ACME, "s1/../../otro/1")
+    with pytest.raises(TenantIsolationError):
+        store.seal_upload(ACME, "../otro/1")
+    assert gcs.buckets == {}

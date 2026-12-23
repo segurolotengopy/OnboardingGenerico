@@ -219,7 +219,7 @@ def test_gcp_keeps_only_the_marker_generation(monkeypatch: pytest.MonkeyPatch) -
         delete_blob=lambda name, generation: generations.pop((name, generation)),
     )
     storage = gcp.GcsObjectStorage(Settings())
-    monkeypatch.setattr(type(storage), "_bucket", lambda self: bucket)
+    monkeypatch.setattr(type(storage), "_bucket", lambda self, name: bucket)
 
     storage.seal_upload(TenantId("acme"), KEY)
 
@@ -276,7 +276,7 @@ def test_cloud_adapters_delete_markers_without_counting_them(
         delete_blob=lambda name, generation: removed.append(name),
     )
     store = gcp.GcsObjectStorage(Settings())
-    monkeypatch.setattr(type(store), "_bucket", lambda self: bucket)
+    monkeypatch.setattr(type(store), "_bucket", lambda self, name: bucket)
     assert store.delete_prefix(TenantId("acme"), f"sessions/{SID}/") == 1
     assert removed == [SCOPED, OTHER_KEY]
 
@@ -315,7 +315,7 @@ def test_two_interleaved_gcp_seals_leave_the_key_closed(monkeypatch: pytest.Monk
         delete_blob=lambda name, generation: generations.pop(generation),
     )
     storage = gcp.GcsObjectStorage(Settings())
-    monkeypatch.setattr(type(storage), "_bucket", lambda self: bucket)
+    monkeypatch.setattr(type(storage), "_bucket", lambda self, name: bucket)
     hooks.append(lambda: storage.seal_upload(TenantId("acme"), KEY))
 
     storage.seal_upload(TenantId("acme"), KEY)

@@ -67,7 +67,9 @@ def test_gcp_signs_the_single_write_condition(monkeypatch: pytest.MonkeyPatch) -
 
     blob = SimpleNamespace(generate_signed_url=sign)
     store = gcp.GcsObjectStorage(Settings())
-    monkeypatch.setattr(type(store), "_bucket", lambda self: SimpleNamespace(blob=lambda key: blob))
+    monkeypatch.setattr(
+        type(store), "_bucket", lambda self, name: SimpleNamespace(blob=lambda key: blob)
+    )
     upload = store.presign_put(TENANT, "sessions/s/DOC_FRONT", content_type="image/jpeg")
     assert seen["headers"] == {"x-goog-if-generation-match": "0"}
     assert upload.required_headers == {

@@ -29,13 +29,13 @@ Spanner (el único con change streams reales: orden garantizado y replay de
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Final
 
 from ...config import Settings
 from ...crypto.envelope import escape_component
-from ...domain.enums import Capability, SessionState
+from ...domain.enums import ArtifactSlot, Capability, SessionState
 from ...domain.events import AuditEvent
 from ...domain.session import OnboardingSession
 from ...domain.value_objects import ObjectRef, ProviderRef, SessionId, TenantId, utc_now
@@ -45,6 +45,7 @@ from ...errors import (
     ConfigurationError,
     DecryptionError,
     LockAcquisitionError,
+    OnboardingError,
     TenantIsolationError,
     ValidationError,
 )
@@ -585,8 +586,23 @@ class FirestoreFlowSpecRepository(FlowSpecRepository):
         return tuple(versions)
 
 
+#: Ranuras biométricas (valores de `ArtifactSlot`); el resto va al depósito de documentos.
+_BIOMETRIC_SLOTS: Final[frozenset[str]] = frozenset(
+    {
+        str(ArtifactSlot.SELFIE),
+        str(ArtifactSlot.LIVENESS_VIDEO),
+        str(ArtifactSlot.LIVENESS_REFERENCE),
+    }
+)
+
+
+def _has_dot_segment(key: str) -> bool:
+    """Indica si la clave tiene algún segmento `..` o `.`."""
+    return any(part in {"..", "."} for part in key.replace("\\", "/").split("/"))
+
+
 class GcsObjectStorage(ObjectStorage):
-    """Artefactos en Cloud Storage con prefijo de tenant y CMEK."""
+    """Artefactos en Cloud Storage con prefijo de tenant y CMEK, en dos depósitos."""
 
     __slots__ = ("_settings",)
 
@@ -595,12 +611,48 @@ class GcsObjectStorage(ObjectStorage):
 
     @staticmethod
     def _scoped(tenant_id: TenantId, key: str) -> str:
+        """Prefija con el tenant; una clave con segmentos `..` o `.` se rechaza."""
+        if _has_dot_segment(key):
+            raise TenantIsolationError(
+                "la clave no puede salir del alcance del tenant", tenant_id=tenant_id.value
+            )
         prefix = f"tenants/{tenant_id.value}/"
         cleaned = key.lstrip("/")
         return cleaned if cleaned.startswith(prefix) else prefix + cleaned
 
-    def _bucket(self) -> Any:
-        return storage_client(self._settings.gcp_project).bucket(self._settings.artifact_bucket)
+    @staticmethod
+    def _in_scope(tenant_id: TenantId, key: str) -> bool:
+        """La clave está bajo `tenants/<t>/` y no tiene segmentos `..` ni `.`."""
+        return key.startswith(f"tenants/{tenant_id.value}/") and not _has_dot_segment(key)
+
+    def _require_scope(self, tenant_id: TenantId, key: str) -> None:
+        if not self._in_scope(tenant_id, key):
+            raise TenantIsolationError(
+                "la referencia apunta fuera del alcance del tenant", tenant_id=tenant_id.value
+            )
+
+    def _bucket_for_key(self, key: str) -> str:
+        """Depósito de un objeto según la ranura que dice su clave (misma regla que en AWS).
+
+        Se toma el último segmento, se corta en el primer ``-`` y, si es ``SELFIE``,
+        ``LIVENESS_VIDEO`` o ``LIVENESS_REFERENCE``, va al depósito de biometría; lo demás,
+        al de documentos. Depende solo de la clave: ninguna operación puede divergir.
+        """
+        slot = key.rstrip("/").rsplit("/", 1)[-1].split("-", 1)[0]
+        if slot in _BIOMETRIC_SLOTS:
+            return self._settings.biometrics_bucket_name
+        return self._settings.artifact_bucket
+
+    def _all_buckets(self) -> tuple[str, ...]:
+        """Los depósitos del adaptador, sin repetir (pueden ser el mismo)."""
+        names = (self._settings.artifact_bucket, self._settings.biometrics_bucket_name)
+        return tuple(dict.fromkeys(names))
+
+    def _bucket(self, name: str) -> Any:
+        return storage_client(self._settings.gcp_project).bucket(name)
+
+    def _blob(self, key: str) -> Any:
+        return self._bucket(self._bucket_for_key(key)).blob(key)
 
     def put(
         self,
@@ -614,12 +666,12 @@ class GcsObjectStorage(ObjectStorage):
         import hashlib
 
         scoped = self._scoped(tenant_id, key)
-        blob = self._bucket().blob(scoped)
+        blob = self._blob(scoped)
         blob.metadata = {"tenant-id": tenant_id.value, **dict(metadata or {})}
         blob.upload_from_string(data, content_type=content_type)
         return ObjectRef.build(
             scheme="gs",
-            bucket=self._settings.artifact_bucket,
+            bucket=self._bucket_for_key(scoped),
             key=scoped,
             sha256=hashlib.sha256(data).hexdigest(),
             size_bytes=len(data),
@@ -629,16 +681,15 @@ class GcsObjectStorage(ObjectStorage):
     def get(self, tenant_id: TenantId, ref: ObjectRef) -> bytes:
         import hashlib
 
-        from ...errors import IntegrityError, ObjectNotFoundError, TenantIsolationError
+        from ...errors import IntegrityError, ObjectNotFoundError
 
-        if not ref.key.startswith(f"tenants/{tenant_id.value}/"):
-            raise TenantIsolationError(
-                "la referencia apunta fuera del alcance del tenant", tenant_id=tenant_id.value
-            )
-        blob = self._bucket().blob(ref.key)
-        if not blob.exists():
-            raise ObjectNotFoundError("el objeto no existe", key=ref.key)
-        data: bytes = blob.download_as_bytes()
+        self._require_scope(tenant_id, ref.key)
+        try:
+            data: bytes = self._blob(ref.key).download_as_bytes()
+        except Exception as exc:
+            if not _has_class_name(exc, "NotFound"):
+                raise
+            raise ObjectNotFoundError("el objeto no existe", key=ref.key) from exc
         if hashlib.sha256(data).hexdigest() != ref.sha256:
             raise IntegrityError(
                 "el sha256 del objeto no coincide con el declarado (invariante I6)", key=ref.key
@@ -646,9 +697,9 @@ class GcsObjectStorage(ObjectStorage):
         return data
 
     def exists(self, tenant_id: TenantId, ref: ObjectRef) -> bool:
-        if not ref.key.startswith(f"tenants/{tenant_id.value}/"):
+        if not self._in_scope(tenant_id, ref.key):
             return False
-        blob = self._bucket().get_blob(ref.key)
+        blob = self._bucket(self._bucket_for_key(ref.key)).get_blob(ref.key)
         # Una marca de sellado (vacía) no es un artefacto.
         return blob is not None and blob.size != 0
 
@@ -666,65 +717,59 @@ class GcsObjectStorage(ObjectStorage):
         # Una sola escritura (generación 0: el objeto no existe). Queda firmada.
         precondition = {"x-goog-if-generation-match": "0"}
 
-        url: str = (
-            self._bucket()
-            .blob(self._scoped(tenant_id, key))
-            .generate_signed_url(
-                version="v4",
-                expiration=timedelta(seconds=ttl_seconds),
-                method="PUT",
-                content_type=content_type,
-                headers=dict(precondition),
-            )
+        url: str = self._blob(self._scoped(tenant_id, key)).generate_signed_url(
+            version="v4",
+            expiration=timedelta(seconds=ttl_seconds),
+            method="PUT",
+            content_type=content_type,
+            headers=dict(precondition),
         )
         return PresignedUpload(url, {"Content-Type": content_type, **precondition})
 
     def presign_get(self, tenant_id: TenantId, ref: ObjectRef, *, ttl_seconds: int = 900) -> str:
         from datetime import timedelta
 
-        if not ref.key.startswith(f"tenants/{tenant_id.value}/"):
-            raise TenantIsolationError("el objeto no pertenece al inquilino solicitado")
-        url: str = (
-            self._bucket()
-            .blob(ref.key)
-            .generate_signed_url(
-                version="v4", expiration=timedelta(seconds=ttl_seconds), method="GET"
-            )
+        self._require_scope(tenant_id, ref.key)
+        url: str = self._blob(ref.key).generate_signed_url(
+            version="v4", expiration=timedelta(seconds=ttl_seconds), method="GET"
         )
         return url
 
     def delete_many(self, tenant_id: TenantId, refs: Sequence[ObjectRef]) -> int:
         deleted = 0
-        bucket = self._bucket()
         for ref in refs:
-            if not ref.key.startswith(f"tenants/{tenant_id.value}/"):
+            if not self._in_scope(tenant_id, ref.key):
                 continue
-            blob = bucket.blob(ref.key)
+            blob = self._blob(ref.key)
             if blob.exists():
                 blob.delete()
                 deleted += 1
         return deleted
 
     def delete_prefix(self, tenant_id: TenantId, prefix: str) -> int:
-        """Borra todas las generaciones de cada objeto bajo el prefijo del inquilino.
+        """Borra, en los dos depósitos, todas las generaciones bajo el prefijo del inquilino.
 
-        Devuelve cuántas generaciones se borraron; una ya inexistente no cuenta.
+        Un prefijo con un segmento ``..`` o ``.`` se rechaza; uno vacío equivale a
+        ``tenants/<t>/``. Si queda algún error de borrado lanza `OnboardingError`: no devuelve
+        un conteo parcial. Una generación ya inexistente no cuenta.
         """
-        bucket = self._bucket()
         scoped = self._scoped(tenant_id, prefix)
         tenant_prefix = f"tenants/{tenant_id.value}/"
         deleted = 0
-        for blob in list(bucket.list_blobs(prefix=scoped, versions=True)):
-            if not blob.name.startswith(tenant_prefix):
-                continue  # nunca salir del prefijo del inquilino
-            try:
-                bucket.delete_blob(blob.name, generation=blob.generation)
-            except Exception as exc:
-                if _has_class_name(exc, "NotFound"):
-                    continue
-                raise
-            # Una marca de sellado (vacía) se borra pero no se cuenta.
-            deleted += 0 if getattr(blob, "size", None) == 0 else 1
+        failed = 0
+        for name in self._all_buckets():
+            done, errors = self._purge_generations(
+                self._bucket(name), scoped, lambda candidate: candidate.startswith(tenant_prefix)
+            )
+            deleted += done
+            failed += errors
+        if failed:
+            raise OnboardingError(
+                "no se pudieron borrar todos los objetos del prefijo",
+                tenant_id=tenant_id.value,
+                failed=failed,
+                deleted=deleted,
+            )
         return deleted
 
     def seal_upload(self, tenant_id: TenantId, key: str) -> None:
@@ -735,19 +780,45 @@ class GcsObjectStorage(ObjectStorage):
         Desde que la marca existe, `x-goog-if-generation-match: 0` rechaza cualquier carga del
         cliente (412). `custom_time` permite expirar las marcas con una regla de ciclo de vida.
         """
-        bucket = self._bucket()
         scoped = self._scoped(tenant_id, key)
+        bucket = self._bucket(self._bucket_for_key(scoped))
         marker = bucket.blob(scoped)
         marker.custom_time = utc_now()
         marker.upload_from_string(b"", content_type="application/octet-stream")
-        for blob in list(bucket.list_blobs(prefix=scoped, versions=True)):
-            if blob.name != scoped or getattr(blob, "size", None) == 0:
+        _, failed = self._purge_generations(
+            bucket, scoped, lambda candidate: candidate == scoped, spare_marks=True
+        )
+        if failed:
+            raise OnboardingError(
+                "no se pudo sellar la clave de subida", tenant_id=tenant_id.value, failed=failed
+            )
+
+    @staticmethod
+    def _purge_generations(
+        bucket: Any,
+        prefix: str,
+        keep: Callable[[str], bool],
+        spare_marks: bool = False,
+    ) -> tuple[int, int]:
+        """Borra las generaciones bajo `prefix` cuyo nombre cumpla `keep`.
+
+        Devuelve `(borradas, con_error)`. Las marcas de sellado (vacías) se borran pero no se
+        cuentan; con `spare_marks` no se tocan.
+        """
+        deleted = 0
+        failed = 0
+        for blob in list(bucket.list_blobs(prefix=prefix, versions=True)):
+            mark = getattr(blob, "size", None) == 0
+            if not keep(blob.name) or (spare_marks and mark):
                 continue
             try:
                 bucket.delete_blob(blob.name, generation=blob.generation)
             except Exception as exc:
                 if not _has_class_name(exc, "NotFound"):
-                    raise
+                    failed += 1
+                continue
+            deleted += 0 if mark else 1
+        return deleted, failed
 
 
 def _kms_aad(tenant_id: TenantId, purpose: str) -> bytes:
