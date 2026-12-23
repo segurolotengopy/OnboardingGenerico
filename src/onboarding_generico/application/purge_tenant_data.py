@@ -36,9 +36,9 @@ from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from ..crypto.material_cache import tenant_cache_prefix
-from ..domain.enums import EventType, SessionState
+from ..domain.enums import ArtifactSlot, EventType, SessionState
 from ..domain.retention import RetentionPolicy
-from ..domain.session import UNDECIDED_STATES
+from ..domain.session import UNDECIDED_STATES, OnboardingSession
 from ..domain.value_objects import SessionId, TenantId, utc_now
 from ..errors import (
     ConcurrencyError,
@@ -64,6 +64,20 @@ INCOMPLETE_STATES: tuple[SessionState, ...] = (
 
 #: Código con que se informa un expediente que la retención legal no deja purgar entero.
 RETENTION_ACTIVE_CODE: str = "OG_RETENTION_ACTIVE"
+
+#: Ranuras cuyo contenido es biométrico y se borra aunque el expediente esté bajo retención.
+BIOMETRIC_SLOTS: tuple[ArtifactSlot, ...] = (
+    ArtifactSlot.SELFIE,
+    ArtifactSlot.LIVENESS_VIDEO,
+    ArtifactSlot.LIVENESS_REFERENCE,
+)
+
+#: Ranuras biométricas que el cliente sube y cuyas claves se sellan. Las del documento no se
+#: sellan nunca: sellar borra su contenido.
+_SEALED_BIOMETRIC_SLOTS: tuple[ArtifactSlot, ...] = (
+    ArtifactSlot.SELFIE,
+    ArtifactSlot.LIVENESS_VIDEO,
+)
 
 #: Recurso del mutex distribuido de la purga.
 PURGE_LOCK_RESOURCE: str = "gdpr-purge"
@@ -187,6 +201,25 @@ class PurgeTenantData:
                 # Un comercio no obligado borra todo solo ante un pedido sobre esa sesión.
                 exempt = not policy.regulated and command.session_id is not None
                 if not (expired or exempt):
+                    # Un pedido sobre la sesión borra la biometría; el barrido y la baja solo
+                    # retoman un borrado ya pedido que quedó a medias.
+                    interrupted = (
+                        session.state is SessionState.BLOCKED
+                        and "biometrics_erased_at" not in session.attributes
+                    )
+                    if not command.dry_run and (command.session_id or interrupted):
+                        try:
+                            deleted, complete = self._minimize(
+                                tenant_id, session, command.principal, now, deadline
+                            )
+                        except ConcurrencyError:
+                            _logger.warning("conflicto de escritura al borrar la biometría")
+                            failed.append(session.session_id.value)
+                            continue
+                        objects_deleted += deleted
+                        if not complete:
+                            failed.append(session.session_id.value)
+                            continue
                     retained.append(
                         {
                             "session_id": session.session_id.value,
@@ -307,10 +340,63 @@ class PurgeTenantData:
             if not fresh or command.dry_run or not command.shred_tenant_key:
                 return
 
-    def _seal_uploads(self, tenant_id: TenantId, session: Any) -> bool:
-        """Sella todas las claves entregadas; `False` si alguna quedó sin sellar."""
+    def _minimize(
+        self,
+        tenant_id: TenantId,
+        session: OnboardingSession,
+        actor: str,
+        now: datetime,
+        purgeable_from: datetime | None,
+    ) -> tuple[int, bool]:
+        """Restringe el expediente bajo retención y borra solo su biometría. Repetible.
+
+        Devuelve cuántos objetos se borraron y si el borrado quedó completo. El documento, los
+        datos cifrados y las evidencias no se tocan.
+        """
+        audit = PendingAudit(self._c.sessions, tenant_id, session.session_id)
+        if session.state is not SessionState.BLOCKED:
+            blocked = session.restrict_for_erasure(now)
+            audit.append(
+                EventType.PURGE_REQUESTED,
+                actor=actor,
+                attributes={"previous_state": str(session.state)},
+            )
+            audit.append(
+                EventType.RETENTION_APPLIED,
+                actor=actor,
+                attributes={
+                    "code": RETENTION_ACTIVE_CODE,
+                    "purgeable_from": purgeable_from.isoformat() if purgeable_from else None,
+                },
+            )
+            # Primero el guardado con versión: desde aquí nadie decide ni reabre el expediente.
+            audit.commit(blocked, expected_version=session.version)
+            session = blocked
+        prefix = f"sessions/{session.session_id.value}/"
+        deleted = sum(
+            self._c.storage.delete_prefix(tenant_id, f"{prefix}{slot}") for slot in BIOMETRIC_SLOTS
+        )
+        if not self._seal_uploads(tenant_id, session, _SEALED_BIOMETRIC_SLOTS):
+            return deleted, False
+        if "biometrics_erased_at" not in session.attributes:
+            audit.append(
+                EventType.SESSION_STATE_CHANGED,
+                actor=actor,
+                attributes={
+                    "previous_state": str(session.state),
+                    "state": str(session.state),
+                    "reason": "biometrics_erased",
+                },
+            )
+            audit.commit(session.without_biometrics(now), expected_version=session.version)
+        return deleted, True
+
+    def _seal_uploads(
+        self, tenant_id: TenantId, session: Any, slots: tuple[ArtifactSlot, ...] | None = None
+    ) -> bool:
+        """Sella las claves entregadas (o las de `slots`); `False` si alguna quedó sin sellar."""
         sealed = True
-        for key in session.upload_keys_to_seal():
+        for key in session.upload_keys_to_seal(slots):
             try:
                 self._c.storage.seal_upload(tenant_id, key)
             except Exception as exc:
@@ -359,6 +445,7 @@ class PurgeTenantData:
 
 
 __all__ = [
+    "BIOMETRIC_SLOTS",
     "CLAIMS_SCOPE",
     "INCOMPLETE_STATES",
     "PURGE_LOCK_RESOURCE",

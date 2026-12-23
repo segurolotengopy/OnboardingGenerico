@@ -27,6 +27,7 @@ from onboarding_generico.domain.enums import ArtifactSlot, EventType, SessionSta
 from onboarding_generico.domain.events import AuditChain
 from onboarding_generico.domain.session import UNDECIDED_STATES
 from onboarding_generico.domain.value_objects import SessionId, TenantId
+from onboarding_generico.errors import ConcurrencyError, DomainError, OnboardingError
 from onboarding_generico.ports.repository import CLAIMS_SCOPE
 
 
@@ -259,3 +260,180 @@ def test_an_undecided_session_is_purged_whatever_the_retention(client: _Client) 
     result = _purge(client)
 
     assert result.sessions_purged == (client.session_id,) and result.retained == ()
+
+
+def _keys(client: _Client) -> set[str]:
+    """Nombre final de las claves de la sesión que conservan contenido."""
+    stored = client.c.storage._objects  # type: ignore[attr-defined]
+    return {key.rsplit("/", 1)[1] for key, value in stored.items() if not value.sealed}
+
+
+def _assert_minimized(client: _Client) -> None:
+    session = client.session()
+    assert session.state is SessionState.BLOCKED
+    assert [a.slot for a in session.artifacts] == [ArtifactSlot.DOC_FRONT, ArtifactSlot.DOC_BACK]
+    assert "liveness" not in session.attributes
+    assert "biometrics_erased_at" in session.attributes
+    assert _keys(client) == {"DOC_FRONT", "DOC_BACK"}
+
+
+def test_a_request_within_the_period_erases_biometrics_and_keeps_the_restricted_file(
+    approved: _Client,
+) -> None:
+    before = approved.session()
+    claims = approved.c.idempotency.result_for(approved.tenant, CLAIMS_SCOPE, approved.session_id)
+    assert claims is not None and claims["encrypted"] is not None
+
+    result = _purge(approved)
+
+    assert result.failed == () and result.sessions_purged == ()
+    assert result.objects_deleted == 2
+    assert [r["session_id"] for r in result.retained] == [approved.session_id]
+    assert result.retained[0]["purgeable_from"] is None
+    _assert_minimized(approved)
+    after = approved.session()
+    assert after.evidences == before.evidences
+    assert after.external_ref == before.external_ref
+    assert (
+        approved.c.idempotency.result_for(approved.tenant, CLAIMS_SCOPE, approved.session_id)
+        == claims
+    )
+    trail = approved.c.sessions.audit_trail(approved.tenant, SessionId(approved.session_id))
+    AuditChain(approved.tenant.value, approved.session_id, trail).verify()
+    assert [e.event_type for e in trail[-3:]] == [
+        EventType.PURGE_REQUESTED,
+        EventType.RETENTION_APPLIED,
+        EventType.SESSION_STATE_CHANGED,
+    ]
+    assert trail[-1].attributes["reason"] == "biometrics_erased"
+    assert "subj-1" not in str([dict(e.attributes) for e in trail])
+
+    # No se puede reabrir, y repetir el pedido no escribe nada más.
+    with pytest.raises(DomainError):
+        approved.document("DOC_FRONT")
+    assert _purge(approved).failed == ()
+    assert approved.session() == after
+    assert approved.c.sessions.audit_trail(approved.tenant, SessionId(approved.session_id)) == trail
+
+
+def test_a_dry_run_only_reports_the_retention(approved: _Client) -> None:
+    before = approved.session()
+    objects = approved.c.storage.object_count(approved.tenant)
+
+    result = _purge(approved, dry_run=True)
+
+    assert [r["session_id"] for r in result.retained] == [approved.session_id]
+    assert approved.session() == before
+    assert approved.c.storage.object_count(approved.tenant) == objects
+
+
+def test_the_retention_sweep_does_not_touch_a_file_under_retention(approved: _Client) -> None:
+    _set_attributes(approved, relationship_ended_at=datetime.now(UTC).isoformat())
+    before = approved.session()
+    objects = approved.c.storage.object_count(approved.tenant)
+
+    result = _purge(approved, sweep=True)
+
+    assert result.sessions_purged == () and result.failed == ()
+    assert approved.session() == before
+    assert approved.c.storage.object_count(approved.tenant) == objects
+
+
+class _Cut:
+    """Puerto que falla en la llamada `nth` de `method`, antes o después de hacerla."""
+
+    def __init__(self, real: Any, method: str, nth: int, error: Exception, after: bool) -> None:
+        self._real, self._method, self._nth = real, method, nth
+        self._error, self._after, self._calls = error, after, 0
+
+    def __getattr__(self, name: str) -> Any:
+        original = getattr(self._real, name)
+        if name != self._method:
+            return original
+
+        def call(*args: Any, **kwargs: Any) -> Any:
+            self._calls += 1
+            if self._calls != self._nth:
+                return original(*args, **kwargs)
+            if self._after:
+                original(*args, **kwargs)
+            raise self._error
+
+        return call
+
+
+def _interrupted_purge(client: _Client, port: str, cut: tuple[Any, ...], *, sweep: bool) -> None:
+    real = getattr(client.c, port)
+    object.__setattr__(client.c, port, _Cut(real, *cut))
+    try:
+        result = _purge(client, sweep=sweep)
+    except OnboardingError:
+        pass
+    else:
+        assert result.failed == (client.session_id,) and result.retained == ()
+    finally:
+        object.__setattr__(client.c, port, real)
+
+
+@pytest.mark.parametrize("retry_by_sweep", [False, True])
+@pytest.mark.parametrize(
+    ("port", "method", "nth", "after"),
+    [
+        ("sessions", "save_with_audit", 1, True),
+        ("storage", "delete_prefix", 1, False),
+        ("storage", "delete_prefix", 2, False),
+        ("storage", "seal_upload", 1, False),
+        ("sessions", "save_with_audit", 2, False),
+        ("sessions", "save_with_audit", 2, True),
+    ],
+)
+def test_an_interrupted_erasure_is_finished_later(
+    approved: _Client, port: str, method: str, nth: int, after: bool, retry_by_sweep: bool
+) -> None:
+    error = OnboardingError("caído")
+    _interrupted_purge(approved, port, (method, nth, error, after), sweep=False)
+    assert approved.session().state is SessionState.BLOCKED
+
+    result = _purge(approved, sweep=retry_by_sweep)
+
+    assert result.failed == () and result.sessions_purged == ()
+    _assert_minimized(approved)
+    trail = approved.c.sessions.audit_trail(approved.tenant, SessionId(approved.session_id))
+    AuditChain(approved.tenant.value, approved.session_id, trail).verify()
+
+
+@pytest.mark.parametrize("nth", [1, 2])
+def test_a_version_conflict_during_the_erasure_is_reported_as_failed(
+    approved: _Client, nth: int
+) -> None:
+    error = ConcurrencyError("otro escritor")
+    _interrupted_purge(approved, "sessions", ("save_with_audit", nth, error, False), sweep=False)
+
+    assert _purge(approved).failed == ()
+    _assert_minimized(approved)
+
+
+def test_a_limitation_without_an_erasure_request_is_left_alone(approved: _Client) -> None:
+    session = approved.session()
+    approved.c.sessions.save(session.block(), expected_version=session.version)
+    before = approved.session()
+
+    for sweep in (False, True):
+        result = _purge(approved, sweep=sweep)
+        assert result.skipped_blocked == (approved.session_id,) and result.retained == ()
+    assert approved.session() == before
+
+
+def test_an_expired_restricted_file_is_purged_by_the_sweep(
+    approved: _Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _purge(approved)
+    ended = approved.session().created_at
+    _set_attributes(approved, relationship_ended_at=ended.isoformat())
+    _clock(monkeypatch, ended.replace(year=ended.year + 10))
+
+    result = _purge(approved, sweep=True)
+
+    assert result.sessions_purged == (approved.session_id,) and result.retained == ()
+    assert approved.session().state is SessionState.PURGED
+    assert approved.c.storage.object_count(approved.tenant) == 0
