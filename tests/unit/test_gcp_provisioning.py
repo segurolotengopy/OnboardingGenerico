@@ -1,0 +1,550 @@
+"""Adaptador de Google del plano de control: idas y vueltas, atomicidad, cadena y catálogo."""
+
+from __future__ import annotations
+
+import copy
+import json
+import random
+from dataclasses import replace
+from typing import Any
+
+import pytest
+from gcp_provisioning_fake import CutError, ProvisioningFirestore
+from provisioning_support import PROVIDERS, spec_document
+
+from onboarding_generico.adapters.gcp import persistence, provisioning, tenant_config
+from onboarding_generico.adapters.gcp.identity import GoogleTokenVerifier
+from onboarding_generico.application.provision_tenant import (
+    ApplyProvisioningPlan,
+    OnboardingCommand,
+    PlanGlobalPublication,
+    PlanTenantOnboarding,
+    ProviderRequest,
+    ProvisioningPlan,
+)
+from onboarding_generico.application.provisioning_impact import compare
+from onboarding_generico.composer.spec import FlowSpec
+from onboarding_generico.composer.spec_loading import load_published_specs
+from onboarding_generico.config import Settings
+from onboarding_generico.domain.enums import Capability
+from onboarding_generico.domain.value_objects import TenantId
+from onboarding_generico.errors import (
+    ConcurrencyError,
+    DomainError,
+    IntegrityError,
+    SpecValidationError,
+    TenantIsolationError,
+    ValidationError,
+)
+from onboarding_generico.ports.provisioning import (
+    CoverageChange,
+    GrantChange,
+    ProvisioningChangeSet,
+    TenantConfigChange,
+)
+
+SETTINGS = Settings(cloud_provider="gcp", gcp_project="proj")
+TENANTS = ("acme", "globex", "initech")
+ACME = TenantId("acme")
+
+
+def _bind_client(db: ProvisioningFirestore, client: str, tenant: str) -> None:
+    """El documento que escribe Terraform para el mapa `sub`→inquilino."""
+    db.docs[f"platform_config/google:clients:{client}:tenant_id"] = {"value": tenant}
+
+
+def _install(monkeypatch: pytest.MonkeyPatch) -> ProvisioningFirestore:
+    fake = ProvisioningFirestore()
+    for module in (persistence, provisioning, tenant_config):
+        monkeypatch.setattr(module, "firestore_client", lambda *args: fake)
+    monkeypatch.setattr(
+        provisioning, "firestore_transactional", lambda fn: lambda tx: fake.run(fn, tx)
+    )
+    for tenant in TENANTS:
+        _bind_client(fake, f"{tenant}-req", tenant)
+        _bind_client(fake, f"{tenant}-rev", tenant)
+    return fake
+
+
+@pytest.fixture()
+def db(monkeypatch: pytest.MonkeyPatch) -> ProvisioningFirestore:
+    return _install(monkeypatch)
+
+
+def _repository() -> provisioning.FirestoreProvisioningRepository:
+    return provisioning.FirestoreProvisioningRepository(SETTINGS)
+
+
+def _providers(
+    countries: tuple[str, ...] = ("*",),
+    document_types: tuple[str, ...] = ("*",),
+    providers: dict[Capability, str] = PROVIDERS,
+    version: str = "1.0.0",
+) -> tuple[ProviderRequest, ...]:
+    return tuple(
+        ProviderRequest(c, p, version, countries, document_types) for c, p in providers.items()
+    )
+
+
+def _command(tenant: str = "acme", **overrides: Any) -> OnboardingCommand:
+    values: dict[str, Any] = {
+        "tenant_id": tenant,
+        "requester_client": f"{tenant}-req",
+        "reviewer_client": f"{tenant}-rev",
+        "providers": _providers(),
+        "spec_document": spec_document(name=f"Flow-{tenant}"),
+    }
+    return OnboardingCommand(**{**values, **overrides})
+
+
+def _apply(plan: ProvisioningPlan, acknowledge: str | None = None) -> int:
+    return ApplyProvisioningPlan(_repository()).execute(
+        plan, confirmed_hash=plan.plan_hash, actor="op", acknowledge_chain_break=acknowledge
+    )
+
+
+def _plan(tenant: str = "acme", **overrides: Any) -> ProvisioningPlan:
+    plan = PlanTenantOnboarding(_repository()).execute(_command(tenant, **overrides))
+    assert plan.accepted, plan.blockers
+    return plan
+
+
+def _onboard(tenant: str = "acme", **overrides: Any) -> ProvisioningPlan:
+    plan = _plan(tenant, **overrides)
+    _apply(plan)
+    return plan
+
+
+def _publish(document: dict[str, Any]) -> None:
+    plan = PlanGlobalPublication(_repository()).execute(document)
+    assert plan.accepted, plan.blockers
+    _apply(plan)
+
+
+# -- Idas y vueltas con los lectores reales --------------------------------------
+
+
+def test_config_and_grants_are_read_back_by_the_runtime(db: ProvisioningFirestore) -> None:
+    _onboard(config={"jurisdiction": "BO", "thresholds": {"liveness_min": 0.5}})
+    config = tenant_config.FirestoreConfigProvider(SETTINGS)
+    assert config.is_tenant_active(ACME)
+    assert config.get_tenant_config(ACME)["jurisdiction"] == "BO"
+    assert config.get_thresholds(ACME)["liveness_min"] == 0.5
+    authorization = tenant_config.FirestoreAuthorizationProvider(SETTINGS)
+    assert authorization.authorize("acme-req", ACME, "session:create")
+    assert not authorization.authorize("acme-req", ACME, "review:resolve")
+    assert authorization.authorize("acme-rev", ACME, "review:resolve")
+    assert authorization.authorize("svc-gdpr", ACME, "tenant:purge")
+    assert db.docs["platform_tenants/acme"] == {"tenant_id": "acme"}
+
+
+def test_the_catalog_and_the_bindings_are_read_back_by_the_runtime(
+    db: ProvisioningFirestore,
+) -> None:
+    _onboard(providers=_providers(("BO", "MX")))
+    registry = persistence.FirestoreCapabilityRegistry(SETTINGS)
+    assert set(registry.tenant_capabilities(ACME)) == set(PROVIDERS)
+    for capability, provider in PROVIDERS.items():
+        (resolved,) = registry.resolve_provider(
+            ACME, capability, country="BO", document_type="PASSPORT"
+        )
+        assert (resolved.provider_id, resolved.version) == (provider, "1.0.0")
+        assert registry.is_active(capability, provider)
+        assert not registry.resolve_provider(
+            ACME, capability, country="PY", document_type="PASSPORT"
+        )
+
+
+def test_published_specs_are_read_back_by_the_runtime(db: ProvisioningFirestore) -> None:
+    document = spec_document(name="Flow-acme")
+    _onboard(spec_document=document)
+    specs = persistence.FirestoreFlowSpecRepository(SETTINGS)
+    (entry,) = tuple(specs.published())
+    assert specs.get_version(entry.key, entry.version) == entry.load()
+    assert specs.list_versions(entry.key) == ("1.0.0",)
+    assert FlowSpec.parse(entry.load()).tenant == "acme"
+    resolved = load_published_specs(specs.published()).resolve(
+        tenant_id="acme", country="BO", document_type="PASSPORT"
+    )
+    assert resolved.spec.name == "Flow-acme"
+
+
+def test_the_client_map_and_the_grants_use_the_same_subject(db: ProvisioningFirestore) -> None:
+    _bind_client(db, "117000000000000000001", "acme")
+    _onboard(requester_client="117000000000000000001")
+    verifier = GoogleTokenVerifier(
+        issuer="https://accounts.google.com",
+        audience="aud",
+        jwks_uri="https://www.googleapis.com/oauth2/v3/certs",
+        config=tenant_config.FirestoreConfigProvider(SETTINGS),
+    )
+    identity = verifier._identity(
+        {"aud": "aud", "exp": 60, "iat": 0, "sub": "117000000000000000001"}
+    )
+    assert identity.tenant_id == ACME
+    assert tenant_config.FirestoreAuthorizationProvider(SETTINGS).authorize(
+        identity.principal, identity.tenant_id, "session:create"
+    )
+    assert _repository().snapshot().client_tenants["117000000000000000001"] == "acme"
+
+
+# -- Planificar, aplicar, repetir ------------------------------------------------
+
+
+def test_simulating_writes_nothing(db: ProvisioningFirestore) -> None:
+    before = copy.deepcopy(db.docs)
+    PlanTenantOnboarding(_repository()).execute(_command())
+    PlanGlobalPublication(_repository()).execute(spec_document())
+    assert db.docs == before
+    assert not db.commits
+
+
+def test_a_different_hash_writes_nothing(db: ProvisioningFirestore) -> None:
+    plan = _plan()
+    with pytest.raises(ConcurrencyError):
+        ApplyProvisioningPlan(_repository()).execute(plan, confirmed_hash="0" * 64, actor="op")
+    assert not db.commits
+
+
+def test_a_new_onboarding_a_repeated_one_and_one_with_changes(db: ProvisioningFirestore) -> None:
+    _onboard()
+    assert len(db.commits) == 1  # todo en una sola transacción
+    assert not _onboard().changes
+    assert len(db.commits) == 1
+    _onboard(config={"thresholds": {"liveness_min": 0.5}}, overwrite=True)
+    record = db.docs["platform_provisioning_changes/0000000002"]
+    (entry,) = [e for e in json.loads(record["changes"]) if e["type"] == "TenantConfigChange"]
+    assert entry["before"]["thresholds"]["liveness_min"] == 0.90
+    assert entry["after"]["thresholds"]["liveness_min"] == 0.5
+    assert record["previous_hash"] == db.docs[_FIRST]["change_hash"]
+    assert _repository().verify_history().problems == ()
+
+
+def test_revoke_unlisted_denies_the_old_client(db: ProvisioningFirestore) -> None:
+    _onboard()
+    _bind_client(db, "acme-req2", "acme")
+    _onboard(requester_client="acme-req2", revoke_unlisted=True)
+    authorization = tenant_config.FirestoreAuthorizationProvider(SETTINGS)
+    assert authorization.authorize("acme-req2", ACME, "session:create")
+    assert not authorization.authorize("acme-req", ACME, "session:create")
+    assert not _onboard(requester_client="acme-req2", revoke_unlisted=True).changes
+
+
+def test_two_simultaneous_onboardings_the_second_must_simulate_again(
+    db: ProvisioningFirestore,
+) -> None:
+    first, second = _plan("acme"), _plan("globex")
+    _apply(first)
+    before = copy.deepcopy(db.docs)
+    with pytest.raises(ConcurrencyError):
+        _apply(second)
+    assert db.docs == before
+    _onboard("globex")
+
+
+def test_a_concurrent_commit_during_the_transaction_loses_without_partial_writes(
+    db: ProvisioningFirestore,
+) -> None:
+    first, second = _plan("acme"), _plan("globex")
+    db.before_commit = lambda: _apply(first)
+    with pytest.raises(ConcurrencyError):
+        _apply(second)
+    assert "platform_tenants/globex" not in db.docs
+    assert not [path for path in db.docs if path.startswith("tenants/globex/")]
+    assert _repository().snapshot().revision == 1
+    assert _repository().verify_history().problems == ()
+
+
+def test_persistent_contention_is_a_concurrency_error(db: ProvisioningFirestore) -> None:
+    plan = _plan()
+    db.always_abort = True
+    with pytest.raises(ConcurrencyError):
+        _apply(plan)
+
+
+def test_a_value_changed_outside_the_operation_is_not_overwritten(
+    db: ProvisioningFirestore,
+) -> None:
+    _onboard()
+    repository = _repository()
+    config = repository.snapshot().tenants["acme"].config
+    assert config is not None
+    stale = TenantConfigChange("acme", {**config, "tier": "regulado"}, dict(config))
+    before = copy.deepcopy(db.docs)
+    with pytest.raises(ConcurrencyError):
+        repository.apply(ProvisioningChangeSet("op", "h", (stale,)), expected_revision=1)
+    assert db.docs == before
+
+
+def test_a_change_that_does_not_fit_is_rejected_before_writing(
+    db: ProvisioningFirestore,
+) -> None:
+    changes = tuple(GrantChange("acme", f"p{i}", None, ("session:read",)) for i in range(499))
+    with pytest.raises(ValidationError):
+        _repository().apply(ProvisioningChangeSet("op", "h", changes), expected_revision=0)
+    assert not db.commits
+
+
+def test_a_document_of_another_tenant_stops_the_snapshot(db: ProvisioningFirestore) -> None:
+    _onboard()
+    db.docs["tenants/acme/meta/config"]["tenant_id"] = "globex"
+    with pytest.raises(TenantIsolationError):
+        _repository().snapshot()
+
+
+# -- Cortes ----------------------------------------------------------------------
+
+
+def test_a_cut_before_the_commit_leaves_nothing_and_can_be_resumed(
+    db: ProvisioningFirestore,
+) -> None:
+    plan = _plan()
+    before = copy.deepcopy(db.docs)
+    db.cut_before_commit = True
+    with pytest.raises(CutError):
+        _apply(plan)
+    assert db.docs == before
+    db.cut_before_commit = False
+    assert _onboard().plan_hash == plan.plan_hash
+    assert tenant_config.FirestoreConfigProvider(SETTINGS).is_tenant_active(ACME)
+
+
+def test_a_lost_response_after_the_commit_shows_nothing_left(db: ProvisioningFirestore) -> None:
+    plan = _plan()
+    db.cut_after_commit = True
+    with pytest.raises(CutError):
+        _apply(plan)
+    db.cut_after_commit = False
+    assert not _onboard().changes
+    assert _repository().verify_history().problems == ()
+
+
+def test_no_accepted_plan_worsens_another_tenant(monkeypatch: pytest.MonkeyPatch) -> None:
+    accepted = 0
+    for seed in range(20):
+        rng = random.Random(seed)  # noqa: S311 - semilla fija, no es criptografía
+        _install(monkeypatch)
+        for _ in range(8):
+            tenant = rng.choice(TENANTS)
+            countries = tuple(rng.sample(("BO", "MX", "PY", "*"), rng.choice((1, 2))))
+            pool = {c: p for c, p in PROVIDERS.items() if rng.random() < 0.9}
+            before = _repository().snapshot()
+            plan = PlanTenantOnboarding(_repository()).execute(
+                _command(tenant, providers=_providers(countries, providers=pool), overwrite=True)
+            )
+            if not plan.accepted:
+                continue
+            accepted += 1
+            _apply(plan)
+            after = _repository().snapshot()
+            assert not [
+                i for i in compare(before, after) if i.blocking and i.tenant_id != tenant
+            ], seed
+    assert accepted > 20
+
+
+# -- Catálogo: nunca conceder de más ---------------------------------------------
+
+
+def _rejected(plan: ProvisioningPlan, db: ProvisioningFirestore) -> None:
+    before = copy.deepcopy(db.docs)
+    with pytest.raises(ValidationError, match="sin conceder de más"):
+        _apply(plan)
+    assert db.docs == before
+
+
+def test_rows_that_would_grant_more_are_rejected(db: ProvisioningFirestore) -> None:
+    _onboard(providers=_providers(("BO",), ("PASSPORT",)), spec_document=None)
+    plan = _plan("globex", providers=_providers(("MX",), ("NATIONAL_ID",)), spec_document=None)
+    _rejected(plan, db)
+
+
+def test_two_versions_of_a_provider_are_rejected(db: ProvisioningFirestore) -> None:
+    _onboard(providers=_providers(("BO",)), spec_document=None)
+    plan = _plan("globex", providers=_providers(("MX",), version="2.0.0"), spec_document=None)
+    _rejected(plan, db)
+
+
+def test_reactivating_only_part_of_a_provider_is_rejected(db: ProvisioningFirestore) -> None:
+    _onboard(providers=_providers(("BO", "MX")), spec_document=None)
+    for path, data in db.docs.items():
+        if path.startswith("catalog/"):
+            data["active"] = False
+    partial = _plan(providers=_providers(("BO",)), spec_document=None, reactivate_provider=True)
+    _rejected(partial, db)
+    _onboard(providers=_providers(("BO", "MX")), spec_document=None, reactivate_provider=True)
+    assert persistence.FirestoreCapabilityRegistry(SETTINGS).is_active(
+        Capability.OCR_DOCUMENT, "textract_ocr"
+    )
+
+
+def test_a_row_already_covered_by_a_wildcard_is_accepted(db: ProvisioningFirestore) -> None:
+    _onboard(spec_document=None)
+    narrow = _providers(("BO",), ("PASSPORT",))
+    _onboard("globex", providers=narrow, spec_document=None)
+    assert not _onboard("globex", providers=narrow, spec_document=None).changes
+
+
+def test_the_metadata_of_a_catalog_document_is_kept(db: ProvisioningFirestore) -> None:
+    _onboard(providers=_providers(("BO",)), spec_document=None)
+    path = "catalog/ocr.document.v1/providers/textract_ocr"
+    db.docs[path]["metadata"] = {"note": "x"}
+    _onboard("globex", providers=_providers(("MX",)), spec_document=None)
+    assert db.docs[path]["metadata"] == {"note": "x"}
+    assert db.docs[path]["countries"] == ["BO", "MX"]
+
+
+# -- Cadena de cambios -----------------------------------------------------------
+
+_FIRST = "platform_provisioning_changes/0000000001"
+_HEAD = "platform_provisioning/revision"
+
+
+def _tamper(db: ProvisioningFirestore, how: str) -> None:
+    last = max(p for p in db.docs if p.startswith("platform_provisioning_changes/"))
+    if how == "last":
+        db.docs[last]["declared_actor"] = "otro"
+    elif how == "deleted":
+        del db.docs[last]
+    elif how == "occupied":
+        following = db.docs[_HEAD]["revision"] + 1
+        db.docs[f"platform_provisioning_changes/{following:010d}"] = dict(db.docs[last])
+    elif how == "appended":
+        db.docs["platform_provisioning_changes/9999999999"] = dict(db.docs[last])
+    elif how == "head":
+        db.docs[_HEAD]["change_hash"] = "0" * 64
+    else:
+        db.docs[_FIRST]["declared_actor"] = "otro"
+
+
+@pytest.mark.parametrize("how", ["last", "deleted", "occupied", "head"])
+def test_a_broken_last_record_stops_the_next_change(db: ProvisioningFirestore, how: str) -> None:
+    _onboard("acme")
+    _onboard("globex")
+    _tamper(db, how)
+    before = copy.deepcopy(db.docs)
+    with pytest.raises(IntegrityError):
+        _apply(_plan("initech"))
+    assert db.docs == before
+    assert _repository().verify_history().problems
+
+
+@pytest.mark.parametrize("how", ["last", "deleted", "occupied", "head"])
+def test_an_acknowledged_break_is_written_and_the_chain_goes_on(
+    db: ProvisioningFirestore, how: str
+) -> None:
+    _onboard("acme")
+    _onboard("globex")
+    _tamper(db, how)
+    revision = _apply(_plan("initech"), "restauración desde copia")
+    record = db.docs[f"platform_provisioning_changes/{revision:010d}"]
+    broken = json.loads(record["chain_break"])
+    assert broken["reason"] == "restauración desde copia"
+    assert {"expected_hash", "found_hash"} <= set(broken)
+    report = _repository().verify_history()
+    assert report.acknowledged == (f"CHANGE#{revision:010d}: restauración desde copia",)
+    _onboard("initech", config={"thresholds": {"liveness_min": 0.5}}, overwrite=True)
+
+
+def test_an_old_tampered_record_or_a_foreign_one_is_found_by_the_full_verification(
+    db: ProvisioningFirestore,
+) -> None:
+    _onboard("acme")
+    _onboard("globex")
+    _tamper(db, "first")
+    _tamper(db, "appended")
+    _apply(_plan("initech"))
+    problems = _repository().verify_history().problems
+    assert any(p.startswith("CHANGE#0000000001") for p in problems)
+    assert any("no encadena" in p for p in problems)
+
+
+def test_a_break_is_only_acknowledged_when_there_is_one(db: ProvisioningFirestore) -> None:
+    _onboard()
+    before = copy.deepcopy(db.docs)
+    with pytest.raises(ValidationError):
+        _apply(_plan("globex"), "motivo")
+    assert db.docs == before
+
+
+# -- Destino, nombres y Bolivia --------------------------------------------------
+
+
+def test_the_destination_distinguishes_project_database_and_name(
+    db: ProvisioningFirestore,
+) -> None:
+    def destination(settings: Settings) -> str:
+        return provisioning.FirestoreProvisioningRepository(settings).snapshot().destination
+
+    assert destination(SETTINGS) == "gcp:proj:(default)"
+    named = replace(SETTINGS, firestore_database="og", destination_name="cliente-a")
+    assert destination(named) == "gcp:proj:og:cliente-a"
+
+
+@pytest.mark.parametrize("name", ["Foo/Bar", "salto\n", " Flujo", "", "x" * 129])
+def test_an_invalid_spec_name_writes_nothing(db: ProvisioningFirestore, name: str) -> None:
+    with pytest.raises(SpecValidationError):
+        PlanTenantOnboarding(_repository()).execute(
+            _command(spec_document=spec_document(name=name))
+        )
+    assert not db.commits
+
+
+def test_a_global_publication_shows_the_change_for_another_tenant(
+    db: ProvisioningFirestore,
+) -> None:
+    _publish(spec_document(countries=("*",)))
+    _onboard("acme", spec_document=None)
+    plan = PlanGlobalPublication(_repository()).execute(
+        spec_document(countries=("*",), version="1.1.0")
+    )
+    assert plan.accepted, plan.blockers
+    changed = [i for i in plan.impacts if i.tenant_id == "acme"]
+    assert changed
+    assert all((i.before.spec_version, i.after.spec_version) == ("1.0.0", "1.1.0") for i in changed)
+    _apply(plan)
+    specs = persistence.FirestoreFlowSpecRepository(SETTINGS)
+    assert specs.list_versions("GLOBAL:Standard-eKYC-Latam") == ("1.0.0", "1.1.0")
+
+
+def _delegating_acme() -> None:
+    _publish(spec_document(countries=("*",)))
+    _onboard(
+        config={"decision_issuer": "MIDDLEWARE"},
+        providers=_providers(("MX",)),
+        spec_document=None,
+    )
+
+
+def _bolivia_command(**config: Any) -> OnboardingCommand:
+    return _command(
+        config=config, providers=_providers(("BO",)), spec_document=None, overwrite=True
+    )
+
+
+def test_a_delegating_tenant_is_rejected_in_bolivia(db: ProvisioningFirestore) -> None:
+    _delegating_acme()
+    plan = PlanTenantOnboarding(_repository()).execute(_bolivia_command())
+    assert any(reason.startswith("Bolivia") for reason in plan.blockers)
+    before = copy.deepcopy(db.docs)
+    with pytest.raises(DomainError):
+        _apply(plan)
+    assert db.docs == before
+
+
+def test_a_partial_state_is_not_consolidated_by_the_next_request(
+    db: ProvisioningFirestore,
+) -> None:
+    """Una transacción no deja este estado; aquí se arma aplicando solo el catálogo."""
+    _delegating_acme()
+    repository = _repository()
+    plan = PlanTenantOnboarding(repository).execute(
+        _bolivia_command(decision_issuer="SIGNALS_ONLY")
+    )
+    assert any("se corta" in reason for reason in plan.blockers)
+    coverage = tuple(c for c in plan.changes if isinstance(c, CoverageChange))
+    repository.apply(
+        ProvisioningChangeSet("op", plan.plan_hash, coverage), expected_revision=plan.revision
+    )
+    again = PlanTenantOnboarding(repository).execute(_bolivia_command())
+    assert any(reason.startswith("Bolivia") for reason in again.blockers)
