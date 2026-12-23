@@ -1,9 +1,9 @@
 """Cableado de Google: el contenedor real sobre dobles de Firestore, GCS, KMS y Pub/Sub.
 
-El OCR, la extracción, la MRZ, la alineación y la detección de falsificación se sustituyen por
-los adaptadores en memoria: los de Google llegan con el tramo de IA y los locales necesitan
-OpenCV y modelos. Google opera «solo documento», así que el flujo no tiene prueba de vida ni
-selfie.
+El OCR, la MRZ y el modelo de lenguaje son los adaptadores reales de Google, sobre dobles de los
+clientes de Document AI y de Vertex. La alineación y la detección de falsificación van en memoria:
+necesitan OpenCV y modelos. Google opera «solo documento», así que el flujo que se completa no
+tiene prueba de vida ni selfie.
 """
 
 from __future__ import annotations
@@ -28,9 +28,11 @@ from cryptography.hazmat.primitives.asymmetric import rsa  # noqa: E402
 from gcp_field_crypto_fake import RING, FakeKms, State  # noqa: E402
 from gcp_firestore_fake import FakeFirestore  # noqa: E402
 from gcp_firestore_review_fake import ReviewFirestore  # noqa: E402
+from test_gcp_ai import _document, _FakeAnthropic, _FakeDocumentAi, _tool  # noqa: E402
 from test_gcp_persistence import _Gcs  # noqa: E402
 
 from onboarding_generico.adapters.gcp import (  # noqa: E402
+    ai,
     field_crypto,
     human_review,
     orchestration,
@@ -41,14 +43,11 @@ from onboarding_generico.adapters.gcp.identity import GoogleTokenVerifier  # noq
 from onboarding_generico.adapters.inmemory import (  # noqa: E402
     InMemoryDocumentAlignment,
     InMemoryForgeryDetection,
-    InMemoryLlm,
-    InMemoryMrzReader,
-    InMemoryOcrProvider,
 )
 from onboarding_generico.application import purge_tenant_data  # noqa: E402
 from onboarding_generico.config import load_settings  # noqa: E402
 from onboarding_generico.container import Container, build_container  # noqa: E402
-from onboarding_generico.domain.enums import Capability, SessionState  # noqa: E402
+from onboarding_generico.domain.enums import Capability, EvidenceKind, SessionState  # noqa: E402
 from onboarding_generico.domain.tenancy import REQUESTER_ACTIONS  # noqa: E402
 from onboarding_generico.domain.value_objects import (  # noqa: E402
     ObjectRef,
@@ -57,7 +56,9 @@ from onboarding_generico.domain.value_objects import (  # noqa: E402
     TenantId,
     utc_now,
 )
+from onboarding_generico.errors import MissingDependencyError  # noqa: E402
 from onboarding_generico.handlers.gcp import entrypoints as gcp  # noqa: E402
+from onboarding_generico.handlers.gcp import jobs  # noqa: E402
 
 ACME = TenantId("acme")
 GLOBEX = TenantId("globex")
@@ -79,6 +80,19 @@ CLAIMS = {
     "nationality": "UTO",
     "sex": "F",
 }
+#: Lo que el OCR lee del anverso: los datos impresos y la MRZ. Todo es inventado.
+OCR_LINES = (
+    "NOMBRES ANNA MARIA",
+    "APELLIDOS ERIKSSON",
+    "N D23145890",
+    "NACIMIENTO 12.08.1974",
+    "VENCE 15.04.2012",
+    "SEXO F",
+    "EMISOR UTO",
+    "NACIONALIDAD UTO",
+    *MRZ.split("\n"),
+)
+IMAGE = b"\xff\xd8\xff" + b"imagen-frontal"
 ENV = {
     "OG_CLOUD_PROVIDER": "gcp",
     "OG_GCP_PROJECT": "p",
@@ -93,6 +107,8 @@ ENV = {
     "OG_OIDC_AUDIENCE": AUDIENCE,
     "OG_TENANT_IDS": "acme",
     "OG_DEDICATED_KEY_TENANTS": "globex",
+    "OG_DOCUMENTAI_PROCESSOR_ID": "proc-1",
+    "OG_VERTEX_MODEL_ID": "modelo-de-prueba",
 }
 
 
@@ -114,6 +130,8 @@ class _Cloud:
         self.gcs = _Gcs()
         self.kms = FakeKms(ACME.value, GLOBEX.value)
         self.publisher = _Publisher()
+        self.documentai = _FakeDocumentAi(_document([(line, []) for line in OCR_LINES]))
+        self.vertex = _FakeAnthropic(_tool(CLAIMS))
 
 
 @pytest.fixture()
@@ -130,6 +148,8 @@ def cloud(monkeypatch: pytest.MonkeyPatch) -> Iterator[_Cloud]:
     monkeypatch.setattr(persistence, "signing_access_token", lambda: "token-de-prueba")
     monkeypatch.setattr(field_crypto, "kms_client", lambda: fake.kms)
     monkeypatch.setattr(orchestration, "publisher_client", lambda: fake.publisher)
+    monkeypatch.setattr(ai, "documentai_client", lambda location: fake.documentai)
+    monkeypatch.setattr(ai, "require", lambda module, package: fake.vertex)
     for name, value in ENV.items():
         monkeypatch.setenv(name, value)
     yield fake
@@ -153,7 +173,7 @@ def _document_only(spec: Mapping[str, Any]) -> dict[str, Any]:
     return document
 
 
-def _seed(flow_spec: Mapping[str, Any]) -> None:
+def _seed(flow_spec: Mapping[str, Any], *, document_only: bool = True) -> None:
     """Lo que escribiría el alta de inquilinos, con los propios adaptadores de Google."""
     settings = load_settings()
     config = tenant_config.FirestoreConfigProvider(settings)
@@ -177,6 +197,8 @@ def _seed(flow_spec: Mapping[str, Any]) -> None:
         (Capability.MRZ_PARSE, "local_mrz"),
         (Capability.EXTRACTION_SEMANTIC, "claude_primary"),
         (Capability.VALIDATION_CROSSFIELD, "internal_crossfield"),
+        (Capability.BIOMETRICS_LIVENESS, "saas_liveness"),
+        (Capability.BIOMETRICS_FACEMATCH, "insightface_match"),
     ):
         capabilities.register_provider(
             capability,
@@ -185,7 +207,9 @@ def _seed(flow_spec: Mapping[str, Any]) -> None:
             document_types=["*"],
         )
         capabilities.bind_tenant(ACME, capability, primary=provider)
-    persistence.FirestoreFlowSpecRepository(settings).publish(_document_only(flow_spec))
+    persistence.FirestoreFlowSpecRepository(settings).publish(
+        _document_only(flow_spec) if document_only else dict(flow_spec)
+    )
     for subject in (REQUESTER, REVIEWER):
         document_id = tenant_config.platform_document_id(f"google/clients/{subject}/tenant_id")
         settings_db = persistence.firestore_client(settings.gcp_project, "(default)")
@@ -195,9 +219,6 @@ def _seed(flow_spec: Mapping[str, Any]) -> None:
 def _with_local_providers(container: Container) -> Container:
     return replace(
         container,
-        ocr=InMemoryOcrProvider(),
-        mrz=InMemoryMrzReader(),
-        llm=InMemoryLlm(),
         alignment=InMemoryDocumentAlignment(),
         forgery=InMemoryForgeryDetection(),
     )
@@ -273,12 +294,16 @@ def test_the_container_is_wired_with_the_google_adapters(
         "human_review": "FirestoreHumanReview",
         "events": "PubSubBus",
         "mrz": "LocalMrzReader",
+        "ocr": "DocumentAiOcr",
+        "llm": "ClaudeOnVertexLlm",
     }
     assert {name: described[name] for name in expected} == expected
     assert container.alignment._storage is container.storage  # type: ignore[attr-defined]
     # La MRZ se localiza con el mismo OCR, y el proveedor de claves usa la caché que la
     # purga invalida: con otra, el material destruido seguiría sirviendo hasta caducar.
     assert container.mrz._ocr is container.ocr  # type: ignore[attr-defined]
+    assert container.ocr._storage is container.storage  # type: ignore[attr-defined]
+    assert container.llm._storage is container.storage  # type: ignore[attr-defined]
     assert container.keys._cache is container.key_cache  # type: ignore[attr-defined]
     resolved = container.spec_registry.resolve(
         tenant_id=ACME.value, country="MX", document_type="INE_2019"
@@ -297,10 +322,7 @@ def test_every_tenant_has_its_own_kms_key_whatever_its_tier(
         assert stored["kms_key_name"] == f"{RING}/cryptoKeys/tenant-{tenant.value}"
 
 
-def test_a_document_only_onboarding_from_start_to_purge(
-    cloud: _Cloud, flow_spec_document: dict[str, Any], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _seed(flow_spec_document)
+def _serve() -> tuple[Container, Any]:
     container = _with_local_providers(build_container())
     gcp.reset_container(container)
     gcp.reset_token_verifier(
@@ -312,8 +334,17 @@ def test_a_document_only_onboarding_from_start_to_purge(
             fetch_jwks=_jwks,
         )
     )
-    app = gcp.create_app()
+    return container, gcp.create_app()
 
+
+def _send_front(container: Container, app: Any) -> tuple[str, dict[str, Any]]:
+    session_id, status, submitted = _post_front(container, app)
+    assert status == 200, submitted
+    return session_id, submitted
+
+
+def _post_front(container: Container, app: Any) -> tuple[str, int, dict[str, Any]]:
+    """Abre la sesión, sube el anverso y lo procesa con los proveedores de Google."""
     status, started = _post(
         app,
         "/v1/sessions",
@@ -322,30 +353,38 @@ def test_a_document_only_onboarding_from_start_to_purge(
     )
     assert status == 201, started
     session_id = started["session_id"]
-    assert {t["slot"] for t in started["upload_targets"]} == {"DOC_FRONT", "DOC_BACK"}
+    assert {"DOC_FRONT", "DOC_BACK"} <= {t["slot"] for t in started["upload_targets"]}
     assert started["upload_targets"][0]["url"] == "https://example.invalid/u"
 
-    data = b"imagen-frontal"
     key = f"sessions/{session_id}/DOC_FRONT"
-    ref = container.storage.put(ACME, key, data, content_type="image/jpeg")
+    ref = container.storage.put(ACME, key, IMAGE, content_type="image/jpeg")
     assert isinstance(ref, ObjectRef) and ref.bucket == "docs"
-    container.ocr.script(ref, MRZ)  # type: ignore[attr-defined]
-    container.mrz.script(ref, MRZ)  # type: ignore[attr-defined]
-    # Una fecha distinta de la de la MRZ: el cruce falla y la decisión pide revisión.
-    container.llm.script("MX/INE_2019", {**CLAIMS, "birth_date": "1980-01-01"})  # type: ignore[attr-defined]
     status, submitted = _post(
         app,
         f"/v1/sessions/{session_id}/artifacts",
         {
             "slot": "DOC_FRONT",
             "object_key": key,
-            "sha256": hashlib.sha256(data).hexdigest(),
-            "size_bytes": len(data),
+            "sha256": hashlib.sha256(IMAGE).hexdigest(),
+            "size_bytes": len(IMAGE),
         },
         REQUESTER,
     )
-    assert status == 200, submitted
+    return session_id, status, submitted
+
+
+def test_a_document_only_onboarding_from_start_to_purge(
+    cloud: _Cloud, flow_spec_document: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed(flow_spec_document)
+    container, app = _serve()
+    # Una fecha distinta de la impresa y de la de la MRZ: el cruce falla y se pide revisión.
+    cloud.vertex.content = _tool({**CLAIMS, "birth_date": "1980-01-01"})
+    session_id, submitted = _send_front(container, app)
     assert "birth_date" in submitted["cross_check"]["discrepancies"]
+    assert cloud.documentai.requests[0]["name"] == ("projects/p/locations/us/processors/proc-1")
+    assert cloud.vertex.calls[0]["model"] == "modelo-de-prueba"
+    assert cloud.vertex.clients[0] == {"region": "us", "project_id": "p"}
 
     status, decided = _post(app, f"/v1/sessions/{session_id}/decision", {}, REQUESTER)
     assert status == 200, decided
@@ -395,12 +434,81 @@ def test_a_document_only_onboarding_from_start_to_purge(
     assert not container.keys.is_shredded(GLOBEX)
 
 
-def test_the_batch_jobs_purge_an_abandoned_session(
-    cloud: _Cloud, flow_spec_document: dict[str, Any]
+@pytest.mark.parametrize(
+    ("unread", "outcome"),
+    [("", "APPROVED"), ("SEXO F", "MANUAL_REVIEW")],
+    ids=["all-backed-by-the-ocr", "one-invented"],
+)
+def test_an_invented_field_never_approves_on_its_own(
+    cloud: _Cloud, flow_spec_document: dict[str, Any], unread: str, outcome: str
 ) -> None:
+    _seed(flow_spec_document)
+    container, app = _serve()
+    # El modelo afirma el dato aunque el OCR no lo haya leído.
+    cloud.documentai.document = _document([(line, []) for line in OCR_LINES if line != unread])
+    session_id, submitted = _send_front(container, app)
+    assert submitted["cross_check"]["discrepancies"] == []
+
+    status, decided = _post(app, f"/v1/sessions/{session_id}/decision", {}, REQUESTER)
+    assert status == 200, decided
+    assert decided["outcome"] == outcome, decided
+    [evidence] = [
+        e
+        for e in container.sessions.get(ACME, SessionId(session_id)).evidences
+        if e.kind is EvidenceKind.SEMANTIC_EXTRACTION
+    ]
+    assert evidence.scores["min_field_confidence"] == (1.0 if outcome == "APPROVED" else 0.0)
+
+
+def test_without_a_model_the_jobs_and_the_erasure_request_still_work(
+    cloud: _Cloud, flow_spec_document: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("OG_VERTEX_MODEL_ID")
+    monkeypatch.setenv("OG_VERTEX_LOCATION", "mal formada")
     _seed(flow_spec_document)
     container = build_container()
     gcp.reset_container(container)
+    session_id = _open_session(container)
+
+    assert jobs.main(["expire"]) == 0
+    assert jobs.main(["retention-sweep"]) == 0
+    assert jobs.main(["purge", "--tenant-id", "acme", "--session-id", session_id.value]) == 0
+    assert container.sessions.get(ACME, session_id).state is SessionState.PURGED
+    assert set(cloud.gcs.bucket("docs").objects.values()) == {b""}
+
+
+def test_without_a_model_an_onboarding_fails_and_approves_nothing(
+    cloud: _Cloud, flow_spec_document: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("OG_VERTEX_MODEL_ID")
+    _seed(flow_spec_document)
+    container, app = _serve()
+
+    session_id, status, body = _post_front(container, app)
+    assert status == 500 and body["error"]["code"] == "OG_CONFIGURATION", (status, body)
+    assert cloud.vertex.calls == []
+    status, decided = _post(app, f"/v1/sessions/{session_id}/decision", {}, REQUESTER)
+    assert status == 409 and "outcome" not in decided, (status, decided)
+
+
+def test_a_flow_that_requires_a_face_is_never_approved_on_google(
+    cloud: _Cloud, flow_spec_document: dict[str, Any]
+) -> None:
+    _seed(flow_spec_document, document_only=False)
+    container, app = _serve()
+    session_id, _ = _send_front(container, app)
+
+    status, liveness = _post(app, f"/v1/sessions/{session_id}/liveness", {}, REQUESTER)
+    assert status == 502 and "OG_PROVIDER_UNAVAILABLE" in json.dumps(liveness), (status, liveness)
+    status, decided = _post(app, f"/v1/sessions/{session_id}/decision", {}, REQUESTER)
+    assert status == 409 and decided["error"]["code"] == "OG_DOMAIN", (status, decided)
+    with pytest.raises(MissingDependencyError):
+        ref = ObjectRef.build(scheme="gs", bucket="docs", key="k", sha256="0" * 64)
+        container.face_match.compare(ACME, ref, ref)
+
+
+def _open_session(container: Container) -> SessionId:
+    """Sesión abierta con una foto subida y sin decidir."""
     from onboarding_generico.application import StartSession, StartSessionCommand
 
     started = StartSession(container).execute(
@@ -414,6 +522,16 @@ def test_the_batch_jobs_purge_an_abandoned_session(
     )
     session_id = SessionId(started.session_id)
     container.storage.put(ACME, f"sessions/{session_id.value}/DOC_FRONT", b"foto")
+    return session_id
+
+
+def test_the_batch_jobs_purge_an_abandoned_session(
+    cloud: _Cloud, flow_spec_document: dict[str, Any]
+) -> None:
+    _seed(flow_spec_document)
+    container = build_container()
+    gcp.reset_container(container)
+    session_id = _open_session(container)
 
     assert gcp.expire_sessions_job()["results"][0]["expired_count"] == 0
     assert gcp.purge_job({"tenant_id": "acme", "session_id": session_id.value})["failed"] == []

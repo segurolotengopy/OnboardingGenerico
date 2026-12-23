@@ -184,6 +184,8 @@ def test_gcp_passes_exactly_the_environment_the_code_needs() -> None:
             "OIDC_AUDIENCE",
             "DOCUMENTAI_PROCESSOR_ID",
             "DOCUMENTAI_LOCATION",
+            "VERTEX_MODEL_ID",
+            "VERTEX_LOCATION",
             "TENANT_IDS",
             "DEDICATED_KEY_TENANTS",
         )
@@ -206,6 +208,24 @@ def test_gcp_compute_receives_the_identity_values_of_the_gateway() -> None:
         assert _attribute(body, "tenant_ids") == "keys(var.tenants)", env
         assert _attribute(body, "documentai_processor_id") == "var.gcp_documentai_processor_id"
         assert _attribute(body, "documentai_location") == "var.gcp_documentai_location"
+        assert _attribute(body, "vertex_model_id") == "var.gcp_vertex_model_id"
+        assert _attribute(body, "vertex_location") == "var.gcp_vertex_location"
+    compute = _gcp("compute")
+    assert _attribute(compute, "OG_VERTEX_MODEL_ID") == "var.vertex_model_id"
+    assert _attribute(compute, "OG_VERTEX_LOCATION") == "var.vertex_location"
+    location = _block(_gcp("compute", "variables.tf"), 'variable "vertex_location"')
+    assert _attribute(location, "default") == '"us"'
+
+
+def test_gcp_the_document_service_cannot_be_deployed_without_a_model() -> None:
+    main = _gcp("compute")
+    service = _block(main, 'resource "google_cloud_run_v2_service" "this"')
+    precondition = _block(_block(service, "lifecycle"), "precondition")
+    assert _attribute(precondition, "condition") == (
+        'each.key != var.gateway_service_key || trimspace(var.vertex_model_id) != ""'
+    )
+    # Los jobs de purga y vencimiento no dependen del modelo.
+    assert "precondition" not in _block(main, 'resource "google_cloud_run_v2_job" "this"')
 
 
 def test_gcp_compute_receives_the_dedicated_tenants_as_aws_does() -> None:

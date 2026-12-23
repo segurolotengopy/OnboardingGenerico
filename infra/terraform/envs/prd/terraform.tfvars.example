@@ -146,6 +146,12 @@ gcp_jwks_uri        = "https://REEMPLAZAR.example.invalid/.well-known/jwks.json"
 gcp_documentai_processor_id = "" # vacio mientras no exista el procesador
 gcp_documentai_location     = "us"
 
+# Claude en Vertex AI. El modelo es obligatorio: elija uno disponible en el punto de acceso y
+# habilitado en la consola. "us" es la multirregion de EE. UU.; con "global" la imagen del
+# documento puede procesarse fuera de Estados Unidos.
+gcp_vertex_model_id = "" # obligatorio antes de desplegar
+gcp_vertex_location = "us"
+
 # `sub` (unique_id) de la cuenta de servicio de cada comercio -> su tenant_id.
 gcp_client_subjects = {
   # "000000000000000000000" = "acme"
