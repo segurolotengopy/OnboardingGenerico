@@ -72,6 +72,8 @@ Decisión del titular del 23/12/2026. Es una **diferencia deliberada con AWS**, 
 - **Coste:** Google publica unos USD 0,06 al mes por versión de clave de software, más las operaciones ([precios de Cloud KMS](https://cloud.google.com/kms/pricing), consultado el 23/12/2026). Con rotación automática, cada versión activa cuenta.
 - **Cómo se desharía:** el proveedor elegiría la llave según el plan (una compartida de inquilinos, distinta de la de plataforma, para el estándar), Terraform crearía llaves propias solo para el plan dedicado y cada inquilino estándar tendría que rotar su clave para quedar envuelta por la llave compartida, con las versiones anteriores aún legibles hasta volver a cifrar los datos. Las llaves de KMS ya creadas no se pueden borrar; solo destruir sus versiones.
 
+> **Nota (2026-12-23).** Las claves de inquilino envueltas siguen en la base de operación. La configuración de plataforma pasa a una segunda base de Firestore ([ADR-0023](0023-segunda-base-de-firestore-para-la-plataforma-en-google.md)); esta decisión no cambia.
+
 ## Consecuencias
 
 ### Positivas

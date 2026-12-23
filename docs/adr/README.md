@@ -33,6 +33,7 @@ El formato es **Michael Nygard extendido**: a la plantilla original (Contexto / 
 | [0020](0020-alta-de-inquilinos-como-operacion-del-paquete.md) | El alta de inquilinos es una operación del paquete y el plano de control enumera inquilinos | Aceptada | 2026-12-23 | Plataforma / Seguridad |
 | [0021](0021-ubicacion-del-retrato-en-el-documento.md) | Ubicación del retrato en el documento: filtro por geometría del OCR y revisión humana | Aceptada | 2026-12-23 | Biometría |
 | [0022](0022-cifrado-de-campos-propio-en-google.md) | Cifrado de campos en Google: el mismo de AWS, con claves por inquilino en Firestore envueltas por Cloud KMS | Aceptada | 2026-12-23 | Criptografía |
+| [0023](0023-segunda-base-de-firestore-para-la-plataforma-en-google.md) | Segunda base de Firestore para la configuración de plataforma en Google | Aceptada | 2026-12-23 | Seguridad |
 
 ## Reglas del proceso
 

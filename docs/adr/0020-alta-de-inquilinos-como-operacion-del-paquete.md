@@ -73,6 +73,8 @@ No cubre: la creación de clientes de identidad, claves de API, planes de uso ni
 
 > **Nota (2026-12-23).** El adaptador de Google existe (`adapters/gcp/provisioning.py`) y cumple el mismo puerto. Los nombres de claves y la mención de `Scan`, `CloudTrail` y Terraform de este ADR describen AWS; el esquema de Google está en los docstrings de sus adaptadores y en [17 — Despliegue en Google](../17-guia-de-despliegue-gcp.md). La decisión no cambia.
 
+> **Nota (2026-12-23).** En Google, todo lo que esta operación escribe vive en una base de plataforma aparte, que la API y la purga solo leen ([ADR-0023](0023-segunda-base-de-firestore-para-la-plataforma-en-google.md)). Además, `verify-chain` cambia en las dos nubes: un salto de numeración es siempre un problema, aunque el registro siguiente lleve una ruptura reconocida; esa ruptura solo dispensa de que el hash anterior coincida. Tras reconocer el borrado de un registro, `verify-chain` termina en 1 de forma permanente; aplicar cambios no queda bloqueado.
+
 ## Consecuencias
 
 ### Positivas

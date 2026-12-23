@@ -233,6 +233,8 @@ gcloud storage buckets describe "gs://og-${OG_ENV}-artifacts" \
 
 **El equivalente del bloqueo de objetos** es la política de retención del bucket con bloqueo (`retention_policy` con `is_locked = true`) para los buckets de evidencia y auditoría.
 
+**Dos bases de Firestore** ([ADR-0023](adr/0023-segunda-base-de-firestore-para-la-plataforma-en-google.md)). `gcp_data` crea la base de operación (`og-{env}-shared`) y, después, la de plataforma (`og-{env}-platform`), con la misma ubicación, CMEK, protección contra borrado y sin recuperación a un punto en el tiempo. La API y la purga tienen `roles/datastore.user` solo sobre la de operación y `roles/datastore.viewer` solo sobre la de plataforma, con la condición `resource.name == 'projects/<proyecto>/databases/<base>'`. Esa forma de la condición es la de la [documentación oficial](https://cloud.google.com/firestore/native/docs/manage-databases#configure_per-database_access_permissions) (consultada el 23/12/2026), que la muestra con `roles/datastore.user`; con `roles/datastore.viewer` y con las identidades reales **no está verificada en un proyecto real**. No conceda ningún rol de Firestore sin condición: alcanzaría ambas bases. La consola de Google no aplica estas condiciones.
+
 ### 4.3 `gcp_identity`
 
 > **Decisión requerida: instrumento de facturación en Identity Platform.**
@@ -619,7 +621,8 @@ Con esos tres valores vacíos la aplicación **no arranca**. API Gateway usa su 
 | Variable | Contenido |
 |---|---|
 | `OG_GCP_PROJECT`, `OG_CLOUD_PROVIDER=gcp` | Proyecto y proveedor |
-| `OG_FIRESTORE_DATABASE` | Base de datos compartida |
+| `OG_FIRESTORE_DATABASE` | Base de datos compartida (operación) |
+| `OG_FIRESTORE_PLATFORM_DATABASE` | Base de plataforma, que la API y los jobs solo leen. Obligatoria y distinta de la anterior |
 | `OG_ARTIFACT_BUCKET`, `OG_BIOMETRICS_BUCKET` | Depósitos de documentos y de biometría |
 | `OG_SIGNER_SERVICE_ACCOUNT` | Cuenta que firma las URL de subida |
 | `OG_OIDC_ISSUER`, `OG_OIDC_JWKS_URI`, `OG_OIDC_AUDIENCE` | Verificación de los tokens |
@@ -639,10 +642,11 @@ La sonda es **`/healthz`**, en la raíz; responde solo `{"status": "ok"}`. `/v1/
 
 ### 14.5 Alta de inquilinos
 
-Es la misma operación que en AWS ([ADR-0020](adr/0020-alta-de-inquilinos-como-operacion-del-paquete.md)); los argumentos, los bloqueos y los códigos de salida están en [16 — Despliegue en AWS](16-guia-de-despliegue-aws.md). Variables: `OG_CLOUD_PROVIDER=gcp`, `OG_GCP_PROJECT`, `OG_FIRESTORE_DATABASE` (si no es la base por defecto) y, de forma opcional, `OG_DESTINATION_NAME`.
+Es la misma operación que en AWS ([ADR-0020](adr/0020-alta-de-inquilinos-como-operacion-del-paquete.md)); los argumentos, los bloqueos y los códigos de salida están en [16 — Despliegue en AWS](16-guia-de-despliegue-aws.md). Variables: `OG_CLOUD_PROVIDER=gcp`, `OG_GCP_PROJECT`, `OG_FIRESTORE_PLATFORM_DATABASE` (la única base que toca el alta; salida `gcp_firestore_platform_database_name`), `OG_FIRESTORE_DATABASE` (si la de operación no es la base por defecto; deben ser distintas) y, de forma opcional, `OG_DESTINATION_NAME`.
 
 ```bash
 export OG_CLOUD_PROVIDER=gcp OG_GCP_PROJECT="<proyecto>"
+export OG_FIRESTORE_DATABASE="og-<env>-shared" OG_FIRESTORE_PLATFORM_DATABASE="og-<env>-platform"
 # Simula. --requester-client y --reviewer-client son el `sub` de cada cuenta de servicio.
 python scripts/provision.py onboard --request alta.json --spec flujo.json \
   --requester-client "<sub>" --reviewer-client "<sub>"
@@ -654,7 +658,7 @@ python scripts/provision.py verify-chain
 ```
 
 - El mapa `sub`→inquilino lo escribe Terraform (`gcp_client_subjects`); el alta solo lo lee. La clave de KMS de cada inquilino también la crea Terraform.
-- Quien aplica necesita leer y escribir en la base de Firestore. Terraform todavía no crea un rol de operador.
+- **Quién opera el alta:** personas o un grupo de Google, declarados en `gcp_provisioning_operator_members`. Se recomienda un grupo (`group:alta-onboarding@example.com`), para que sumar o retirar a alguien no exija aplicar Terraform; también se admiten cuentas de personas (`user:operadora@example.com`). Cada quien ejecuta el script con sus propias credenciales, de modo que el registro de auditoría de Google (Data Access, §9) muestra a la persona que hizo cada alta; `--actor` sigue siendo declarativo. No se admiten cuentas de servicio, tampoco las de la API ni la purga. Reciben `roles/datastore.user` solo sobre la base de plataforma. La lista nace vacía: hasta completarla, solo quien administra el proyecto puede dar de alta.
 - Después de publicar una especificación hay que **renovar la API** (una revisión nueva de Cloud Run): el registro de flujos se carga una vez por proceso.
 
 ## 15. Pendiente
@@ -663,7 +667,10 @@ Con lo que hay hoy, un despliegue en Google **no atiende altas reales**.
 
 - **Procesador y modelo:** hay que crear el procesador Enterprise Document OCR y declararlo en `gcp_documentai_processor_id` (Terraform no lo crea), y elegir y habilitar el modelo (§4.6).
 - **Geometría del OCR:** si Document AI endereza la imagen (`transforms`), las cajas no corresponden a la original y se descartan. Falta medir con fotos reales con qué frecuencia ocurre.
-- **🔴 Bloqueo antes de datos reales, base de plataforma:** la cuenta de ejecución de la API tiene `roles/datastore.user` sobre la base compartida, así que puede escribir las concesiones, el mapa de clientes, el catálogo y los flujos publicados, y el registro encadenado de cambios no lo detectaría. Por decisión del titular, la configuración de plataforma pasará a una segunda base de Firestore en la que la API y la purga solo leen.
+- **Quién opera el alta:** `gcp_provisioning_operator_members` nace vacía; hay que declarar el grupo o las personas (§14.5).
+- **Base de plataforma, sin verificar en un proyecto real:** que la escritura con la identidad de la API y de la purga se rechace, y que la condición de IAM por base funcione con `roles/datastore.viewer`. **Riesgo residual:** la API sigue escribiendo sesiones, auditoría y claves de todos los inquilinos.
+- **Cuota gratuita (documentación consultada el 23/12/2026; no verificado en un proyecto real):** aplica a una sola base de Firestore por proyecto, la primera que se crea sin ella; la otra se cobra por uso. Las lecturas de plataforma quedan fuera de la cuota gratuita si esta recae en la base de operación ([cuotas](https://cloud.google.com/firestore/quotas)).
+- **Posible bloqueo previo al primer despliegue (misma página, no verificado en un proyecto real):** la cuota de bases con CMEK por proyecto es **0 por defecto** y se pide por formulario. Ya afectaba a la primera base; con dos bases (más las de inquilinos premium) hay que pedir las suficientes.
 - **Prueba de vida y comparación de rostro:** la comparación (`InsightFaceMatch`) tampoco está configurada en Google. Por decisión del titular, Google queda «solo documento» hasta contratar un proveedor; un flujo con selfie no puede completarse. Un flujo solo documento puede terminar `APPROVED`, también con emisor `MIDDLEWARE`, sin comparar ningún rostro si el flujo publicado así lo define: es la consecuencia aceptada de «Google solo documento» y es política del núcleo, igual que en AWS.
 - **Barridos programados:** `enable_retention_sweep` y `enable_expiry_sweep` siguen apagados hasta que existan las concesiones de `svc-gdpr`. La alerta de fallos de purga no cubre el job `expire`.
 - **Solicitudes de supresión:** `/internal/erasure-requested` no existe, así que `enable_eventarc_trigger` debe seguir apagado; el barrido de retención no lee solicitudes. Una supresión se atiende ejecutando el job de la API con `purge --tenant-id T [--session-id S]`. La baja completa de un inquilino (destruir su clave) no tiene argumento en la línea de comandos; con expedientes bajo retención hay que repetirla al vencer el último plazo ([12 §5.3](12-retencion-y-borrado.md)).

@@ -5,12 +5,18 @@
 - **Base de datos Firestore compartida** (modo Native) con concurrencia optimista, proteccion de borrado
   parametrizable y CMEK explicita. La recuperacion a un punto en el tiempo queda apagada en todos los
   entornos (decision del titular, 23/12/2026): lo purgado debe desaparecer de inmediato.
+- **Base de datos Firestore de plataforma** (`og-{env}-platform`), con las mismas opciones y CMEK, creada
+  despues de la compartida: configuracion y concesiones de inquilinos, catalogo, specs, mapa de clientes y
+  registro de cambios del alta ([ADR-0023](../../../../../docs/adr/0023-segunda-base-de-firestore-para-la-plataforma-en-google.md)).
 - **Una base de datos dedicada por tenant premium**, con binding de IAM condicionado al recurso
   `database`. Es el unico aislamiento **real** de plano de datos disponible en GCP.
 - **Politica de TTL** solo sobre `idempotency.expires_at`.
 - **Indices compuestos** `sessions (state, created_at)` y `audit (session_id, sequence)`, de ambito
   `COLLECTION`, y exencion de indexacion del campo `sessions.aggregate`.
-- **`roles/datastore.user`** para el runtime, condicionado a la base compartida.
+- **`roles/datastore.user`** para el runtime, condicionado a la base compartida, y
+  **`roles/datastore.viewer`** condicionado a la de plataforma.
+- **`roles/datastore.user`** sobre la base de plataforma para `provisioning_operator_members` (personas o
+  grupos de Google; vacia por defecto).
 
 ## Advertencias
 
