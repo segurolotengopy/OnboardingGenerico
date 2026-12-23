@@ -39,6 +39,7 @@ REASON_PAD_FAILED = "PAD_FAILED"
 REASON_PAD_INJECTION = "PAD_INJECTION_DETECTED"
 REASON_FACE_NO_MATCH = "FACE_NO_MATCH"
 REASON_FACE_GREY_BAND = "FACE_GREY_BAND"
+REASON_FACE_PORTRAIT_UNCONFIRMED = "FACE_PORTRAIT_UNCONFIRMED"
 REASON_FORGERY_SUSPECTED = "FORGERY_SUSPECTED"
 REASON_OCR_LOW_CONFIDENCE = "OCR_LOW_CONFIDENCE"
 REASON_AML_HIT = "AML_HIT"
@@ -387,36 +388,52 @@ class DecisionEngine:
         worst = DecisionOutcome.APPROVED
         for evidence in by_kind.get(EvidenceKind.FACE_MATCH, ()):
             similarity = evidence.score("similarity")
-            partial = evidence.score("partial_match") >= 1.0
+            grey_low = self.thresholds.face_match_grey_band_low
             # Un `FAIL` nunca aprueba, sea cual sea la similitud frente a estos umbrales.
-            failed = evidence.verdict is Verdict.FAIL
-            if not failed and not partial and similarity >= self.thresholds.face_match_min:
-                continue
-            if partial or (not failed and similarity >= self.thresholds.face_match_grey_band_low):
-                reasons.append(
-                    DecisionReason(
-                        code=REASON_FACE_GREY_BAND,
-                        kind=EvidenceKind.FACE_MATCH,
-                        observed=similarity,
-                        threshold=self.thresholds.face_match_min,
-                        detail=(
-                            "coincidencia parcial; se deriva a revisión humana"
-                            if partial
-                            else "similitud en banda gris; se deriva a revisión humana"
-                        ),
-                    )
-                )
-                worst = self._worse(worst, DecisionOutcome.MANUAL_REVIEW)
+            if evidence.verdict is Verdict.FAIL:
+                code, threshold, detail = REASON_FACE_NO_MATCH, grey_low, ""
+            elif (
+                evidence.verdict is Verdict.INCONCLUSIVE
+                and evidence.score("portrait_review") >= 1.0
+            ):
+                # Coincidencia parcial, sin retrato o sin ubicación confirmada (ADR-0021):
+                # decide una persona, sin mirar la similitud.
+                code, threshold = REASON_FACE_PORTRAIT_UNCONFIRMED, None
+                detail = "el retrato del documento no se confirmó; se deriva a revisión humana"
+            elif evidence.verdict is Verdict.INCONCLUSIVE:
+                if similarity < grey_low:
+                    code, threshold, detail = REASON_FACE_NO_MATCH, grey_low, ""
+                else:
+                    code, threshold = REASON_FACE_GREY_BAND, self.thresholds.face_match_min
+                    detail = "similitud en banda gris; se deriva a revisión humana"
             else:
-                reasons.append(
-                    DecisionReason(
-                        code=REASON_FACE_NO_MATCH,
-                        kind=EvidenceKind.FACE_MATCH,
-                        observed=similarity,
-                        threshold=self.thresholds.face_match_grey_band_low,
+                partial = evidence.score("partial_match") >= 1.0
+                if not partial and similarity >= self.thresholds.face_match_min:
+                    continue
+                if partial or similarity >= grey_low:
+                    code, threshold = REASON_FACE_GREY_BAND, self.thresholds.face_match_min
+                    detail = (
+                        "coincidencia parcial; se deriva a revisión humana"
+                        if partial
+                        else "similitud en banda gris; se deriva a revisión humana"
                     )
+                else:
+                    code, threshold, detail = REASON_FACE_NO_MATCH, grey_low, ""
+            reasons.append(
+                DecisionReason(
+                    code=code,
+                    kind=EvidenceKind.FACE_MATCH,
+                    observed=similarity,
+                    threshold=threshold,
+                    detail=detail,
                 )
-                worst = self._worse(worst, DecisionOutcome.REJECTED)
+            )
+            outcome = (
+                DecisionOutcome.REJECTED
+                if code == REASON_FACE_NO_MATCH
+                else DecisionOutcome.MANUAL_REVIEW
+            )
+            worst = self._worse(worst, outcome)
         return worst
 
     def _rule_aml(
@@ -513,6 +530,7 @@ __all__ = [
     "REASON_DOC_INCOHERENT",
     "REASON_FACE_GREY_BAND",
     "REASON_FACE_NO_MATCH",
+    "REASON_FACE_PORTRAIT_UNCONFIRMED",
     "REASON_FORGERY_SUSPECTED",
     "REASON_INCONCLUSIVE_STEP",
     "REASON_MISSING_EVIDENCE",

@@ -2843,7 +2843,7 @@ def test_a_partial_match_goes_to_review(
     decision = _resolve(container, tenant, session_id)
     assert decision.state == str(SessionState.PENDING_REVIEW)
     codes = {r["code"] for r in decision.reasons}
-    assert "FACE_GREY_BAND" in codes and "FACE_NO_MATCH" not in codes
+    assert "FACE_PORTRAIT_UNCONFIRMED" in codes and "FACE_NO_MATCH" not in codes
 
 
 def _blurry_front(
@@ -2966,6 +2966,7 @@ def test_an_unconfirmed_portrait_goes_to_review(
     decision = _resolve(container, tenant, session_id)
     assert decision.state == str(SessionState.PENDING_REVIEW)
     assert decision.review_case_id is not None
+    assert "FACE_PORTRAIT_UNCONFIRMED" in {r["code"] for r in decision.reasons}
 
 
 def test_data_repeated_around_the_face_locates_nothing(

@@ -13,6 +13,7 @@ from onboarding_generico.domain.decision import (
     REASON_DOC_INCOHERENT,
     REASON_FACE_GREY_BAND,
     REASON_FACE_NO_MATCH,
+    REASON_FACE_PORTRAIT_UNCONFIRMED,
     REASON_FORGERY_SUSPECTED,
     REASON_MISSING_EVIDENCE,
     REASON_MRZ_CHECK_DIGIT,
@@ -104,6 +105,34 @@ def test_face_match_inside_grey_band_goes_to_review() -> None:
     assert decision.outcome is DecisionOutcome.MANUAL_REVIEW
     assert REASON_FACE_GREY_BAND in decision.reason_codes
     assert decision.risk_level is RiskLevel.MEDIUM
+
+
+@pytest.mark.parametrize("similarity", [0.10, 0.99])
+def test_an_unconfirmed_portrait_goes_to_review_whatever_the_similarity(similarity: float) -> None:
+    scores = {"similarity": similarity, "portrait_review": 1.0}
+    decision = _engine().evaluate(
+        [_evidence(EvidenceKind.FACE_MATCH, verdict=Verdict.INCONCLUSIVE, scores=scores)]
+    )
+    assert decision.outcome is DecisionOutcome.MANUAL_REVIEW
+    assert REASON_FACE_PORTRAIT_UNCONFIRMED in decision.reason_codes
+    assert REASON_FACE_NO_MATCH not in decision.reason_codes
+
+
+def test_an_inconclusive_match_below_the_grey_band_is_rejected() -> None:
+    scores = {"similarity": 0.40, "portrait_review": 0.0}
+    decision = _engine().evaluate(
+        [_evidence(EvidenceKind.FACE_MATCH, verdict=Verdict.INCONCLUSIVE, scores=scores)]
+    )
+    assert decision.outcome is DecisionOutcome.REJECTED
+
+
+def test_a_failed_match_never_approves_even_with_loose_thresholds() -> None:
+    engine = _engine(face_match_min=0.5, face_match_grey_band_low=0.5)
+    decision = engine.evaluate(
+        [_evidence(EvidenceKind.FACE_MATCH, verdict=Verdict.FAIL, scores={"similarity": 0.6})]
+    )
+    assert decision.outcome is DecisionOutcome.REJECTED
+    assert REASON_FACE_NO_MATCH in decision.reason_codes
 
 
 def test_liveness_below_threshold_is_rejected() -> None:
