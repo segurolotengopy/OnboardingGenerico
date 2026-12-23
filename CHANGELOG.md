@@ -22,6 +22,7 @@ Este proyecto sigue [Versionado Semántico](https://semver.org/lang/es/).
 
 ### Corregido
 
+- **Documento sin MRZ legible** (`application/submit_document.py`, `domain/session.py`): al exigir los pasos alcanzables para decidir, un documento sin zona de lectura mecánica dejaba abierta la validación cruzada y la sesión no se podía decidir nunca. Ahora ese paso se cierra como `SKIPPED`, igual que la lectura de la MRZ, y un paso abierto de una capacidad que ningún caso de uso ejecuta deja de contar como alcanzable. La decisión resultante es la misma que antes del cambio. Una prueba recorre todos los desenlaces del documento y exige que la decisión nunca quede bloqueada después de documento y selfie.
 - **Terraform de AWS alineado con el código** (`infra/terraform`):
   - Las políticas por inquilino usan el prefijo `tenants/<inquilino>/`, que es donde el código escribe; antes apuntaban a `<inquilino>/` y no habrían autorizado ningún objeto.
   - Las funciones reciben las variables que el código lee: `OG_ENVIRONMENT`, `OG_CLOUD_PROVIDER=aws` (sin ella arrancaban con los adaptadores en memoria), `OG_REGION`, `OG_LOG_LEVEL`, `OG_SERVICE_NAME`, `OG_ARTIFACT_BUCKET` (documentos) y `OG_BIOMETRICS_BUCKET`. Se retiraron las que nadie leía.

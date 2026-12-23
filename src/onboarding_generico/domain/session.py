@@ -105,6 +105,21 @@ STEP_SATISFYING_STATES: frozenset[StepState] = frozenset(
 )
 
 
+#: Capacidades que algún caso de uso ejecuta. Un paso abierto de otra capacidad nadie lo
+#: cerrará, así que no cuenta como alcanzable (ver `OnboardingSession.is_reachable`).
+EXECUTABLE_CAPABILITIES: frozenset[Capability] = frozenset(
+    {
+        Capability.DOCUMENT_ALIGNMENT,
+        Capability.OCR_DOCUMENT,
+        Capability.EXTRACTION_SEMANTIC,
+        Capability.MRZ_PARSE,
+        Capability.VALIDATION_CROSSFIELD,
+        Capability.BIOMETRICS_LIVENESS,
+        Capability.BIOMETRICS_FACEMATCH,
+    }
+)
+
+
 @dataclass(frozen=True, slots=True)
 class Step:
     """Paso de la sesión. Inmutable: avanzar produce una copia nueva."""
@@ -200,8 +215,9 @@ class OnboardingSession:
 
         Un paso abierto es alcanzable si cada dependencia ya lo satisface o es a su vez
         alcanzable. Una dependencia terminal que no satisface (`INCONCLUSIVE`, `FAILED`)
-        lo deja sin salida. La prueba de vida tampoco lo es si su atadura quedó usada
-        y sin liberar: no se puede crear otra.
+        lo deja sin salida. Tampoco lo es un paso de una capacidad que ningún caso de uso
+        ejecuta, ni la prueba de vida con la atadura usada y sin liberar: no se puede
+        crear otra.
         """
         return self._is_reachable(step_id, frozenset())
 
@@ -212,6 +228,8 @@ class OnboardingSession:
     def _is_reachable(self, step_id: str, visiting: frozenset[str]) -> bool:
         target = self.step(step_id)
         if target.is_terminal or step_id in visiting:
+            return False
+        if target.capability not in EXECUTABLE_CAPABILITIES:
             return False
         if target.capability is Capability.BIOMETRICS_LIVENESS:
             binding = self.attributes.get("liveness")

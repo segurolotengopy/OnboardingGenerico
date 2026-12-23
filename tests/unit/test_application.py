@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import threading
 from typing import Any
@@ -1965,3 +1966,141 @@ def test_a_failed_audit_after_the_final_save_does_not_void_the_saved_attempt(
     assert stored.step("liveness_check").state is StepState.SUCCEEDED
     assert stored.attributes["liveness"].get("released") is not True
     assert _events(container, tenant, session_id, "LIVENESS_ATTEMPT_VOID") == []
+
+
+# --------------------------------------------------------------------------
+# Propiedad: ningún desenlace del documento deja la sesión sin salida
+# --------------------------------------------------------------------------
+
+
+def _document_scenario(
+    container: Container,
+    tenant: TenantId,
+    upload: Any,
+    session_id: str,
+    scenario: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Procesa el documento con el desenlace indicado (los fallos se propagan al llamador)."""
+    from onboarding_generico.errors import ProviderError
+    from onboarding_generico.ports.imaging import AlignmentResult
+
+    key = f"sessions/{session_id}/DOC_FRONT"
+    ref, digest, size = upload(container, tenant, key, b"imagen-frontal")
+    container.ocr.script(ref, TD1_CANONICAL, confidence=0.30 if scenario == "low_ocr" else 0.97)
+    container.llm.script("MX/INE_2019", dict(CLAIMS))
+    if scenario != "no_mrz":
+        mrz = TD1_CANONICAL
+        if scenario == "invalid_mrz":
+            mrz = TD1_CANONICAL.replace("D231458907", "D231458906", 1)
+        container.mrz.script(ref, mrz)
+    if scenario == "recapture":
+        container.alignment.script(
+            ref,
+            AlignmentResult(
+                aligned=ref, detected=True, sharpness=0.1, glare=0.8, resolution_px=300
+            ),
+        )
+    if scenario == "inconsistent":
+        container.llm.script("MX/INE_2019", {**CLAIMS, "last_name": "OTRO"})
+
+    def _down(*_args: Any, **_kwargs: Any) -> Any:
+        raise ProviderError("proveedor caído")
+
+    for stage, target, method in (
+        ("fail_alignment", container.alignment, "align"),
+        ("fail_ocr", container.ocr, "detect_text"),
+        ("fail_llm", container.llm, "extract_structured"),
+    ):
+        if scenario == stage:
+            monkeypatch.setattr(target, method, _down)
+    SubmitDocument(container).execute(
+        SubmitDocumentCommand(
+            tenant_id=tenant.value,
+            session_id=session_id,
+            slot="DOC_FRONT",
+            object_key=key,
+            sha256=digest,
+            size_bytes=size,
+            principal=TEST_PRINCIPAL,
+        )
+    )
+
+
+def _resolve_now(container: Container, tenant: TenantId, session_id: str) -> Any:
+    """Decide sin mover antes la sesión a PROCESSING (no altera el estado si responde 409)."""
+    return ResolveDecision(container).execute(
+        ResolveDecisionCommand(
+            tenant_id=tenant.value, session_id=session_id, principal=TEST_PRINCIPAL
+        )
+    )
+
+
+#: Desenlaces tras los que la persona no puede terminar el paso: se decide o va a revisión.
+_DEAD_END_SCENARIOS = ["valid", "no_mrz", "invalid_mrz", "inconsistent", "low_ocr"]
+#: Desenlaces que no se guardan o piden otra captura: la persona puede reenviar el documento.
+_RETRYABLE_SCENARIOS = ["recapture", "fail_alignment", "fail_ocr", "fail_llm"]
+
+
+@pytest.mark.parametrize("scenario", _DEAD_END_SCENARIOS)
+def test_no_document_outcome_leaves_the_session_undecidable(
+    container: Container,
+    tenant: TenantId,
+    upload: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
+) -> None:
+    session_id = _start(container).session_id
+    _document_scenario(container, tenant, upload, session_id, scenario, monkeypatch)
+    # Con la selfie todavía pendiente y alcanzable, la persona puede terminar: 409.
+    with pytest.raises(DomainError, match="pasos requeridos sin cerrar"):
+        _resolve_now(container, tenant, session_id)
+    _submit_selfie(container, tenant, upload, session_id)
+    result = _resolve(container, tenant, session_id)
+    assert result.state in {str(SessionState.RETAINED), str(SessionState.PENDING_REVIEW)}
+    if scenario != "valid":
+        # Nunca más permisivo que antes: lo que falta o dudoso se revisa o consta como señal.
+        assert result.reasons, scenario
+
+
+@pytest.mark.parametrize("scenario", _RETRYABLE_SCENARIOS)
+def test_a_retryable_document_outcome_blocks_the_decision_until_the_retry(
+    container: Container,
+    tenant: TenantId,
+    upload: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
+) -> None:
+    from onboarding_generico.errors import ProviderError
+
+    session_id = _start(container).session_id
+    with contextlib.suppress(ProviderError):
+        _document_scenario(container, tenant, upload, session_id, scenario, monkeypatch)
+    with pytest.raises(DomainError, match="pasos requeridos sin cerrar"):
+        _resolve_now(container, tenant, session_id)
+    # El proveedor se recupera o la persona recaptura: reenviar cierra todo.
+    monkeypatch.undo()
+    if scenario == "recapture":
+        from onboarding_generico.ports.imaging import AlignmentResult
+
+        ref, _, _ = upload(container, tenant, f"sessions/{session_id}/DOC_FRONT", b"imagen-frontal")
+        container.alignment.script(
+            ref,
+            AlignmentResult(
+                aligned=ref, detected=True, sharpness=0.9, glare=0.1, resolution_px=2000
+            ),
+        )
+    _submit_document(container, tenant, upload, session_id)
+    _submit_selfie(container, tenant, upload, session_id)
+    result = _resolve(container, tenant, session_id)
+    assert result.state in {str(SessionState.RETAINED), str(SessionState.PENDING_REVIEW)}
+
+
+def test_a_document_without_mrz_closes_cross_field_as_skipped(
+    container: Container, tenant: TenantId, upload: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session_id = _start(container).session_id
+    _document_scenario(container, tenant, upload, session_id, "no_mrz", monkeypatch)
+    stored = container.sessions.get(tenant, SessionId(session_id))
+    assert stored.step("mrz_parse").state is StepState.SKIPPED
+    assert stored.step("cross_field_validation").state is StepState.SKIPPED
