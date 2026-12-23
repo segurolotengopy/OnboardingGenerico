@@ -26,6 +26,7 @@ from onboarding_generico.adapters.aws.tenant_config import (
     DynamoDbAuthorizationProvider,
     DynamoDbConfigProvider,
 )
+from onboarding_generico.adapters.provisioning_common import record_digest
 from onboarding_generico.application.provision_tenant import (
     ApplyProvisioningPlan,
     OnboardingCommand,
@@ -234,6 +235,12 @@ def test_an_acknowledged_break_is_written_and_the_chain_goes_on(aws: Aws, how: s
     assert {"expected_hash", "found_hash"} <= set(broken)
     report = _repository().verify_history()
     assert report.acknowledged == (f"CHANGE#{revision:010d}: restauración desde copia",)
+    gap = f"CHANGE#{revision:010d}: salto de numeración, se esperaba {revision - 1:010d}"
+    if how == "deleted":
+        # Reconocer el borrado no lo oculta: el número que falta sigue siendo un problema.
+        assert report.problems == (gap,)
+    elif how == "head":
+        assert report.problems == ()
     # El cambio siguiente ya no pide reconocimiento.
     _onboard("initech", config={"thresholds": {"liveness_min": 0.5}}, overwrite=True)
 
@@ -246,6 +253,23 @@ def test_a_foreign_record_with_a_higher_number_is_reported_and_does_not_obstruct
     _tamper(aws, "appended")
     _apply_next()
     assert any("no encadena" in problem for problem in _repository().verify_history().problems)
+
+
+def test_a_forged_chain_break_does_not_hide_a_deleted_record(aws: Aws) -> None:
+    for tenant in ("acme", "globex", "initech"):
+        _onboard(tenant)
+    table = aws.tables["og-dev-core"]
+    last = table[_HEAD]["revision"]
+    del table["PLATFORM#PROVISIONING", f"CHANGE#{last - 1:010d}"]
+    third = table["PLATFORM#PROVISIONING", f"CHANGE#{last:010d}"]
+    third["chain_break"] = json.dumps({"reason": "falso"})
+    body = {k: v for k, v in third.items() if k != "change_hash"}
+    third["change_hash"] = record_digest({**body, "revision": int(body["revision"])})
+    table[_HEAD]["change_hash"] = third["change_hash"]
+    report = _repository().verify_history()
+    assert report.problems == (
+        f"CHANGE#{last:010d}: salto de numeración, se esperaba {last - 1:010d}",
+    )
 
 
 @pytest.mark.parametrize("stored", ["no es JSON", "[1]"])

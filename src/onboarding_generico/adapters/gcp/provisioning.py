@@ -61,10 +61,10 @@ from ...ports.provisioning import (
     TenantRegistration,
 )
 from ..provisioning_common import (
-    break_reason,
     change_summary,
     materialized,
     record_digest,
+    verify_chain,
 )
 from ._client import firestore_client, firestore_transactional
 from .persistence import (
@@ -163,25 +163,19 @@ class FirestoreProvisioningRepository(ProvisioningRepository):
         records = sorted(
             (document.id, document.to_dict() or {}) for document in db.collection(_CHANGES).stream()
         )
-        problems: list[str] = []
-        acknowledged: list[str] = []
-        previous, expected = "", 1
-        for name, stored in records:
-            label = f"CHANGE#{name}"
-            number = int(name) if len(name) == 10 and name.isascii() and name.isdigit() else 0
-            if not _sound(stored) or int(stored.get("revision", 0)) != number:
-                problems.append(f"{label}: el contenido no coincide con su hash")
-            if "chain_break" in stored:
-                reason = break_reason(stored["chain_break"])
-                if reason is None:
-                    problems.append(f"{label}: el motivo de la ruptura no se puede leer")
-                else:
-                    acknowledged.append(f"{label}: {reason}")
-            elif number != expected or stored.get("previous_hash") != previous:
-                problems.append(f"{label}: no encadena con el registro anterior")
-            previous, expected = str(stored.get("change_hash", "")), number + 1
-        if revision != expected - 1 or head != previous:
-            problems.append("el ítem de revisión no coincide con el último registro")
+        acknowledged, problems = verify_chain(
+            (
+                (
+                    f"CHANGE#{name}",
+                    int(name) if len(name) == 10 and name.isascii() and name.isdigit() else 0,
+                    _sound(stored),
+                    stored,
+                )
+                for name, stored in records
+            ),
+            revision=revision,
+            head=head,
+        )
         return HistoryReport(
             destination=self._destination(),
             revision=revision,

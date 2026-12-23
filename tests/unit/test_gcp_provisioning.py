@@ -22,6 +22,7 @@ from onboarding_generico.adapters.aws.persistence import DynamoDbCapabilityRegis
 from onboarding_generico.adapters.aws.provisioning import DynamoDbProvisioningRepository
 from onboarding_generico.adapters.gcp import persistence, provisioning, tenant_config
 from onboarding_generico.adapters.gcp.identity import GoogleTokenVerifier
+from onboarding_generico.adapters.provisioning_common import record_digest
 from onboarding_generico.application.provision_tenant import (
     ApplyProvisioningPlan,
     OnboardingCommand,
@@ -515,6 +516,12 @@ def test_an_acknowledged_break_is_written_and_the_chain_goes_on(
     assert {"expected_hash", "found_hash"} <= set(broken)
     report = _repository().verify_history()
     assert report.acknowledged == (f"CHANGE#{revision:010d}: restauración desde copia",)
+    gap = f"CHANGE#{revision:010d}: salto de numeración, se esperaba {revision - 1:010d}"
+    if how == "deleted":
+        # Reconocer el borrado no lo oculta: el número que falta sigue siendo un problema.
+        assert report.problems == (gap,)
+    elif how == "head":
+        assert report.problems == ()
     _onboard("initech", config={"thresholds": {"liveness_min": 0.5}}, overwrite=True)
 
 
@@ -529,6 +536,18 @@ def test_an_old_tampered_record_or_a_foreign_one_is_found_by_the_full_verificati
     problems = _repository().verify_history().problems
     assert any(p.startswith("CHANGE#0000000001") for p in problems)
     assert any("no encadena" in p for p in problems)
+
+
+def test_a_forged_chain_break_does_not_hide_a_deleted_record(db: ProvisioningFirestore) -> None:
+    for tenant in TENANTS:
+        _onboard(tenant)
+    del db.docs["platform_provisioning_changes/0000000002"]
+    third = db.docs["platform_provisioning_changes/0000000003"]
+    third["chain_break"] = json.dumps({"reason": "falso"})
+    third["change_hash"] = record_digest({k: v for k, v in third.items() if k != "change_hash"})
+    db.docs[_HEAD]["change_hash"] = third["change_hash"]
+    report = _repository().verify_history()
+    assert report.problems == ("CHANGE#0000000003: salto de numeración, se esperaba 0000000002",)
 
 
 @pytest.mark.parametrize("stored", ["no es JSON", "[1]"])
