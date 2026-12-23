@@ -358,3 +358,24 @@ def test_liveness_attempt_ref_is_a_short_hash_that_hides_the_id() -> None:
     assert len(reference) == 16 and "secreta" not in reference
     assert reference == liveness_attempt_ref("sess-secreta-123")
     assert reference != liveness_attempt_ref("sess-secreta-124")
+
+
+def test_a_step_nobody_executes_is_not_reachable() -> None:
+    session = _session(
+        (
+            Step(step_id="align", capability=Capability.DOCUMENT_ALIGNMENT),
+            Step(step_id="forgery", capability=Capability.FORGERY_DETECTION),
+        )
+    )
+    assert session.is_reachable("align") is True
+    assert session.is_reachable("forgery") is False
+    assert session.reachable_required_steps() == ("align",)
+
+
+def test_a_step_behind_a_dead_end_dependency_is_not_reachable() -> None:
+    session = _session()
+    session = session.start_step("align", ProviderRef("p")).complete_step(
+        "align", state=StepState.FAILED
+    )
+    assert session.is_reachable("ocr") is False
+    assert session.reachable_required_steps() == ()

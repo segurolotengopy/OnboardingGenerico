@@ -436,9 +436,16 @@ class SubmitDocument:
         command: SubmitDocumentCommand,
     ) -> OnboardingSession:
         step_id = self._find_step(session, Capability.VALIDATION_CROSSFIELD)
-        if step_id is None or mrz_result is None:
+        if step_id is None:
             return session
         provider = ProviderRef("internal_crossfield", "1.0.0")
+        if mrz_result is None:
+            # Sin MRZ no hay con qué contrastar: el paso no aplica y se cierra como omitido,
+            # igual que `mrz_parse`. Abierto, nadie lo ejecutaría y la sesión no podría decidirse.
+            session = self._advance(session, step_id, provider, StepState.SKIPPED, None)
+            if session.step(step_id).is_terminal:
+                steps[step_id] = str(StepState.SKIPPED)
+            return session
         evidence = Evidence.create(
             step_id=step_id,
             kind=EvidenceKind.CROSS_FIELD,
