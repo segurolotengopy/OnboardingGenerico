@@ -466,6 +466,7 @@ terraform apply   # ya sin -target: el resto en un solo plan
 - Con un token propio y la clave de API de otro inquilino se consume la cuota ajena y se elude el límite propio, sin acceso a datos. Se corregiría atando la clave al inquilino en el autorizador.
 - El rol del operador que ejecutará el alta de inquilinos todavía no tiene política: se define en el PR del alta, cuando exista el adaptador y se sepa qué llama.
 - El barrido de vencimiento necesita la concesión `tenant:purge` del principal `svc-gdpr` en cada inquilino; la escribe el alta.
+- `OG_COGNITO_ALLOWED_CLIENT_IDS` viaja en las variables de entorno del autorizador, que tienen un tope de 4 KB en total. Estimación: unos 69 inquilinos. Cálculo: 4096 bytes, menos unos 370 de nombres y valores de las demás variables de esa función (entorno `prd`, región `us-east-1`), dividido por 54 bytes por inquilino (dos identificadores de 26 caracteres, cada uno con su coma). Antes de acercarse a esa cifra, la lista debe pasar a leerse del mapa cliente→inquilino que ya existe en la tabla `core`.
 
 > **Decisión requerida: ¿Standard puro o el patrón anidado Standard + Express?**
 >
