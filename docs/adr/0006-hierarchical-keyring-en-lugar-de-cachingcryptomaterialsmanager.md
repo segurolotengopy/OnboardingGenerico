@@ -7,6 +7,8 @@
 | Decisores | Arquitectura de plataforma |
 | Documentos relacionados | [06 — Criptografía y gestión de claves](../06-criptografia-y-gestion-de-claves.md) · [ADR-0005](0005-aislamiento-multitenant-en-capas.md) · [20 — Fe de erratas](../20-fe-de-erratas-del-spec-original.md) · [10 — Multinube](../10-multicloud-aws-gcp.md) |
 
+> **Aviso (2026-12-23):** [ADR-0019](0019-cifrado-de-campos-propio-en-aws.md) sustituye la elección del llavero en AWS (hierarchical keyring y DB-ESDK). Siguen vigentes el veto al `CachingCryptoMaterialsManager` y la carga atómica de la caché.
+
 ## Contexto
 
 [ADR-0005](0005-aislamiento-multitenant-en-capas.md) convierte el cifrado de sobre por tenant en el control primario de aislamiento: **cada lectura o escritura sobre datos de un tenant requiere material criptográfico de ese tenant**. Sin caché, cada operación es una llamada a KMS, y el sistema no es viable ni por latencia ni por coste.

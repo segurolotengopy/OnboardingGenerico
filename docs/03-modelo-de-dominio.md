@@ -353,7 +353,7 @@ El plano de datos son cuatro tablas, no una. La single-table cubre el **dominio 
 | `og-{env}-core` | `PK = TENANT#<tid>` · `SK` por tipo de ítem | Single-table del dominio, con sus GSI, TTL, stream y recuperación a un punto en el tiempo |
 | `og-{env}-capability-registry` | `PK = CAPABILITY#<id>` · `SK = COUNTRY#…#DOCTYPE#…#V<n>` | Catálogo de plataforma: qué proveedor cubre qué paso, país y tipo de documento. **Sin prefijo de tenant, y por eso fuera de la política de `LeadingKeys`** |
 | `og-{env}-locks` | `PK = LOCK#<tenant>#<recurso>` | Mutex distribuido con TTL y token de vallado ([12](12-retencion-y-borrado.md) §6.3) |
-| `og-{env}-keystore` | `PK = branch-key-id` · `SK = version` | Branch keys del hierarchical keyring ([06](06-criptografia-y-gestion-de-claves.md) §2) |
+| `og-{env}-keystore` | `PK = branch-key-id` · `SK = version` | Claves versionadas por inquilino envueltas por KMS (`V#<n>`) y lápida de destrucción (`DESTROYED`) ([ADR-0019](adr/0019-cifrado-de-campos-propio-en-aws.md)) |
 
 Ítems de `og-{env}-core`:
 

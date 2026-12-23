@@ -310,6 +310,8 @@ Detalle completo en [06 — Criptografía](06-criptografia-y-gestion-de-claves.m
 
 <!-- PENDIENTE DE VERIFICAR: el valor mínimo configurable de `destroy_scheduled_duration` en Cloud KMS. Si se confirmara un mínimo de 24 h, el plazo comprometido podría reducirse. La documentación oficial de destrucción y restauración no lo indica. -->
 
+En AWS ([ADR-0019](adr/0019-cifrado-de-campos-propio-en-aws.md)) la clave del inquilino se borra de `og-{env}-keystore` de inmediato y queda una lápida que impide recrearla; las instancias con la clave en caché dejan de usarla en 300 s como máximo. La tabla `keystore` no tiene recuperación a un punto en el tiempo, por lo que **destruir la clave de un inquilino es definitivo**. Con CMK dedicada se programa además su borrado en KMS a 30 días.
+
 ### 6.6 Qué el crypto-shredding no alcanza
 
 | Elemento | Tratamiento |

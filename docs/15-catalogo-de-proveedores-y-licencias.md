@@ -33,6 +33,7 @@ Verificación de agosto de 2026.
 
 | Componente | Función | **Licencia real** | Aptitud para este producto | Nota crítica |
 |---|---|---|---|---|
+| `pyca/cryptography` (extra `aws`) | AES-256-GCM del cifrado de campos | **Apache-2.0 o BSD-3-Clause** | ✅ **Apta** | [ADR-0019](adr/0019-cifrado-de-campos-propio-en-aws.md) |
 | `@openeudi/*` | Utilidades EUDI Wallet | **Apache-2.0** | ✅ **Apta** | Relevante para CU-03 |
 | `minivision-ai/Silent-Face-Anti-Spoofing` | Antispoofing facial | **Apache-2.0** | ⚠️ **Apta por licencia, NO recomendada por antigüedad** | **Modelo de 2020.** Ver §5 y §3.5 |
 | `fbieberly/document_warp` | Rectificación de perspectiva documental | **MIT** | ✅ **Apta como código de referencia** | Ver §3.6 |

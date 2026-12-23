@@ -145,7 +145,7 @@ Leyenda: **S**poofing, **T**ampering, **R**epudiation, **I**nformation disclosur
 | STRIDE | Amenaza | Control |
 |---|---|---|
 | T | Modificación de eventos de auditoría | `Deny` explícito sobre modificación y borrado del rango de auditoría; encadenamiento de hash; copia en WORM |
-| T | Alteración de atributos firmados-no-cifrados (estado, umbrales, versión) | Firma de registro del DB-ESDK (AWS) o MAC sobre serialización canónica (GCP), **verificada en cada lectura** |
+| T | Alteración de atributos firmados-no-cifrados (estado, umbrales, versión) | Firma HMAC propia del registro en AWS ([ADR-0019](adr/0019-cifrado-de-campos-propio-en-aws.md)) o MAC sobre serialización canónica (GCP), **verificada en cada lectura** |
 | R | Manipulación del expediente sin traza | Encadenamiento + WORM |
 | I | **Lectura cruzada entre tenants** | Tres capas: ABAC, repositorio con alcance, y **cifrado con `tenant_id` como AAD** ([05](05-multitenancy-y-aislamiento.md)) |
 | I | Fuga de distribución por índices deterministas | No se indexan campos de baja cardinalidad y alta sensibilidad ([06](06-criptografia-y-gestion-de-claves.md) §6.5) |
