@@ -189,6 +189,8 @@ class SubmitDocument:
                 raise DomainError("el documento ya fue aceptado: no se admite otro anverso")
             if session.uploads_exhausted(slot):
                 raise DomainError("se agotaron las capturas de esa ranura")
+            if slot is ArtifactSlot.DOC_BACK and session.is_upload_closed(slot):
+                raise DomainError("el dorso ya fue leído: no se admite otro")
             reads_back = slot is ArtifactSlot.DOC_BACK and any(
                 not session.step(i).is_terminal for i in session.back_steps
             )
