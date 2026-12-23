@@ -273,7 +273,7 @@ def test_an_undecided_session_is_purged_whatever_the_retention(client: _Client) 
 
 def _keys(client: _Client) -> set[str]:
     """Nombre final de las claves de la sesión que conservan contenido."""
-    stored = client.c.storage._objects  # type: ignore[attr-defined]
+    stored = client.c.storage._objects
     return {key.rsplit("/", 1)[1] for key, value in stored.items() if not value.sealed}
 
 
@@ -389,8 +389,8 @@ def _interrupted_purge(client: _Client, port: str, cut: tuple[Any, ...], *, swee
     ("port", "method", "nth", "after"),
     [
         ("sessions", "save_with_audit", 1, True),
-        ("storage", "delete_prefix", 1, False),
-        ("storage", "delete_prefix", 2, False),
+        ("storage", "delete_session_slot", 1, False),
+        ("storage", "delete_session_slot", 3, False),
         ("storage", "seal_upload", 1, False),
         ("sessions", "save_with_audit", 2, False),
         ("sessions", "save_with_audit", 2, True),
@@ -536,3 +536,41 @@ def test_an_impossible_end_date_fails_that_file_and_the_sweep_goes_on(client: _C
     assert result.failed == (client.session_id,)
     assert client.session().state is SessionState.RETAINED
     assert result.sessions_purged == (other.session_id,)
+
+
+class _Prefixes:
+    """Almacén cuyo `delete_prefix` trata el prefijo como carpeta, o no."""
+
+    def __init__(self, real: Any, as_folder: bool) -> None:
+        self._real, self._as_folder = real, as_folder
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._real, name)
+
+    def delete_prefix(self, tenant_id: TenantId, prefix: str) -> int:
+        folder = f"{prefix.rstrip('/')}/" if self._as_folder else prefix
+        return int(self._real.delete_prefix(tenant_id, folder))
+
+
+@pytest.mark.parametrize("as_folder", [False, True])
+def test_the_erasure_does_not_depend_on_how_a_prefix_is_read(
+    approved: _Client, as_folder: bool
+) -> None:
+    sid = approved.session_id
+    for name in ("SELFIE-abc", "LIVENESS_REFERENCE-2", "LIVENESS_VIDEO"):
+        approved.c.storage.put(approved.tenant, f"sessions/{sid}/{name}", b"bio")
+    object.__setattr__(approved.c, "storage", _Prefixes(approved.c.storage, as_folder))
+
+    result = _purge(approved)
+
+    assert result.failed == () and result.objects_deleted == 5
+    _assert_minimized(approved)
+
+
+def test_a_storage_that_cannot_erase_a_slot_never_records_the_erasure(approved: _Client) -> None:
+    error = OnboardingError("sin borrado por ranura")
+    _interrupted_purge(approved, "storage", ("delete_session_slot", 1, error, False), sweep=False)
+
+    session = approved.session()
+    assert "biometrics_erased_at" not in session.attributes
+    assert ArtifactSlot.SELFIE in [a.slot for a in session.artifacts]

@@ -13,7 +13,9 @@ import abc
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
-from ..domain.value_objects import ObjectRef, TenantId
+from ..domain.enums import ArtifactSlot
+from ..domain.value_objects import ObjectRef, SessionId, TenantId
+from ..errors import OnboardingError
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,6 +85,18 @@ class ObjectStorage(abc.ABC):
     @abc.abstractmethod
     def delete_prefix(self, tenant_id: TenantId, prefix: str) -> int:
         """Borra todo bajo un prefijo. Base del borrado por sesión y por tenant."""
+
+    def delete_session_slot(
+        self, tenant_id: TenantId, session_id: SessionId, slot: ArtifactSlot
+    ) -> int:
+        """Borra todo lo guardado en una ranura de una sesión y devuelve cuántos objetos eran.
+
+        Alcanza a `sessions/{id}/{ranura}` y a sus variantes `sessions/{id}/{ranura}-*` (una
+        clave nueva por cada subida pedida o por cada prueba de vida), en todos los depósitos y
+        con todas sus versiones. No toca otras ranuras. Si no puede garantizarlo, lanza un
+        error: quien llama no debe dar el borrado por hecho. Repetible.
+        """
+        raise OnboardingError("el almacén no sabe borrar los objetos de una ranura")
 
     @abc.abstractmethod
     def seal_upload(self, tenant_id: TenantId, key: str) -> None:

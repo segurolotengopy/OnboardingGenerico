@@ -44,6 +44,7 @@ from ..errors import (
     ConcurrencyError,
     ConfigurationError,
     LockAcquisitionError,
+    OnboardingError,
     ValidationError,
 )
 from ..observability import correlation_scope, get_logger
@@ -226,8 +227,9 @@ class PurgeTenantData:
                             deleted, complete = self._minimize(
                                 tenant_id, session, command.principal, now, deadline
                             )
-                        except ConcurrencyError:
-                            _logger.warning("conflicto de escritura al borrar la biometría")
+                        except OnboardingError as exc:
+                            # Conflicto de versión o almacén: sin constancia de borrado.
+                            _logger.warning("la biometría quedó sin borrar", code=exc.code)
                             failed.append(session.session_id.value)
                             continue
                         objects_deleted += deleted
@@ -406,9 +408,10 @@ class PurgeTenantData:
             # Primero el guardado con versión: desde aquí nadie decide ni reabre el expediente.
             audit.commit(blocked, expected_version=session.version)
             session = blocked
-        prefix = f"sessions/{session.session_id.value}/"
+        # Si el borrado falla, lanza: la constancia de abajo solo se escribe si ocurrió.
         deleted = sum(
-            self._c.storage.delete_prefix(tenant_id, f"{prefix}{slot}") for slot in BIOMETRIC_SLOTS
+            self._c.storage.delete_session_slot(tenant_id, session.session_id, slot)
+            for slot in BIOMETRIC_SLOTS
         )
         if not self._seal_uploads(tenant_id, session, _SEALED_BIOMETRIC_SLOTS):
             return deleted, False

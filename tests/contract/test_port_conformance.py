@@ -30,15 +30,17 @@ _UNIT = Path(__file__).resolve().parents[1] / "unit"
 if str(_UNIT) not in sys.path:
     sys.path.insert(0, str(_UNIT))
 
+from test_aws_storage_delete_prefix import BIO, DOCS, KMS_ARN, _FakeS3  # noqa: E402
 from test_aws_tenant_state import _Resource  # noqa: E402
 
 import onboarding_generico  # noqa: E402
 from onboarding_generico.adapters import inmemory  # noqa: E402
 from onboarding_generico.adapters.aws import human_review as dynamo_review  # noqa: E402
+from onboarding_generico.adapters.aws import persistence as aws_persistence  # noqa: E402
 from onboarding_generico.adapters.inmemory.provisioning import (  # noqa: E402
     InMemoryProvisioningRepository,
 )
-from onboarding_generico.config import Settings  # noqa: E402
+from onboarding_generico.config import Settings, load_settings  # noqa: E402
 from onboarding_generico.crypto.envelope import (  # noqa: E402
     EnvelopeCipher,
     EnvelopeFieldCipher,
@@ -46,7 +48,7 @@ from onboarding_generico.crypto.envelope import (  # noqa: E402
     SystemRandom,
 )
 from onboarding_generico.crypto.material_cache import AtomicMaterialCache  # noqa: E402
-from onboarding_generico.domain.enums import DecisionOutcome  # noqa: E402
+from onboarding_generico.domain.enums import ArtifactSlot, DecisionOutcome  # noqa: E402
 from onboarding_generico.domain.value_objects import ObjectRef, SessionId, TenantId  # noqa: E402
 from onboarding_generico.errors import DomainError, ValidationError  # noqa: E402
 from onboarding_generico.ports import ALL_PORTS  # noqa: E402
@@ -592,3 +594,38 @@ def test_review_the_queue_goes_by_priority_and_counts_by_state(review: HumanRevi
     assert dict(review.pending_count(_ACME)) == {"PENDING_REVIEW": 1, "IN_REVIEW": 1}
     with pytest.raises(ValidationError):
         _open(review, priority=-1)
+
+
+@pytest.fixture(params=["memoria", "s3"])
+def slot_storage(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> Any:
+    """Google todavía no implementa el borrado por ranura."""
+    if request.param == "memoria":
+        return inmemory.InMemoryObjectStorage()
+    fake = _FakeS3()
+    monkeypatch.setattr(aws_persistence, "client", lambda service, region: fake)
+    return aws_persistence.S3ObjectStorage(
+        load_settings(
+            {
+                "OG_ARTIFACT_BUCKET": DOCS,
+                "OG_BIOMETRICS_BUCKET": BIO,
+                "OG_STORAGE_KMS_KEY_ARN": KMS_ARN,
+            }
+        )
+    )
+
+
+def test_deleting_a_slot_takes_all_its_keys_and_no_other(slot_storage: Any) -> None:
+    base = f"sessions/{_SESSION.value}"
+    gone = ("SELFIE", "SELFIE-1a2b")
+    kept = ("DOC_FRONT", "SELFIEX", "LIVENESS_REFERENCE-1")
+    refs = {
+        name: slot_storage.put(_ACME, f"{base}/{name}", name.encode()) for name in (*gone, *kept)
+    }
+    other = slot_storage.put(_OTHER, f"{base}/SELFIE", b"otro")
+
+    assert slot_storage.delete_session_slot(_ACME, _SESSION, ArtifactSlot.SELFIE) == 2
+
+    assert [slot_storage.exists(_ACME, refs[name]) for name in gone] == [False, False]
+    assert all(slot_storage.exists(_ACME, refs[name]) for name in kept)
+    assert slot_storage.exists(_OTHER, other)
+    assert slot_storage.delete_session_slot(_ACME, _SESSION, ArtifactSlot.SELFIE) == 0
