@@ -6,13 +6,16 @@ from dataclasses import replace
 
 import pytest
 
+from onboarding_generico.adapters.inmemory import InMemoryFaceMatch
 from onboarding_generico.domain.document_region import (
     BoundingBox,
     DocumentFaceCheck,
     check_faces,
     locate_text_area,
 )
+from onboarding_generico.domain.value_objects import ObjectRef, TenantId
 from onboarding_generico.ports import ocr
+from onboarding_generico.ports.face_match import DocumentFace
 
 CLAIMS = {
     "id_number": "D23145890",
@@ -113,3 +116,16 @@ def test_a_portrait_and_its_ghost_are_inside() -> None:
 def test_an_invalid_box_is_never_inside(change: dict[str, float]) -> None:
     assert check_faces(AREA, [replace(FACE, **change)]) is not DocumentFaceCheck.INSIDE
     assert check_faces(replace(AREA, **change), [FACE]) is not DocumentFaceCheck.INSIDE
+
+
+def test_the_in_memory_face_match_reports_scripted_faces() -> None:
+    matcher = InMemoryFaceMatch()
+    reference = ObjectRef.build(scheme="mem", bucket="b", key="k/ref", sha256="0" * 64)
+    document = ObjectRef.build(scheme="mem", bucket="b", key="k/doc", sha256="0" * 64)
+    default = matcher.compare(TenantId("acme"), reference, document)
+    assert default.target_faces == (DocumentFace(InMemoryFaceMatch.DEFAULT_FACE, 0.91),)
+    matcher.script_faces(document, None)
+    assert matcher.compare(TenantId("acme"), reference, document).target_faces is None
+    matcher.script_faces(document, (), partial_match=True)
+    scripted = matcher.compare(TenantId("acme"), reference, document)
+    assert scripted.target_faces == () and scripted.partial_match is True
