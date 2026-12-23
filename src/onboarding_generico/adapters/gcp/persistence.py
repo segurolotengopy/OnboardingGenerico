@@ -73,6 +73,7 @@ from ._client import (
     firestore_transactional,
     kms_client,
     secret_manager_client,
+    signing_access_token,
     storage_client,
 )
 
@@ -656,6 +657,16 @@ class GcsObjectStorage(ObjectStorage):
     def _blob(self, key: str) -> Any:
         return self._bucket(self._bucket_for_key(key)).blob(key)
 
+    def _signing_identity(self) -> dict[str, str]:
+        """Argumentos para que la firma la haga IAM en nombre de la cuenta configurada."""
+        account = self._settings.signer_service_account
+        if not account:
+            raise ConfigurationError(
+                "falta OG_SIGNER_SERVICE_ACCOUNT: no hay cuenta con la que firmar las URL",
+                variable="OG_SIGNER_SERVICE_ACCOUNT",
+            )
+        return {"service_account_email": account, "access_token": signing_access_token()}
+
     def put(
         self,
         tenant_id: TenantId,
@@ -725,6 +736,7 @@ class GcsObjectStorage(ObjectStorage):
             method="PUT",
             content_type=content_type,
             headers=dict(precondition),
+            **self._signing_identity(),
         )
         return PresignedUpload(url, {"Content-Type": content_type, **precondition})
 
@@ -733,7 +745,10 @@ class GcsObjectStorage(ObjectStorage):
 
         self._require_scope(tenant_id, ref.key)
         url: str = self._blob(ref.key).generate_signed_url(
-            version="v4", expiration=timedelta(seconds=ttl_seconds), method="GET"
+            version="v4",
+            expiration=timedelta(seconds=ttl_seconds),
+            method="GET",
+            **self._signing_identity(),
         )
         return url
 

@@ -6,13 +6,14 @@ import copy
 import json
 from dataclasses import replace
 from datetime import timedelta
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from gcp_firestore_fake import FakeFirestore as _FakeFirestore
 from gcp_firestore_fake import NotFound
 
-from onboarding_generico.adapters.gcp import persistence
+from onboarding_generico.adapters.gcp import _client, persistence
 from onboarding_generico.adapters.gcp.persistence import (
     FirestoreSessionRepository,
     GcsObjectStorage,
@@ -36,6 +37,7 @@ from onboarding_generico.domain.value_objects import (
 from onboarding_generico.errors import (
     AuditSequenceConflictError,
     ConcurrencyError,
+    ConfigurationError,
     ObjectNotFoundError,
     OnboardingError,
     TenantIsolationError,
@@ -44,6 +46,7 @@ from onboarding_generico.errors import (
 ACME = TenantId("acme")
 OTRO = TenantId("otro")
 SID = "0123456789abcdef0123456789abcdef"
+SIGNER = "firma@example.invalid"
 
 
 @pytest.fixture()
@@ -328,7 +331,9 @@ def storage(monkeypatch: pytest.MonkeyPatch) -> tuple[GcsObjectStorage, _FakeBuc
             return bucket
 
     monkeypatch.setattr(persistence, "storage_client", lambda project: _Client())
-    return GcsObjectStorage(Settings(artifact_bucket="b")), bucket
+    monkeypatch.setattr(persistence, "signing_access_token", lambda: "token-de-prueba")
+    settings = Settings(artifact_bucket="b", signer_service_account=SIGNER)
+    return GcsObjectStorage(settings), bucket
 
 
 def test_delete_prefix_deletes_every_generation_inside_the_tenant(
@@ -570,11 +575,13 @@ class _Gcs:
 def gcs(monkeypatch: pytest.MonkeyPatch) -> _Gcs:
     fake = _Gcs()
     monkeypatch.setattr(persistence, "storage_client", lambda project: fake)
+    monkeypatch.setattr(persistence, "signing_access_token", lambda: "token-de-prueba")
     return fake
 
 
 def _store(**settings: Any) -> GcsObjectStorage:
-    return GcsObjectStorage(Settings(artifact_bucket="docs", biometrics_bucket="bio", **settings))
+    values = {"signer_service_account": SIGNER, **settings}
+    return GcsObjectStorage(Settings(artifact_bucket="docs", biometrics_bucket="bio", **values))
 
 
 @pytest.mark.parametrize(
@@ -697,3 +704,42 @@ def test_seal_reports_a_generation_it_could_not_delete(gcs: _Gcs) -> None:
     gcs.bucket("docs").denied.update(gcs.bucket("docs").objects)
     with pytest.raises(OnboardingError):
         store.seal_upload(ACME, "a/uno")
+
+
+def test_signed_urls_use_the_configured_signer_without_a_local_key(gcs: _Gcs) -> None:
+    store = _store()
+    upload = store.presign_put(ACME, "sessions/s1/SELFIE", content_type="image/jpeg")
+    ref = store.put(ACME, "sessions/s1/DOC_FRONT", b"x")
+    store.presign_get(ACME, ref)
+    assert upload.required_headers["x-goog-if-generation-match"] == "0"
+    assert [(bucket, kw["method"]) for bucket, _, kw in gcs.signed] == [
+        ("bio", "PUT"),
+        ("docs", "GET"),
+    ]
+    for _, _, kwargs in gcs.signed:
+        assert kwargs["service_account_email"] == SIGNER
+        assert kwargs["access_token"] == "token-de-prueba"
+        assert kwargs["version"] == "v4"
+
+
+def test_signing_without_a_signer_fails(gcs: _Gcs) -> None:
+    store = _store()
+    ref = store.put(ACME, "sessions/s1/DOC_FRONT", b"x")
+    unsigned = _store(signer_service_account="")
+    with pytest.raises(ConfigurationError):
+        unsigned.presign_put(ACME, "sessions/s1/DOC_BACK")
+    with pytest.raises(ConfigurationError):
+        unsigned.presign_get(ACME, ref)
+    assert gcs.signed == []
+
+
+@pytest.mark.parametrize(("valid", "refreshes"), [(False, 1), (True, 0)])
+def test_the_access_token_is_refreshed_only_when_needed(
+    monkeypatch: pytest.MonkeyPatch, valid: bool, refreshes: int
+) -> None:
+    calls: list[Any] = []
+    credentials = SimpleNamespace(valid=valid, token="vigente", refresh=calls.append)
+    monkeypatch.setattr(_client, "_default_credentials", lambda: credentials)
+    monkeypatch.setattr(_client, "require", lambda *a: SimpleNamespace(Request=object))
+    assert _client.signing_access_token() == "vigente"
+    assert len(calls) == refreshes

@@ -56,6 +56,26 @@ def storage_client(project: str) -> Any:
 
 
 @lru_cache(maxsize=1)
+def _default_credentials() -> Any:
+    auth = require("google.auth", "google-auth")
+    credentials, _ = auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
+    return credentials
+
+
+def signing_access_token() -> str:
+    """Token de acceso vigente de la identidad del proceso, para firmar URL sin clave local.
+
+    Cloud Run no tiene la clave privada de su cuenta de servicio: la firma la hace IAM
+    (`signBlob`), autorizada con este token. Se renueva cuando deja de ser válido.
+    """
+    credentials = _default_credentials()
+    if not credentials.valid:
+        transport = require("google.auth.transport.requests", "google-auth")
+        credentials.refresh(transport.Request())
+    return str(credentials.token)
+
+
+@lru_cache(maxsize=1)
 def secret_manager_client() -> Any:
     module = require("google.cloud.secretmanager", "google-cloud-secret-manager")
     return module.SecretManagerServiceClient()
@@ -102,6 +122,7 @@ __all__ = [
     "publisher_client",
     "require",
     "secret_manager_client",
+    "signing_access_token",
     "storage_client",
     "workflows_executions_client",
 ]
