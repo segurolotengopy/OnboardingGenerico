@@ -41,6 +41,7 @@ from dataclasses import dataclass
 from typing import Any, Generic, TypeVar
 
 from ..ports.crypto import MaterialCache
+from .envelope import escape_component
 
 T = TypeVar("T")
 
@@ -188,8 +189,17 @@ class AtomicMaterialCache(MaterialCache, Generic[T]):
 
 
 def tenant_cache_key(tenant_id: str, purpose: str) -> str:
-    """Clave canónica de caché. El tenant va delante para poder invalidar por prefijo."""
-    return f"{tenant_id}:{purpose}"
+    """Clave canónica de caché. El tenant va delante para poder invalidar por prefijo.
+
+    Cada componente se escapa, de modo que la clave es inyectiva: un inquilino
+    o un propósito que contengan el separador no pueden colisionar con otro par.
+    """
+    return f"{escape_component(tenant_id)}|{escape_component(purpose)}"
+
+
+def tenant_cache_prefix(tenant_id: str) -> str:
+    """Prefijo que comparten todas las claves de caché de un inquilino."""
+    return f"{escape_component(tenant_id)}|"
 
 
 class CachedKeyProvider:
@@ -221,7 +231,7 @@ class CachedKeyProvider:
         Sin la invalidación, el material seguiría vivo en memoria hasta el TTL
         y el borrado no sería efectivo de inmediato.
         """
-        self._cache.invalidate_prefix(f"{tenant_id}:")
+        self._cache.invalidate_prefix(tenant_cache_prefix(str(tenant_id)))
         result: bool = self._inner.shred_tenant_key(tenant_id)
         return result
 
@@ -230,4 +240,4 @@ class CachedKeyProvider:
         return self._cache
 
 
-__all__ = ["AtomicMaterialCache", "CachedKeyProvider", "tenant_cache_key"]
+__all__ = ["AtomicMaterialCache", "CachedKeyProvider", "tenant_cache_key", "tenant_cache_prefix"]
