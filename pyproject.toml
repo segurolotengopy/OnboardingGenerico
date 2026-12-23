@@ -30,16 +30,10 @@ dependencies = []
 aws = [
   "boto3>=1.34",
   # NOTA: aqui figuraba "aws-database-encryption-sdk>=3.1", un paquete que NO
-  # existe en PyPI con ese nombre; rompia `pip install -e ".[aws]"` y la build
-  # de la imagen de contenedor. Se retira porque hoy nada del arbol lo importa:
-  # `HierarchicalKeyProvider` habla con KMS y DynamoDB via boto3, y los metodos
-  # de `DbEsdkFieldCipher` siguen en `NotImplementedError`.
-  #
-  # Cuando esos metodos se implementen, el paquete correcto y verificado es
-  # `aws-cryptographic-material-providers` (>=1.11,<2), que es donde vive el
-  # hierarchical keyring que adopta docs/adr/0006-*.md. Se agrega entonces, no
-  # antes: arrastra DafnyRuntimePython y cryptography, peso muerto en el bundle
-  # de Lambda mientras no se use.
+  # existe en PyPI con ese nombre. No hay paquete de Python utilizable del
+  # DB-ESDK: el cifrado de campos es propio (AES-256-GCM, ver
+  # docs/adr/0019-*.md) y solo necesita `cryptography`.
+  "cryptography>=51,<52",
 ]
 gcp = [
   "google-cloud-firestore>=2.16",
@@ -76,6 +70,8 @@ dev = [
   "mypy>=2.3,<3",
   "types-boto3 ; python_version >= '3.11'",
   "pre-commit>=3.7",
+  # Las pruebas del cifrado de campos usan AES-256-GCM real.
+  "cryptography>=51,<52",
 ]
 
 [project.urls]
@@ -163,6 +159,7 @@ module = [
   "google.*",
   "google.cloud.*",
   "tink.*",
+  "cryptography.*",
   "fastapi.*",
   "starlette.*",
   "uvicorn.*",
