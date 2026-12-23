@@ -38,7 +38,7 @@ from ...crypto.envelope import escape_component
 from ...domain.enums import Capability, SessionState
 from ...domain.events import AuditEvent
 from ...domain.session import OnboardingSession
-from ...domain.value_objects import ObjectRef, ProviderRef, SessionId, TenantId
+from ...domain.value_objects import ObjectRef, ProviderRef, SessionId, TenantId, utc_now
 from ...errors import (
     AuditSequenceConflictError,
     ConcurrencyError,
@@ -49,8 +49,9 @@ from ...errors import (
     ValidationError,
 )
 from ...ports.crypto import FieldCipher, KeyProvider
-from ...ports.object_storage import ObjectStorage
+from ...ports.object_storage import ObjectStorage, PresignedUpload
 from ...ports.repository import (
+    CLAIMS_SCOPE,
     CapabilityRegistryRepository,
     FlowSpecRepository,
     IdempotencyStore,
@@ -149,7 +150,7 @@ class FirestoreSessionRepository(SessionRepository):
     def save(
         self, session: OnboardingSession, *, expected_version: int | None = None
     ) -> OnboardingSession:
-        return self._write(session, (), expected_version)
+        return self._write(session, (), expected_version, None)
 
     def save_with_audit(
         self,
@@ -157,15 +158,17 @@ class FirestoreSessionRepository(SessionRepository):
         events: Sequence[AuditEvent],
         *,
         expected_version: int | None = None,
+        session_data: Mapping[str, Any] | None = None,
     ) -> OnboardingSession:
-        """Guarda la sesión y sus eventos en una sola transacción (todo o nada)."""
-        return self._write(session, tuple(events), expected_version)
+        """Guarda la sesión, sus eventos y sus datos en una sola transacción (todo o nada)."""
+        return self._write(session, tuple(events), expected_version, session_data)
 
     def _write(
         self,
         session: OnboardingSession,
         events: Sequence[AuditEvent],
         expected_version: int | None,
+        session_data: Mapping[str, Any] | None,
     ) -> OnboardingSession:
         db = self._db()
         root = _tenant_root(db, session.tenant_id)
@@ -206,6 +209,11 @@ class FirestoreSessionRepository(SessionRepository):
                 if reference.get(transaction=tx).exists:
                     raise _sequence_conflict(event.session_id, event.sequence)
             tx.set(document, payload)
+            if session_data is not None:
+                claims = f"{CLAIMS_SCOPE}--{session.session_id.value}"
+                tx.set(
+                    root.collection("idempotency").document(claims), {"result": dict(session_data)}
+                )
             for event, reference in references:
                 tx.create(reference, audit_event_to_document(event))
 
@@ -635,7 +643,9 @@ class GcsObjectStorage(ObjectStorage):
     def exists(self, tenant_id: TenantId, ref: ObjectRef) -> bool:
         if not ref.key.startswith(f"tenants/{tenant_id.value}/"):
             return False
-        return bool(self._bucket().blob(ref.key).exists())
+        blob = self._bucket().get_blob(ref.key)
+        # Una marca de sellado (vacía) no es un artefacto.
+        return blob is not None and blob.size != 0
 
     def presign_put(
         self,
@@ -645,8 +655,11 @@ class GcsObjectStorage(ObjectStorage):
         ttl_seconds: int = 900,
         content_type: str = "application/octet-stream",
         max_bytes: int | None = None,
-    ) -> str:
+    ) -> PresignedUpload:
         from datetime import timedelta
+
+        # Una sola escritura (generación 0: el objeto no existe). Queda firmada.
+        precondition = {"x-goog-if-generation-match": "0"}
 
         url: str = (
             self._bucket()
@@ -656,9 +669,10 @@ class GcsObjectStorage(ObjectStorage):
                 expiration=timedelta(seconds=ttl_seconds),
                 method="PUT",
                 content_type=content_type,
+                headers=dict(precondition),
             )
         )
-        return url
+        return PresignedUpload(url, {"Content-Type": content_type, **precondition})
 
     def presign_get(self, tenant_id: TenantId, ref: ObjectRef, *, ttl_seconds: int = 900) -> str:
         from datetime import timedelta
@@ -704,8 +718,31 @@ class GcsObjectStorage(ObjectStorage):
                 if _has_class_name(exc, "NotFound"):
                     continue
                 raise
-            deleted += 1
+            # Una marca de sellado (vacía) se borra pero no se cuenta.
+            deleted += 0 if getattr(blob, "size", None) == 0 else 1
         return deleted
+
+    def seal_upload(self, tenant_id: TenantId, key: str) -> None:
+        """Escribe una marca vacía y borra todas las generaciones con contenido de la clave.
+
+        Nunca borra otra marca: dos sellados a la vez no pueden dejar la clave abierta.
+
+        Desde que la marca existe, `x-goog-if-generation-match: 0` rechaza cualquier carga del
+        cliente (412). `custom_time` permite expirar las marcas con una regla de ciclo de vida.
+        """
+        bucket = self._bucket()
+        scoped = self._scoped(tenant_id, key)
+        marker = bucket.blob(scoped)
+        marker.custom_time = utc_now()
+        marker.upload_from_string(b"", content_type="application/octet-stream")
+        for blob in list(bucket.list_blobs(prefix=scoped, versions=True)):
+            if blob.name != scoped or getattr(blob, "size", None) == 0:
+                continue
+            try:
+                bucket.delete_blob(blob.name, generation=blob.generation)
+            except Exception as exc:
+                if not _has_class_name(exc, "NotFound"):
+                    raise
 
 
 def _kms_aad(tenant_id: TenantId, purpose: str) -> bytes:
@@ -817,7 +854,9 @@ class TinkFieldCipher(FieldCipher):
         self._settings = settings
         self._keys = key_provider
 
-    def encrypt_item(self, tenant_id: TenantId, item: Mapping[str, Any]) -> dict[str, Any]:
+    def encrypt_item(
+        self, tenant_id: TenantId, item: Mapping[str, Any], *, record_id: str | None = None
+    ) -> dict[str, Any]:
         raise NotImplementedError(
             "Falta decidir cómo se firma el registro completo, que Tink no cubre. Las opciones "
             "son: (a) firmar el documento entero con una clave MAC por tenant, lo que obliga a "
@@ -826,7 +865,9 @@ class TinkFieldCipher(FieldCipher):
             "parciales de Firestore, que son el patrón normal aquí."
         )
 
-    def decrypt_item(self, tenant_id: TenantId, item: Mapping[str, Any]) -> dict[str, Any]:
+    def decrypt_item(
+        self, tenant_id: TenantId, item: Mapping[str, Any], *, record_id: str | None = None
+    ) -> dict[str, Any]:
         raise NotImplementedError(
             "Simétrico a encrypt_item: depende de la misma decisión sobre la firma del registro."
         )

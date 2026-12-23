@@ -65,6 +65,8 @@ El aislamiento es una decisión **por recurso**, no por aplicación. Los tres mo
 | Log de auditoría WORM | Pool con prefijo | Silo (bucket con retención bloqueada propia) | Silo | Un auditor de un tenant no debe recibir un objeto que contenga eventos de otros |
 | Métricas y logs | Pool con dimensión `TenantId` | Pool | Pool | La dimensión es suficiente; el silo aquí solo añade coste |
 
+> **En AWS ([ADR-0019](adr/0019-cifrado-de-campos-propio-en-aws.md))** la «branch key» de este documento es la clave versionada del inquilino en `og-{env}-keystore`, sin hierarchical keyring ni DB-ESDK. La CMK propia se asigna a los inquilinos listados en `OG_DEDICATED_KEY_TENANTS`, no por lectura de `tier`.
+
 ### 2.2 Por qué branch keys y no una CMK por tenant
 
 Una CMK gestionada por cliente tiene un coste de existencia (del orden de 1 USD/mes según precios de blog de terceros, más un incremento similar por rotación) que escala linealmente con el número de tenants: mil tenants suponen aproximadamente 2.000 USD/mes **solo por la existencia de las claves**, antes de cualquier operación criptográfica.

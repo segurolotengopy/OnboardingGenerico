@@ -99,13 +99,19 @@ class AtomicMaterialCache(MaterialCache, Generic[T]):
 
     # -- API del puerto ----------------------------------------------------
 
-    def get_or_load(self, key: str, loader: Callable[[], T]) -> T:
+    def get_or_load(
+        self, key: str, loader: Callable[[], T], *, ttl_seconds: float | None = None
+    ) -> T:
         """Devuelve el valor cacheado o lo carga **una sola vez**.
 
         Doble comprobación: la primera sin cerrojo de clave (camino rápido) y
         la segunda ya dentro del cerrojo, para que el hilo que esperó no
-        vuelva a cargar lo que otro acaba de dejar en la caché.
+        vuelva a cargar lo que otro acaba de dejar en la caché. `ttl_seconds` acorta o
+        alarga la vigencia de esta entrada; sin él rige la de la caché.
         """
+        ttl = self._ttl if ttl_seconds is None else ttl_seconds
+        if ttl <= 0:
+            raise ValueError("ttl_seconds debe ser positivo")
         now = self._clock()
         hit = self._lookup(key, now)
         if hit is not None:
@@ -127,7 +133,7 @@ class AtomicMaterialCache(MaterialCache, Generic[T]):
             with self._global_lock:
                 self._stats["loads"] += 1
                 self._evict_if_needed()
-                self._entries[key] = _Entry(value=value, expires_at=now + self._ttl)
+                self._entries[key] = _Entry(value=value, expires_at=now + ttl)
             return value
 
     def invalidate(self, key: str) -> bool:

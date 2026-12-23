@@ -387,16 +387,23 @@ class DecisionEngine:
         worst = DecisionOutcome.APPROVED
         for evidence in by_kind.get(EvidenceKind.FACE_MATCH, ()):
             similarity = evidence.score("similarity")
-            if similarity >= self.thresholds.face_match_min:
+            partial = evidence.score("partial_match") >= 1.0
+            # Un `FAIL` nunca aprueba, sea cual sea la similitud frente a estos umbrales.
+            failed = evidence.verdict is Verdict.FAIL
+            if not failed and not partial and similarity >= self.thresholds.face_match_min:
                 continue
-            if similarity >= self.thresholds.face_match_grey_band_low:
+            if partial or (not failed and similarity >= self.thresholds.face_match_grey_band_low):
                 reasons.append(
                     DecisionReason(
                         code=REASON_FACE_GREY_BAND,
                         kind=EvidenceKind.FACE_MATCH,
                         observed=similarity,
                         threshold=self.thresholds.face_match_min,
-                        detail="similitud en banda gris; se deriva a revisión humana",
+                        detail=(
+                            "coincidencia parcial; se deriva a revisión humana"
+                            if partial
+                            else "similitud en banda gris; se deriva a revisión humana"
+                        ),
                     )
                 )
                 worst = self._worse(worst, DecisionOutcome.MANUAL_REVIEW)

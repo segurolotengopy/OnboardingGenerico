@@ -82,7 +82,10 @@ class HumanReviewPort(abc.ABC):
 
     @abc.abstractmethod
     def release_case(self, tenant_id: TenantId, case_id: str) -> ReviewCase:
-        """Devuelve el caso a la cola (revisor liberado o SLA vencido)."""
+        """Devuelve el caso a la cola (revisor liberado o SLA vencido).
+
+        Un caso inexistente para el inquilino o ya resuelto lanza `DomainError`.
+        """
 
     @abc.abstractmethod
     def resolve(
@@ -94,11 +97,23 @@ class HumanReviewPort(abc.ABC):
         reviewer: str,
         notes_digest: str = "",
     ) -> ReviewResolution:
-        """Cierra el caso y sella la resolución en el log inmutable."""
+        """Cierra el caso y sella la resolución en el log inmutable.
+
+        Solo quien lo tiene asignado puede resolverlo: un caso inexistente para el inquilino,
+        ya resuelto, sin asignar o de otro revisor lanza `DomainError`.
+        """
 
     @abc.abstractmethod
     def get_case(self, tenant_id: TenantId, case_id: str) -> ReviewCase | None:
         """Recupera un caso por identificador dentro del alcance del tenant."""
+
+    @abc.abstractmethod
+    def discard_case(self, tenant_id: TenantId, case_id: str) -> None:
+        """Borra un caso que no llegó a quedar ligado a una decisión guardada. Idempotente."""
+
+    @abc.abstractmethod
+    def discard_session_cases(self, tenant_id: TenantId, session_id: SessionId) -> int:
+        """Borra todos los casos de una sesión (purga). Idempotente; devuelve cuántos."""
 
     @abc.abstractmethod
     def pending_count(self, tenant_id: TenantId) -> Mapping[str, int]:

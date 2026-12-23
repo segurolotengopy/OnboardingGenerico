@@ -388,7 +388,7 @@ sequenceDiagram
 
     Note over R,OBJ: El titular carga artefactos directamente. Ningún binario atraviesa la API.
     R->>OBJ: PUT documento_frontal / documento_reverso / selfie
-    R->>API: POST /v1/sessions/{id}/artifacts:commit
+    R->>API: POST /v1/sessions/{id}/artifacts (object_key, sha256)
     API->>DB: registrar Artifact (hash, tamaño, tipo) + transición COLLECTING→PROCESSING
     API->>SG: SendTaskSuccess (token de espera de captura)
 
@@ -437,6 +437,8 @@ sequenceDiagram
     SG->>R: webhook firmado {session_id, decision, evidence_manifest}
     R->>API: GET /v1/sessions/{id}/decision (verificación pull)
 ```
+
+**Recaptura.** Las claves de carga son de una sola escritura. Para volver a capturar una ranura no aceptada, el requirente pide una dirección nueva con `POST /v1/sessions/{id}/uploads`. El contrato vigente de la API es [`api/openapi.yaml`](../api/openapi.yaml).
 
 ### 7.1 Puntos de control transaccional
 

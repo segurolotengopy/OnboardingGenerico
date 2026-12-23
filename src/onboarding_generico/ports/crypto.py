@@ -81,11 +81,19 @@ class FieldCipher(abc.ABC):
     """
 
     @abc.abstractmethod
-    def encrypt_item(self, tenant_id: TenantId, item: Mapping[str, Any]) -> dict[str, Any]:
-        """Cifra y firma un registro completo usando `tenant_id` como AAD."""
+    def encrypt_item(
+        self, tenant_id: TenantId, item: Mapping[str, Any], *, record_id: str | None = None
+    ) -> dict[str, Any]:
+        """Cifra y firma un registro completo usando `tenant_id` como AAD.
+
+        `record_id` ata el cifrado a su registro: leído como otro registro, falla. Un
+        adaptador puede exigirlo.
+        """
 
     @abc.abstractmethod
-    def decrypt_item(self, tenant_id: TenantId, item: Mapping[str, Any]) -> dict[str, Any]:
+    def decrypt_item(
+        self, tenant_id: TenantId, item: Mapping[str, Any], *, record_id: str | None = None
+    ) -> dict[str, Any]:
         """Descifra y verifica.
 
         Lanza `DecryptionError` si el `tenant_id` no es el que se usó al
@@ -128,8 +136,11 @@ class MaterialCache(abc.ABC):
     """
 
     @abc.abstractmethod
-    def get_or_load(self, key: str, loader: Any) -> Any:
-        """Devuelve el valor cacheado o lo carga **una sola vez** por clave."""
+    def get_or_load(self, key: str, loader: Any, *, ttl_seconds: float | None = None) -> Any:
+        """Devuelve el valor cacheado o lo carga **una sola vez** por clave.
+
+        `ttl_seconds` fija la vigencia de la entrada; sin él rige la de la caché.
+        """
 
     @abc.abstractmethod
     def invalidate(self, key: str) -> bool:

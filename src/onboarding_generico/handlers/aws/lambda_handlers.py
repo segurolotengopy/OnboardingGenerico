@@ -31,22 +31,27 @@ dimensionado se decide midiendo, no por instrucciones vectoriales.
 from __future__ import annotations
 
 import json
-import os
 from collections.abc import Callable, Mapping
 from typing import Any
 
 from ...adapters.aws.identity import AuthenticationError, CognitoTokenVerifier
+from ...application.expire_stale_sessions import (
+    expire_tenants,
+    sweep_tenants,
+)
 from ...application.handle_manual_review import (
     AssignCaseCommand,
     HandleManualReview,
     ResolveCaseCommand,
 )
 from ...application.purge_tenant_data import PurgeCommand, PurgeTenantData
+from ...application.request_upload import RequestUploadCommand, RequestUploadTarget
 from ...application.resolve_decision import ResolveDecision, ResolveDecisionCommand
 from ...application.start_liveness import StartLiveness, StartLivenessCommand
 from ...application.start_session import StartSession, StartSessionCommand
 from ...application.submit_document import SubmitDocument, SubmitDocumentCommand
 from ...application.submit_selfie import SubmitSelfie, SubmitSelfieCommand
+from ...config import load_settings
 from ...container import Container, build_container
 from ...domain.value_objects import SessionId, TenantId
 from ...errors import ConfigurationError, OnboardingError, ValidationError
@@ -165,7 +170,7 @@ def _policy(
 def _action_for(method: str, path: str) -> str:
     if path.endswith("/sessions") and method == "POST":
         return "session:create"
-    if "/artifacts" in path or "/selfie" in path or "/liveness" in path:
+    if any(part in path for part in ("/artifacts", "/selfie", "/liveness", "/uploads")):
         return "session:submit_artifact"
     if "/decision" in path:
         return "session:decide"
@@ -346,8 +351,7 @@ def _purge_records(records: Any) -> dict[str, Any]:
 
 def _purge_sweep() -> dict[str, Any]:
     """Barrido de retención sobre los inquilinos configurados."""
-    # `config.py` todavía no expone esta variable; se lee aquí.
-    tenants = [t.strip() for t in os.environ.get("OG_TENANT_IDS", "").split(",") if t.strip()]
+    tenants = load_settings().tenant_ids
     if not tenants:
         # Un barrido que no recorre a nadie no debe pasar por exitoso.
         raise ConfigurationError("OG_TENANT_IDS está vacía", variable="OG_TENANT_IDS")
@@ -374,6 +378,30 @@ def _purge_sweep() -> dict[str, Any]:
             f"{sessions_failed} sesiones sin purgar"
         )
     return {"mode": "RETENTION_SWEEP", "results": results, "failed": failed}
+
+
+# --------------------------------------------------------------------------
+# Vencimiento
+# --------------------------------------------------------------------------
+
+
+def expire_sessions(event: Mapping[str, Any], context: Any) -> dict[str, Any]:
+    """Trabajo programado que vence las sesiones sin decidir.
+
+    - ``{"mode": "EXPIRY_SWEEP"}``: barrido de los inquilinos de `OG_TENANT_IDS`.
+    - ``{"tenant_id": ...}``: uno de esos inquilinos; otro se rechaza.
+
+    Devuelve un resultado por inquilino. Si alguno falla, lanza tras recorrerlos todos.
+    """
+    with correlation_scope(correlation_id=_correlation_id(event)):
+        requested: str | None = None
+        if event.get("mode") != "EXPIRY_SWEEP":
+            if not event.get("tenant_id"):
+                raise ValidationError("evento de vencimiento no reconocido", field="tenant_id")
+            requested = str(event["tenant_id"])
+        tenants = sweep_tenants(requested, load_settings().tenant_ids)
+        results = expire_tenants(get_container(), tenants)
+        return _ok({"mode": "EXPIRY_SWEEP", "results": results, "failed": []})
 
 
 # --------------------------------------------------------------------------
@@ -473,6 +501,18 @@ def api_sessions(event: Mapping[str, Any], context: Any) -> dict[str, Any]:
                     )
                 )
                 return _ok(result.as_dict(), status=201)
+
+            if method == "POST" and path.endswith("/uploads"):
+                upload_result = RequestUploadTarget(container).execute(
+                    RequestUploadCommand(
+                        tenant_id=tenant_id,
+                        session_id=_session_id_from_path(path),
+                        slot=str(body["slot"]),
+                        principal=principal,
+                        correlation_id=correlation_id,
+                    )
+                )
+                return _ok(upload_result.as_dict(), status=201)
 
             if method == "POST" and path.endswith("/artifacts"):
                 document_result = SubmitDocument(container).execute(

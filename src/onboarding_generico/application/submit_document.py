@@ -12,12 +12,21 @@ evidencia por paso. Puntos que conviene explicitar:
   puede llevar PII en claro.
 - Los datos de identidad extraídos se persisten **cifrados** con el
   `tenant_id` como AAD.
+- La imagen del anverso que leyeron y validaron los pasos queda ligada a la sesión (es la
+  candidata del cotejo facial) y desde entonces no se admite otro anverso. El dorso nunca es
+  candidata: se le mide la calidad y, solo si el flujo declara pasos que lo leen (OCR o MRZ),
+  se ejecutan con él, después de aceptado el anverso.
+- Supuesto de seguridad: **el almacén no permite sobrescribir una clave de subida**. Por eso
+  cada captura usa una clave nueva (`RequestUploadTarget`; si se pide recaptura, la respuesta
+  ya trae el destino mientras queden direcciones) y repetir una clave con otro contenido
+  responde 409. La reverificación del `sha256` antes de ligar y antes de comparar es solo una
+  defensa adicional.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -33,7 +42,7 @@ from ..domain.enums import (
 )
 from ..domain.identity import IdentityClaimSet
 from ..domain.mrz import MrzCrossCheckResult, cross_check
-from ..domain.session import OnboardingSession
+from ..domain.session import MAX_UPLOAD_REQUESTS, OnboardingSession
 from ..domain.value_objects import (
     Artifact,
     Evidence,
@@ -43,12 +52,23 @@ from ..domain.value_objects import (
     TenantId,
     utc_now,
 )
-from ..errors import MrzParseError, ProviderError, ValidationError
+from ..errors import (
+    ConcurrencyError,
+    DomainError,
+    MrzParseError,
+    ObjectNotFoundError,
+    ProviderError,
+    ValidationError,
+)
 from ..observability import correlation_scope, get_logger
 from .pending_audit import PendingAudit
+from .request_upload import issue_upload
+from .start_session import UploadTarget
 
 if TYPE_CHECKING:  # pragma: no cover
     from ..container import Container
+    from ..ports.imaging import AlignmentResult
+    from ..ports.llm import ExtractionResult
 
 _logger = get_logger("application.submit_document")
 
@@ -101,9 +121,12 @@ class SubmitDocumentResult:
     minor_discrepancies: tuple[str, ...]
     evidence_ids: tuple[str, ...]
     recapture_required: bool
+    #: Destino de carga de la siguiente captura y su clave; solo si se pide recaptura.
+    upload_target: UploadTarget | None = None
+    upload_object_key: str = ""
 
     def as_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "session_id": self.session_id,
             "state": self.state,
             "slot": self.slot,
@@ -119,6 +142,18 @@ class SubmitDocumentResult:
             "evidence_ids": list(self.evidence_ids),
             "recapture_required": self.recapture_required,
         }
+        if self.upload_target is not None:
+            target = self.upload_target
+            payload["upload_target"] = {
+                "slot": target.slot,
+                "object_key": self.upload_object_key,
+                "url": target.url,
+                "max_bytes": target.max_bytes,
+                "mime_types": list(target.mime_types),
+                "expires_in_seconds": target.expires_in_seconds,
+                "required_headers": dict(target.required_headers),
+            }
+        return payload
 
 
 class SubmitDocument:
@@ -148,7 +183,24 @@ class SubmitDocument:
                 command.principal, tenant_id, "session:submit_artifact"
             )
             session = self._c.sessions.get(tenant_id, session_id)
+            session.assert_not_expired()
             slot = _coerce_slot(command.slot)
+            if slot is ArtifactSlot.DOC_FRONT and session.document_image is not None:
+                raise DomainError("el documento ya fue aceptado: no se admite otro anverso")
+            if session.uploads_exhausted(slot):
+                raise DomainError("se agotaron las capturas de esa ranura")
+            if slot is ArtifactSlot.DOC_BACK and session.is_upload_closed(slot):
+                raise DomainError("el dorso ya fue leído: no se admite otro")
+            reads_back = slot is ArtifactSlot.DOC_BACK and any(
+                not session.step(i).is_terminal for i in session.back_steps
+            )
+            if reads_back:
+                if session.document_image is None:
+                    raise DomainError("primero se envía el anverso del documento")
+                # I6: el anverso se vuelve a leer, así que debe seguir siendo el aceptado.
+                self._c.storage.get(tenant_id, session.document_image)
+            self._assert_issued_key(tenant_id, session, slot, command)
+            self._assert_new_key(tenant_id, session, slot, command)
             ref = self._register_artifact(tenant_id, session, slot, command)
             session = self._c.sessions.get(tenant_id, session_id)
             stored_version = session.version
@@ -164,27 +216,53 @@ class SubmitDocument:
 
             steps: dict[str, str] = {}
             evidences: list[Evidence] = []
+            back = slot is ArtifactSlot.DOC_BACK
+            if back:
+                aligned = self._c.alignment.align(tenant_id, ref, page="BACK")
+                poor = not self._meets_quality(aligned)
+                if poor or not reads_back:
+                    result = self._result(session, slot, steps, None, (), (), (), poor)
+                    return self._with_next_upload(result, tenant_id) if poor else result
+                aligned_ref = aligned.aligned
+            before = session
 
-            aligned_ref, session, recapture = self._run_alignment(
-                tenant_id, session, ref, steps, evidences, audit, command
-            )
-            if recapture:
-                self._persist(session, stored_version, audit)
-                return self._result(session, slot, steps, None, (), (), (), True)
+            if not back:
+                aligned_ref, session, recapture = self._run_alignment(
+                    tenant_id, session, ref, steps, evidences, audit, command
+                )
+                if recapture:
+                    self._persist(session, stored_version, audit)
+                    result = self._result(session, slot, steps, None, (), (), (), True)
+                    return self._with_next_upload(result, tenant_id)
 
             text, session = self._run_ocr(
-                tenant_id, session, aligned_ref, steps, evidences, audit, command
+                tenant_id, session, aligned_ref, steps, evidences, audit, command, back=back
             )
             claims, session = self._run_extraction(
-                tenant_id, session, aligned_ref, text, steps, evidences, audit, command
+                tenant_id, session, aligned_ref, text, steps, evidences, audit, command, back=back
             )
+            claims = self._claims_for_back(tenant_id, session, claims, back)
             mrz_result, session = self._run_mrz(
-                tenant_id, session, aligned_ref, claims, steps, evidences, audit, command
+                tenant_id, session, aligned_ref, claims, steps, evidences, audit, command, back=back
+            )
+            mrz_result = mrz_result or self._earlier_mrz(
+                tenant_id, session, aligned_ref, claims, back
             )
             session = self._run_cross_field(
                 session, mrz_result, claims, steps, evidences, audit, command
             )
 
+            if not back:
+                session = self._bind_if_read(before, session, ref)
+            if session.document_image is not None:
+                # Defensa adicional (I6): se liga solo si el objeto sigue siendo el leído.
+                try:
+                    self._c.storage.get(tenant_id, ref)
+                except ObjectNotFoundError as exc:
+                    # Solo una purga borra un objeto ya registrado: la sesión cambió.
+                    raise ConcurrencyError(
+                        "la sesión cambió mientras se leía el documento"
+                    ) from exc
             self._persist(session, stored_version, audit)
             return self._result(
                 session,
@@ -241,13 +319,8 @@ class SubmitDocument:
         command: SubmitDocumentCommand,
     ) -> tuple[ObjectRef, OnboardingSession, bool]:
         step_id = self._find_step(session, Capability.DOCUMENT_ALIGNMENT)
-        page = "FRONT" if command.slot == str(ArtifactSlot.DOC_FRONT) else "BACK"
-        result = self._c.alignment.align(tenant_id, ref, page=page)
-        meets = result.meets(
-            min_sharpness=float(self.DEFAULT_QUALITY["min_sharpness"]),
-            max_glare=float(self.DEFAULT_QUALITY["max_glare"]),
-            min_resolution_px=int(self.DEFAULT_QUALITY["min_resolution_px"]),
-        )
+        result = self._c.alignment.align(tenant_id, ref, page="FRONT")
+        meets = self._meets_quality(result)
         if step_id is None:
             return result.aligned, session, not meets
 
@@ -279,8 +352,12 @@ class SubmitDocument:
         evidences: list[Evidence],
         audit: PendingAudit,
         command: SubmitDocumentCommand,
+        *,
+        back: bool,
     ) -> tuple[str, OnboardingSession]:
-        step_id = self._find_step(session, Capability.OCR_DOCUMENT)
+        step_id = self._find_step(session, Capability.OCR_DOCUMENT, back=back)
+        if back and step_id is None:
+            return "", session
         chain_of_providers = self._c.capabilities.resolve_provider(
             tenant_id,
             Capability.OCR_DOCUMENT,
@@ -289,9 +366,8 @@ class SubmitDocument:
         )
         provider = chain_of_providers[0] if chain_of_providers else ProviderRef("unknown")
 
-        page = "FRONT" if command.slot == str(ArtifactSlot.DOC_FRONT) else "BACK"
         try:
-            ocr_result = self._c.ocr.detect_text(tenant_id, ref, page=page)
+            ocr_result = self._c.ocr.detect_text(tenant_id, ref, page="BACK" if back else "FRONT")
         except ProviderError as exc:
             # La cadena de reserva se activa arriba, en el dispatcher; aquí se
             # deja constancia del fallo con su código estable.
@@ -323,8 +399,11 @@ class SubmitDocument:
             evidences.append(evidence)
             self._audit_step(audit, command, step_id, evidence)
 
-        # El texto del OCR es PII: se guarda cifrado y no se registra.
-        self._store_claims(tenant_id, session.session_id, {"raw_text": ocr_result.text})
+        # El texto del OCR es PII: se guarda cifrado y no se registra. El del dorso no se
+        # guarda: reemplazaría los datos ya extraídos del anverso.
+        if not back:
+            raw = {"raw_text": ocr_result.text}
+            self._store_claims(audit, tenant_id, session.session_id, raw)
         return ocr_result.text, session
 
     def _run_extraction(
@@ -337,6 +416,8 @@ class SubmitDocument:
         evidences: list[Evidence],
         audit: PendingAudit,
         command: SubmitDocumentCommand,
+        *,
+        back: bool,
     ) -> tuple[IdentityClaimSet, OnboardingSession]:
         """Extracción estructurada con LLM multimodal.
 
@@ -348,15 +429,13 @@ class SubmitDocument:
         if step_id is None:
             return IdentityClaimSet.create(source="ocr"), session
 
-        template = f"{session.country}/{session.document_type}"
         provider = ProviderRef("claude_primary", "1.0.0")
-        result = self._c.llm.extract_structured(
-            tenant_id,
-            prompt=f"Extraiga los campos de identidad del documento.\n{text}",
-            schema=IDENTITY_SCHEMA,
-            image_refs=(ref,),
-            template=template,
-        )
+        front = session.document_image if back else None
+        if front is not None:
+            # Los datos que identifican salen del anverso aceptado; del dorso, nada.
+            result = self._extract_front(tenant_id, session, front)
+        else:
+            result = self._extract(tenant_id, session, text, (ref,))
         claims = IdentityClaimSet.from_mapping(dict(result.data), source="llm")
         threshold = self._c.settings.ocr_min_field_confidence
         evidence = Evidence.create(
@@ -378,8 +457,85 @@ class SubmitDocument:
         steps[step_id] = str(state)
         evidences.append(evidence)
         self._audit_step(audit, command, step_id, evidence, extra=result.audit_summary())
-        self._store_claims(tenant_id, session.session_id, claims.as_dict())
+        self._store_claims(audit, tenant_id, session.session_id, claims.as_dict())
         return claims, session
+
+    def _extract(
+        self,
+        tenant_id: TenantId,
+        session: OnboardingSession,
+        text: str,
+        images: tuple[ObjectRef, ...],
+    ) -> ExtractionResult:
+        return self._c.llm.extract_structured(
+            tenant_id,
+            prompt=f"Extraiga los campos de identidad del documento.\n{text}",
+            schema=IDENTITY_SCHEMA,
+            image_refs=images,
+            template=f"{session.country}/{session.document_type}",
+        )
+
+    def _extract_front(
+        self, tenant_id: TenantId, session: OnboardingSession, front: ObjectRef
+    ) -> ExtractionResult:
+        """Extracción con la imagen y el texto del anverso aceptado."""
+        text = self._c.ocr.detect_text(tenant_id, front, page="FRONT").text
+        return self._extract(tenant_id, session, text, (front,))
+
+    def _claims_for_back(
+        self,
+        tenant_id: TenantId,
+        session: OnboardingSession,
+        claims: IdentityClaimSet,
+        back: bool,
+    ) -> IdentityClaimSet:
+        """Datos del anverso, ya extraídos en su envío, para contrastar la MRZ del dorso."""
+        front = session.document_image
+        extracted = any(
+            s.capability is Capability.EXTRACTION_SEMANTIC and s.state is StepState.SUCCEEDED
+            for s in session.steps
+        )
+        pending_cross = self._find_step(session, Capability.MRZ_PARSE, back=True) is not None
+        # `source` es `llm` solo si la extracción corrió en este mismo envío.
+        if not (
+            back and front is not None and extracted and pending_cross and claims.source != "llm"
+        ):
+            return claims
+        result = self._extract_front(tenant_id, session, front)
+        return IdentityClaimSet.from_mapping(dict(result.data), source="llm")
+
+    def _earlier_mrz(
+        self,
+        tenant_id: TenantId,
+        session: OnboardingSession,
+        ref: ObjectRef,
+        claims: IdentityClaimSet,
+        back: bool,
+    ) -> MrzCrossCheckResult | None:
+        """Relee la MRZ del anverso si la validación cruzada quedó esperando al dorso."""
+        read = any(
+            s.capability is Capability.MRZ_PARSE
+            and s.step_id not in session.back_steps
+            and s.state in {StepState.SUCCEEDED, StepState.NEGATIVE}
+            for s in session.steps
+        )
+        front = session.document_image
+        extracted = any(
+            s.capability is Capability.EXTRACTION_SEMANTIC and s.state is StepState.SUCCEEDED
+            for s in session.steps
+        )
+        if not (back and read and front is not None):
+            return None
+        if self._find_step(session, Capability.VALIDATION_CROSSFIELD) is None:
+            return None
+        if extracted and claims.source != "llm":
+            result = self._extract_front(tenant_id, session, front)
+            claims = IdentityClaimSet.from_mapping(dict(result.data), source="llm")
+        try:
+            record = self._c.mrz.read(tenant_id, front)
+        except MrzParseError:
+            return None
+        return cross_check(record, claims)
 
     def _run_mrz(
         self,
@@ -391,8 +547,10 @@ class SubmitDocument:
         evidences: list[Evidence],
         audit: PendingAudit,
         command: SubmitDocumentCommand,
+        *,
+        back: bool,
     ) -> tuple[MrzCrossCheckResult | None, OnboardingSession]:
-        step_id = self._find_step(session, Capability.MRZ_PARSE)
+        step_id = self._find_step(session, Capability.MRZ_PARSE, back=back)
         if step_id is None:
             return None, session
         provider = ProviderRef("local_mrz", "1.0.0")
@@ -422,7 +580,9 @@ class SubmitDocument:
         evidences.append(evidence)
         self._audit_step(audit, command, step_id, evidence, extra=record.audit_summary())
 
-        self._store_claims(tenant_id, session.session_id, record.to_claims().as_dict())
+        # Lo leído del dorso solo se contrasta: nunca se guarda como identidad.
+        if not back:
+            self._store_claims(audit, tenant_id, session.session_id, record.to_claims().as_dict())
         return result, session
 
     def _run_cross_field(
@@ -436,7 +596,13 @@ class SubmitDocument:
         command: SubmitDocumentCommand,
     ) -> OnboardingSession:
         step_id = self._find_step(session, Capability.VALIDATION_CROSSFIELD)
-        if step_id is None:
+        waiting = any(
+            s.capability is Capability.MRZ_PARSE
+            and s.step_id in session.back_steps
+            and session.is_reachable(s.step_id)
+            for s in session.steps
+        )
+        if step_id is None or (mrz_result is None and waiting):
             return session
         provider = ProviderRef("internal_crossfield", "1.0.0")
         if mrz_result is None:
@@ -446,18 +612,25 @@ class SubmitDocument:
             if session.step(step_id).is_terminal:
                 steps[step_id] = str(StepState.SKIPPED)
             return session
+        # Sin datos con qué comparar no hay coherencia que afirmar: revisión humana.
+        empty = mrz_result.is_consistent and not mrz_result.compared
+        verdict = Verdict.PASS if mrz_result.is_consistent else Verdict.FAIL
+        state = StepState.SUCCEEDED if mrz_result.is_consistent else StepState.NEGATIVE
+        if empty:
+            # La evidencia inconclusa lleva a revisión; el paso se cierra como omitido para
+            # no impedir el cotejo facial que dependa de él.
+            verdict, state = Verdict.INCONCLUSIVE, StepState.SKIPPED
         evidence = Evidence.create(
             step_id=step_id,
             kind=EvidenceKind.CROSS_FIELD,
             provider=provider,
-            verdict=Verdict.PASS if mrz_result.is_consistent else Verdict.FAIL,
+            verdict=verdict,
             scores={
                 "discrepancies": float(len(mrz_result.discrepancies)),
                 "minor_discrepancies": float(len(mrz_result.minor_discrepancies)),
             },
             thresholds={"max_discrepancies": 0.0},
         )
-        state = StepState.SUCCEEDED if mrz_result.is_consistent else StepState.NEGATIVE
         session = self._advance(session, step_id, provider, state, evidence)
         steps[step_id] = str(state)
         evidences.append(evidence)
@@ -465,6 +638,90 @@ class SubmitDocument:
         return session
 
     # -- Auxiliares --------------------------------------------------------
+
+    def _assert_issued_key(
+        self,
+        tenant_id: TenantId,
+        session: OnboardingSession,
+        slot: ArtifactSlot,
+        command: SubmitDocumentCommand,
+    ) -> None:
+        """Solo claves de esta sesión entregadas para la ranura: la purga borra por sesión."""
+        prefix = f"tenants/{tenant_id.value}/"
+        key = self._scoped_key(tenant_id, command.object_key).removeprefix(prefix)
+        if not session.is_issued_upload(slot, key):
+            raise ValidationError(
+                "la clave no es una que el sistema haya entregado para esa ranura",
+                field="object_key",
+            )
+
+    def _assert_new_key(
+        self,
+        tenant_id: TenantId,
+        session: OnboardingSession,
+        slot: ArtifactSlot,
+        command: SubmitDocumentCommand,
+    ) -> None:
+        """Una captura distinta no reutiliza la clave de la anterior.
+
+        Reenviar el mismo objeto (mismo `sha256`) sí se admite: es el reintento tras un fallo
+        del proveedor, que no exige volver a cargar nada.
+        """
+        previous = session.artifact(slot)
+        if (
+            previous is not None
+            and previous.ref.key == self._scoped_key(tenant_id, command.object_key)
+            and previous.ref.sha256 != command.sha256
+        ):
+            raise DomainError("cada captura nueva se carga con una clave nueva")
+
+    def _with_next_upload(
+        self, result: SubmitDocumentResult, tenant_id: TenantId
+    ) -> SubmitDocumentResult:
+        """Añade el destino de la recaptura, con el mismo tope que `RequestUploadTarget`.
+
+        Si ya no quedan direcciones, la respuesta va sin destino: pedirlo de forma explícita
+        responde 409 y cierra la ranura.
+        """
+        slot = ArtifactSlot(result.slot)
+        session = self._c.sessions.get(tenant_id, SessionId(result.session_id))
+        if (
+            session.upload_slot(slot) is None
+            or session.is_upload_closed(slot)
+            or session.upload_requests(slot) >= MAX_UPLOAD_REQUESTS
+        ):
+            return result
+        issued = issue_upload(self._c, tenant_id, session, slot)
+        return replace(result, upload_target=issued.target, upload_object_key=issued.object_key)
+
+    def _meets_quality(self, result: AlignmentResult) -> bool:
+        return result.meets(
+            min_sharpness=float(self.DEFAULT_QUALITY["min_sharpness"]),
+            max_glare=float(self.DEFAULT_QUALITY["max_glare"]),
+            min_resolution_px=int(self.DEFAULT_QUALITY["min_resolution_px"]),
+        )
+
+    @staticmethod
+    def _bind_if_read(
+        before: OnboardingSession, after: OnboardingSession, ref: ObjectRef
+    ) -> OnboardingSession:
+        """Liga `ref` si con este envío el anverso queda aceptado.
+
+        Se llama solo con una imagen que superó la calidad. En un flujo con OCR o extracción
+        queda aceptada cuando en este envío se cerró esa lectura (si ya estaba cerrada, la
+        cerró otra imagen). En un flujo sin ellos, la primera que supere la calidad.
+        """
+        # Las lecturas que esperan al dorso no cuentan: el anverso se acepta en su envío.
+        readers = [
+            s
+            for s in before.steps
+            if s.capability in {Capability.OCR_DOCUMENT, Capability.EXTRACTION_SEMANTIC}
+            and not before.waits_for_back(s.step_id)
+        ]
+        read_now = any(not s.is_terminal and after.step(s.step_id).is_terminal for s in readers)
+        if after.document_image is None and (read_now or not readers):
+            return after.bind_document_image(ref)
+        return after
 
     def _advance(
         self,
@@ -519,18 +776,31 @@ class SubmitDocument:
         audit.append(EventType.STEP_COMPLETED, actor=command.principal, attributes=attributes)
 
     def _store_claims(
-        self, tenant_id: TenantId, session_id: SessionId, data: Mapping[str, Any]
+        self,
+        audit: PendingAudit,
+        tenant_id: TenantId,
+        session_id: SessionId,
+        data: Mapping[str, Any],
     ) -> None:
-        """Persiste atributos de identidad **cifrados** con el AAD del tenant."""
-        encrypted = self._c.cipher.encrypt_item(tenant_id, dict(data))
-        self._c.idempotency.record_result(
-            tenant_id, "claims", session_id.value, {"encrypted": encrypted}
-        )
+        """Cifra los atributos de identidad con el AAD del tenant.
+
+        Se escriben en `_persist`, en el mismo acto que la sesión: si una purga se
+        confirmó antes, el guardado falla por versión y no queda dato alguno.
+        """
+        encrypted = self._c.cipher.encrypt_item(tenant_id, dict(data), record_id=session_id.value)
+        audit.stage_session_data({"encrypted": encrypted})
 
     @staticmethod
-    def _find_step(session: OnboardingSession, capability: Capability) -> str | None:
+    def _find_step(
+        session: OnboardingSession, capability: Capability, *, back: bool | None = None
+    ) -> str | None:
+        """Paso de esa capacidad que puede correr ahora; `back` filtra la cara que lee."""
         for step in session.steps:
-            if step.capability is capability and not step.is_terminal:
+            if (
+                step.capability is capability
+                and session.can_run(step.step_id)
+                and (back is None or (step.step_id in session.back_steps) is back)
+            ):
                 return step.step_id
         return None
 

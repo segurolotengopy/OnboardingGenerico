@@ -27,10 +27,10 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from ..domain.enums import Capability, DecisionIssuer
+from ..domain.enums import ArtifactSlot, Capability, DecisionIssuer
 from ..errors import CapabilityNotProvisionedError, SpecValidationError
 from .registry import satisfies_range
-from .spec import FlowSpec, StepSpec
+from .spec import FlowSpec, StepSpec, back_face_steps
 
 #: Jurisdicciones donde el middleware **no puede** emitir el veredicto.
 #: Bolivia: art. 32(II) del Instructivo UIF — "El Sujeto Obligado no podrá
@@ -76,6 +76,15 @@ CAPABILITY_OUTPUTS: dict[Capability, frozenset[str]] = {
 CAPABILITY_COUNTRIES: dict[Capability, frozenset[str]] = {
     capability: frozenset({"*"}) for capability in Capability
 }
+
+#: Pasos que leen el documento, en el orden en que un mismo envío los ejecuta.
+DOCUMENT_CHAIN: tuple[Capability, ...] = (
+    Capability.DOCUMENT_ALIGNMENT,
+    Capability.OCR_DOCUMENT,
+    Capability.EXTRACTION_SEMANTIC,
+    Capability.MRZ_PARSE,
+    Capability.VALIDATION_CROSSFIELD,
+)
 
 _REFERENCE_RE = re.compile(r"\$\{(?P<kind>steps|artifacts|session)\.(?P<body>[^}]+)\}")
 
@@ -326,6 +335,8 @@ class FlowSpecValidator:
                     )
                 )
 
+        self._check_runnable(spec, errors)
+
         # Todo paso debe ser alcanzable: o es raíz, o alguien depende de él, o
         # depende de alguien. Un paso aislado en una spec con varios pasos es
         # casi siempre un error de edición.
@@ -340,6 +351,67 @@ class FlowSpecValidator:
                         path=f"$.steps[{index}].id",
                     )
                 )
+
+    def _check_runnable(self, spec: FlowSpec, errors: list[ValidationIssue]) -> None:
+        """Rechaza flujos que los casos de uso no pueden llevar hasta el final (V4).
+
+        Un envío del anverso ejecuta todos los pasos del documento en `DOCUMENT_CHAIN`, y el
+        anverso aceptado no se vuelve a enviar: lo que ese envío no pueda ejecutar queda
+        abierto para siempre.
+        """
+
+        def fail(message: str, path: str = "$.steps") -> None:
+            errors.append(ValidationIssue(check="V4", severity="error", message=message, path=path))
+
+        by_id = {step.step_id: step for step in spec.steps}
+        capabilities = [step.capability.capability for step in spec.steps]
+        back = set(back_face_steps(spec.steps))
+        ocr = Capability.OCR_DOCUMENT
+        ocr_faces = [s.step_id in back for s in spec.steps if s.capability.capability is ocr]
+        if ocr_faces.count(False) > 1 or ocr_faces.count(True) > 1:
+            fail(f"solo se admite un paso de '{ocr}' por cara del documento")
+        for single in (
+            *(c for c in DOCUMENT_CHAIN if c is not ocr),
+            Capability.BIOMETRICS_LIVENESS,
+            Capability.BIOMETRICS_FACEMATCH,
+        ):
+            if capabilities.count(single) > 1:
+                fail(f"solo se admite un paso de '{single}'")
+
+        if back and not any(a.slot is ArtifactSlot.DOC_BACK for a in spec.required_artifacts):
+            fail("un paso que lee el dorso exige 'DOC_BACK'", "$.required_artifacts")
+
+        for index, step in enumerate(spec.steps):
+            capability = step.capability.capability
+            if capability not in DOCUMENT_CHAIN:
+                continue
+            earlier = DOCUMENT_CHAIN[: DOCUMENT_CHAIN.index(capability)]
+            for dependency in step.depends_on:
+                if dependency not in by_id:
+                    continue
+                source = by_id[dependency].capability.capability
+                # El OCR del dorso puede esperar al del anverso, que se envía antes.
+                front_first = capability is ocr and source is ocr and dependency not in back
+                if source not in earlier and not (front_first and step.step_id in back):
+                    fail(
+                        f"el paso de documento '{step.step_id}' solo puede depender de pasos de "
+                        f"documento anteriores, no de '{dependency}'",
+                        f"$.steps[{index}].depends_on",
+                    )
+
+        if Capability.BIOMETRICS_LIVENESS in capabilities and not any(
+            a.slot is ArtifactSlot.SELFIE for a in spec.required_artifacts
+        ):
+            # La prueba de vida se cierra con el envío de la selfie, que necesita su ranura.
+            fail("un flujo con prueba de vida exige 'SELFIE'", "$.required_artifacts")
+
+        has_front = any(a.slot is ArtifactSlot.DOC_FRONT for a in spec.required_artifacts)
+        has_document = has_front or any(c in DOCUMENT_CHAIN for c in capabilities)
+        has_face_match = Capability.BIOMETRICS_FACEMATCH in capabilities
+        if (has_document or has_face_match) and not has_front:
+            fail("un flujo con documento o cotejo facial exige 'DOC_FRONT'", "$.required_artifacts")
+        if has_document and Capability.BIOMETRICS_LIVENESS in capabilities and not has_face_match:
+            fail("un flujo con documento y prueba de vida exige el paso de cotejo facial")
 
     # -- V5 ----------------------------------------------------------------
 

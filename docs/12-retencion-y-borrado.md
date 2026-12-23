@@ -160,11 +160,16 @@ Ver §5.
 
 Esto tiene una consecuencia arquitectónica fuerte: **el middleware no puede gestionar la retención de forma autónoma**, porque solo el requirente sabe cuándo termina la relación con su cliente final.
 
+> ⚠️ **Límite conocido (anotado el 23/12/2026; responsable: sesión principal de OnboardingGenerico).** Hoy una purga pedida por identificador de sesión borra un expediente `RETAINED` sin comprobar que terminó el plazo de retención legal, contra lo que establece el §4. Se resolverá en un PR propio con su diseño (cómo sabe el sistema que la retención terminó y si el comercio es sujeto obligado). **No debe usarse con expedientes reales hasta cerrarlo.**
+>
+> Además, si una purga por identificador de un `RETAINED` se corta después de reservar la sesión, el barrido no la retoma (sin fin de la relación comercial no es candidata): **hay que repetir la purga**.
+
 ### 5.1 El contrato de API
 
 ```http
 POST /v1/subjects/{subject_ref}/relationship-ended
 Authorization: Bearer <token con scope subjects:lifecycle>
+x-api-key: <clave de API del inquilino, solo AWS>
 Idempotency-Key: <uuid>
 
 {
@@ -287,14 +292,15 @@ El orden no es arbitrario:
 
 | Paso | Por qué en ese orden |
 |---|---|
-| 1. Registrar `INICIO_PURGA` con el inventario | Si el proceso muere a mitad, el inventario permite reconciliar qué faltó |
+| 1. **Reservar la sesión** y registrar `INICIO_PURGA` en el mismo guardado con versión | Una sesión sin decisión pasa a `CANCELLED`; una ya cerrada solo avanza de versión. Si otro escritor ganó (por ejemplo, una decisión), no se borra nada. Si el proceso muere a mitad, la sesión sigue purgable por reintento y por el barrido |
 | 2. Borrar objetos | Es la operación más lenta y la más propensa a fallo parcial. Hacerla primero deja la tabla como registro de qué debía borrarse. En AWS, `delete_prefix` recorre los dos depósitos (documentos y biometría), borra **todas las versiones y los marcadores de borrado** de cada objeto, en lotes de hasta 1000, y no sale de `tenants/<t>/`; si queda algún error lanza una excepción en vez de devolver un conteo parcial |
 | 3. **Verificar** ausencia | Un borrado no verificado no es un borrado. Se comprueba con `HEAD` y se confirma que el soft-delete está desactivado en el bucket |
 | 4. Destruir la DEK del titular | Tras este paso, cualquier objeto residual es irrecuperable. Es la garantía real |
+| 4 bis. **Sellar las claves de subida** | Cada clave entregada, usada o no, recibe una marca vacía y pierde las versiones con contenido; nunca se borra otra marca, por si dos purgas coinciden. Así una dirección de subida todavía vigente no puede dejar contenido después de la purga. Si falla, no se guarda la marca de purga y la sesión se informa en `failed` |
 | 5. Guardar la **marca de purga** y registrar `FIN_PURGA` en el mismo acto | El expediente se reemplaza, con el guardado normal y bloqueo optimista, por un registro mínimo del alta: identificador, inquilino, estado `PURGED`, fechas, versión y la clasificación del flujo (país, tipo de documento, nivel, especificación). El sujeto pasa a la constante `purged`; no quedan referencia externa, pasos, artefactos, evidencias ni atributos salvo `purged_at`. Al guardarse sin referencia externa, se limpia el índice por referencia. La marca no lleva vencimiento |
 | 6. Idempotencia | Una sesión que ya es marca se omite y se informa en `skipped_purged`; si dos purgas coinciden, la que pierde por versión relee, ve `PURGED` y la omite. El registro de que la sesión existió y fue purgada **sobrevive**, sin PII |
 
-La operación `delete_session_data` ya no existe en el puerto: purgar es guardar la marca, no borrar la fila. `INICIO_PURGA` (`PURGE_REQUESTED`) se registra antes de borrar los objetos y `FIN_PURGA` (`PURGE_COMPLETED`) va junto con la marca, de modo que sin la constancia la marca no se guarda y la purga se puede repetir.
+La operación `delete_session_data` ya no existe en el puerto: purgar es guardar la marca, no borrar la fila. `INICIO_PURGA` (`PURGE_REQUESTED`) se registra, en el guardado que reserva la sesión, antes de borrar los objetos y `FIN_PURGA` (`PURGE_COMPLETED`) va junto con la marca, de modo que sin la constancia la marca no se guarda y la purga se puede repetir.
 
 ### 6.5 Crypto-shredding y sus plazos
 
@@ -309,6 +315,8 @@ Detalle completo en [06 — Criptografía](06-criptografia-y-gestion-de-claves.m
 **Plazo comprometido con el cliente: 35 días naturales** desde la solicitud efectiva, lo que acomoda la configuración por defecto de GCP con margen. El borrado del almacén primario es **inmediato**; los 35 días cubren las trazas residuales y la destrucción del material de segundo nivel cuando aplica.
 
 <!-- PENDIENTE DE VERIFICAR: el valor mínimo configurable de `destroy_scheduled_duration` en Cloud KMS. Si se confirmara un mínimo de 24 h, el plazo comprometido podría reducirse. La documentación oficial de destrucción y restauración no lo indica. -->
+
+En AWS ([ADR-0019](adr/0019-cifrado-de-campos-propio-en-aws.md)) la clave del inquilino se borra de `og-{env}-keystore` de inmediato y queda una lápida que impide recrearla; las instancias con la clave en caché dejan de usarla en 300 s como máximo. La tabla `keystore` no tiene recuperación a un punto en el tiempo, por lo que **destruir la clave de un inquilino es definitivo**. Con CMK dedicada se programa además su borrado en KMS a 30 días.
 
 ### 6.6 Qué el crypto-shredding no alcanza
 

@@ -31,7 +31,14 @@ def client(service: str, region: str) -> Any:
     El caché importa: crear un cliente de boto3 por invocación de Lambda
     añade decenas de milisegundos de arranque en frío innecesarios.
     """
-    return require_boto3().client(service, region_name=region)
+    boto3 = require_boto3()
+    if service != "s3":
+        return boto3.client(service, region_name=region)
+    from botocore.config import Config
+
+    # SigV4 explícito: la firma prefirmada antigua de S3 omite `If-None-Match` sin avisar (la
+    # carga dejaría de ser de una sola escritura) y no admite SSE-KMS.
+    return boto3.client(service, region_name=region, config=Config(signature_version="s3v4"))
 
 
 @lru_cache(maxsize=8)

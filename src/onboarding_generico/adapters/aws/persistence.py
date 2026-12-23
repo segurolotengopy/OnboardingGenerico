@@ -1,4 +1,4 @@
-"""Adaptadores de AWS: DynamoDB, S3, DB-ESDK y Secrets Manager.
+"""Adaptadores de AWS: DynamoDB, S3 y Secrets Manager.
 
 Esqueletos honestos: la firma es completa, el docstring explica el mapeo al
 servicio real y el cuerpo lleva la llamada al SDK escrita. Se deja
@@ -13,7 +13,7 @@ Tabla                         Propósito
 ``og-{env}-core``             Single-table del dominio, con GSI, TTL, stream
 ``og-{env}-capability-registry``  Catálogo de plataforma, sin prefijo de tenant
 ``og-{env}-locks``            Mutex distribuido con TTL y token de vallado
-``og-{env}-keystore``         Branch keys del hierarchical keyring
+``og-{env}-keystore``         Claves por inquilino (ver `field_crypto`)
 ============================  =============================================
 
 Toda PK del dominio empieza por ``TENANT#<tid>``, porque
@@ -26,8 +26,10 @@ from __future__ import annotations
 
 import json
 import operator
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
+from decimal import Decimal
 from functools import partial
 from typing import Any, Final
 
@@ -40,15 +42,15 @@ from ...errors import (
     AuditSequenceConflictError,
     ConcurrencyError,
     ConfigurationError,
-    DecryptionError,
+    IntegrityError,
     OnboardingError,
     SessionNotFoundError,
     TenantIsolationError,
     ValidationError,
 )
-from ...ports.crypto import FieldCipher, KeyProvider
-from ...ports.object_storage import ObjectStorage
+from ...ports.object_storage import ObjectStorage, PresignedUpload
 from ...ports.repository import (
+    CLAIMS_SCOPE,
     CapabilityRegistryRepository,
     FlowSpecRepository,
     IdempotencyStore,
@@ -92,10 +94,14 @@ def _typed_value(value: Any) -> dict[str, Any]:
         return {"NULL": True}
     if isinstance(value, bool):
         return {"BOOL": value}
-    if isinstance(value, int):
+    if isinstance(value, int | Decimal):
         return {"N": str(value)}
     if isinstance(value, str):
         return {"S": value}
+    if isinstance(value, Mapping):
+        return {"M": _typed(value)}
+    if isinstance(value, list | tuple):
+        return {"L": [_typed_value(element) for element in value]}
     raise TypeError(f"tipo no admitido en un ítem de DynamoDB: {type(value).__name__}")
 
 
@@ -252,26 +258,30 @@ class DynamoDbSessionRepository(SessionRepository):
         events: Sequence[AuditEvent],
         *,
         expected_version: int | None = None,
+        session_data: Mapping[str, Any] | None = None,
     ) -> OnboardingSession:
         """Guarda la sesión y sus eventos en una sola transacción (todo o nada).
 
         La cabecera va en la posición 0 con su condición de versión y cada evento en
         su propia posición, con `attribute_not_exists(SK)`. Al cancelarse, la razón
         de la posición 0 es un conflicto de versión; la de cualquier otra, una
-        secuencia ya ocupada. Sin eventos equivale a `save`.
+        secuencia ya ocupada. Los datos de la sesión van al final, sin condición propia:
+        los protege la de la cabecera. Sin eventos ni datos equivale a `save`.
         """
         for event in events:
             if event.tenant_id != session.tenant_id.value:
                 raise TenantIsolationError("el evento no pertenece al inquilino de la sesión")
             if event.session_id != session.session_id.value:
                 raise ValidationError("el evento pertenece a otra sesión", field="events")
-        if not events:
+        if not events and session_data is None:
             return self.save(session, expected_version=expected_version)
-        if len(events) > MAX_AUDIT_EVENTS_PER_TRANSACTION:
+        # Los datos de sesión ocupan una posición de la transacción.
+        limit = MAX_AUDIT_EVENTS_PER_TRANSACTION - (session_data is not None)
+        if len(events) > limit:
             raise ValidationError(
                 "demasiados eventos de auditoría para una sola transacción",
                 field="events",
-                max_events=MAX_AUDIT_EVENTS_PER_TRANSACTION,
+                max_events=limit,
             )
         header: dict[str, Any] = {
             "TableName": self._table_name,
@@ -286,6 +296,23 @@ class DynamoDbSessionRepository(SessionRepository):
                         "TableName": self._table_name,
                         "Item": _typed(self._audit_item(event)),
                         "ConditionExpression": "attribute_not_exists(SK)",
+                    }
+                }
+            )
+        if session_data is not None:
+            items.append(
+                {
+                    "Update": {
+                        "TableName": self._table_name,
+                        "Key": _typed(
+                            {
+                                "PK": _pk(session.tenant_id),
+                                "SK": f"IDEM#{CLAIMS_SCOPE}#{session.session_id.value}",
+                            }
+                        ),
+                        "UpdateExpression": "SET #r = :r",
+                        "ExpressionAttributeNames": {"#r": "result"},
+                        "ExpressionAttributeValues": _typed({":r": dict(session_data)}),
                     }
                 }
             )
@@ -389,11 +416,14 @@ class DynamoDbSessionRepository(SessionRepository):
         try:
             self._table().put_item(Item=item, ConditionExpression="attribute_not_exists(SK)")
         except Exception as exc:
-            if _error_code(exc) == "ConditionalCheckFailedException":
+            code = _error_code(exc)
+            if code == "ConditionalCheckFailedException":
                 raise AuditSequenceConflictError(
                     "otro escritor ya ocupó esa secuencia de auditoría",
                     sequence=event.sequence,
                 ) from exc
+            if code == "TransactionConflictException":
+                raise ConcurrencyError("otro escritor modificó la sesión a la vez") from exc
             raise
         return event
 
@@ -452,8 +482,9 @@ class DynamoDbSessionRepository(SessionRepository):
 class DynamoDbCapabilityRegistry(CapabilityRegistryRepository):
     """Catálogo en `og-{env}-capability-registry`.
 
-    `PK = CAPABILITY#<id>`, `SK = COUNTRY#…#DOCTYPE#…#V<n>` (PA-17). Esta tabla
-    **no lleva prefijo de tenant** y por eso queda fuera de la política de
+    `PK = CAPABILITY#<id>`, `SK = COUNTRY#…#DOCTYPE#…#V<n>#P<proveedor>` (PA-17). El
+    proveedor va en la clave para que dos proveedores con la misma versión no se pisen.
+    Esta tabla **no lleva prefijo de tenant** y por eso queda fuera de la política de
     `LeadingKeys`: es catálogo de plataforma, no dato de tenant. Los vínculos
     tenant→proveedor sí viven en `og-{env}-core` con `SK = CAP#<id>#<version>`.
     """
@@ -468,6 +499,24 @@ class DynamoDbCapabilityRegistry(CapabilityRegistryRepository):
             self._settings.resource_name("capability-registry")
         )
 
+    def _catalog_items(self, capability: Capability) -> list[Mapping[str, Any]]:
+        """Todas las filas de una capacidad, paginadas. El catálogo es pequeño."""
+        items: list[Mapping[str, Any]] = []
+        start_key: dict[str, Any] | None = None
+        while True:
+            kwargs: dict[str, Any] = {
+                "KeyConditionExpression": "PK = :pk",
+                "ExpressionAttributeValues": {":pk": f"CAPABILITY#{capability}"},
+                "ConsistentRead": True,
+            }
+            if start_key is not None:
+                kwargs["ExclusiveStartKey"] = start_key
+            response = self._catalog_table().query(**kwargs)
+            items.extend(response.get("Items", []))
+            start_key = response.get("LastEvaluatedKey")
+            if not start_key:
+                return items
+
     def register_provider(
         self,
         capability: Capability,
@@ -478,18 +527,32 @@ class DynamoDbCapabilityRegistry(CapabilityRegistryRepository):
         active: bool = True,
         metadata: Mapping[str, Any] | None = None,
     ) -> None:
+        """Alta o actualización: el último registro de un proveedor reemplaza al anterior."""
         table = self._catalog_table()
+        written: set[str] = set()
         for country in countries:
             for document_type in document_types:
+                sort_key = (
+                    f"COUNTRY#{country}#DOCTYPE#{document_type}"
+                    f"#V{provider.version}#P{provider.provider_id}"
+                )
                 table.put_item(
                     Item={
                         "PK": f"CAPABILITY#{capability}",
-                        "SK": f"COUNTRY#{country}#DOCTYPE#{document_type}#V{provider.version}",
+                        "SK": sort_key,
                         "provider_id": provider.provider_id,
+                        "version": provider.version,
+                        "country": country,
+                        "document_type": document_type,
                         "active": active,
                         "metadata": dict(metadata or {}),
                     }
                 )
+                written.add(sort_key)
+        # Se borra después de escribir: un fallo a mitad no deja al proveedor sin cobertura.
+        for item in self._catalog_items(capability):
+            if item["provider_id"] == provider.provider_id and item["SK"] not in written:
+                table.delete_item(Key={"PK": item["PK"], "SK": item["SK"]})
 
     def list_providers(
         self,
@@ -499,20 +562,18 @@ class DynamoDbCapabilityRegistry(CapabilityRegistryRepository):
         document_type: str | None = None,
         only_active: bool = True,
     ) -> tuple[ProviderRef, ...]:
-        from boto3.dynamodb.conditions import Key
-
-        prefix = f"COUNTRY#{country or ''}"
-        if country and document_type:
-            prefix = f"COUNTRY#{country}#DOCTYPE#{document_type}#"
-        response = self._catalog_table().query(
-            KeyConditionExpression=Key("PK").eq(f"CAPABILITY#{capability}")
-            & Key("SK").begins_with(prefix)
-        )
-        return tuple(
-            ProviderRef(str(item["provider_id"]), str(item["SK"]).rsplit("#V", 1)[-1])
-            for item in response.get("Items", [])
-            if item.get("active", True) or not only_active
-        )
+        """Proveedores que cubren país y documento (`*` cubre todo), sin repetir."""
+        found: dict[str, ProviderRef] = {}
+        for item in self._catalog_items(capability):
+            if only_active and not item.get("active", True):
+                continue
+            if country is not None and item["country"] not in {country, "*"}:
+                continue
+            if document_type is not None and item["document_type"] not in {document_type, "*"}:
+                continue
+            provider_id = str(item["provider_id"])
+            found[provider_id] = ProviderRef(provider_id, str(item["version"]))
+        return tuple(found.values())
 
     def is_registered(self, capability: Capability, provider_id: str) -> bool:
         return any(
@@ -544,13 +605,25 @@ class DynamoDbCapabilityRegistry(CapabilityRegistryRepository):
     def resolve_provider(
         self, tenant_id: TenantId, capability: Capability, *, country: str, document_type: str
     ) -> tuple[ProviderRef, ...]:
-        """PA-02 + PA-17: vínculo del tenant filtrado por el catálogo."""
-        raise NotImplementedError(
-            "Falta decidir la política de resolución cuando el proveedor primario del tenant no "
-            "cubre el país solicitado: ¿se degrada al fallback silenciosamente o se responde "
-            "CapabilityNotProvisioned? La primera opción cambia el proveedor sin que el requirente "
-            "lo sepa, lo que afecta a la trazabilidad regulatoria."
+        """PA-02 + PA-17: cadena del tenant filtrada por la cobertura del catálogo.
+
+        Mismo criterio que el adaptador en memoria (`docs/04` §9): un proveedor de la cadena
+        que esté inactivo o no cubra el país o el documento no es un candidato.
+        """
+        response = (
+            resource("dynamodb", self._settings.region)
+            .Table(self._settings.resource_name("core"))
+            .get_item(Key={"PK": _pk(tenant_id), "SK": f"CAP#{capability}#1"}, ConsistentRead=True)
         )
+        binding = response.get("Item")
+        if not binding:
+            return ()
+        covering = {
+            p.provider_id: p
+            for p in self.list_providers(capability, country=country, document_type=document_type)
+        }
+        chain = (str(binding["primary_provider"]), *(str(f) for f in binding["fallbacks"]))
+        return tuple(covering[provider_id] for provider_id in chain if provider_id in covering)
 
     def tenant_capabilities(self, tenant_id: TenantId) -> tuple[Capability, ...]:
         from boto3.dynamodb.conditions import Key
@@ -683,6 +756,16 @@ class DynamoDbIdempotencyStore(IdempotencyStore):
         )
 
 
+@dataclass(frozen=True, slots=True)
+class PublishedSpec:
+    """Una spec publicada: identidad, criterios de resolución y lectura diferida."""
+
+    key: str
+    version: str
+    resolution: Any
+    load: Callable[[], Mapping[str, Any]]
+
+
 class DynamoDbFlowSpecRepository(FlowSpecRepository):
     """Specs publicadas: cabecera en DynamoDB, artefactos compilados en S3.
 
@@ -696,49 +779,124 @@ class DynamoDbFlowSpecRepository(FlowSpecRepository):
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
 
+    def _specs_bucket(self) -> str:
+        if not self._settings.specs_bucket:
+            raise ConfigurationError(
+                "falta OG_SPECS_BUCKET: no hay depósito de especificaciones configurado",
+                variable="OG_SPECS_BUCKET",
+            )
+        return self._settings.specs_bucket
+
     def publish(self, document: Mapping[str, Any]) -> str:
+        """Publica una versión inmutable.
+
+        El objeto de S3 se nombra por su hash, así que una republicación rechazada por la
+        condición de la cabecera no toca el contenido publicado: queda un objeto huérfano
+        que ninguna lectura sirve.
+        """
         from ...composer.spec import FlowSpec
 
         spec = FlowSpec.parse(document)
-        import json
-
+        bucket = self._specs_bucket()
         client("s3", self._settings.region).put_object(
-            Bucket=self._settings.resource_name("specs"),
-            Key=f"{spec.key}/{spec.version}.json",
+            Bucket=bucket,
+            Key=self._object_key(spec.key, spec.version, spec.content_hash),
             Body=json.dumps(document).encode("utf-8"),
             ContentType="application/json",
         )
-        resource("dynamodb", self._settings.region).Table(
-            self._settings.resource_name("core")
-        ).put_item(
+        resolution = spec.resolution
+        self._table().put_item(
             Item={
                 "PK": f"SPEC#{spec.tenant}",
                 "SK": f"FLOW#{spec.key}#v{spec.version}",
                 "content_hash": spec.content_hash,
+                "resolution": {
+                    "countries": list(resolution.countries),
+                    "document_types": list(resolution.document_types),
+                    "tiers": list(resolution.tiers),
+                },
                 "state": "PUBLISHED",
             },
             ConditionExpression="attribute_not_exists(SK)",
         )
         return spec.content_hash
 
-    def get_version(self, key: str, version: str) -> Mapping[str, Any] | None:
-        import json
+    def _table(self) -> Any:
+        return resource("dynamodb", self._settings.region).Table(
+            self._settings.resource_name("core")
+        )
 
+    @staticmethod
+    def _object_key(key: str, version: str, content_hash: str) -> str:
+        return f"{key}/{version}/{content_hash}.json"
+
+    def _header(self, key: str, version: str) -> Mapping[str, Any] | None:
+        response = self._table().get_item(
+            Key={"PK": f"SPEC#{key.split(':', 1)[0]}", "SK": f"FLOW#{key}#v{version}"},
+            ConsistentRead=True,
+        )
+        item: Mapping[str, Any] | None = response.get("Item")
+        return item
+
+    def _load(self, key: str, version: str, content_hash: str) -> Mapping[str, Any]:
+        """Lee el documento y comprueba que es el que la cabecera dice; si no, no se sirve."""
+        from ...composer.spec import FlowSpec
+
+        bucket = self._specs_bucket()
         try:
             response = client("s3", self._settings.region).get_object(
-                Bucket=self._settings.resource_name("specs"), Key=f"{key}/{version}.json"
+                Bucket=bucket, Key=self._object_key(key, version, content_hash)
             )
-        except Exception:
+        except Exception as exc:
+            if _error_code(exc) == "NoSuchKey":
+                raise IntegrityError("falta el documento de una spec publicada", key=key) from exc
+            raise
+        document: dict[str, Any] = json.loads(response["Body"].read())
+        if FlowSpec.parse(document).content_hash != content_hash:
+            raise IntegrityError("el contenido de la spec no coincide con el publicado", key=key)
+        return document
+
+    def get_version(self, key: str, version: str) -> Mapping[str, Any] | None:
+        self._specs_bucket()
+        header = self._header(key, version)
+        if header is None:
             return None
-        parsed: dict[str, Any] = json.loads(response["Body"].read())
-        return parsed
+        return self._load(key, version, str(header["content_hash"]))
+
+    def published(self) -> Iterator[PublishedSpec]:
+        """Specs publicadas, sin leer todavía su contenido (lo hace `load`).
+
+        Se enumera S3 y no la tabla: las cabeceras están repartidas en una partición por
+        inquilino y `Scan` está denegado. Un objeto sin cabecera que lo nombre se ignora.
+        """
+        bucket = self._specs_bucket()
+        s3 = client("s3", self._settings.region)
+        token: str | None = None
+        while True:
+            kwargs: dict[str, Any] = {"Bucket": bucket}
+            if token is not None:
+                kwargs["ContinuationToken"] = token
+            page = s3.list_objects_v2(**kwargs)
+            for entry in page.get("Contents", []):
+                parts = str(entry["Key"]).split("/")
+                if len(parts) != 3 or not parts[2].endswith(".json"):
+                    continue
+                key, version, content_hash = parts[0], parts[1], parts[2].removesuffix(".json")
+                header = self._header(key, version)
+                if header is None or header.get("content_hash") != content_hash:
+                    continue
+                yield PublishedSpec(
+                    key=key,
+                    version=version,
+                    resolution=header.get("resolution"),
+                    load=partial(self._load, key, version, content_hash),
+                )
+            if not page.get("IsTruncated"):
+                return
+            token = str(page["NextContinuationToken"])
 
     def list_all(self) -> tuple[Mapping[str, Any], ...]:
-        raise NotImplementedError(
-            "Falta decidir si el registro se carga completo en memoria al arrancar (rápido, pero "
-            "obliga a invalidar en cada publicación) o se resuelve por consulta (PA-15) con caché "
-            "por clave. Depende del número de tenants y de la frecuencia de publicación."
-        )
+        return tuple(entry.load() for entry in self.published())
 
     def list_versions(self, key: str) -> tuple[str, ...]:
         from boto3.dynamodb.conditions import Key
@@ -860,7 +1018,7 @@ class S3ObjectStorage(ObjectStorage):
     def get(self, tenant_id: TenantId, ref: ObjectRef) -> bytes:
         import hashlib
 
-        from ...errors import IntegrityError, ObjectNotFoundError
+        from ...errors import ObjectNotFoundError
 
         self._require_scope(tenant_id, ref.key)
         try:
@@ -880,12 +1038,13 @@ class S3ObjectStorage(ObjectStorage):
         if not self._in_scope(tenant_id, ref.key):
             return False
         try:
-            client("s3", self._settings.region).head_object(
+            head = client("s3", self._settings.region).head_object(
                 Bucket=self._bucket_for_key(ref.key), Key=ref.key
             )
         except Exception:
             return False
-        return True
+        # Una marca de sellado (vacía) no es un artefacto.
+        return bool(head.get("ContentLength") != 0)
 
     def presign_put(
         self,
@@ -895,19 +1054,31 @@ class S3ObjectStorage(ObjectStorage):
         ttl_seconds: int = 900,
         content_type: str = "application/octet-stream",
         max_bytes: int | None = None,
-    ) -> str:
+    ) -> PresignedUpload:
         scoped_key = self._scoped(tenant_id, key)
+        kms_key = self._kms_key_arn()
         params: dict[str, Any] = {
             "Bucket": self._bucket_for_key(scoped_key),
             "Key": scoped_key,
             "ContentType": content_type,
             "ServerSideEncryption": "aws:kms",
-            "SSEKMSKeyId": self._kms_key_arn(),
+            "SSEKMSKeyId": kms_key,
+            # Una sola escritura: una segunda carga a la misma clave recibe 412. La cabecera
+            # queda firmada, así que el cliente no puede omitirla.
+            "IfNoneMatch": "*",
         }
         url: str = client("s3", self._settings.region).generate_presigned_url(
             "put_object", Params=params, ExpiresIn=ttl_seconds
         )
-        return url
+        # Las mismas que quedan firmadas. El ARN viaja porque la política del depósito exige
+        # la cabecera de la clave en cada carga.
+        headers = {
+            "Content-Type": content_type,
+            "If-None-Match": "*",
+            "x-amz-server-side-encryption": "aws:kms",
+            "x-amz-server-side-encryption-aws-kms-key-id": kms_key,
+        }
+        return PresignedUpload(url, headers)
 
     def presign_get(self, tenant_id: TenantId, ref: ObjectRef, *, ttl_seconds: int = 900) -> str:
         self._require_scope(tenant_id, ref.key)
@@ -933,9 +1104,37 @@ class S3ObjectStorage(ObjectStorage):
             done += 0 if failed else 1
         return done
 
+    def seal_upload(self, tenant_id: TenantId, key: str) -> None:
+        """Escribe una marca vacía y borra todas las versiones con contenido de la clave.
+
+        Nunca borra otra marca: dos sellados a la vez no pueden dejar la clave abierta. Una
+        marca de más es inofensiva y la limpia una regla de ciclo de vida.
+
+        La marca va primero: desde que existe, la condición `If-None-Match` firmada en la URL
+        rechaza cualquier carga del cliente (412), y la que haya llegado antes es una versión
+        anterior que el borrado elimina.
+        """
+        scoped = self._scoped(tenant_id, key)
+        bucket = self._bucket_for_key(scoped)
+        s3 = client("s3", self._settings.region)
+        s3.put_object(
+            Bucket=bucket,
+            Key=scoped,
+            Body=b"",
+            ServerSideEncryption="aws:kms",
+            SSEKMSKeyId=self._kms_key_arn(),
+        )
+        _, failed = self._purge_versions(
+            s3, bucket, scoped, partial(operator.eq, scoped), spare_marks=True
+        )
+        if failed:
+            raise OnboardingError(
+                "no se pudo sellar la clave de subida", tenant_id=tenant_id.value, failed=failed
+            )
+
     @staticmethod
     def _purge_versions(
-        s3: Any, bucket: str, prefix: str, keep: Callable[[str], bool]
+        s3: Any, bucket: str, prefix: str, keep: Callable[[str], bool], spare_marks: bool = False
     ) -> tuple[int, int]:
         """Borra versiones y marcadores bajo `prefix` cuya clave cumpla `keep`.
 
@@ -952,11 +1151,14 @@ class S3ObjectStorage(ObjectStorage):
             if version_marker is not None:
                 kwargs["VersionIdMarker"] = version_marker
             page = s3.list_object_versions(**kwargs)
-            entries = [
-                {"Key": e["Key"], "VersionId": e["VersionId"]}
+            matched = [
+                e
                 for e in (*page.get("Versions", []), *page.get("DeleteMarkers", []))
-                if keep(str(e["Key"]))
+                if keep(str(e["Key"])) and not (spare_marks and e.get("Size") == 0)
             ]
+            entries = [{"Key": e["Key"], "VersionId": e["VersionId"]} for e in matched]
+            # Las marcas de sellado (versiones vacías) se borran pero no se cuentan.
+            deleted -= sum(1 for e in matched if e.get("Size") == 0)
             for start in range(0, len(entries), 1000):
                 batch = entries[start : start + 1000]
                 response = s3.delete_objects(
@@ -1009,116 +1211,6 @@ class S3ObjectStorage(ObjectStorage):
         return deleted
 
 
-class HierarchicalKeyProvider(KeyProvider):
-    """Hierarchical keyring del AWS Database Encryption SDK.
-
-    Es la recomendación de AWS y **no** `CachingCryptoMaterialsManager`: el
-    caso público del 77 % de ahorro de KMS describe al CCMM como *la causa*
-    del *cache stampede*, no como su solución. Las branch keys viven en
-    `og-{env}-keystore` y reducen las llamadas a KMS a una por rotación.
-    """
-
-    __slots__ = ("_settings",)
-
-    def __init__(self, settings: Settings) -> None:
-        self._settings = settings
-
-    def data_key_for(self, tenant_id: TenantId, *, purpose: str = "field") -> tuple[bytes, bytes]:
-        response = client("kms", self._settings.region).generate_data_key(
-            KeyId=self._settings.kms_key_alias,
-            KeySpec="AES_256",
-            EncryptionContext={"tenant_id": tenant_id.value, "purpose": purpose},
-        )
-        return response["Plaintext"], response["CiphertextBlob"]
-
-    def unwrap(self, tenant_id: TenantId, wrapped_key: bytes, *, purpose: str = "field") -> bytes:
-        try:
-            response = client("kms", self._settings.region).decrypt(
-                CiphertextBlob=wrapped_key,
-                EncryptionContext={"tenant_id": tenant_id.value, "purpose": purpose},
-            )
-        except Exception as exc:
-            # El contexto de cifrado es el AAD: si el tenant no cuadra, KMS
-            # falla. Es el comportamiento buscado.
-            raise DecryptionError(
-                "no se pudo desenvolver la clave para este tenant", tenant_id=tenant_id.value
-            ) from exc
-        return bytes(response["Plaintext"])
-
-    def derive_key(self, tenant_id: TenantId, *, purpose: str, length: int = 32) -> bytes:
-        """Clave determinista derivada de la branch key del tenant.
-
-        Se usa para firmar el registro y para los beacons; ambos exigen que
-        procesos distintos obtengan el mismo valor.
-        """
-        raise NotImplementedError(
-            "Falta decidir de qué versión de branch key se deriva la clave determinista. Si se "
-            "deriva de la versión vigente, rotar la branch key invalida todos los beacons "
-            "existentes y obliga a reindexar; si se fija la versión, la rotación no alcanza al "
-            "material de beacon. Es una decisión de compromiso entre rotación y disponibilidad "
-            "del índice."
-        )
-
-    def rotate(self, tenant_id: TenantId) -> str:
-        raise NotImplementedError(
-            "Falta decidir la cadencia de rotación de branch key por tenant y si la rotación es "
-            "perezosa (al primer uso tras el vencimiento) o programada. Afecta al coste de KMS y "
-            "al tamaño del keystore."
-        )
-
-    def shred_tenant_key(self, tenant_id: TenantId) -> bool:
-        """Crypto-shredding: borra las branch keys del tenant del keystore."""
-        resource("dynamodb", self._settings.region).Table(
-            self._settings.resource_name("keystore")
-        ).delete_item(Key={"branch-key-id": f"tenant-{tenant_id.value}", "version": "ACTIVE"})
-        return True
-
-    def is_shredded(self, tenant_id: TenantId) -> bool:
-        response = (
-            resource("dynamodb", self._settings.region)
-            .Table(self._settings.resource_name("keystore"))
-            .get_item(Key={"branch-key-id": f"tenant-{tenant_id.value}", "version": "ACTIVE"})
-        )
-        return "Item" not in response
-
-
-class DbEsdkFieldCipher(FieldCipher):
-    """Cifrado a nivel de atributo con AWS Database Encryption SDK.
-
-    Aporta lo que Tink no tiene: firma del registro completo, atributos
-    firmados-pero-no-cifrados y *searchable encryption beacons*. Ese último
-    punto es el que **no se porta** a GCP: allí hay que reimplementar los
-    beacons como HMAC determinista con clave por tenant.
-    """
-
-    __slots__ = ("_keys", "_settings")
-
-    def __init__(self, settings: Settings, key_provider: KeyProvider) -> None:
-        self._settings = settings
-        self._keys = key_provider
-
-    def encrypt_item(self, tenant_id: TenantId, item: Mapping[str, Any]) -> dict[str, Any]:
-        raise NotImplementedError(
-            "Falta fijar la configuración de acciones por atributo (`AttributeActions`) definitiva "
-            "y la lista de atributos firmados-pero-no-cifrados. Es una decisión de negocio: cada "
-            "atributo que pase a SIGN_ONLY se vuelve consultable pero deja de estar cifrado, y esa "
-            "compensación la decide el responsable del tratamiento, no el middleware."
-        )
-
-    def decrypt_item(self, tenant_id: TenantId, item: Mapping[str, Any]) -> dict[str, Any]:
-        raise NotImplementedError(
-            "Simétrico a encrypt_item: depende de la misma configuración de acciones por atributo."
-        )
-
-    def beacon(self, tenant_id: TenantId, field_name: str, value: str) -> str:
-        raise NotImplementedError(
-            "Falta decidir la longitud del beacon por campo. Es un compromiso de privacidad "
-            "cuantificable: un beacon corto genera colisiones que ocultan la frecuencia pero "
-            "degradan la selectividad de la consulta; uno largo hace lo contrario. La longitud "
-            "correcta depende de la cardinalidad real del campo en cada tenant."
-        )
-
-
 class SecretsManagerProvider(SecretsProvider):
     """Secretos en AWS Secrets Manager, con caché en proceso en el llamador."""
 
@@ -1153,13 +1245,11 @@ class SecretsManagerProvider(SecretsProvider):
 
 
 __all__ = [
-    "DbEsdkFieldCipher",
     "DynamoDbCapabilityRegistry",
     "DynamoDbFlowSpecRepository",
     "DynamoDbIdempotencyStore",
     "DynamoDbMutexLock",
     "DynamoDbSessionRepository",
-    "HierarchicalKeyProvider",
     "S3ObjectStorage",
     "SecretsManagerProvider",
 ]

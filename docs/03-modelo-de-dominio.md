@@ -276,6 +276,12 @@ stateDiagram-v2
     PROCESSING --> DECIDED : veredicto_automatico
     PROCESSING --> FAILED : error_no_recuperable
 
+    PROCESSING --> CANCELLED : supresion_solicitada
+    AWAITING_SUBJECT --> CANCELLED : supresion_solicitada
+    PENDING_REVIEW --> CANCELLED : supresion_solicitada
+    IN_REVIEW --> CANCELLED : supresion_solicitada
+    FAILED --> CANCELLED : supresion_solicitada
+
     PENDING_REVIEW --> IN_REVIEW : asignado_a_revisor
     IN_REVIEW --> PENDING_REVIEW : liberado / sla_vencido
     IN_REVIEW --> PROCESSING : revisor_solicita_recaptura
@@ -306,6 +312,7 @@ stateDiagram-v2
 | `PENDING_REVIEW` vs. `IN_REVIEW` | Sin la distinción no se puede medir tiempo de cola frente a tiempo de trabajo, ni detectar revisores que acaparan casos. |
 | `DECIDED` vs. `RETAINED` | `DECIDED` cierra el proceso; `RETAINED` es la fase de custodia legal, con controles distintos: solo lectura, acceso auditado, y sin uso analítico. |
 | `BLOCKED` | Corresponde a la limitación del tratamiento del art. 18 del GDPR y a la figura de bloqueo previa a la supresión. **No es un borrado**: los datos se conservan pero su tratamiento queda restringido a cumplir la obligación legal. Ver [12](12-retencion-y-borrado.md). |
+| `CANCELLED` | Cierre sin decisión. Una solicitud de supresión sobre una sesión sin decidir (cualquier estado anterior a `DECIDED`) la cancela y la purga en el mismo acto: primero guarda `CANCELLED` y recién después borra, de modo que una decisión simultánea ya no puede guardar. La baja de un inquilino sigue el mismo camino. |
 | `PURGED` | Estado terminal con expediente eliminado o crypto-shredded. El registro de que la sesión existió y fue purgada **sobrevive** en el log de auditoría, sin PII. |
 
 > **El reloj de retención no arranca en `DECIDED`.** Los plazos AML se computan desde la **finalización de la relación comercial**, y solo el requirente sabe cuándo ocurre. Por eso `RETAINED → PURGED` depende de un evento externo (`POST /v1/subjects/{ref}/relationship-ended`) más el plazo de la jurisdicción, no de la fecha de la sesión.
@@ -353,7 +360,7 @@ El plano de datos son cuatro tablas, no una. La single-table cubre el **dominio 
 | `og-{env}-core` | `PK = TENANT#<tid>` · `SK` por tipo de ítem | Single-table del dominio, con sus GSI, TTL, stream y recuperación a un punto en el tiempo |
 | `og-{env}-capability-registry` | `PK = CAPABILITY#<id>` · `SK = COUNTRY#…#DOCTYPE#…#V<n>` | Catálogo de plataforma: qué proveedor cubre qué paso, país y tipo de documento. **Sin prefijo de tenant, y por eso fuera de la política de `LeadingKeys`** |
 | `og-{env}-locks` | `PK = LOCK#<tenant>#<recurso>` | Mutex distribuido con TTL y token de vallado ([12](12-retencion-y-borrado.md) §6.3) |
-| `og-{env}-keystore` | `PK = branch-key-id` · `SK = version` | Branch keys del hierarchical keyring ([06](06-criptografia-y-gestion-de-claves.md) §2) |
+| `og-{env}-keystore` | `PK = branch-key-id` · `SK = version` | Claves versionadas por inquilino envueltas por KMS (`V#<n>`) y lápida de destrucción (`DESTROYED`) ([ADR-0019](adr/0019-cifrado-de-campos-propio-en-aws.md)) |
 
 Ítems de `og-{env}-core`:
 

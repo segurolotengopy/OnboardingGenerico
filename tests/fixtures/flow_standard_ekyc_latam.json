@@ -136,7 +136,7 @@
       "fallback_provider": ["rekognition_facematch"],
       "inputs": {
         "reference": "${steps.liveness_check.output.audited_image_ref}",
-        "candidate": "${artifacts.SELFIE.pointer}"
+        "candidate": "${artifacts.DOC_FRONT.pointer}"
       },
       "thresholds": {
         "min_similarity": 0.82,

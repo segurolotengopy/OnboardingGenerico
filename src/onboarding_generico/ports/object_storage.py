@@ -11,8 +11,18 @@ from __future__ import annotations
 
 import abc
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 
 from ..domain.value_objects import ObjectRef, TenantId
+
+
+@dataclass(frozen=True, slots=True)
+class PresignedUpload:
+    """Una carga directa autorizada."""
+
+    url: str
+    #: Cabeceras que el cliente debe enviar tal cual junto con la carga.
+    required_headers: Mapping[str, str] = field(default_factory=dict)
 
 
 class ObjectStorage(abc.ABC):
@@ -55,8 +65,8 @@ class ObjectStorage(abc.ABC):
         ttl_seconds: int = 900,
         content_type: str = "application/octet-stream",
         max_bytes: int | None = None,
-    ) -> str:
-        """URL prefirmada de carga directa desde el cliente.
+    ) -> PresignedUpload:
+        """URL prefirmada de carga directa desde el cliente, con sus cabeceras obligatorias.
 
         La carga directa evita que la imagen atraviese el middleware, lo que
         reduce coste y superficie de exposición de datos biométricos.
@@ -73,6 +83,16 @@ class ObjectStorage(abc.ABC):
     @abc.abstractmethod
     def delete_prefix(self, tenant_id: TenantId, prefix: str) -> int:
         """Borra todo bajo un prefijo. Base del borrado por sesión y por tenant."""
+
+    @abc.abstractmethod
+    def seal_upload(self, tenant_id: TenantId, key: str) -> None:
+        """Cierra una clave de subida: no admite más subidas del cliente y no conserva contenido.
+
+        Vale aunque la dirección entregada para la clave siga vigente, y alcanza a una subida
+        que haya llegado antes de la llamada. Queda una marca vacía, sin datos personales.
+        Repetible, también con dos sellados a la vez. Si no puede garantizarlo, lanza un error.
+        La marca no es un artefacto: `exists` responde `False` para ella.
+        """
 
 
 __all__ = ["ObjectStorage"]

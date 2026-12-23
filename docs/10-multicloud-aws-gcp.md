@@ -163,7 +163,9 @@ Ordenadas por impacto sobre el producto, no por severidad técnica abstracta. El
 
 **Hecho:** no existe equivalente. Tink cubre el cifrado de sobre y el AAD, pero **no** la firma del registro completo, ni los atributos firmados-pero-no-cifrados, ni los beacons de búsqueda.
 
-**Mitigación:** ver [06](06-criptografia-y-gestion-de-claves.md) §7 — Tink `KmsEnvelopeAead`, firma de registro propia con MAC sobre serialización canónica versionada, e índice determinista con HMAC truncado.
+**En AWS** tampoco se usa: no hay una vía utilizable desde Python, y el adaptador cifra con código propio ([ADR-0019](adr/0019-cifrado-de-campos-propio-en-aws.md)).
+
+**Mitigación en GCP:** ver [06](06-criptografia-y-gestion-de-claves.md) §7 — Tink `KmsEnvelopeAead`, firma de registro propia con MAC sobre serialización canónica versionada, e índice determinista con HMAC truncado.
 
 **Riesgos residuales:**
 

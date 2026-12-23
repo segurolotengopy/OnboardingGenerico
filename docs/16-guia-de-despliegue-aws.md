@@ -650,9 +650,11 @@ aws lambda update-function-code \
 ## 7. Carga de la primera especificación de flujo
 
 ```bash
+# Toda llamada salvo la de salud lleva, además del token, la clave de API del inquilino
+# (`OG_API_KEY`, entregada por el operador).
 # 1. Validar antes de publicar (no crea nada)
 curl -sS -X POST "https://${OG_API_HOST}/v1/flows:validate" \
-  -H "Authorization: Bearer ${OG_ADMIN_TOKEN}" \
+  -H "Authorization: Bearer ${OG_ADMIN_TOKEN}" -H "x-api-key: ${OG_API_KEY}" \
   -H "Content-Type: application/yaml" \
   --data-binary @config/flows/acme-eu-passport-ial2.yaml | jq .
 
@@ -661,13 +663,13 @@ curl -sS -X POST "https://${OG_API_HOST}/v1/flows:validate" \
 
 # 2. Publicar
 curl -sS -X POST "https://${OG_API_HOST}/v1/flows" \
-  -H "Authorization: Bearer ${OG_ADMIN_TOKEN}" \
+  -H "Authorization: Bearer ${OG_ADMIN_TOKEN}" -H "x-api-key: ${OG_API_KEY}" \
   -H "Content-Type: application/yaml" \
   --data-binary @config/flows/acme-eu-passport-ial2.yaml | jq .
 
 # 3. Verificar la resolución
 curl -sS "https://${OG_API_HOST}/v1/flows:resolve?country=ES&document=PASAPORTE&tier=IAL2" \
-  -H "Authorization: Bearer ${OG_TENANT_TOKEN}" | jq '{clave, version, hash_contenido}'
+  -H "Authorization: Bearer ${OG_TENANT_TOKEN}" -H "x-api-key: ${OG_API_KEY}" | jq '{clave, version, hash_contenido}'
 ```
 
 **Errores frecuentes de validación:**
@@ -702,7 +704,7 @@ curl -sS -o /dev/null -w '%{http_code}\n' "${OG_API}/v1/sessions"
 
 # 3. Crear sesión
 SESSION=$(curl -sS -X POST "${OG_API}/v1/sessions" \
-  -H "Authorization: Bearer ${OG_TOKEN}" \
+  -H "Authorization: Bearer ${OG_TOKEN}" -H "x-api-key: ${OG_API_KEY}" \
   -H "Content-Type: application/json" \
   -H "Idempotency-Key: $(uuidgen)" \
   -d '{
@@ -722,22 +724,25 @@ UPLOAD_URL=$(echo "$SESSION" | jq -r '.upload_targets[] | select(.slot=="DOC_FRO
 curl -sS -X PUT "$UPLOAD_URL" \
   --upload-file tests/fixtures/passport_front.jpg \
   -H "Content-Type: image/jpeg" \
+  -H "If-None-Match: *" \
+  -H "x-amz-server-side-encryption: aws:kms" \
+  -H "x-amz-server-side-encryption-aws-kms-key-id: ${OG_STORAGE_KMS_KEY_ARN}" \
   -o /dev/null -w 'upload: %{http_code}\n'
 
 # 6. Confirmar
-curl -sS -X POST "${OG_API}/v1/sessions/${SESSION_ID}/artifacts:commit" \
-  -H "Authorization: Bearer ${OG_TOKEN}" \
+curl -sS -X POST "${OG_API}/v1/sessions/${SESSION_ID}/artifacts" \
+  -H "Authorization: Bearer ${OG_TOKEN}" -H "x-api-key: ${OG_API_KEY}" \
   -H "Content-Type: application/json" \
-  -d '{"slot":"DOC_FRONT","sha256":"'"$(sha256sum tests/fixtures/passport_front.jpg | cut -d' ' -f1)"'"}' | jq .
+  -d '{"slot":"DOC_FRONT","object_key":"sessions/'"${SESSION_ID}"'/DOC_FRONT","sha256":"'"$(sha256sum tests/fixtures/passport_front.jpg | cut -d' ' -f1)"'"}' | jq .
 
 # 7. Seguir el estado
 watch -n 5 "curl -sS '${OG_API}/v1/sessions/${SESSION_ID}' \
-  -H 'Authorization: Bearer ${OG_TOKEN}' | jq '{estado, pasos: [.pasos[] | {id, estado}]}'"
+  -H 'Authorization: Bearer ${OG_TOKEN}' -H 'x-api-key: ${OG_API_KEY}' | jq '{estado, pasos: [.pasos[] | {id, estado}]}'"
 
 # 8. AISLAMIENTO: con el token del tenant B, la sesión del tenant A debe dar 404
 curl -sS -o /dev/null -w 'aislamiento: %{http_code} (esperado 404)\n' \
   "${OG_API}/v1/sessions/${SESSION_ID}" \
-  -H "Authorization: Bearer ${OG_OTHER_TENANT_TOKEN}"
+  -H "Authorization: Bearer ${OG_OTHER_TENANT_TOKEN}" -H "x-api-key: ${OG_API_KEY}"
 ```
 
 El paso 8 es el más importante de la verificación. **Debe devolver 404, no 403**: un 403 confirmaría al atacante que la sesión existe.

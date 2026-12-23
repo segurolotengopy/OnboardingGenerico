@@ -7,6 +7,7 @@ revisión y salud. Las rutas sin manejador no figuran en él.
 from __future__ import annotations
 
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -137,6 +138,7 @@ def test_paths_match_the_handlers(spec: dict[str, Any]) -> None:
     assert operations == {
         ("/sessions", "POST"),
         ("/sessions/{sessionId}/artifacts", "POST"),
+        ("/sessions/{sessionId}/uploads", "POST"),
         ("/sessions/{sessionId}/liveness", "POST"),
         ("/sessions/{sessionId}/selfie", "POST"),
         ("/sessions/{sessionId}/decision", "POST"),
@@ -164,6 +166,7 @@ def test_create_session_matches_the_response_and_request(spec: dict[str, Any]) -
                 max_bytes=1,
                 mime_types=("image/jpeg",),
                 expires_in_seconds=60,
+                required_headers={"Content-Type": "image/jpeg"},
             ),
         ),
     )
@@ -209,8 +212,19 @@ def test_document_request_and_result(spec: dict[str, Any]) -> None:
     )
     schema = _schema(spec, "SubmitDocumentResult")
     payload = result.as_dict()
-    assert set(schema["properties"]) == set(payload)
+    assert set(schema["properties"]) - {"upload_target"} == set(payload)
     assert set(schema["required"]) == set(payload)
+    target = UploadTarget(
+        slot="DOC_FRONT",
+        url="u",
+        max_bytes=1,
+        mime_types=("image/jpeg",),
+        expires_in_seconds=60,
+        required_headers={},
+    )
+    issued = replace(result, upload_target=target, upload_object_key="k").as_dict()
+    assert set(schema["properties"]) == set(issued)
+    assert set(_schema(spec, "IssuedUploadTarget")["required"]) == set(issued["upload_target"])
     for nested in ("mrz", "cross_check"):
         assert set(schema["properties"][nested]["properties"]) == set(payload[nested])
 
@@ -279,3 +293,19 @@ def test_liveness_documents_only_statuses_the_code_returns(spec: dict[str, Any])
     responses = spec["paths"]["/sessions/{sessionId}/liveness"]["post"]["responses"]
     assert "503" not in responses
     assert "502" in responses
+
+
+def test_aws_requires_the_api_key_together_with_the_token(spec: dict[str, Any]) -> None:
+    assert spec["security"] == [
+        {"cognitoBearer": [], "apiKey": []},
+        {"principalHeader": [], "tenantHeader": []},
+    ]
+    scheme = spec["components"]["securitySchemes"]["apiKey"]
+    assert (scheme["type"], scheme["in"], scheme["name"]) == ("apiKey", "header", "x-api-key")
+    open_routes = {
+        path
+        for path, item in spec["paths"].items()
+        for operation in item.values()
+        if isinstance(operation, dict) and "security" in operation
+    }
+    assert open_routes == {"/healthz"}
