@@ -1,9 +1,13 @@
 # =============================================================================
 # Imagen del plano de control: API, motor de composición y despacho de pasos.
 # Es la imagen de Cloud Run; la de AWS Lambda es Dockerfile.lambda.
-# Es deliberadamente ligera: no lleva modelos ni OpenCV. La inferencia vive en
+# Es deliberadamente ligera: no lleva modelos. La inferencia vive en
 # Dockerfile.inference, para que un cambio en la API no obligue a reconstruir
 # ni a redistribuir cientos de megabytes de pesos.
+#
+# Sí lleva OpenCV sin interfaz gráfica y numpy, que la API usa para medir la
+# calidad de la foto del documento: es el extra `aws-vision`, que pese al nombre
+# no depende de ninguna nube y se reutiliza para no repetir sus cotas.
 # =============================================================================
 
 FROM python:3.14-slim AS builder
@@ -21,7 +25,7 @@ COPY src/ ./src/
 ARG CLOUD_EXTRA=gcp
 RUN python -m venv /opt/venv \
     && /opt/venv/bin/pip install --upgrade pip \
-    && /opt/venv/bin/pip install ".[api,${CLOUD_EXTRA}]"
+    && /opt/venv/bin/pip install ".[api,${CLOUD_EXTRA},aws-vision]"
 
 # -----------------------------------------------------------------------------
 
