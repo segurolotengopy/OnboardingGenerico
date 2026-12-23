@@ -199,46 +199,49 @@ Controles adoptados:
 
 ### 5.3 Qué hace hoy la purga con un expediente decidido
 
-> ⚠️ **Los plazos de la tabla son configuración sin verificar con asesoría legal.** No son un hecho legal; hay que confirmarlos antes de tratar expedientes reales.
+> ⚠️ **Los plazos son configuración sin verificar con asesoría legal.** No son un hecho legal; hay que confirmarlos antes de tratar expedientes reales.
 
-| Jurisdicción | Años que se aplican si el comercio no configuró otro |
+| Jurisdicción | Años del país |
 |---|---|
 | `BO` | 10 |
 | `MX` | 10 |
 | `PY` | 5 |
-| `EU` | 5 (el comercio puede alargarlo hasta 10) |
+| `EU` y sus 27 Estados miembros (`ES`, `DE`, etc.) | 5 (el plazo propio puede llegar hasta 10) |
 
 La regla (`domain/retention.py`) lee tres datos de la configuración del inquilino:
 
 | Dato | Efecto |
 |---|---|
-| `jurisdiction` | Elige el plazo. Una jurisdicción que no está en la tabla **no permite borrar**: la sesión se informa en `failed` |
-| `retention.kyc_file_years` | Solo puede alargar el plazo. Un valor no entero, menor que el de la tabla, mayor que 100 (10 en `EU`) tampoco permite borrar |
-| `retention.regulated_entity` | Se presume obligado. Solo el booleano `false`, por instrucción escrita del responsable, exime |
+| `jurisdiction` | Elige el plazo del país |
+| `retention.kyc_file_retention_days` | Plazo propio del comercio, en días. Rige **el mayor** entre este y el del país: nunca menos que el del país. Una jurisdicción sin plazo en la tabla usa el propio |
+| `retention.regulated_entity` | Se presume obligado. Solo el booleano `false`, por instrucción escrita del responsable, exime. Lo fija quien opera el alta, nunca la API del comercio |
 
-`retention.min_years` se ignora. El alta de inquilinos todavía **no admite** `kyc_file_years` ni `regulated_entity`, así que en la práctica rigen el plazo de la tabla y la presunción de obligado. Los campos `kyc_file_retention_days` y `biometric_retention_days`, que el alta sí admite, no intervienen en esta regla.
+El plazo tiene un solo nombre: `kyc_file_years`, o `min_years` distinto de su valor por defecto (5), invalidan la configuración. El alta rechaza una jurisdicción sin plazo de país ni propio.
 
-El plazo vence en `max(creación de la sesión, fin de la relación) + años` (un 29 de febrero sin equivalente pasa al 1 de marzo). **Sin fin de relación registrado no vence nunca**, y hoy ningún caso de uso lo registra.
+El plazo vence en `max(creación de la sesión, fin de la relación) + plazo` (un 29 de febrero sin equivalente pasa al 1 de marzo). **Sin fin de relación registrado no vence nunca**, y hoy ningún caso de uso lo registra.
 
-| Situación de un expediente `RETAINED`, o `BLOCKED` por un pedido de borrado | Pedido sobre la sesión | Barrido y baja del inquilino |
-|---|---|---|
-| Plazo vencido | Purga completa | Purga completa |
-| Comercio no obligado | Purga completa | Purga completa solo con fin de relación registrado |
-| Plazo vigente o sin fin registrado | Se borra solo la biometría y el expediente queda `BLOCKED` | No se toca; solo se termina un borrado de biometría interrumpido |
-| Configuración o fecha inválida | No se borra; `failed` | No se borra; `failed` |
+| Situación de un expediente decidido | Pedido sobre la sesión | Baja del inquilino | Barrido |
+|---|---|---|---|
+| Plazo vencido | Purga completa | Purga completa | Purga completa |
+| Comercio no obligado | Purga completa | Purga completa | Purga completa solo con fin de relación registrado |
+| Plazo vigente o sin fin registrado | Se borra la biometría; queda `BLOCKED` | Se borra la biometría; queda `BLOCKED` | No se toca; se informa |
+| Configuración o fecha que no se entiende | Se borra la biometría; queda `BLOCKED`; `failed` | Igual | No se toca; `failed` |
 
+- Un expediente `DECIDED` sin sellar se sella y sigue la misma tabla.
+- La biometría que se borra es la selfie, el video y la foto de referencia de la prueba de vida. **El retrato impreso en el documento se conserva con el documento.**
 - Lo que queda bajo retención se informa en `retained` (`session_id`, `code: OG_RETENTION_ACTIVE`, `purgeable_from`, que es `null` sin fin registrado). No es un fallo: el lote no lo reintenta. **Nadie puede forzar el borrado total.**
-- Un `BLOCKED` sin pedido de borrado (limitación del tratamiento) se sigue omitiendo, también ante un pedido de borrado, y se informa en `skipped_blocked`.
+- Lo que no se pudo evaluar va a `failed`, con `code: OG_RETENTION_UNEVALUATED` en `failure_reasons`.
 - Un expediente `BLOCKED` no admite otra decisión ni nuevos artefactos.
-- La baja no destruye la clave del inquilino mientras quede un expediente `DECIDED`, `RETAINED` o `BLOCKED`, y lo informa con `key_withheld`.
+- La baja no destruye la clave del inquilino mientras quede un expediente `DECIDED`, `RETAINED` o `BLOCKED`, y lo informa con `key_withheld`. Deja constancia (ámbito `offboarding` del almacén de idempotencia: motivo, fecha del pedido y fecha estimada, si la hay). Un barrido posterior destruye la clave cuando no queda ningún expediente; un expediente creado después del pedido anula la baja pendiente. El inquilino debe seguir en `OG_TENANT_IDS`.
+
+**Pendiente de decidir antes de que algún código use `block()`:** un expediente `BLOCKED` por limitación del tratamiento (sin pedido de borrado) no se toca ante un pedido de borrado, ni siquiera su biometría. Se informa en `skipped_blocked` y la auditoría registra `OG_PROCESSING_RESTRICTED`.
 
 Pendiente y límites conocidos:
 
-- Registro del fin de la relación (§5.1) y techo sin aviso (§5.2): PR posterior.
-- La baja del inquilino no borra la biometría de los expedientes sin pedido de borrado: se pide por sesión.
-- Si la purga completa de un expediente sin fin de relación (comercio no obligado) se corta, hay que repetir el pedido.
-- El barrido revisa como máximo 500 expedientes `RETAINED` por inquilino y avisa en el registro al llegar al tope.
-- El ciclo de vida del almacén de objetos puede borrar documentos antes del plazo: revisarlo antes de producción.
+- Registro del fin de la relación (§5.1) y techo sin aviso (§5.2): PR posterior. Sin lo primero, la baja pendiente de un comercio obligado no llega a completarse sola.
+- **Bloqueo antes de datos reales:** el ciclo de vida del almacén cuenta desde la carga, no desde el fin de la relación, así que puede borrar un documento antes de su plazo, aunque el valor de producción ya no sea menor que el mayor plazo de la tabla (3653 días). Un plazo propio más largo tampoco se refleja en el ciclo de vida.
+- El adaptador de Google todavía no borra por ranura: ante un expediente retenido informa `failed` y no registra el borrado.
+- El barrido y la baja leen todos los expedientes retenidos y bloqueados del inquilino: el puerto no tiene cursor.
 
 ## 6. Mecanismos de purga
 
@@ -346,7 +349,7 @@ Antes del paso 1, un expediente `RETAINED` o `BLOCKED` por pedido de borrado pas
 | Paso | Qué se hace |
 |---|---|
 | 1 | Guardar `BLOCKED` con `erasure_requested_at`, junto con `PURGE_REQUESTED` y `RETENTION_APPLIED` |
-| 2 | Borrar los objetos `SELFIE`, `LIVENESS_VIDEO` y `LIVENESS_REFERENCE` de la sesión |
+| 2 | Borrar por ranura (`delete_session_slot`) `SELFIE`, `LIVENESS_VIDEO` y `LIVENESS_REFERENCE`, con sus variantes `-*` y todas sus versiones |
 | 3 | Sellar las claves de subida de `SELFIE` y `LIVENESS_VIDEO`. **Nunca las del documento: sellar borra su contenido** |
 | 4 | Guardar el expediente sin artefactos biométricos ni atadura de prueba de vida, con `biometrics_erased_at`, junto con `SESSION_STATE_CHANGED` (`reason: biometrics_erased`) |
 
