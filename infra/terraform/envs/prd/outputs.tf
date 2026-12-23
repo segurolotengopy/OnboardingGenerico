@@ -86,6 +86,11 @@ output "gcp_firestore_database_name" {
   value       = try(module.gcp_data[0].shared_database_name, null)
 }
 
+output "gcp_firestore_platform_database_name" {
+  description = "Nombre de la base de datos de Firestore de plataforma."
+  value       = try(module.gcp_data[0].platform_database_name, null)
+}
+
 output "gcp_workflow_name" {
   description = "Nombre del workflow de la saga de onboarding."
   value       = try(module.gcp_orchestration[0].workflow_name, null)

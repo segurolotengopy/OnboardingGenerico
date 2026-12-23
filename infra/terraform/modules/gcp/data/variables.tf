@@ -69,3 +69,17 @@ variable "runtime_service_account_email" {
   description = "Cuenta de servicio del runtime, con acceso a la base de datos compartida."
   type        = string
 }
+
+variable "provisioning_operator_members" {
+  description = "Personas (user:) o grupos (group:) de Google que operan el alta de inquilinos y pueden escribir la base de plataforma. Se recomienda un grupo; el registro de auditoria de Google muestra a la persona que hizo cada alta. No admite cuentas de servicio, tampoco las de ejecucion de la API ni de la purga."
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition = alltrue([
+      for member in var.provisioning_operator_members :
+      can(regex("^(user|group):[^@:]+@[^@:]+$", member)) && !endswith(member, ".gserviceaccount.com")
+    ])
+    error_message = "Cada operador del alta debe ser user:persona@dominio o group:grupo@dominio; no se admiten cuentas de servicio."
+  }
+}

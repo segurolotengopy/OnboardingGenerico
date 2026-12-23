@@ -108,6 +108,19 @@ resource "google_project_iam_member" "purge_firestore" {
   }
 }
 
+# La purga solo LEE la base de plataforma (configuracion y concesiones).
+resource "google_project_iam_member" "purge_platform_access" {
+  project = var.project_id
+  role    = "roles/datastore.viewer"
+  member  = "serviceAccount:${var.purge_service_account_email}"
+
+  condition {
+    title       = "solo-lectura-de-plataforma"
+    description = "Limita la lectura de la purga a la base de datos de plataforma."
+    expression  = "resource.name == 'projects/${var.project_id}/databases/${var.firestore_platform_database_name}'"
+  }
+}
+
 # El crypto-shredding es la ultima linea: destruir la llave del tenant deja
 # ilegible lo que no puede borrarse. El rol se concede solo sobre las llaves de
 # tenant, nunca sobre la de plataforma.

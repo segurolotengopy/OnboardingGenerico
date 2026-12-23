@@ -38,6 +38,8 @@ locals {
       # En GCP el "alias" es el llavero: el codigo le agrega `/cryptoKeys/tenant-<id>`.
       OG_KMS_KEY_ALIAS      = var.kms_key_ring_id
       OG_FIRESTORE_DATABASE = var.firestore_database_name
+      # Base de plataforma: solo lectura para la API y los jobs (ADR-0023).
+      OG_FIRESTORE_PLATFORM_DATABASE = var.firestore_platform_database_name
       # Cuenta con la que se firman las URL (tiene tokenCreator sobre si misma).
       OG_SIGNER_SERVICE_ACCOUNT = var.runtime_service_account_email
       # Tokens OIDC de los comercios: los mismos valores que valida la pasarela.

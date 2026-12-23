@@ -224,6 +224,12 @@ variable "gcp_client_subjects" {
   default     = {}
 }
 
+variable "gcp_provisioning_operator_members" {
+  description = "Personas (user:) o grupos (group:) de Google que operan el alta de inquilinos. Vacio mientras no se decida quienes."
+  type        = list(string)
+  default     = []
+}
+
 variable "gcp_services" {
   description = "Definicion de los servicios de Cloud Run. Recuerde la relacion obligatoria entre CPU y memoria y que la concurrencia alta rompe los supuestos de una sesion de ONNX."
   type = map(object({

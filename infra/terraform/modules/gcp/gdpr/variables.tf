@@ -38,6 +38,11 @@ variable "firestore_database_name" {
   type        = string
 }
 
+variable "firestore_platform_database_name" {
+  description = "Nombre de la base de datos de Firestore de plataforma, que la purga solo lee."
+  type        = string
+}
+
 variable "erasure_requests_collection" {
   description = "Nombre del grupo de colecciones donde se escriben las solicitudes de supresion."
   type        = string

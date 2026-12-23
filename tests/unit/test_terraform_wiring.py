@@ -178,6 +178,7 @@ def test_gcp_passes_exactly_the_environment_the_code_needs() -> None:
             "BIOMETRICS_BUCKET",
             "KMS_KEY_ALIAS",
             "FIRESTORE_DATABASE",
+            "FIRESTORE_PLATFORM_DATABASE",
             "SIGNER_SERVICE_ACCOUNT",
             "OIDC_ISSUER",
             "OIDC_JWKS_URI",
@@ -312,7 +313,7 @@ def test_gcp_client_map_documents_are_the_ones_the_code_will_read() -> None:
     """`config.get("google/clients/{sub}/tenant_id")`, con `/` convertido en `:`."""
     document = _block(_gcp("data"), 'resource "google_firestore_document" "client_tenant"')
     assert _attribute(document, "for_each") == "var.client_subjects"
-    assert _attribute(document, "database") == "google_firestore_database.shared.name"
+    assert _attribute(document, "database") == "google_firestore_database.platform.name"
     assert _attribute(document, "collection") == '"platform_config"'
     assert _attribute(document, "document_id") == '"google:clients:${each.key}:tenant_id"'
     assert _attribute(document, "fields") == "jsonencode({ value = { stringValue = each.value } })"
@@ -506,6 +507,9 @@ def test_gcp_token_creator_is_granted_only_on_the_runtime_itself() -> None:
         ("data", "runtime_database_access", "${google_firestore_database.shared.name}"),
         ("data", "tenant_database_access", "${local.name}-t-${each.key}"),
         ("gdpr", "purge_firestore", "${var.firestore_database_name}"),
+        ("data", "runtime_platform_access", "${google_firestore_database.platform.name}"),
+        ("data", "provisioning_operator", "${google_firestore_database.platform.name}"),
+        ("gdpr", "purge_platform_access", "${var.firestore_platform_database_name}"),
     ],
 )
 def test_gcp_database_conditions_match_exactly_one_database(
@@ -515,6 +519,105 @@ def test_gcp_database_conditions_match_exactly_one_database(
     grant = _block(_gcp(module), f'resource "google_project_iam_member" "{resource}"')
     assert _attribute(_block(grant, "condition"), "expression") == (
         f"\"resource.name == 'projects/${{var.project_id}}/databases/{database}'\""
+    )
+
+
+#: Todos los roles de Firestore que concede el Terraform, con su miembro. Cerrado a propósito.
+_FIRESTORE_GRANTS = {
+    ("data", "runtime_database_access"): (
+        "datastore.user",
+        '"serviceAccount:${var.runtime_service_account_email}"',
+    ),
+    ("data", "runtime_platform_access"): (
+        "datastore.viewer",
+        '"serviceAccount:${var.runtime_service_account_email}"',
+    ),
+    ("data", "provisioning_operator"): ("datastore.user", "each.value"),
+    ("data", "tenant_database_access"): (
+        "datastore.user",
+        '"serviceAccount:${var.tenant_service_account_emails[each.key]}"',
+    ),
+    ("gdpr", "purge_firestore"): (
+        "datastore.user",
+        '"serviceAccount:${var.purge_service_account_email}"',
+    ),
+    ("gdpr", "purge_platform_access"): (
+        "datastore.viewer",
+        '"serviceAccount:${var.purge_service_account_email}"',
+    ),
+}
+
+
+def test_gcp_no_firestore_role_escapes_its_database() -> None:
+    """Un rol de Firestore sin condición alcanza todas las bases: la de plataforma dejaría de
+    estar protegida. Se exige la lista exacta de concesiones y que ninguna quede fuera de ella."""
+    broad = r'"roles/(?:owner|editor|datastore\.\w+|firebase[\w.]*)"'
+    mentions = sum(len(re.findall(broad, _read(path))) for path in _terraform_files())
+    assert mentions == len(_FIRESTORE_GRANTS)
+    for (module, name), (role, member) in _FIRESTORE_GRANTS.items():
+        grant = _block(_gcp(module), f'resource "google_project_iam_member" "{name}"')
+        assert _attribute(grant, "role") == f'"roles/{role}"', name
+        assert _attribute(grant, "member") == member, name
+        expression = _attribute(_block(grant, "condition"), "expression")
+        assert re.fullmatch(
+            r"\"resource\.name == 'projects/\$\{var\.project_id\}/databases/[^']+'\"", expression
+        ), name
+
+
+def test_gcp_only_the_operator_can_write_the_platform_database() -> None:
+    writers = set()
+    for (module, name), (role, _) in _FIRESTORE_GRANTS.items():
+        grant = _block(_gcp(module), f'resource "google_project_iam_member" "{name}"')
+        expression = _attribute(_block(grant, "condition"), "expression")
+        if "platform" in expression and role != "datastore.viewer":
+            writers.add(name)
+    assert writers == {"provisioning_operator"}
+    data = _gcp("data")
+    operator = _block(data, 'resource "google_project_iam_member" "provisioning_operator"')
+    assert _attribute(operator, "for_each") == "toset(var.provisioning_operator_members)"
+    variables = _gcp("data", "variables.tf")
+    members = _block(variables, 'variable "provisioning_operator_members"')
+    assert _attribute(members, "default") == "[]"
+    # Solo personas o grupos: ni la cuenta de la API ni la de la purga caben en la lista.
+    assert '"^(user|group):[^@:]+@[^@:]+$"' in members
+    assert '!endswith(member, ".gserviceaccount.com")' in members
+    for env in _ENVS:
+        body = _env_module(env, "gcp_data")
+        assert _attribute(body, "provisioning_operator_members") == (
+            "var.gcp_provisioning_operator_members"
+        ), env
+        declared = _read(_TERRAFORM / "envs" / env / "variables.tf")
+        variable = _block(declared, 'variable "gcp_provisioning_operator_members"')
+        assert _attribute(variable, "default") == "[]", env
+
+
+def test_gcp_the_platform_database_is_as_protected_as_the_shared_one() -> None:
+    data = _gcp("data")
+    shared = _block(data, 'resource "google_firestore_database" "shared"')
+    platform = _block(data, 'resource "google_firestore_database" "platform"')
+    for name in (
+        "location_id",
+        "type",
+        "concurrency_mode",
+        "point_in_time_recovery_enablement",
+        "delete_protection_state",
+    ):
+        assert _attribute(platform, name) == _attribute(shared, name), name
+    assert _block(platform, 'dynamic "cmek_config"') == _block(shared, 'dynamic "cmek_config"')
+    assert _attribute(platform, "name") == '"${local.name}-platform"'
+    assert _attribute(platform, "depends_on") == "[google_firestore_database.shared]"
+    for env in _ENVS:
+        for module in ("gcp_compute", "gcp_gdpr"):
+            body = _env_module(env, module)
+            assert _attribute(body, "firestore_platform_database_name") == (
+                "module.gcp_data[0].platform_database_name"
+            ), (env, module)
+            assert _attribute(body, "firestore_database_name") == (
+                "module.gcp_data[0].shared_database_name"
+            ), (env, module)
+    compute = _gcp("compute")
+    assert _attribute(compute, "OG_FIRESTORE_PLATFORM_DATABASE") == (
+        "var.firestore_platform_database_name"
     )
 
 

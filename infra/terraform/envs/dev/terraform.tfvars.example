@@ -127,6 +127,14 @@ gcp_client_subjects = {
   # "000000000000000000000" = "acme"
 }
 
+# Quien opera el alta de inquilinos (escribe la base de plataforma). Recomendado: un grupo de
+# Google; tambien se admiten personas. El registro de auditoria muestra a la persona que hizo
+# cada alta. Vacio: nadie puede dar de alta.
+gcp_provisioning_operator_members = [
+  # "group:alta-onboarding@example.com",
+  # "user:operadora@example.com",
+]
+
 gcp_image_names = ["composer", "extraction", "biometrics", "review", "gdpr-purge"]
 
 gcp_services = {

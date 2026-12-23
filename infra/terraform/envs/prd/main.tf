@@ -424,6 +424,7 @@ module "gcp_data" {
   tenant_service_account_emails = module.gcp_identity[0].tenant_service_account_emails
   cmek_key_name                 = module.gcp_kms[0].platform_key_id
   client_subjects               = var.gcp_client_subjects
+  provisioning_operator_members = var.gcp_provisioning_operator_members
 
   # Apagada por decision del titular (23/12/2026): lo purgado debe desaparecer
   # de inmediato, sin la ventana de 7 dias de la recuperacion a un punto en el tiempo.
@@ -473,11 +474,12 @@ module "gcp_compute" {
   vpc_network_name = module.gcp_networking[0].network_name
   vpc_subnet_name  = module.gcp_networking[0].compute_subnet_name
 
-  firestore_database_name = module.gcp_data[0].shared_database_name
-  documents_bucket_name   = module.gcp_storage[0].documents_bucket_name
-  biometrics_bucket_name  = module.gcp_storage[0].biometrics_bucket_name
-  platform_kms_key_id     = module.gcp_kms[0].platform_key_id
-  kms_key_ring_id         = module.gcp_kms[0].key_ring_id
+  firestore_database_name          = module.gcp_data[0].shared_database_name
+  firestore_platform_database_name = module.gcp_data[0].platform_database_name
+  documents_bucket_name            = module.gcp_storage[0].documents_bucket_name
+  biometrics_bucket_name           = module.gcp_storage[0].biometrics_bucket_name
+  platform_kms_key_id              = module.gcp_kms[0].platform_key_id
+  kms_key_ring_id                  = module.gcp_kms[0].key_ring_id
 
   # Los mismos valores que valida la pasarela (modulo gcp/api).
   oidc_issuer   = var.gcp_oidc_issuer_uri
@@ -577,10 +579,11 @@ module "gcp_gdpr" {
   environment                     = module.gcp_compute[0].common_environment
   dispatcher_service_name         = module.gcp_compute[0].service_names["composer"]
 
-  firestore_database_name = module.gcp_data[0].shared_database_name
-  erasable_bucket_names   = module.gcp_storage[0].tenant_scoped_bucket_names
-  evidence_bucket_name    = module.gcp_storage[0].evidence_bucket_name
-  tenant_key_ids          = module.gcp_kms[0].tenant_key_ids
+  firestore_database_name          = module.gcp_data[0].shared_database_name
+  firestore_platform_database_name = module.gcp_data[0].platform_database_name
+  erasable_bucket_names            = module.gcp_storage[0].tenant_scoped_bucket_names
+  evidence_bucket_name             = module.gcp_storage[0].evidence_bucket_name
+  tenant_key_ids                   = module.gcp_kms[0].tenant_key_ids
 
   dead_letter_topic_id     = module.gcp_orchestration[0].domain_events_dlq_topic_id
   notification_channel_ids = values(module.gcp_observability[0].notification_channel_ids)
