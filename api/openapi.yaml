@@ -536,8 +536,19 @@ components:
           required: [similarity, matched, grey_band]
           properties:
             similarity: { type: number }
-            matched: { type: boolean }
-            grey_band: { type: boolean }
+            matched:
+              type: boolean
+              description: |
+                `true` solo si el cotejo quedó aprobado: coincide, el rostro está en la zona del
+                documento y la aprobación automática está encendida. Con ella apagada (valor por
+                defecto) vale `false` y la coincidencia va a revisión humana; `false` no es por sí
+                solo un rechazo.
+            grey_band:
+              type: boolean
+              description: |
+                `true` si la similitud cae en la banda gris o la coincidencia es parcial. Una
+                coincidencia retenida para revisión humana por el documento o por la aprobación
+                automática apagada vale `false`, igual que `matched`.
         steps:
           type: object
           additionalProperties: { type: string }
