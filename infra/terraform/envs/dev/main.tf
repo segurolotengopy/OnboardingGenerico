@@ -354,8 +354,12 @@ module "gcp_data" {
   tenant_service_account_emails = module.gcp_identity[0].tenant_service_account_emails
   cmek_key_name                 = module.gcp_kms[0].platform_key_id
 
+  # Apagada por decision del titular (23/12/2026): lo purgado debe desaparecer
+  # de inmediato, sin la ventana de 7 dias de la recuperacion a un punto en el tiempo.
   enable_point_in_time_recovery = false
   enable_delete_protection      = false
+
+  runtime_service_account_email = module.gcp_identity[0].runtime_service_account_email
 }
 
 module "gcp_storage" {
@@ -399,9 +403,11 @@ module "gcp_compute" {
   firestore_database_name = module.gcp_data[0].shared_database_name
   documents_bucket_name   = module.gcp_storage[0].documents_bucket_name
   biometrics_bucket_name  = module.gcp_storage[0].biometrics_bucket_name
-  staging_bucket_name     = module.gcp_storage[0].staging_bucket_name
-  evidence_bucket_name    = module.gcp_storage[0].evidence_bucket_name
   platform_kms_key_id     = module.gcp_kms[0].platform_key_id
+  kms_key_ring_id         = module.gcp_kms[0].key_ring_id
+
+  # La misma cuenta que recibe el modulo gcp/api.
+  gateway_service_account_email = module.gcp_identity[0].runtime_service_account_email
 
   log_level                  = "DEBUG"
   enable_deletion_protection = false
@@ -416,6 +422,10 @@ module "gcp_orchestration" {
   env        = var.env
   region     = var.gcp_region
 
+  # Primer despliegue sin orquestador.
+  enable_saga = false
+
+  runtime_service_account_email  = module.gcp_identity[0].runtime_service_account_email
   workflow_service_account_email = module.gcp_identity[0].runtime_service_account_email
   composer_service_url           = module.gcp_compute[0].service_urls["composer"]
   composer_service_name          = module.gcp_compute[0].service_names["composer"]
@@ -456,6 +466,9 @@ module "gcp_observability" {
   project_id = var.gcp_project_id
   env        = var.env
 
+  # Mismo valor que en gcp_orchestration.
+  enable_saga = false
+
   audit_log_retention_days = 30
   # Los audit configs los declara gcp/identity: dejar solo uno evita conflictos
   # de propiedad del recurso.
@@ -472,18 +485,20 @@ module "gcp_gdpr" {
   region     = var.gcp_region
 
   purge_image                     = "${module.gcp_compute[0].artifact_registry_host}/gdpr-purge:v1"
-  purge_service_account_email     = module.gcp_identity[0].runtime_service_account_email
-  scheduler_service_account_email = module.gcp_identity[0].runtime_service_account_email
+  purge_service_account_email     = module.gcp_identity[0].purge_service_account_email
+  scheduler_service_account_email = module.gcp_identity[0].purge_service_account_email
+  environment                     = module.gcp_compute[0].common_environment
   dispatcher_service_name         = module.gcp_compute[0].service_names["composer"]
 
   firestore_database_name = module.gcp_data[0].shared_database_name
   erasable_bucket_names   = module.gcp_storage[0].tenant_scoped_bucket_names
   evidence_bucket_name    = module.gcp_storage[0].evidence_bucket_name
-  tenant_key_ids          = values(module.gcp_kms[0].tenant_key_ids)
+  tenant_key_ids          = module.gcp_kms[0].tenant_key_ids
 
   dead_letter_topic_id     = module.gcp_orchestration[0].domain_events_dlq_topic_id
   notification_channel_ids = values(module.gcp_observability[0].notification_channel_ids)
 
+  # El job de purga aun no tiene punto de entrada.
   enable_retention_sweep = false
   labels                 = local.common_labels
 }

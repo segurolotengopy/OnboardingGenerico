@@ -29,6 +29,8 @@ dependencies = []
 [project.optional-dependencies]
 aws = [
   "boto3>=1.35.2",
+  # Verificacion de los tokens de Cognito en el autorizador (RS256).
+  "PyJWT[crypto]>=2.10.1",
   # NOTA: aqui figuraba "aws-database-encryption-sdk>=3.1", un paquete que NO
   # existe en PyPI con ese nombre. No hay paquete de Python utilizable del
   # DB-ESDK: el cifrado de campos es propio (AES-256-GCM, ver
@@ -62,6 +64,8 @@ dev = [
   "pytest-cov>=5.0",
   # La prueba del contrato lee api/openapi.yaml.
   "PyYAML>=6.0",
+  # Las pruebas de identidad firman tokens con criptografia real.
+  "PyJWT[crypto]>=2.10.1",
   # Techo de version a proposito: ruff y mypy introducen reglas y
   # comprobaciones nuevas en cada minor, asi que un rango abierto hace que el
   # CI falle sin que nadie haya tocado el codigo. Los pines coinciden con los
@@ -165,6 +169,7 @@ module = [
   "uvicorn.*",
   "pydantic.*",
   "cv2.*",
+  "jwt.*",
   "onnxruntime.*",
   "numpy.*",
   "PIL.*",

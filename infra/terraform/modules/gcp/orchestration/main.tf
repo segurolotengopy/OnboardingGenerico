@@ -268,8 +268,14 @@ locals {
   })
 }
 
+# Apagado por defecto (var.enable_saga): el primer despliegue procesa cada alta
+# directamente, sin orquestador. Con el quedan apagados la suscripcion push y el
+# trigger de Eventarc.
 resource "google_workflows_workflow" "onboarding" {
-  name            = "${local.name}-onboarding-saga"
+  count = var.enable_saga ? 1 : 0
+
+  # Mismo nombre que arma CloudWorkflowsSaga en el codigo.
+  name            = "${local.name}-onboarding"
   project         = var.project_id
   region          = var.region
   description     = "Saga de onboarding. Transporta exclusivamente punteros gs:// por el limite de 512 KB acumulados por ejecucion."
@@ -349,7 +355,7 @@ resource "google_cloud_tasks_queue" "external_providers" {
 # ---------------------------------------------------------------------------
 
 resource "google_pubsub_topic" "domain_events" {
-  name    = "${local.name}-domain-events"
+  name    = "${local.name}-events" # el nombre que arma PubSubBus
   project = var.project_id
 
   message_retention_duration = "${var.event_retention_days * 24 * 3600}s"
@@ -361,7 +367,7 @@ resource "google_pubsub_topic" "domain_events" {
 }
 
 resource "google_pubsub_topic" "domain_events_dlq" {
-  name    = "${local.name}-domain-events-dlq"
+  name    = "${local.name}-events-dlq"
   project = var.project_id
 
   kms_key_name = var.cmek_key_name
@@ -369,8 +375,26 @@ resource "google_pubsub_topic" "domain_events_dlq" {
   labels = var.labels
 }
 
+resource "google_pubsub_topic_iam_member" "runtime_publisher" {
+  project = var.project_id
+  topic   = google_pubsub_topic.domain_events.name
+  role    = "roles/pubsub.publisher"
+  member  = "serviceAccount:${var.runtime_service_account_email}"
+}
+
+# Iniciar ejecuciones solo tiene sentido si el flujo existe.
+resource "google_project_iam_member" "runtime_workflows_invoker" {
+  count = var.enable_saga ? 1 : 0
+
+  project = var.project_id
+  role    = "roles/workflows.invoker"
+  member  = "serviceAccount:${var.runtime_service_account_email}"
+}
+
 resource "google_pubsub_subscription" "domain_events" {
-  name    = "${local.name}-domain-events-sub"
+  count = var.enable_saga ? 1 : 0
+
+  name    = "${local.name}-events-sub"
   project = var.project_id
   topic   = google_pubsub_topic.domain_events.id
 
@@ -418,7 +442,7 @@ resource "google_pubsub_subscription" "domain_events" {
 # ---------------------------------------------------------------------------
 
 resource "google_eventarc_trigger" "firestore_case_written" {
-  count = var.enable_firestore_trigger ? 1 : 0
+  count = var.enable_saga && var.enable_firestore_trigger ? 1 : 0
 
   name     = "${local.name}-case-written"
   project  = var.project_id

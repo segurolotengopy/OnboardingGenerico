@@ -176,8 +176,8 @@ aws_tenant_usage_plans = {
 
 gcp_project_id         = "REEMPLAZAR-og-prd"
 gcp_region             = "us-central1"
-gcp_firestore_location = "nam5"
-gcp_storage_location   = "US"
+gcp_firestore_location = "us-central1"
+gcp_storage_location   = "us-central1"
 
 gcp_oidc_issuer_uri = "https://REEMPLAZAR.example.invalid"
 gcp_oidc_audience   = "onboarding-generico"

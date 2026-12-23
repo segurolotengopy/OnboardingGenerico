@@ -66,3 +66,9 @@ variable "decryption_failure_threshold" {
   type        = number
   default     = 0
 }
+
+variable "enable_saga" {
+  description = "Crea la alerta de ejecuciones fallidas del workflow. Debe coincidir con enable_saga de gcp/orchestration."
+  type        = bool
+  default     = false
+}
