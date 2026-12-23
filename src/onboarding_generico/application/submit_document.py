@@ -256,10 +256,13 @@ class SubmitDocument:
             )
 
             if not back:
-                area = locate_text_area(
-                    [(block.text, block.box) for block in ocr_result.blocks],
-                    {k: v for k, v in claims.as_dict().items() if isinstance(v, str)},
-                )
+                # La geometría es de la imagen leída: solo vale para la que se liga.
+                area = None
+                if aligned_ref == ref:
+                    area = locate_text_area(
+                        [(block.text, block.box) for block in ocr_result.blocks],
+                        {k: v for k, v in claims.as_dict().items() if isinstance(v, str)},
+                    )
                 session = self._bind_if_read(before, session, ref, area)
             if session.document_image is not None:
                 # Defensa adicional (I6): se liga solo si el objeto sigue siendo el leído.

@@ -3102,3 +3102,29 @@ def test_the_reviewer_receives_the_images_of_the_session(
     keys = {artifact.ref.key for artifact in stored.artifacts}
     assert len(keys) == len(case.artifact_urls) == 3
     assert all(any(key in url for url in case.artifact_urls) for key in keys)
+
+
+def test_no_area_is_kept_when_the_read_image_is_not_the_bound_one(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    from onboarding_generico.ports.imaging import AlignmentResult
+
+    session_id = _start(container).session_id
+    key = f"sessions/{session_id}/DOC_FRONT"
+    ref, digest, size = upload(container, tenant, key, b"doc")
+    other = upload(container, tenant, f"sessions/{session_id}/enderezada", b"doc:recta")[0]
+    container.alignment.script(
+        ref,
+        AlignmentResult(
+            aligned=other, detected=True, sharpness=0.9, glare=0.05, resolution_px=1500
+        ),
+    )
+    container.ocr.script(other, _with_field_lines(TD1_CANONICAL, CLAIMS))
+    container.mrz.script(other, TD1_CANONICAL)
+    container.llm.script("MX/INE_2019", dict(CLAIMS))
+    SubmitDocument(container).execute(
+        _document_command(tenant, session_id, "DOC_FRONT", key, digest, size)
+    )
+    stored = container.sessions.get(tenant, SessionId(session_id))
+    assert stored.document_image is not None and stored.document_image.key == ref.key
+    assert stored.document_text_area is None
