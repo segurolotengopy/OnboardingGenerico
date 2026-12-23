@@ -643,8 +643,8 @@ export OG_API="https://${OG_API_HOST}"
 export OG_TOKEN="${OG_TENANT_TOKEN}"
 
 # 1. Salud (sin autenticación)
-curl -sS "${OG_API}/health" | jq .
-# {"status":"ok","version":"1.0.0","cell":"prd-eu"}
+curl -sS "${OG_API}/healthz" | jq .
+# {"status":"ok"}
 
 # 2. Fail-closed: sin token debe dar 401
 curl -sS -o /dev/null -w '%{http_code}\n' "${OG_API}/v1/sessions"
