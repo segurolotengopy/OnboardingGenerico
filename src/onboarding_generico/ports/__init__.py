@@ -71,6 +71,7 @@ ALL_PORTS: tuple[type, ...] = (
     ObjectStorage,
     OcrPort,
     OnboardingSagaPort,
+    ProvisioningRepository,
     SecretsProvider,
     SecureRandom,
     SessionRepository,

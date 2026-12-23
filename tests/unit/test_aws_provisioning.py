@@ -1,0 +1,362 @@
+"""Adaptador de AWS del plano de control, sobre dobles: atomicidad, concurrencia y cortes.
+
+Incluye la equivalencia del evaluador con la resolución real y la propiedad de que ningún plan
+aceptado empeora a otro inquilino.
+"""
+
+from __future__ import annotations
+
+import json
+import random
+from typing import Any
+
+import pytest
+from provisioning_aws_fake import Aws, CutError, install
+from provisioning_support import PROVIDERS, spec_document
+
+from onboarding_generico.adapters.aws.persistence import (
+    DynamoDbCapabilityRegistry,
+    DynamoDbFlowSpecRepository,
+)
+from onboarding_generico.adapters.aws.provisioning import DynamoDbProvisioningRepository
+from onboarding_generico.adapters.aws.spec_registry import load_flow_spec_registry
+from onboarding_generico.adapters.aws.tenant_config import (
+    DynamoDbAuthorizationProvider,
+    DynamoDbConfigProvider,
+)
+from onboarding_generico.application.provision_tenant import (
+    ApplyProvisioningPlan,
+    OnboardingCommand,
+    PlanGlobalPublication,
+    PlanTenantOnboarding,
+    ProviderRequest,
+    ProvisioningPlan,
+)
+from onboarding_generico.application.provisioning_impact import OutcomeKind, compare, evaluate
+from onboarding_generico.config import Settings
+from onboarding_generico.domain.enums import Capability
+from onboarding_generico.domain.value_objects import TenantId
+from onboarding_generico.errors import (
+    ConcurrencyError,
+    NoApplicableFlowSpecError,
+    OnboardingError,
+    ValidationError,
+)
+from onboarding_generico.ports.provisioning import (
+    GrantChange,
+    ProvisioningChangeSet,
+    TenantConfigChange,
+)
+
+SETTINGS = Settings(specs_bucket="specs")
+TENANTS = ("acme", "globex", "initech")
+
+
+@pytest.fixture()
+def aws(monkeypatch: pytest.MonkeyPatch) -> Aws:
+    fake = install(monkeypatch)
+    for tenant in TENANTS:
+        fake.bind_client(f"{tenant}-req", tenant)
+        fake.bind_client(f"{tenant}-rev", tenant)
+    return fake
+
+
+def _repository() -> DynamoDbProvisioningRepository:
+    return DynamoDbProvisioningRepository(SETTINGS)
+
+
+def _providers(
+    countries: tuple[str, ...] = ("*",),
+    providers: dict[Capability, str] = PROVIDERS,
+) -> tuple[ProviderRequest, ...]:
+    return tuple(ProviderRequest(c, p, "1.0.0", countries, ("*",)) for c, p in providers.items())
+
+
+def _command(tenant: str = "acme", **overrides: Any) -> OnboardingCommand:
+    values: dict[str, Any] = {
+        "tenant_id": tenant,
+        "requester_client": f"{tenant}-req",
+        "reviewer_client": f"{tenant}-rev",
+        "providers": _providers(),
+        "spec_document": spec_document(name=f"Flow-{tenant}"),
+    }
+    return OnboardingCommand(**{**values, **overrides})
+
+
+def _onboard(tenant: str = "acme", **overrides: Any) -> ProvisioningPlan:
+    repository = _repository()
+    plan = PlanTenantOnboarding(repository).execute(_command(tenant, **overrides))
+    assert plan.accepted, plan.blockers
+    ApplyProvisioningPlan(repository).execute(plan, confirmed_hash=plan.plan_hash, actor="op")
+    return plan
+
+
+def _publish(document: dict[str, Any]) -> ProvisioningPlan:
+    repository = _repository()
+    plan = PlanGlobalPublication(repository).execute(document)
+    assert plan.accepted, plan.blockers
+    ApplyProvisioningPlan(repository).execute(plan, confirmed_hash=plan.plan_hash, actor="op")
+    return plan
+
+
+def _items(aws: Aws, partition: str) -> list[dict[str, Any]]:
+    table = aws.tables.get("og-dev-core", {})
+    return [table[key] for key in sorted(table) if key[0] == partition]
+
+
+def test_simulating_writes_nothing(aws: Aws) -> None:
+    PlanTenantOnboarding(_repository()).execute(_command())
+    PlanGlobalPublication(_repository()).execute(spec_document())
+    assert aws.writes == 0
+    assert not aws.objects
+
+
+def test_onboarding_is_read_back_by_the_runtime_and_a_second_run_changes_nothing(
+    aws: Aws,
+) -> None:
+    _onboard()
+    acme = TenantId("acme")
+    assert DynamoDbConfigProvider(SETTINGS).is_tenant_active(acme)
+    authorization = DynamoDbAuthorizationProvider(SETTINGS)
+    assert authorization.authorize("acme-req", acme, "session:create")
+    assert not authorization.authorize("acme-req", acme, "review:resolve")
+    assert authorization.authorize("acme-rev", acme, "review:resolve")
+    assert authorization.authorize("svc-gdpr", acme, "tenant:purge")
+    assert [i["SK"] for i in _items(aws, "PLATFORM#TENANTS")] == ["TENANT#acme"]
+
+    writes = aws.writes
+    again = _onboard()
+    assert not again.changes
+    assert aws.writes == writes
+
+
+def test_more_than_a_hundred_operations_are_batched_and_chained(aws: Aws) -> None:
+    countries = tuple(f"{a}{b}" for a in "BC" for b in "ABCDEFGHIJ")
+    _onboard(providers=_providers((*countries, "*")))
+    assert len(aws.transactions) > 2
+    records = [i for i in _items(aws, "PLATFORM#PROVISIONING") if i["SK"].startswith("CHANGE#")]
+    assert [r["revision"] for r in records] == list(range(1, len(aws.transactions) + 1))
+    assert [r["previous_hash"] for r in records] == ["", *(r["change_hash"] for r in records[:-1])]
+    assert {r["actor"] for r in records} == {"op"}
+    # Lo propio del inquilino va entero en la última transacción.
+    last = {entry["type"] for entry in json.loads(records[-1]["changes"])}
+    assert "CoverageChange" not in last
+    assert {"TenantRegistration", "TenantConfigChange", "GrantChange", "SpecPublication"} <= last
+
+
+def test_a_change_that_does_not_fit_is_rejected_before_writing(aws: Aws) -> None:
+    changes = tuple(GrantChange("acme", f"p{i}", None, ("session:read",)) for i in range(99))
+    with pytest.raises(ValidationError):
+        _repository().apply(ProvisioningChangeSet("op", "h", changes), expected_revision=0)
+    assert aws.writes == 0
+
+
+def test_two_simultaneous_onboardings_the_second_must_simulate_again(aws: Aws) -> None:
+    repository = _repository()
+    first = PlanTenantOnboarding(repository).execute(_command("acme"))
+    second = PlanTenantOnboarding(repository).execute(_command("globex"))
+    apply = ApplyProvisioningPlan(repository)
+    apply.execute(first, confirmed_hash=first.plan_hash, actor="op")
+    writes = aws.writes
+    with pytest.raises(ConcurrencyError):
+        apply.execute(second, confirmed_hash=second.plan_hash, actor="op")
+    assert aws.writes == writes
+    _onboard("globex")
+
+
+def test_a_value_changed_outside_the_operation_is_not_overwritten(aws: Aws) -> None:
+    _onboard()
+    repository = _repository()
+    config = repository.snapshot().tenants["acme"].config
+    assert config is not None
+    stale = TenantConfigChange("acme", {**config, "tier": "regulado"}, dict(config))
+    writes = aws.writes
+    with pytest.raises(ConcurrencyError):
+        repository.apply(
+            ProvisioningChangeSet("op", "h", (stale,)),
+            expected_revision=repository.snapshot().revision,
+        )
+    assert aws.writes == writes
+
+
+def test_a_previously_broken_global_spec_for_another_country_does_not_block(aws: Aws) -> None:
+    _publish(spec_document(countries=("PY",)))
+    repository = DynamoDbFlowSpecRepository(SETTINGS)
+    document = spec_document(name="Corrupta", countries=("PY",), priority=1)
+    repository.publish(document)
+    (name,) = [key for key in aws.objects if key.startswith("GLOBAL:Corrupta")]
+    aws.objects[name] = b"{}"
+    _onboard(providers=_providers(("BO",)), spec_document=spec_document(countries=("BO",)))
+
+
+def test_the_evaluator_agrees_with_the_real_resolution(aws: Aws) -> None:
+    _publish(spec_document(countries=("*",)))
+    _onboard("acme")
+    partial = {c: p for c, p in PROVIDERS.items() if c is not Capability.OCR_DOCUMENT}
+    _onboard(
+        "globex",
+        providers=_providers(("BO",), partial),
+        spec_document=None,
+    )
+    # Dos specs globales empatadas y una corrupta, publicadas por fuera de la operación.
+    repository = DynamoDbFlowSpecRepository(SETTINGS)
+    repository.publish(spec_document(name="Tied", countries=("PY",)))
+    repository.publish(spec_document(name="Zeta", countries=("PY",)))
+    repository.publish(spec_document(name="Zzz", countries=("MX",), priority=500))
+    (name,) = [key for key in aws.objects if key.startswith("GLOBAL:Zzz")]
+    aws.objects[name] = b"{}"
+
+    registry = load_flow_spec_registry(repository)
+    capabilities = DynamoDbCapabilityRegistry(SETTINGS)
+    seen: set[OutcomeKind] = set()
+    for (tenant, key), outcome in evaluate(_repository().snapshot()).items():
+        seen.add(outcome.kind)
+        try:
+            spec = registry.resolve(
+                tenant_id=tenant,
+                country=key.country,
+                document_type=key.document_type,
+                tier=key.tier,
+            ).spec
+        except NoApplicableFlowSpecError:
+            assert outcome.kind is OutcomeKind.NO_FLOW, (tenant, key)
+            continue
+        except OnboardingError as exc:
+            assert outcome.kind in {OutcomeKind.AMBIGUOUS, OutcomeKind.BROKEN}, (tenant, key)
+            assert outcome.code == exc.code
+            continue
+        chains = {
+            str(step.capability.capability): capabilities.resolve_provider(
+                TenantId(tenant),
+                step.capability.capability,
+                country=key.country,
+                document_type=key.document_type,
+            )
+            for step in spec.steps
+        }
+        missing = tuple(sorted(name for name, chain in chains.items() if not chain))
+        assert outcome.missing == missing, (tenant, key)
+        if not missing:
+            assert outcome.kind is OutcomeKind.EXECUTABLE
+            assert (outcome.spec_key, outcome.spec_version) == (spec.key, spec.version)
+            assert dict(outcome.chains) == {
+                name: tuple(f"{p.provider_id}@{p.version}" for p in chain)
+                for name, chain in chains.items()
+            }
+    assert seen == set(OutcomeKind)
+
+
+# -- Propiedad: ningún plan aceptado empeora a otro inquilino --------------------
+
+_COUNTRIES = ("BO", "MX", "PY", "*")
+_EXTRA = {Capability.OCR_DOCUMENT: "tesseract_ocr", Capability.FORGERY_DETECTION: "trufor_forgery"}
+
+
+def _random_providers(rng: random.Random) -> tuple[ProviderRequest, ...]:
+    pool = [(c, p) for c, p in [*PROVIDERS.items(), *_EXTRA.items()] if rng.random() < 0.9]
+    countries = tuple(rng.sample(_COUNTRIES, rng.choice((1, 1, 2))))
+    if rng.random() < 0.5:
+        countries = ("*",)
+    return tuple(ProviderRequest(c, p, "1.0.0", countries, ("*",)) for c, p in pool)
+
+
+def _random_spec(rng: random.Random, scope: str) -> dict[str, Any]:
+    document = spec_document(
+        name=rng.choice(("Alfa", "Beta", "Gama")),
+        version=f"1.{rng.randrange(4)}.0",
+        countries=tuple(rng.sample(_COUNTRIES, rng.choice((1, 2)))),
+        priority=rng.choice((10, 100)),
+    )
+    document["metadata"]["tenant"] = scope
+    if rng.random() < 0.3:
+        document["steps"].append(
+            {
+                "id": "forgery",
+                "capability": "forgery.detection.v1",
+                "provider": "trufor_forgery",
+                "depends_on": ["document_alignment"],
+            }
+        )
+    return document
+
+
+def _random_operation(rng: random.Random) -> ProvisioningPlan:
+    repository = _repository()
+    if rng.random() < 0.4:
+        return PlanGlobalPublication(repository).execute(_random_spec(rng, "GLOBAL"))
+    tenant = rng.choice(TENANTS)
+    providers = _random_providers(rng)
+    replace = frozenset(p.capability for p in providers if rng.random() < 0.2)
+    return PlanTenantOnboarding(repository).execute(
+        _command(
+            tenant,
+            providers=providers,
+            spec_document=_random_spec(rng, tenant) if rng.random() < 0.5 else None,
+            replace_bindings=replace,
+            reactivate_provider=rng.random() < 0.5,
+            overwrite=rng.random() < 0.5,
+        )
+    )
+
+
+def _blocking_for_others(before: Any, after: Any, tenant: str | None) -> list[Any]:
+    return [i for i in compare(before, after) if i.blocking and i.tenant_id != tenant]
+
+
+def test_no_accepted_plan_worsens_another_tenant_even_after_a_cut(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    accepted = cuts = blocked = 0
+    for seed in range(25):
+        rng = random.Random(seed)  # noqa: S311 - semilla fija, no es criptografía
+        aws = install(monkeypatch)
+        for tenant in TENANTS:
+            aws.bind_client(f"{tenant}-req", tenant)
+            aws.bind_client(f"{tenant}-rev", tenant)
+        for _ in range(8):
+            state = rng.getstate()
+            plan = _random_operation(rng)
+            if not plan.accepted:
+                blocked += 1
+                continue
+            accepted += 1
+            tenants = {
+                c.tenant_id for c in plan.changes if isinstance(c, TenantConfigChange | GrantChange)
+            }
+            owner = next(iter(tenants), None)
+            before = _repository().snapshot()
+            saved = ({k: dict(v) for k, v in aws.tables.items()}, dict(aws.objects))
+            # Un corte en cada escritura y, al final, la operación completa.
+            offset = 0
+            while True:
+                aws.tables = {k: dict(v) for k, v in saved[0].items()}
+                aws.objects = dict(saved[1])
+                aws.cut_at = aws.writes + offset
+                try:
+                    ApplyProvisioningPlan(_repository()).execute(
+                        plan, confirmed_hash=plan.plan_hash, actor="op"
+                    )
+                    finished = True
+                except CutError:
+                    finished = False
+                    cuts += 1
+                aws.cut_at = None
+                current = _repository().snapshot()
+                assert not _blocking_for_others(before, current, owner), (seed, state)
+                if finished:
+                    break
+                offset += 1
+    assert accepted > 20 and cuts > 20 and blocked > 20, (accepted, cuts, blocked)
+
+
+def test_after_a_cut_a_new_simulation_shows_only_what_is_missing(aws: Aws) -> None:
+    repository = _repository()
+    plan = PlanTenantOnboarding(repository).execute(_command())
+    aws.cut_at = 2  # Spec subida y primer lote de catálogo escrito; falta la transacción final.
+    with pytest.raises(CutError):
+        ApplyProvisioningPlan(repository).execute(plan, confirmed_hash=plan.plan_hash, actor="op")
+    aws.cut_at = None
+    assert not DynamoDbConfigProvider(SETTINGS).is_tenant_active(TenantId("acme"))
+    retry = _onboard()
+    assert 0 < len(retry.changes) < len(plan.changes)
+    assert DynamoDbConfigProvider(SETTINGS).is_tenant_active(TenantId("acme"))

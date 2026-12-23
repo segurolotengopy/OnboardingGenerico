@@ -28,6 +28,9 @@ if str(_SRC) not in sys.path:
 
 import onboarding_generico  # noqa: E402
 from onboarding_generico.adapters import inmemory  # noqa: E402
+from onboarding_generico.adapters.inmemory.provisioning import (  # noqa: E402
+    InMemoryProvisioningRepository,
+)
 from onboarding_generico.crypto.envelope import (  # noqa: E402
     EnvelopeCipher,
     EnvelopeFieldCipher,
@@ -60,6 +63,7 @@ def _instances() -> list[Any]:
         inmemory.InMemoryMutexLock(),
         inmemory.InMemoryObjectStorage(),
         inmemory.InMemoryOcrProvider(),
+        InMemoryProvisioningRepository(),
         inmemory.InMemorySaga(),
         inmemory.InMemorySecretsProvider(),
         inmemory.InMemorySessionRepository(),

@@ -30,7 +30,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import UTC, datetime
 from decimal import Decimal
 from functools import partial
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final
 
 from ...config import Settings
 from ...domain.enums import ArtifactSlot, Capability, SessionState
@@ -65,6 +65,9 @@ from ..session_codec import (
     session_to_document,
 )
 from ._client import client, resource
+
+if TYPE_CHECKING:  # pragma: no cover - solo para tipado
+    from ...composer.spec import FlowSpec
 
 #: Tope del JSON del agregado. DynamoDB admite 400 KB por ítem; el resto es margen para
 #: claves, índices y atributos de cabecera.
@@ -144,6 +147,41 @@ def _error_code(exc: Exception) -> str:
         if isinstance(error, Mapping):
             return str(error.get("Code", ""))
     return ""
+
+
+def catalog_item(
+    capability: Capability,
+    provider_id: str,
+    version: str,
+    *,
+    country: str,
+    document_type: str,
+    active: bool,
+    metadata: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Fila del catálogo. La comparten el registro de proveedores y el aprovisionamiento."""
+    return {
+        "PK": f"CAPABILITY#{capability}",
+        "SK": f"COUNTRY#{country}#DOCTYPE#{document_type}#V{version}#P{provider_id}",
+        "provider_id": provider_id,
+        "version": version,
+        "country": country,
+        "document_type": document_type,
+        "active": active,
+        "metadata": dict(metadata or {}),
+    }
+
+
+def binding_item(
+    tenant_id: TenantId, capability: Capability, primary: str, fallbacks: Sequence[str]
+) -> dict[str, Any]:
+    """Vínculo de un inquilino con su cadena de proveedores."""
+    return {
+        "PK": _pk(tenant_id),
+        "SK": f"CAP#{capability}#1",
+        "primary_provider": primary,
+        "fallbacks": list(fallbacks),
+    }
 
 
 class DynamoDbSessionRepository(SessionRepository):
@@ -532,23 +570,17 @@ class DynamoDbCapabilityRegistry(CapabilityRegistryRepository):
         written: set[str] = set()
         for country in countries:
             for document_type in document_types:
-                sort_key = (
-                    f"COUNTRY#{country}#DOCTYPE#{document_type}"
-                    f"#V{provider.version}#P{provider.provider_id}"
+                row = catalog_item(
+                    capability,
+                    provider.provider_id,
+                    provider.version,
+                    country=country,
+                    document_type=document_type,
+                    active=active,
+                    metadata=metadata,
                 )
-                table.put_item(
-                    Item={
-                        "PK": f"CAPABILITY#{capability}",
-                        "SK": sort_key,
-                        "provider_id": provider.provider_id,
-                        "version": provider.version,
-                        "country": country,
-                        "document_type": document_type,
-                        "active": active,
-                        "metadata": dict(metadata or {}),
-                    }
-                )
-                written.add(sort_key)
+                table.put_item(Item=row)
+                written.add(row["SK"])
         # Se borra después de escribir: un fallo a mitad no deja al proveedor sin cobertura.
         for item in self._catalog_items(capability):
             if item["provider_id"] == provider.provider_id and item["SK"] not in written:
@@ -593,14 +625,7 @@ class DynamoDbCapabilityRegistry(CapabilityRegistryRepository):
     ) -> None:
         resource("dynamodb", self._settings.region).Table(
             self._settings.resource_name("core")
-        ).put_item(
-            Item={
-                "PK": _pk(tenant_id),
-                "SK": f"CAP#{capability}#1",
-                "primary_provider": primary,
-                "fallbacks": list(fallbacks),
-            }
-        )
+        ).put_item(Item=binding_item(tenant_id, capability, primary, fallbacks))
 
     def resolve_provider(
         self, tenant_id: TenantId, capability: Capability, *, country: str, document_type: str
@@ -784,6 +809,14 @@ class DynamoDbFlowSpecRepository(FlowSpecRepository):
         condición de la cabecera no toca el contenido publicado: queda un objeto huérfano
         que ninguna lectura sirve.
         """
+        spec = self.upload(document)
+        self._table().put_item(
+            Item=self.header_item(spec), ConditionExpression="attribute_not_exists(SK)"
+        )
+        return spec.content_hash
+
+    def upload(self, document: Mapping[str, Any]) -> FlowSpec:
+        """Sube el documento a S3. Sin su cabecera, ninguna lectura lo sirve."""
         from ...composer.spec import FlowSpec
 
         spec = FlowSpec.parse(document)
@@ -794,22 +827,23 @@ class DynamoDbFlowSpecRepository(FlowSpecRepository):
             Body=json.dumps(document).encode("utf-8"),
             ContentType="application/json",
         )
+        return spec
+
+    @staticmethod
+    def header_item(spec: FlowSpec) -> dict[str, Any]:
+        """Cabecera que hace visible una versión subida."""
         resolution = spec.resolution
-        self._table().put_item(
-            Item={
-                "PK": f"SPEC#{spec.tenant}",
-                "SK": f"FLOW#{spec.key}#v{spec.version}",
-                "content_hash": spec.content_hash,
-                "resolution": {
-                    "countries": list(resolution.countries),
-                    "document_types": list(resolution.document_types),
-                    "tiers": list(resolution.tiers),
-                },
-                "state": "PUBLISHED",
+        return {
+            "PK": f"SPEC#{spec.tenant}",
+            "SK": f"FLOW#{spec.key}#v{spec.version}",
+            "content_hash": spec.content_hash,
+            "resolution": {
+                "countries": list(resolution.countries),
+                "document_types": list(resolution.document_types),
+                "tiers": list(resolution.tiers),
             },
-            ConditionExpression="attribute_not_exists(SK)",
-        )
-        return spec.content_hash
+            "state": "PUBLISHED",
+        }
 
     def _table(self) -> Any:
         return resource("dynamodb", self._settings.region).Table(

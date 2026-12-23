@@ -35,6 +35,26 @@ def require_known_tier(tenant_id: TenantId, config: Mapping[str, Any]) -> None:
         raise ConfigurationError("plan del inquilino desconocido", tenant_id=tenant_id.value)
 
 
+def tenant_config_item(tenant_id: TenantId, config: Mapping[str, Any]) -> dict[str, Any]:
+    """Ítem `META`; `config` ya viene combinada con la configuración por defecto."""
+    return {
+        "PK": _pk(tenant_id),
+        "SK": "META",
+        "tenant_id": tenant_id.value,
+        "config": json.dumps(dict(config), sort_keys=True),
+    }
+
+
+def grant_item(principal: str, tenant_id: TenantId, actions: Iterable[str]) -> dict[str, Any]:
+    return {
+        "PK": _pk(tenant_id),
+        "SK": f"GRANT#{principal}",
+        "tenant_id": tenant_id.value,
+        "principal": principal,
+        "actions": sorted(actions),
+    }
+
+
 class _CoreTable:
     """Acceso a la tabla del núcleo con verificación del inquilino al leer."""
 
@@ -115,12 +135,7 @@ class DynamoDbConfigProvider(_CoreTable, ConfigProvider):
         """Alta o reemplazo de la configuración (aprovisionamiento, fuera del puerto)."""
         require_known_tier(tenant_id, config or {})
         self._table().put_item(
-            Item={
-                "PK": _pk(tenant_id),
-                "SK": "META",
-                "tenant_id": tenant_id.value,
-                "config": json.dumps({**DEFAULT_TENANT_CONFIG, **(config or {})}, sort_keys=True),
-            }
+            Item=tenant_config_item(tenant_id, {**DEFAULT_TENANT_CONFIG, **(config or {})})
         )
 
 
@@ -154,15 +169,7 @@ class DynamoDbAuthorizationProvider(_CoreTable, AuthorizationProvider):
         unknown = resolved - InMemoryAuthorizationProvider.ACTIONS
         if unknown:
             raise ConfigurationError("acciones desconocidas", actions=sorted(unknown))
-        self._table().put_item(
-            Item={
-                "PK": _pk(tenant_id),
-                "SK": f"GRANT#{principal}",
-                "tenant_id": tenant_id.value,
-                "principal": principal,
-                "actions": sorted(resolved),
-            }
-        )
+        self._table().put_item(Item=grant_item(principal, tenant_id, resolved))
 
 
 __all__ = [
