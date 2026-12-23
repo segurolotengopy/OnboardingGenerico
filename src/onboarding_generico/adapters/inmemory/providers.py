@@ -21,7 +21,7 @@ from ...domain.enums import MrzFormat
 from ...domain.mrz import MrzRecord, normalize_lines, parse_mrz
 from ...domain.value_objects import Confidence, ObjectRef, SessionId, TenantId
 from ...errors import MrzParseError, ProviderUnavailableError, ValidationError
-from ...ports.face_match import FaceMatchPort, FaceMatchResult
+from ...ports.face_match import DocumentFace, FaceMatchPort, FaceMatchResult
 from ...ports.imaging import (
     AlignmentResult,
     DocumentAlignmentPort,
@@ -180,9 +180,14 @@ class InMemoryForgeryDetection(ForgeryDetectionPort):
 
 
 class InMemoryFaceMatch(FaceMatchPort):
-    """Comparación facial guionizada por par (referencia, candidato)."""
+    """Comparación facial guionizada por par (referencia, candidato).
 
-    __slots__ = ("_lock", "_pairs", "_quality", "default_similarity", "provider_id")
+    Por defecto informa un solo rostro en el candidato (el documento), con la similitud del par.
+    """
+
+    __slots__ = ("_faces", "_lock", "_pairs", "_quality", "default_similarity", "provider_id")
+
+    DEFAULT_FACE = BoundingBox(left=0.40, top=0.15, width=0.15, height=0.20)
 
     def __init__(
         self, provider_id: str = "inmemory_facematch", default_similarity: float = 0.91
@@ -190,12 +195,25 @@ class InMemoryFaceMatch(FaceMatchPort):
         self.provider_id = provider_id
         self.default_similarity = default_similarity
         self._pairs: dict[tuple[str, str], float] = {}
+        self._faces: dict[str, tuple[tuple[BoundingBox, ...] | None, bool]] = {}
         self._quality: dict[str, float] = {}
         self._lock = threading.Lock()
 
     def script(self, reference: ObjectRef, candidate: ObjectRef, similarity: float) -> None:
         with self._lock:
             self._pairs[(reference.key, candidate.key)] = similarity
+
+    def script_faces(
+        self,
+        candidate: ObjectRef,
+        faces: Sequence[BoundingBox] | None,
+        *,
+        partial_match: bool = False,
+    ) -> None:
+        """Fija los rostros del candidato: `None` no los informa; vacío, no hay ninguno."""
+        with self._lock:
+            boxes = None if faces is None else tuple(faces)
+            self._faces[candidate.key] = (boxes, partial_match)
 
     def script_quality(self, ref: ObjectRef, quality: float) -> None:
         with self._lock:
@@ -213,6 +231,7 @@ class InMemoryFaceMatch(FaceMatchPort):
             similarity = self._pairs.get((reference.key, candidate.key), self.default_similarity)
             quality_reference = self._quality.get(reference.key, 0.90)
             quality_candidate = self._quality.get(candidate.key, 0.90)
+            boxes, partial = self._faces.get(candidate.key, ((self.DEFAULT_FACE,), False))
         return FaceMatchResult(
             similarity=similarity,
             threshold=threshold,
@@ -221,6 +240,10 @@ class InMemoryFaceMatch(FaceMatchPort):
             model_version="inmemory-1.0",
             quality_reference=quality_reference,
             quality_candidate=quality_candidate,
+            partial_match=partial,
+            target_faces=(
+                None if boxes is None else tuple(DocumentFace(box, similarity) for box in boxes)
+            ),
         )
 
     def assess_quality(self, tenant_id: TenantId, ref: ObjectRef) -> float:

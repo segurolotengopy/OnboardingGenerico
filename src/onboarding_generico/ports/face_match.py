@@ -18,7 +18,21 @@ from __future__ import annotations
 import abc
 from dataclasses import dataclass
 
+from ..domain.document_region import BoundingBox
 from ..domain.value_objects import ObjectRef, TenantId
+
+
+@dataclass(frozen=True, slots=True)
+class DocumentFace:
+    """Un rostro hallado en la imagen del documento.
+
+    La caja viene tal como la informa el servicio: proporciones de la imagen (ya orientada
+    según su EXIF), que en un rostro cortado por el borde pueden salir apenas de [0, 1].
+    `similarity` es `None` si el servicio no lo devolvió como coincidencia.
+    """
+
+    box: BoundingBox
+    similarity: float | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,6 +46,11 @@ class FaceMatchResult:
     model_version: str = "unknown"
     quality_reference: float = 0.0
     quality_candidate: float = 0.0
+    #: Algún rostro del documento coincide con la persona viva y otro no: lo ve una persona.
+    partial_match: bool = False
+    #: Rostros del documento. `None`: el proveedor no los informa; `()`: no halló ninguno.
+    #: Las cajas no van a registros ni a la auditoría.
+    target_faces: tuple[DocumentFace, ...] | None = None
 
     def audit_summary(self) -> dict[str, object]:
         """Resumen sin PII: puntuaciones y umbral, nunca embeddings ni imágenes."""
@@ -43,6 +62,7 @@ class FaceMatchResult:
             "model_version": self.model_version,
             "quality_reference": self.quality_reference,
             "quality_candidate": self.quality_candidate,
+            "partial_match": self.partial_match,
         }
 
 
@@ -70,4 +90,4 @@ class FaceMatchPort(abc.ABC):
         """
 
 
-__all__ = ["FaceMatchPort", "FaceMatchResult"]
+__all__ = ["DocumentFace", "FaceMatchPort", "FaceMatchResult"]

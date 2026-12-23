@@ -15,12 +15,14 @@ Propiedades exigidas:
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
 from ..errors import ValidationError
+from .document_region import FACE_CHECK_CODES, DocumentFaceCheck
 from .enums import (
     DecisionIssuer,
     DecisionOutcome,
@@ -39,6 +41,12 @@ REASON_PAD_FAILED = "PAD_FAILED"
 REASON_PAD_INJECTION = "PAD_INJECTION_DETECTED"
 REASON_FACE_NO_MATCH = "FACE_NO_MATCH"
 REASON_FACE_GREY_BAND = "FACE_GREY_BAND"
+REASON_FACE_PORTRAIT_UNCONFIRMED = "FACE_PORTRAIT_UNCONFIRMED"
+REASON_FACE_PORTRAIT_OUTSIDE = "FACE_PORTRAIT_OUTSIDE"
+REASON_FACE_PORTRAIT_NOT_FOUND = "FACE_PORTRAIT_NOT_FOUND"
+REASON_FACE_PORTRAIT_NO_GEOMETRY = "FACE_PORTRAIT_NO_GEOMETRY"
+REASON_FACE_PORTRAIT_IMPLAUSIBLE_SIZE = "FACE_PORTRAIT_IMPLAUSIBLE_SIZE"
+REASON_FACE_PARTIAL_MATCH = "FACE_PARTIAL_MATCH"
 REASON_FORGERY_SUSPECTED = "FORGERY_SUSPECTED"
 REASON_OCR_LOW_CONFIDENCE = "OCR_LOW_CONFIDENCE"
 REASON_AML_HIT = "AML_HIT"
@@ -46,6 +54,35 @@ REASON_REGISTRY_MISMATCH = "REGISTRY_MISMATCH"
 REASON_MISSING_EVIDENCE = "MISSING_REQUIRED_EVIDENCE"
 REASON_INCONCLUSIVE_STEP = "INCONCLUSIVE_STEP"
 REASON_DEFAULT_POLICY = "DEFAULT_POLICY"
+
+
+#: Razón según el resultado del control del retrato que trae la evidencia. `INSIDE` solo llega
+#: a revisión pendiente de que una persona lo confirme.
+_PORTRAIT_REASONS: dict[float, tuple[str, str]] = {
+    FACE_CHECK_CODES[check]: reason
+    for check, reason in (
+        (
+            DocumentFaceCheck.NO_GEOMETRY,
+            (REASON_FACE_PORTRAIT_NO_GEOMETRY, "no hay zona del documento o cajas de los rostros"),
+        ),
+        (
+            DocumentFaceCheck.NO_PORTRAIT,
+            (REASON_FACE_PORTRAIT_NOT_FOUND, "el documento no muestra ningún rostro"),
+        ),
+        (
+            DocumentFaceCheck.OUTSIDE,
+            (REASON_FACE_PORTRAIT_OUTSIDE, "algún rostro está fuera de la zona del documento"),
+        ),
+        (
+            DocumentFaceCheck.IMPLAUSIBLE_SIZE,
+            (REASON_FACE_PORTRAIT_IMPLAUSIBLE_SIZE, "el tamaño del rostro no es plausible"),
+        ),
+        (
+            DocumentFaceCheck.INSIDE,
+            (REASON_FACE_PORTRAIT_UNCONFIRMED, "dentro de la zona; lo confirma una persona"),
+        ),
+    )
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,7 +198,7 @@ _OUTCOME_SEVERITY: dict[DecisionOutcome, int] = {
 class DecisionEngine:
     """Agrega evidencias y emite un veredicto con razones auditables."""
 
-    __slots__ = ("issuer", "required_kinds", "thresholds")
+    __slots__ = ("confirm_face_pass", "issuer", "required_kinds", "thresholds")
 
     def __init__(
         self,
@@ -169,7 +206,11 @@ class DecisionEngine:
         *,
         issuer: DecisionIssuer = DecisionIssuer.SIGNALS_ONLY,
         required_kinds: Iterable[EvidenceKind] = (),
+        confirm_face_pass: bool = False,
     ) -> None:
+        #: Con `True`, un cotejo facial superado lo confirma una persona antes de aprobar: es
+        #: el interruptor apagado al decidir, aunque al comparar estuviera encendido (ADR-0021).
+        self.confirm_face_pass = confirm_face_pass
         self.thresholds = thresholds or DecisionThresholds()
         self.issuer = issuer
         self.required_kinds = tuple(required_kinds)
@@ -386,37 +427,86 @@ class DecisionEngine:
     ) -> DecisionOutcome:
         worst = DecisionOutcome.APPROVED
         for evidence in by_kind.get(EvidenceKind.FACE_MATCH, ()):
-            similarity = evidence.score("similarity")
-            partial = evidence.score("partial_match") >= 1.0
+            similarity = _number(evidence, "similarity")
+            partial = _raised(evidence, "partial_match")
+            grey_low = self.thresholds.face_match_grey_band_low
             # Un `FAIL` nunca aprueba, sea cual sea la similitud frente a estos umbrales.
-            failed = evidence.verdict is Verdict.FAIL
-            if not failed and not partial and similarity >= self.thresholds.face_match_min:
-                continue
-            if partial or (not failed and similarity >= self.thresholds.face_match_grey_band_low):
-                reasons.append(
-                    DecisionReason(
-                        code=REASON_FACE_GREY_BAND,
-                        kind=EvidenceKind.FACE_MATCH,
-                        observed=similarity,
-                        threshold=self.thresholds.face_match_min,
-                        detail=(
-                            "coincidencia parcial; se deriva a revisión humana"
-                            if partial
-                            else "similitud en banda gris; se deriva a revisión humana"
-                        ),
-                    )
-                )
-                worst = self._worse(worst, DecisionOutcome.MANUAL_REVIEW)
+            if evidence.verdict is Verdict.FAIL:
+                code, threshold, detail = REASON_FACE_NO_MATCH, grey_low, ""
+            elif similarity is None:
+                code, threshold = REASON_FACE_PORTRAIT_UNCONFIRMED, None
+                detail = "la similitud no es un número; se deriva a revisión humana"
+            elif evidence.verdict is Verdict.INCONCLUSIVE and (
+                _raised(evidence, "portrait_review")
+                # Una evidencia anterior al control no trae `portrait_review`.
+                or partial
+            ):
+                # Coincidencia parcial, sin retrato o sin ubicación confirmada (ADR-0021):
+                # decide una persona, sin mirar la similitud.
+                threshold = None
+                control = _portrait_control(evidence)
+                if control is None:
+                    # Evidencia anterior, sin el resultado del control.
+                    code = REASON_FACE_PORTRAIT_UNCONFIRMED
+                    detail = "el retrato del documento no se confirmó; se deriva a revisión humana"
+                elif partial:
+                    if control[0] != REASON_FACE_PORTRAIT_UNCONFIRMED:
+                        reasons.append(
+                            DecisionReason(
+                                code=control[0],
+                                kind=EvidenceKind.FACE_MATCH,
+                                observed=similarity,
+                                detail=control[1],
+                            )
+                        )
+                    code = REASON_FACE_PARTIAL_MATCH
+                    detail = "algún rostro del documento no coincide; se deriva a revisión humana"
+                else:
+                    code, detail = control
+            elif evidence.verdict is Verdict.INCONCLUSIVE:
+                if similarity < grey_low:
+                    code, threshold, detail = REASON_FACE_NO_MATCH, grey_low, ""
+                else:
+                    code, threshold = REASON_FACE_GREY_BAND, self.thresholds.face_match_min
+                    detail = "similitud en banda gris; se deriva a revisión humana"
             else:
-                reasons.append(
-                    DecisionReason(
-                        code=REASON_FACE_NO_MATCH,
-                        kind=EvidenceKind.FACE_MATCH,
-                        observed=similarity,
-                        threshold=self.thresholds.face_match_grey_band_low,
-                    )
+                # Sin persona solo se aprueba un `PASS` sin coincidencia parcial, con el control
+                # exactamente `INSIDE` y el interruptor encendido (ADR-0021).
+                passed = evidence.verdict is Verdict.PASS
+                control = _portrait_control(evidence)
+                clear = (
+                    passed
+                    and not partial
+                    and not _raised(evidence, "portrait_review")
+                    and not self.confirm_face_pass
+                    and control is not None
+                    and control[0] == REASON_FACE_PORTRAIT_UNCONFIRMED
                 )
-                worst = self._worse(worst, DecisionOutcome.REJECTED)
+                if clear and similarity >= self.thresholds.face_match_min:
+                    continue
+                if passed and not partial and similarity < grey_low:
+                    code, threshold, detail = REASON_FACE_NO_MATCH, grey_low, ""
+                elif clear:
+                    code, threshold = REASON_FACE_GREY_BAND, self.thresholds.face_match_min
+                    detail = "similitud en banda gris; se deriva a revisión humana"
+                else:
+                    code, threshold = REASON_FACE_PORTRAIT_UNCONFIRMED, None
+                    detail = "la aprobación automática no corresponde; se deriva a revisión humana"
+            reasons.append(
+                DecisionReason(
+                    code=code,
+                    kind=EvidenceKind.FACE_MATCH,
+                    observed=similarity,
+                    threshold=threshold,
+                    detail=detail,
+                )
+            )
+            outcome = (
+                DecisionOutcome.REJECTED
+                if code == REASON_FACE_NO_MATCH
+                else DecisionOutcome.MANUAL_REVIEW
+            )
+            worst = self._worse(worst, outcome)
         return worst
 
     def _rule_aml(
@@ -499,6 +589,28 @@ class DecisionEngine:
         return RiskLevel.LOW
 
 
+def _number(evidence: Evidence, name: str) -> float | None:
+    """El puntaje si es un número finito; `None` si falta o no lo es."""
+    value: object = evidence.scores.get(name)
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    return float(value) if -math.inf < value < math.inf else None
+
+
+def _raised(evidence: Evidence, name: str) -> bool:
+    """Señal de revisión: levantada si vale 1 o más, o si no se puede leer como número."""
+    if name not in evidence.scores:
+        return False
+    value = _number(evidence, name)
+    return value is None or value >= 1.0
+
+
+def _portrait_control(evidence: Evidence) -> tuple[str, str] | None:
+    """Razón y detalle del control del retrato; `None` si la señal falta o es desconocida."""
+    value = _number(evidence, "document_face_check")
+    return None if value is None else _PORTRAIT_REASONS.get(value)
+
+
 def _index_by_kind(evidences: Sequence[Evidence]) -> dict[EvidenceKind, tuple[Evidence, ...]]:
     index: dict[EvidenceKind, list[Evidence]] = {}
     for evidence in evidences:
@@ -513,6 +625,12 @@ __all__ = [
     "REASON_DOC_INCOHERENT",
     "REASON_FACE_GREY_BAND",
     "REASON_FACE_NO_MATCH",
+    "REASON_FACE_PARTIAL_MATCH",
+    "REASON_FACE_PORTRAIT_IMPLAUSIBLE_SIZE",
+    "REASON_FACE_PORTRAIT_NOT_FOUND",
+    "REASON_FACE_PORTRAIT_NO_GEOMETRY",
+    "REASON_FACE_PORTRAIT_OUTSIDE",
+    "REASON_FACE_PORTRAIT_UNCONFIRMED",
     "REASON_FORGERY_SUSPECTED",
     "REASON_INCONCLUSIVE_STEP",
     "REASON_MISSING_EVIDENCE",

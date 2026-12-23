@@ -17,17 +17,8 @@ import abc
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 
+from ..domain.document_region import BoundingBox
 from ..domain.value_objects import Confidence, ObjectRef, TenantId
-
-
-@dataclass(frozen=True, slots=True)
-class BoundingBox:
-    """Caja normalizada al intervalo [0, 1] respecto del tamaño de la imagen."""
-
-    left: float
-    top: float
-    width: float
-    height: float
 
 
 @dataclass(frozen=True, slots=True)
