@@ -120,7 +120,7 @@ variable "environment" {
 }
 
 variable "enable_eventarc_trigger" {
-  description = "Crea el trigger de Eventarc sobre la coleccion de solicitudes de supresion. Apagado mientras la purga no tenga punto de entrada."
+  description = "Crea el trigger de Eventarc sobre la coleccion de solicitudes de supresion. Apagado: la aplicacion todavia no expone `/internal/erasure-requested`."
   type        = bool
   default     = false
 }

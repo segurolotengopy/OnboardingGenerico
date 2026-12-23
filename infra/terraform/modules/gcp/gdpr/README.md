@@ -24,9 +24,9 @@ barridos exigen en Firestore la concesion `tenant:purge` de `svc-gdpr` en cada i
   modulo `gcp/storage` lo desactiva de forma explicita. Si alguien lo reactiva, un borrado deja de ser
   un borrado **y nada falla**: el incumplimiento es silencioso. Verifiquelo en cada auditoria.
 - 🔴 **Firestore con Eventarc no permite reproducir el stream.** Si el trigger falla, o no existia
-  cuando se creo la solicitud, no hay forma de rebobinar: hay que iterar la coleccion. Por eso el
-  **barrido programado no es un extra**, es parte del mecanismo. En AWS, DynamoDB Streams si permite
-  reproceso dentro de su ventana de 24 horas.
+  cuando se creo la solicitud, no hay forma de rebobinar: habria que iterar la coleccion. **Pendiente:**
+  la aplicacion no expone `/internal/erasure-requested` y el barrido programado no lee solicitudes de
+  supresion; hoy una supresion se atiende ejecutando el job con `purge`.
 - 🔴 **La evidencia bajo Bucket Lock no puede borrarse.** La unica via es el **crypto-shredding** de la
   llave del tenant, y Cloud KMS **no permite destruccion inmediata**: la version queda restaurable
   durante `destroy_scheduled_duration` (30 dias por defecto). Cualquier promesa contractual de borrado
