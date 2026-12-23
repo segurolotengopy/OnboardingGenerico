@@ -152,6 +152,8 @@ def test_the_variant_chooses_constraints_and_output(tmp_path: Path, deps: Path) 
 def test_a_package_over_the_lambda_limit_is_refused(
     deps: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # El tope es el de Lambda: subirlo en el script debe romper esta prueba.
+    assert builder.MAX_UNZIPPED_BYTES == 250 * 1024 * 1024
     monkeypatch.setattr(builder, "MAX_UNZIPPED_BYTES", 10)
     with pytest.raises(builder.BuildError, match="supera el límite"):
         builder.build_zip(deps, tmp_path / "out.zip")

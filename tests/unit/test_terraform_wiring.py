@@ -1010,6 +1010,23 @@ def test_aws_the_functions_that_align_use_the_vision_artifact() -> None:
             assert ("s3_key" in body) is not aligns, (env, name)
 
 
+def test_aws_artifact_keys_are_guarded_by_preconditions() -> None:
+    distinct = "each.value.s3_key!=var.vision_zip_s3_key"
+    expected = {
+        "zip": [
+            "(contains(local.vision_functions,each.key)"
+            "?var.vision_zip_s3_key!=null&&each.value.s3_key==null"
+            ":each.value.s3_key!=null)",
+            f"contains(local.vision_functions,each.key)||{distinct}",
+        ],
+        "identity_trigger": ["each.value.s3_key!=null", distinct],
+    }
+    for name, conditions in expected.items():
+        body = _block(_aws("compute"), f'resource "aws_lambda_function" "{name}"')
+        found = [_expression(p, "condition") for p in _blocks(body, "precondition")]
+        assert found == conditions, name
+
+
 def test_aws_client_uploads_are_write_once() -> None:
     storage = _aws("storage")
     assert _attribute(storage, "write_once_buckets") == '["documents", "biometrics"]'
