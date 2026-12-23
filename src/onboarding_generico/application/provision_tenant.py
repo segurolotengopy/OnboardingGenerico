@@ -20,6 +20,7 @@ from ..composer.spec import FlowSpec
 from ..composer.validator import CapabilityCatalog, FlowSpecValidator
 from ..domain.enums import Capability, DecisionIssuer, DocumentType
 from ..domain.tenancy import (
+    DEFAULT_TENANT_CONFIG,
     KNOWN_TIERS,
     PURGE_ACTIONS,
     PURGE_PRINCIPAL,
@@ -305,10 +306,18 @@ def _check_config_input(config: Mapping[str, Any]) -> None:
     ):
         raise ValidationError("jurisdicción inválida", field="config.jurisdiction")
     thresholds = config.get("thresholds", {})
-    if not isinstance(thresholds, Mapping) or not all(
-        isinstance(v, (int, float)) and not isinstance(v, bool) for v in thresholds.values()
+    if not isinstance(thresholds, Mapping) or not set(thresholds) <= set(
+        DEFAULT_TENANT_CONFIG["thresholds"]
     ):
-        raise ValidationError("los umbrales deben ser numéricos", field="config.thresholds")
+        raise ValidationError("hay umbrales con nombre desconocido", field="config.thresholds")
+    # `NaN` e infinito no cumplen el intervalo.
+    if not all(
+        isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v <= 1
+        for v in thresholds.values()
+    ):
+        raise ValidationError(
+            "los umbrales deben ser números entre 0 y 1", field="config.thresholds"
+        )
     if not isinstance(config.get("retention", {}), Mapping):
         raise ValidationError("'retention' debe ser un objeto", field="config.retention")
 

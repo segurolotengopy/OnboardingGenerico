@@ -288,6 +288,21 @@ def test_invalid_input_is_rejected() -> None:
         parse_providers([{"capability": "ocr.document.v1", "provider_id": "a#b"}])
 
 
+@pytest.mark.parametrize(
+    "thresholds",
+    [
+        {"liveness_min": float("nan")},
+        {"liveness_min": float("inf")},
+        {"liveness_min": 1.5},
+        {"liveness_min": -0.1},
+        {"liveness": 0.9},
+    ],
+)
+def test_invalid_thresholds_are_rejected(thresholds: dict[str, float]) -> None:
+    with pytest.raises(ValidationError):
+        _plan(_state(), config={"thresholds": thresholds})
+
+
 def test_a_published_version_is_immutable() -> None:
     state = _state(specs=(spec_document(name="Acme", tenant="acme"),))
     same = _plan(state)
