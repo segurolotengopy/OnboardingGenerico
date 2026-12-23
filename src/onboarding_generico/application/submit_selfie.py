@@ -272,10 +272,10 @@ class SubmitSelfie:
             # Superada, pero el paso no pudo cerrar (por ejemplo, falta el documento del que
             # depende): no quedó evidencia, así que hará falta otra prueba de vida.
             session = session.release_liveness_session(provider_session_id)
-        self._c.sessions.save(session, expected_version=stored_version)
-        # Con el resultado ya guardado, un fallo de la auditoría no anula ni libera el intento.
+        # Resultado y auditoría se guardan como un solo acto: si la auditoría falla, la sesión
+        # no queda guardada; si `commit` termina, el resultado ya consta y no se libera el intento.
+        audit.commit(session, expected_version=stored_version)
         attempt.saved = True
-        audit.flush()
         self._c.telemetry.observe("liveness_score", liveness.score)
         if liveness.passed:
             self._c.telemetry.observe("face_similarity", similarity)
@@ -532,7 +532,8 @@ _RELEASE_ATTEMPTS = 3
 class _Attempt:
     """Prueba de vida en evaluación.
 
-    `rejected` indica que ya hubo un rechazo real; `saved`, que el resultado final ya se guardó.
+    `rejected` indica que ya hubo un rechazo real; `saved`, que el resultado final ya se guardó
+    (con su auditoría, en un solo acto).
     """
 
     provider_session_id: str

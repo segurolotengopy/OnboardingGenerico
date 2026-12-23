@@ -46,6 +46,22 @@ class SessionRepository(abc.ABC):
         """Guarda con bloqueo optimista y devuelve el agregado persistido."""
 
     @abc.abstractmethod
+    def save_with_audit(
+        self,
+        session: OnboardingSession,
+        events: Sequence[AuditEvent],
+        *,
+        expected_version: int | None = None,
+    ) -> OnboardingSession:
+        """Guarda la sesión y añade sus eventos de auditoría como un solo acto: todo o nada.
+
+        Si falla cualquier parte, ni la sesión cambia ni se escribe evento alguno.
+        Lanza `ConcurrencyError` si la versión guardada no es `expected_version` y
+        `AuditSequenceConflictError` si alguno de los números de secuencia ya está
+        ocupado en la cadena de la sesión. Con `events` vacío equivale a `save`.
+        """
+
+    @abc.abstractmethod
     def list_by_state(
         self,
         tenant_id: TenantId,
