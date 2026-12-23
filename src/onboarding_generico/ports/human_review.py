@@ -82,7 +82,10 @@ class HumanReviewPort(abc.ABC):
 
     @abc.abstractmethod
     def release_case(self, tenant_id: TenantId, case_id: str) -> ReviewCase:
-        """Devuelve el caso a la cola (revisor liberado o SLA vencido)."""
+        """Devuelve el caso a la cola (revisor liberado o SLA vencido).
+
+        Un caso inexistente para el inquilino o ya resuelto lanza `DomainError`.
+        """
 
     @abc.abstractmethod
     def resolve(
@@ -94,7 +97,11 @@ class HumanReviewPort(abc.ABC):
         reviewer: str,
         notes_digest: str = "",
     ) -> ReviewResolution:
-        """Cierra el caso y sella la resolución en el log inmutable."""
+        """Cierra el caso y sella la resolución en el log inmutable.
+
+        Solo quien lo tiene asignado puede resolverlo: un caso inexistente para el inquilino,
+        ya resuelto, sin asignar o de otro revisor lanza `DomainError`.
+        """
 
     @abc.abstractmethod
     def get_case(self, tenant_id: TenantId, case_id: str) -> ReviewCase | None:

@@ -205,6 +205,8 @@ class InMemoryHumanReview(HumanReviewPort):
         resume_token: str = "",
         artifacts: Sequence[ObjectRef] = (),
     ) -> ReviewCase:
+        if not 0 <= priority <= 999_999_999:
+            raise ValidationError("prioridad fuera de rango", field="priority")
         with self._lock:
             self._counter += 1
             case_id = f"rev-{tenant_id.value}-{self._counter}"
@@ -253,9 +255,7 @@ class InMemoryHumanReview(HumanReviewPort):
 
     def release_case(self, tenant_id: TenantId, case_id: str) -> ReviewCase:
         with self._lock:
-            case = self._cases.get((tenant_id.value, case_id))
-            if case is None:
-                raise DomainError("caso de revisión inexistente", case_id=case_id)
+            case = self._require_open(tenant_id, case_id)
             released = ReviewCase(
                 case_id=case.case_id,
                 tenant_id=case.tenant_id,
@@ -282,11 +282,9 @@ class InMemoryHumanReview(HumanReviewPort):
         notes_digest: str = "",
     ) -> ReviewResolution:
         with self._lock:
-            case = self._cases.get((tenant_id.value, case_id))
-            if case is None:
-                raise DomainError("caso de revisión inexistente", case_id=case_id)
-            if case.state == "RESOLVED":
-                raise DomainError("el caso ya fue resuelto", case_id=case_id)
+            case = self._require_open(tenant_id, case_id)
+            if case.assigned_to != reviewer:
+                raise DomainError("el caso no está asignado a este revisor", case_id=case_id)
             self._cases[(tenant_id.value, case_id)] = ReviewCase(
                 case_id=case.case_id,
                 tenant_id=case.tenant_id,
@@ -309,6 +307,14 @@ class InMemoryHumanReview(HumanReviewPort):
             )
             self._resolutions.append(resolution)
             return resolution
+
+    def _require_open(self, tenant_id: TenantId, case_id: str) -> ReviewCase:
+        case = self._cases.get((tenant_id.value, case_id))
+        if case is None:
+            raise DomainError("caso de revisión inexistente", case_id=case_id)
+        if case.state == "RESOLVED":
+            raise DomainError("el caso ya fue resuelto", case_id=case_id)
+        return case
 
     def get_case(self, tenant_id: TenantId, case_id: str) -> ReviewCase | None:
         with self._lock:
