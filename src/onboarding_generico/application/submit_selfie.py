@@ -540,16 +540,15 @@ class SubmitSelfie:
         threshold = self._c.settings.face_match_min_similarity
         grey_low = self._c.settings.face_match_grey_band_low
         result = self._c.face_match.compare(tenant_id, reference, candidate, threshold=threshold)
-        grey_band = grey_low <= result.similarity < threshold
+        # Coincidencia parcial (no todos los rostros del documento): la resuelve una persona.
+        partial = bool(getattr(result, "partial_match", False))
+        matched = result.matched and not partial
+        grey_band = partial or grey_low <= result.similarity < threshold
         if step_id is None:
-            return result.similarity, result.matched, grey_band, session
+            return result.similarity, matched, grey_band, session
 
         provider = ProviderRef(result.provider_id, result.model_version)
-        verdict = (
-            Verdict.PASS
-            if result.matched
-            else (Verdict.INCONCLUSIVE if grey_band else Verdict.FAIL)
-        )
+        verdict = Verdict.PASS if matched else (Verdict.INCONCLUSIVE if grey_band else Verdict.FAIL)
         evidence = Evidence.create(
             step_id=step_id,
             kind=EvidenceKind.FACE_MATCH,
@@ -561,12 +560,13 @@ class SubmitSelfie:
                 "quality_reference": result.quality_reference,
                 # Qué se comparó: la evidencia solo admite puntuaciones numéricas.
                 "candidate_is_document_front": 1.0,
+                "partial_match": 1.0 if partial else 0.0,
             },
             thresholds={"face_match_min": threshold, "grey_band_low": grey_low},
         )
         state = (
             StepState.SUCCEEDED
-            if result.matched
+            if matched
             else (StepState.INCONCLUSIVE if grey_band else StepState.NEGATIVE)
         )
         session, advanced = _advance(session, step_id, provider, state, evidence)
@@ -582,9 +582,11 @@ class SubmitSelfie:
                     "reference_slot": str(ArtifactSlot.LIVENESS_REFERENCE),
                     "candidate_slot": str(ArtifactSlot.DOC_FRONT),
                     **result.audit_summary(),
+                    "matched": matched,
+                    "partial_match": partial,
                 },
             )
-        return result.similarity, result.matched, grey_band, session
+        return result.similarity, matched, grey_band, session
 
 
 #: Intentos para liberar una prueba de vida si otro caso de uso guarda a la vez.

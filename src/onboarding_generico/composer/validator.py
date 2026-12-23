@@ -27,7 +27,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from ..domain.enums import Capability, DecisionIssuer
+from ..domain.enums import ArtifactSlot, Capability, DecisionIssuer
 from ..errors import CapabilityNotProvisionedError, SpecValidationError
 from .registry import satisfies_range
 from .spec import FlowSpec, StepSpec
@@ -76,6 +76,15 @@ CAPABILITY_OUTPUTS: dict[Capability, frozenset[str]] = {
 CAPABILITY_COUNTRIES: dict[Capability, frozenset[str]] = {
     capability: frozenset({"*"}) for capability in Capability
 }
+
+#: Pasos que leen el documento, en el orden en que un mismo envío los ejecuta.
+DOCUMENT_CHAIN: tuple[Capability, ...] = (
+    Capability.DOCUMENT_ALIGNMENT,
+    Capability.OCR_DOCUMENT,
+    Capability.EXTRACTION_SEMANTIC,
+    Capability.MRZ_PARSE,
+    Capability.VALIDATION_CROSSFIELD,
+)
 
 _REFERENCE_RE = re.compile(r"\$\{(?P<kind>steps|artifacts|session)\.(?P<body>[^}]+)\}")
 
@@ -326,6 +335,8 @@ class FlowSpecValidator:
                     )
                 )
 
+        self._check_runnable(spec, errors)
+
         # Todo paso debe ser alcanzable: o es raíz, o alguien depende de él, o
         # depende de alguien. Un paso aislado en una spec con varios pasos es
         # casi siempre un error de edición.
@@ -340,6 +351,48 @@ class FlowSpecValidator:
                         path=f"$.steps[{index}].id",
                     )
                 )
+
+    def _check_runnable(self, spec: FlowSpec, errors: list[ValidationIssue]) -> None:
+        """Rechaza flujos que los casos de uso no pueden llevar hasta el final (V4).
+
+        Un envío del anverso ejecuta todos los pasos del documento en `DOCUMENT_CHAIN`, y el
+        anverso aceptado no se vuelve a enviar: lo que ese envío no pueda ejecutar queda
+        abierto para siempre.
+        """
+
+        def fail(message: str, path: str = "$.steps") -> None:
+            errors.append(ValidationIssue(check="V4", severity="error", message=message, path=path))
+
+        by_id = {step.step_id: step for step in spec.steps}
+        capabilities = [step.capability.capability for step in spec.steps]
+        for single in (
+            *DOCUMENT_CHAIN,
+            Capability.BIOMETRICS_LIVENESS,
+            Capability.BIOMETRICS_FACEMATCH,
+        ):
+            if capabilities.count(single) > 1:
+                fail(f"solo se admite un paso de '{single}'")
+
+        for index, step in enumerate(spec.steps):
+            capability = step.capability.capability
+            if capability not in DOCUMENT_CHAIN:
+                continue
+            earlier = DOCUMENT_CHAIN[: DOCUMENT_CHAIN.index(capability)]
+            for dependency in step.depends_on:
+                if dependency in by_id and by_id[dependency].capability.capability not in earlier:
+                    fail(
+                        f"el paso de documento '{step.step_id}' solo puede depender de pasos de "
+                        f"documento anteriores, no de '{dependency}'",
+                        f"$.steps[{index}].depends_on",
+                    )
+
+        has_front = any(a.slot is ArtifactSlot.DOC_FRONT for a in spec.required_artifacts)
+        has_document = has_front or any(c in DOCUMENT_CHAIN for c in capabilities)
+        has_face_match = Capability.BIOMETRICS_FACEMATCH in capabilities
+        if (has_document or has_face_match) and not has_front:
+            fail("un flujo con documento o cotejo facial exige 'DOC_FRONT'", "$.required_artifacts")
+        if has_document and Capability.BIOMETRICS_LIVENESS in capabilities and not has_face_match:
+            fail("un flujo con documento y prueba de vida exige el paso de cotejo facial")
 
     # -- V5 ----------------------------------------------------------------
 

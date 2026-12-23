@@ -113,11 +113,18 @@ class ResolveDecision:
             tenant_thresholds = DecisionThresholds.from_mapping(
                 self._c.config.get_thresholds(tenant_id)
             )
-            # El umbral global es el piso: el inquilino puede exigir más, nunca menos.
+            # Los umbrales globales son el piso: el inquilino puede exigir más, nunca menos.
             thresholds = dataclasses.replace(
                 tenant_thresholds,
                 liveness_min=max(
                     self._c.settings.liveness_min_score, tenant_thresholds.liveness_min
+                ),
+                face_match_min=max(
+                    self._c.settings.face_match_min_similarity, tenant_thresholds.face_match_min
+                ),
+                face_match_grey_band_low=max(
+                    self._c.settings.face_match_grey_band_low,
+                    tenant_thresholds.face_match_grey_band_low,
                 ),
             )
             engine = DecisionEngine(

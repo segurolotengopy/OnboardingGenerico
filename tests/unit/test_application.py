@@ -6,6 +6,7 @@ import contextlib
 import dataclasses
 import threading
 from datetime import timedelta
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -2694,7 +2695,8 @@ def test_an_object_overwritten_after_reading_is_never_compared(
     )
     assert faces.compared == [] and result.matched is False
     assert result.steps["biometric_matching"] == str(StepState.NEGATIVE)
-    assert _resolve(container, tenant, session_id).reasons
+    codes = {r["code"] for r in _resolve(container, tenant, session_id).reasons}
+    assert "FACE_NO_MATCH" in codes
 
 
 def test_the_back_sent_first_reads_nothing_and_is_never_the_candidate(
@@ -2748,3 +2750,107 @@ def test_a_recapture_before_acceptance_is_compared_against_the_accepted_image(
     )
     assert result.matched is True and faces.compared == [("foto", "DOC_FRONT-2")]
     assert _resolve(container, tenant, session_id).state == str(SessionState.RETAINED)
+
+
+# --------------------------------------------------------------------------
+# Pisos globales del cotejo, coincidencia parcial y claves de recaptura
+# --------------------------------------------------------------------------
+
+
+def test_tenant_thresholds_cannot_loosen_the_face_match_floor(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    loose = {"face_match_min": 0.60, "face_match_grey_band_low": 0.50}
+    container.config.register_tenant(tenant, {"thresholds": loose})
+    assert container.config.get_thresholds(tenant)["face_match_min"] == 0.60
+    session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id)
+    _submit_selfie(container, tenant, upload, session_id, similarity=0.70)
+    codes = {r["code"] for r in _resolve(container, tenant, session_id).reasons}
+    assert "FACE_NO_MATCH" in codes and "DEFAULT_POLICY" not in codes
+
+
+@pytest.mark.parametrize("similarity", [0.99, 0.10])
+def test_a_partial_match_goes_to_review(
+    container: Container, tenant: TenantId, upload: Any, similarity: float
+) -> None:
+    session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id)
+    real = container.face_match
+
+    class _Partial:
+        def compare(self, *args: Any, **kwargs: Any) -> Any:
+            result = real.compare(*args, **kwargs)
+            values = {f.name: getattr(result, f.name) for f in dataclasses.fields(result)}
+            return SimpleNamespace(**values, partial_match=True, audit_summary=result.audit_summary)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(real, name)
+
+    object.__setattr__(container, "face_match", _Partial())
+    result = _submit_selfie(container, tenant, upload, session_id, similarity=similarity)
+    assert result.matched is False and result.grey_band is True
+    assert result.steps["biometric_matching"] == str(StepState.INCONCLUSIVE)
+    decision = _resolve(container, tenant, session_id)
+    assert decision.state == str(SessionState.PENDING_REVIEW)
+    codes = {r["code"] for r in decision.reasons}
+    assert "FACE_GREY_BAND" in codes and "FACE_NO_MATCH" not in codes
+
+
+def _blurry_front(
+    container: Container, tenant: TenantId, upload: Any, session_id: str
+) -> tuple[Any, str]:
+    from onboarding_generico.ports.imaging import AlignmentResult
+
+    ref, _, _ = upload(container, tenant, f"sessions/{session_id}/DOC_FRONT", b"borrosa")
+    container.alignment.script(
+        ref,
+        AlignmentResult(aligned=ref, detected=True, sharpness=0.1, glare=0.9, resolution_px=200),
+    )
+    result = _submit_side(
+        container, tenant, upload, session_id, "DOC_FRONT", "DOC_FRONT", b"borrosa"
+    )
+    return result, ref.key
+
+
+def test_a_recapture_gets_a_new_upload_key(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    session_id = _start(container).session_id
+    result, first_key = _blurry_front(container, tenant, upload, session_id)
+    target = result.as_dict()["upload_target"]
+    assert target["slot"] == "DOC_FRONT" and target["url"]
+    assert target["object_key"].startswith(f"sessions/{session_id}/DOC_FRONT-")
+    assert not first_key.endswith(target["object_key"])
+    # Otro contenido con la clave anterior: 409 sin tocar la sesión.
+    before = container.sessions.get(tenant, SessionId(session_id))
+    with pytest.raises(DomainError, match="clave nueva"):
+        _submit_side(container, tenant, upload, session_id, "DOC_FRONT", "DOC_FRONT", b"otra")
+    assert container.sessions.get(tenant, SessionId(session_id)) == before
+    # Con la clave entregada la sesión sigue.
+    name = target["object_key"].rsplit("/", 1)[-1]
+    accepted = _submit_side(container, tenant, upload, session_id, "DOC_FRONT", name, b"buena")
+    assert accepted.recapture_required is False
+    assert "upload_target" not in accepted.as_dict()
+    image = container.sessions.get(tenant, SessionId(session_id)).document_image
+    assert image is not None and image.key.endswith(name)
+
+
+def test_an_object_changed_while_it_is_read_is_not_bound(
+    container: Container, tenant: TenantId, upload: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from onboarding_generico.errors import IntegrityError
+
+    session_id = _start(container).session_id
+    key = f"sessions/{session_id}/DOC_FRONT"
+    real = container.ocr.detect_text
+
+    def _overwrite(*args: Any, **kwargs: Any) -> Any:
+        upload(container, tenant, key, b"otra-imagen")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(container.ocr, "detect_text", _overwrite)
+    with pytest.raises(IntegrityError):
+        _submit_document(container, tenant, upload, session_id)
+    stored = container.sessions.get(tenant, SessionId(session_id))
+    assert stored.document_image is None and stored.evidences == ()

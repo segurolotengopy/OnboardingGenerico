@@ -221,7 +221,11 @@ class OnboardingSession:
 
     @property
     def document_image(self) -> ObjectRef | None:
-        """Anverso que leyeron y validaron los pasos del documento; `None` si no hay ninguno."""
+        """Anverso que leyeron y validaron los pasos del documento; `None` si no hay ninguno.
+
+        Una sesión guardada antes de que existiera este dato, con el documento ya leído, no lo
+        tiene: no admite el cotejo y vence. No hay datos reales, así que no hay migración.
+        """
         image = self.attributes.get("document_image")
         return ObjectRef(**image) if isinstance(image, Mapping) else None
 

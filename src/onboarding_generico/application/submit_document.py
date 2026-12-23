@@ -15,14 +15,19 @@ evidencia por paso. Puntos que conviene explicitar:
 - Solo el anverso se lee. La imagen que leyeron y validaron los pasos queda ligada a la
   sesión (es la candidata del cotejo facial) y desde entonces no se admite otro anverso.
   El dorso se registra como artefacto y se le mide la calidad, sin tocar ningún paso.
+- Supuesto de seguridad: **el almacén no permite sobrescribir una clave de subida**. Por eso
+  cada captura usa una clave nueva (si se pide recaptura, la respuesta trae su destino de
+  carga) y repetir una clave con otro contenido responde 409. La reverificación del `sha256`
+  antes de ligar y antes de comparar es solo una defensa adicional.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar
+from uuid import uuid4
 
 from ..domain.enums import (
     SERVER_ONLY_SLOTS,
@@ -49,6 +54,7 @@ from ..domain.value_objects import (
 from ..errors import DomainError, MrzParseError, ProviderError, ValidationError
 from ..observability import correlation_scope, get_logger
 from .pending_audit import PendingAudit
+from .start_session import UploadTarget
 
 if TYPE_CHECKING:  # pragma: no cover
     from ..container import Container
@@ -105,9 +111,12 @@ class SubmitDocumentResult:
     minor_discrepancies: tuple[str, ...]
     evidence_ids: tuple[str, ...]
     recapture_required: bool
+    #: Destino de carga de la siguiente captura y su clave; solo si se pide recaptura.
+    upload_target: UploadTarget | None = None
+    upload_object_key: str = ""
 
     def as_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "session_id": self.session_id,
             "state": self.state,
             "slot": self.slot,
@@ -123,6 +132,17 @@ class SubmitDocumentResult:
             "evidence_ids": list(self.evidence_ids),
             "recapture_required": self.recapture_required,
         }
+        if self.upload_target is not None:
+            target = self.upload_target
+            payload["upload_target"] = {
+                "slot": target.slot,
+                "object_key": self.upload_object_key,
+                "url": target.url,
+                "max_bytes": target.max_bytes,
+                "mime_types": list(target.mime_types),
+                "expires_in_seconds": target.expires_in_seconds,
+            }
+        return payload
 
 
 class SubmitDocument:
@@ -156,6 +176,7 @@ class SubmitDocument:
             slot = _coerce_slot(command.slot)
             if slot is ArtifactSlot.DOC_FRONT and session.document_image is not None:
                 raise DomainError("el documento ya fue aceptado: no se admite otro anverso")
+            self._assert_new_key(tenant_id, session, slot, command)
             ref = self._register_artifact(tenant_id, session, slot, command)
             session = self._c.sessions.get(tenant_id, session_id)
             stored_version = session.version
@@ -173,7 +194,8 @@ class SubmitDocument:
             evidences: list[Evidence] = []
             if slot is ArtifactSlot.DOC_BACK:
                 poor = not self._meets_quality(self._c.alignment.align(tenant_id, ref, page="BACK"))
-                return self._result(session, slot, steps, None, (), (), (), poor)
+                result = self._result(session, slot, steps, None, (), (), (), poor)
+                return self._with_next_upload(result, tenant_id, command) if poor else result
             before = session
 
             aligned_ref, session, recapture = self._run_alignment(
@@ -181,7 +203,8 @@ class SubmitDocument:
             )
             if recapture:
                 self._persist(session, stored_version, audit)
-                return self._result(session, slot, steps, None, (), (), (), True)
+                result = self._result(session, slot, steps, None, (), (), (), True)
+                return self._with_next_upload(result, tenant_id, command)
 
             text, session = self._run_ocr(
                 tenant_id, session, aligned_ref, steps, evidences, audit, command
@@ -197,6 +220,9 @@ class SubmitDocument:
             )
 
             session = self._bind_if_read(before, session, ref)
+            if session.document_image is not None:
+                # Defensa adicional (I6): se liga solo si el objeto sigue siendo el leído.
+                self._c.storage.get(tenant_id, ref)
             self._persist(session, stored_version, audit)
             return self._result(
                 session,
@@ -472,6 +498,48 @@ class SubmitDocument:
 
     # -- Auxiliares --------------------------------------------------------
 
+    def _assert_new_key(
+        self,
+        tenant_id: TenantId,
+        session: OnboardingSession,
+        slot: ArtifactSlot,
+        command: SubmitDocumentCommand,
+    ) -> None:
+        """Una captura distinta no reutiliza la clave de la anterior.
+
+        Reenviar el mismo objeto (mismo `sha256`) sí se admite: es el reintento tras un fallo
+        del proveedor, que no exige volver a cargar nada.
+        """
+        previous = session.artifact(slot)
+        if (
+            previous is not None
+            and previous.ref.key == self._scoped_key(tenant_id, command.object_key)
+            and previous.ref.sha256 != command.sha256
+        ):
+            raise DomainError("cada captura nueva se carga con una clave nueva")
+
+    def _with_next_upload(
+        self, result: SubmitDocumentResult, tenant_id: TenantId, command: SubmitDocumentCommand
+    ) -> SubmitDocumentResult:
+        """Añade el destino de carga, con clave sin usar, para la recaptura."""
+        key = f"sessions/{result.session_id}/{result.slot}-{uuid4().hex[:12]}"
+        ttl = self._c.settings.presign_ttl_seconds
+        max_bytes = self._c.settings.max_artifact_bytes
+        target = UploadTarget(
+            slot=result.slot,
+            url=self._c.storage.presign_put(
+                tenant_id,
+                key,
+                ttl_seconds=ttl,
+                content_type=command.content_type,
+                max_bytes=max_bytes,
+            ),
+            max_bytes=max_bytes,
+            mime_types=(command.content_type,),
+            expires_in_seconds=ttl,
+        )
+        return replace(result, upload_target=target, upload_object_key=key)
+
     def _meets_quality(self, result: AlignmentResult) -> bool:
         return result.meets(
             min_sharpness=float(self.DEFAULT_QUALITY["min_sharpness"]),
@@ -483,17 +551,17 @@ class SubmitDocument:
     def _bind_if_read(
         before: OnboardingSession, after: OnboardingSession, ref: ObjectRef
     ) -> OnboardingSession:
-        """Liga `ref` si en este envío se cerró la lectura del documento.
+        """Liga `ref` si con este envío el anverso queda aceptado.
 
-        La lectura son los pasos de OCR y extracción; un flujo sin ellos se guía por la
-        alineación, y uno sin ninguno acepta la primera imagen. Si la lectura ya estaba
-        cerrada al empezar, la cerró otra imagen y esta no se liga.
+        Se llama solo con una imagen que superó la calidad. En un flujo con OCR o extracción
+        queda aceptada cuando en este envío se cerró esa lectura (si ya estaba cerrada, la
+        cerró otra imagen). En un flujo sin ellos, la primera que supere la calidad.
         """
         readers = [
             s
             for s in before.steps
             if s.capability in {Capability.OCR_DOCUMENT, Capability.EXTRACTION_SEMANTIC}
-        ] or [s for s in before.steps if s.capability is Capability.DOCUMENT_ALIGNMENT]
+        ]
         read_now = any(not s.is_terminal and after.step(s.step_id).is_terminal for s in readers)
         if after.document_image is None and (read_now or not readers):
             return after.bind_document_image(ref)
