@@ -171,6 +171,9 @@ class PurgeTenantData:
         tenant_id = TenantId(command.tenant_id)
         with correlation_scope(correlation_id=command.correlation_id, tenant_id=tenant_id.value):
             self._c.authorization.assert_authorized(command.principal, tenant_id, "tenant:purge")
+            # Un identificador vacío contaría como pedido de borrado y recorrería todo el comercio.
+            if command.session_id is not None and not command.session_id.strip():
+                raise ValidationError("identificador de sesión vacío", field="session_id")
 
             try:
                 token = self._c.locks.acquire(tenant_id, PURGE_LOCK_RESOURCE, ttl_seconds=300)

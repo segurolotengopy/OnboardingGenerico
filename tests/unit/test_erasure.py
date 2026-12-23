@@ -28,7 +28,12 @@ from onboarding_generico.domain.enums import ArtifactSlot, EventType, SessionSta
 from onboarding_generico.domain.events import AuditChain
 from onboarding_generico.domain.session import UNDECIDED_STATES
 from onboarding_generico.domain.value_objects import SessionId, TenantId
-from onboarding_generico.errors import ConcurrencyError, DomainError, OnboardingError
+from onboarding_generico.errors import (
+    ConcurrencyError,
+    DomainError,
+    OnboardingError,
+    ValidationError,
+)
 from onboarding_generico.ports.repository import CLAIMS_SCOPE
 
 
@@ -363,6 +368,29 @@ def test_the_retention_sweep_does_not_touch_a_file_under_retention(approved: _Cl
     result = _purge(approved, sweep=True)
 
     assert result.sessions_purged == () and result.failed == ()
+    assert approved.session() == before
+    assert approved.c.storage.object_count(approved.tenant) == objects
+
+
+@pytest.mark.parametrize("shred", [False, True])
+@pytest.mark.parametrize("session_id", ["", "   "])
+def test_an_empty_session_id_is_rejected_without_touching_anything(
+    approved: _Client, session_id: str, shred: bool
+) -> None:
+    _configure(approved, jurisdiction="MX", retention={"regulated_entity": False})
+    before = approved.session()
+    objects = approved.c.storage.object_count(approved.tenant)
+
+    with pytest.raises(ValidationError):
+        PurgeTenantData(approved.c).execute(
+            PurgeCommand(
+                tenant_id=approved.tenant.value,
+                principal=PRINCIPAL,
+                session_id=session_id,
+                shred_tenant_key=shred,
+            )
+        )
+
     assert approved.session() == before
     assert approved.c.storage.object_count(approved.tenant) == objects
 
