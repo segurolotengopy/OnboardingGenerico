@@ -138,13 +138,15 @@ resource "aws_cloudwatch_metric_alarm" "saga_timeouts" {
 resource "aws_cloudwatch_metric_alarm" "lambda_errors" {
   for_each = var.monitored_function_names
 
-  alarm_name          = "${local.name}-lambda-errors-${each.key}"
-  alarm_description   = "Errores de la funcion ${each.value}."
-  namespace           = "AWS/Lambda"
-  metric_name         = "Errors"
-  statistic           = "Sum"
-  period              = 300
-  evaluation_periods  = 2
+  alarm_name        = "${local.name}-lambda-errors-${each.key}"
+  alarm_description = "Errores de la funcion ${each.value}."
+  namespace         = "AWS/Lambda"
+  metric_name       = "Errors"
+  statistic         = "Sum"
+  period            = 300
+  # Un barrido fallido y sus reintentos caben en un solo periodo: el de vencimiento avisa
+  # con uno. Sin `datapoints_to_alarm`, CloudWatch exige todos los periodos evaluados.
+  evaluation_periods  = each.key == "expire-sessions" ? 1 : 2
   threshold           = var.lambda_error_threshold
   comparison_operator = "GreaterThanThreshold"
   treat_missing_data  = "notBreaching"

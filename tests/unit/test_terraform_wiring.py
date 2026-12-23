@@ -1072,3 +1072,12 @@ def test_aws_only_empty_seal_markers_expire_after_a_day() -> None:
     config = (_SRC / "config.py").read_text(encoding="utf-8")
     maximum = re.search(r'"PRESIGN_TTL_SECONDS", 900, minimum=60, maximum=([\d_]+)', config)
     assert maximum and int(maximum[1]) < 86_400
+
+
+def test_aws_a_single_failed_expiry_sweep_raises_the_alarm() -> None:
+    alarm = _block(_aws("observability"), 'resource "aws_cloudwatch_metric_alarm" "lambda_errors"')
+    assert _attribute(alarm, "evaluation_periods") == 'each.key == "expire-sessions" ? 1 : 2'
+    assert "datapoints_to_alarm" not in alarm
+    variables = _aws("observability", "variables.tf")
+    threshold = _block(variables, 'variable "lambda_error_threshold"')
+    assert _attribute(threshold, "default") == "0"
