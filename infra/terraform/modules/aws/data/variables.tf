@@ -38,7 +38,7 @@ variable "table_class" {
 }
 
 variable "enable_point_in_time_recovery" {
-  description = "Habilita point-in-time recovery (ventana de 35 dias). Obligatorio en produccion; en dev encarece sin aportar valor."
+  description = "Habilita point-in-time recovery (ventana de 35 dias). Obligatorio en produccion; en dev encarece sin aportar valor. No se aplica a la tabla keystore, que la tiene siempre apagada (ADR-0019)."
   type        = bool
   default     = false
 }
@@ -56,7 +56,7 @@ variable "protect_from_destroy" {
 }
 
 variable "create_keystore_table" {
-  description = "Crea la tabla de branch keys del hierarchical keyring del AWS Database Encryption SDK."
+  description = "Crea la tabla de claves por inquilino (ADR-0019)."
   type        = bool
   default     = true
 }

@@ -5,6 +5,7 @@
 #   biometrics - selfies, frames de liveness, embeddings faciales
 #   evidence   - evidencia de auditoria inmutable (WORM con Object Lock)
 #   staging    - artefactos intermedios efimeros (recortes, normalizaciones)
+#   specs      - especificaciones de flujo publicadas (sin datos personales)
 #
 # Convencion de claves obligatoria en los tres primeros:
 #
@@ -55,7 +56,19 @@ locals {
       transitions     = []
       expiration_days = var.staging_retention_days
     }
+
+    # Especificaciones de flujo publicadas (`OG_SPECS_BUCKET`). No llevan datos personales
+    # ni expiran.
+    specs = {
+      classification  = "internal"
+      versioning      = true
+      transitions     = []
+      expiration_days = null
+    }
   }
+
+  # Depositos a los que el cliente sube con URL prefirmada.
+  write_once_buckets = ["documents", "biometrics"]
 }
 
 # ---------------------------------------------------------------------------
@@ -146,6 +159,44 @@ resource "aws_s3_bucket_lifecycle_configuration" "this" {
     # Las subidas multiparte abortadas se cobran indefinidamente si no se limpian.
     abort_incomplete_multipart_upload {
       days_after_initiation = 7
+    }
+  }
+
+  # Marcas de sellado: la purga deja un objeto vacio en cada clave de subida entregada. La URL
+  # vive como maximo 12 horas, asi que pasado un dia la marca ya no protege nada. El filtro
+  # `object_size_less_than = 1` solo alcanza objetos sin ningun byte.
+  dynamic "rule" {
+    for_each = contains(local.write_once_buckets, each.key) ? [1] : []
+    content {
+      id     = "expire-empty-seal-markers"
+      status = "Enabled"
+
+      filter {
+        object_size_less_than = 1
+      }
+
+      expiration {
+        days = 1
+      }
+
+      noncurrent_version_expiration {
+        noncurrent_days = 1
+      }
+    }
+  }
+
+  # Marcadores de borrado que quedan solos (S3 no admite esto junto con `days`).
+  dynamic "rule" {
+    for_each = contains(local.write_once_buckets, each.key) ? [1] : []
+    content {
+      id     = "expired-delete-markers"
+      status = "Enabled"
+
+      filter {}
+
+      expiration {
+        expired_object_delete_marker = true
+      }
     }
   }
 
@@ -307,6 +358,17 @@ data "aws_iam_policy_document" "baseline" {
       identifiers = ["*"]
     }
 
+    # La publicacion de especificaciones no envia la cabecera y la cubre el cifrado por
+    # defecto del deposito: ahi solo se niega una cabecera distinta de la esperada.
+    dynamic "condition" {
+      for_each = each.key == "specs" ? [1] : []
+      content {
+        test     = "Null"
+        variable = "s3:x-amz-server-side-encryption"
+        values   = ["false"]
+      }
+    }
+
     condition {
       test     = "StringNotEquals"
       variable = "s3:x-amz-server-side-encryption"
@@ -325,10 +387,59 @@ data "aws_iam_policy_document" "baseline" {
       identifiers = ["*"]
     }
 
+    # La publicacion de especificaciones no envia la cabecera y la cubre el cifrado por
+    # defecto del deposito: ahi solo se niega una cabecera distinta de la esperada.
+    dynamic "condition" {
+      for_each = each.key == "specs" ? [1] : []
+      content {
+        test     = "Null"
+        variable = "s3:x-amz-server-side-encryption-aws-kms-key-id"
+        values   = ["false"]
+      }
+    }
+
     condition {
       test     = "StringNotEquals"
       variable = "s3:x-amz-server-side-encryption-aws-kms-key-id"
       values   = [var.kms_key_arn]
+    }
+  }
+
+  # Una sola escritura para las cargas del cliente: lo que no firme en la cabecera (URL
+  # prefirmada, formulario POST) y no traiga `If-None-Match` se rechaza. Un formulario POST no
+  # admite esa condicion, asi que queda rechazado. El servidor firma en la cabecera y no queda
+  # alcanzado.
+  dynamic "statement" {
+    for_each = contains(local.write_once_buckets, each.key) ? [1] : []
+    content {
+      sid       = "DenyClientOverwrite"
+      effect    = "Deny"
+      actions   = ["s3:PutObject"]
+      resources = ["${each.value}/*"]
+
+      principals {
+        type        = "*"
+        identifiers = ["*"]
+      }
+
+      condition {
+        test     = "StringNotEquals"
+        variable = "s3:authType"
+        values   = ["REST-HEADER"]
+      }
+
+      # Sin esta, una peticion sin la clave (un servicio de AWS) quedaria negada.
+      condition {
+        test     = "Null"
+        variable = "s3:authType"
+        values   = ["false"]
+      }
+
+      condition {
+        test     = "Null"
+        variable = "s3:if-none-match"
+        values   = ["true"]
+      }
     }
   }
 }

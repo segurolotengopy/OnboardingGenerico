@@ -50,7 +50,9 @@ resource "aws_cloudwatch_event_rule" "capture_all" {
   event_bus_name = aws_cloudwatch_event_bus.domain.name
 
   event_pattern = jsonencode({
-    source = [{ prefix = "onboarding." }]
+    # `onboarding-generico` es el origen que envia `EventBridgeBus` (tipo de detalle
+    # `og.session.decided`); `onboarding.saga`, el de la maquina de estados.
+    source = concat(["onboarding-generico"], var.enable_saga ? ["onboarding.saga"] : [])
   })
 
   tags = var.tags
@@ -87,6 +89,8 @@ resource "aws_sns_topic_subscription" "alarms" {
 # ---------------------------------------------------------------------------
 
 resource "aws_cloudwatch_metric_alarm" "saga_failures" {
+  count = var.enable_saga ? 1 : 0
+
   alarm_name          = "${local.name}-saga-executions-failed"
   alarm_description   = "Ejecuciones fallidas de la saga de onboarding. Cada fallo es un caso de cliente que no avanzo."
   namespace           = "AWS/States"
@@ -109,6 +113,8 @@ resource "aws_cloudwatch_metric_alarm" "saga_failures" {
 }
 
 resource "aws_cloudwatch_metric_alarm" "saga_timeouts" {
+  count = var.enable_saga ? 1 : 0
+
   alarm_name          = "${local.name}-saga-executions-timed-out"
   alarm_description   = "Ejecuciones de la saga que agotaron su tiempo. Suele indicar revisiones manuales sin atender."
   namespace           = "AWS/States"
@@ -132,13 +138,15 @@ resource "aws_cloudwatch_metric_alarm" "saga_timeouts" {
 resource "aws_cloudwatch_metric_alarm" "lambda_errors" {
   for_each = var.monitored_function_names
 
-  alarm_name          = "${local.name}-lambda-errors-${each.key}"
-  alarm_description   = "Errores de la funcion ${each.value}."
-  namespace           = "AWS/Lambda"
-  metric_name         = "Errors"
-  statistic           = "Sum"
-  period              = 300
-  evaluation_periods  = 2
+  alarm_name        = "${local.name}-lambda-errors-${each.key}"
+  alarm_description = "Errores de la funcion ${each.value}."
+  namespace         = "AWS/Lambda"
+  metric_name       = "Errors"
+  statistic         = "Sum"
+  period            = 300
+  # Un barrido fallido y sus reintentos caben en un solo periodo: el de vencimiento avisa
+  # con uno. Sin `datapoints_to_alarm`, CloudWatch exige todos los periodos evaluados.
+  evaluation_periods  = each.key == "expire-sessions" ? 1 : 2
   threshold           = var.lambda_error_threshold
   comparison_operator = "GreaterThanThreshold"
   treat_missing_data  = "notBreaching"
@@ -268,7 +276,7 @@ resource "aws_cloudwatch_dashboard" "main" {
   dashboard_name = "${local.name}-onboarding"
 
   dashboard_body = jsonencode({
-    widgets = [
+    widgets = concat(var.enable_saga ? [
       {
         type   = "metric"
         x      = 0
@@ -288,7 +296,8 @@ resource "aws_cloudwatch_dashboard" "main" {
             [".", "ExecutionsTimedOut", ".", "."],
           ]
         }
-      },
+      }
+      ] : [], [
       {
         type   = "metric"
         x      = 12
@@ -344,6 +353,6 @@ resource "aws_cloudwatch_dashboard" "main" {
           ]
         }
       },
-    ]
+    ])
   })
 }

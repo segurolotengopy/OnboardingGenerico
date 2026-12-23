@@ -209,7 +209,7 @@ graph TB
     M3 --> M4["aws_storage<br/>buckets, ciclos de vida, Object Lock"]
     M4 --> M5["aws_identity<br/>pool de usuarios, hook de token, roles por tenant"]
     M5 --> M6["aws_compute<br/>funciones, repositorios de imagen, capas"]
-    M6 --> M7["aws_orchestration<br/>máquinas de estado, colas"]
+    M6 --> M7["aws_orchestration<br/>apagado en el primer despliegue"]
     M7 --> M8["aws_api<br/>gateway, WAF, dominio"]
     M8 --> M9["aws_observability<br/>logs, alarmas, cuadros de mando, rastro"]
     M9 --> M10["aws_gdpr<br/>purga, barrido programado,<br/>alarmas de cumplimiento"]
@@ -220,7 +220,7 @@ graph TB
 
 Los dos módulos marcados contienen las decisiones irreversibles, y por eso `aws_kms` va **primero**: la CMK raíz y las longitudes de índice deben existir y estar bien antes de que se escriba el primer registro.
 
-`aws_gdpr` merece una nota: adjunta al rol de la función de purga **los únicos permisos de borrado de todo el sistema**, y añade tres alarmas de cumplimiento (cola de fallos no vacía, errores de la función, y retraso del consumo del stream). Es el módulo que materializa [12 — Retención y borrado](12-retencion-y-borrado.md).
+`aws_gdpr` merece una nota: adjunta al rol propio de la función de purga los permisos de supresión (datos, claves y versiones de objetos), y añade tres alarmas de cumplimiento (cola de fallos no vacía, errores de la función, y retraso del consumo del stream). Es el módulo que materializa [12 — Retención y borrado](12-retencion-y-borrado.md).
 
 ### 4.1 `aws_networking`
 
@@ -247,7 +247,7 @@ Endpoints necesarios si elige VPC: gateway para el almacén de objetos y para el
 terraform apply -target=module.aws_kms
 ```
 
-Crea la CMK raíz de la jurisdicción, la tabla de keystore de branch keys, y las políticas de clave.
+Crea la CMK de plataforma, una CMK por cada inquilino del plan dedicado (`premium`, `dedicated` o `dedicado`), sus alias, grants y políticas de clave. La tabla de claves por inquilino la crea `aws_data`, sin recuperación a un punto en el tiempo ([ADR-0019](adr/0019-cifrado-de-campos-propio-en-aws.md)). Las decisiones sobre beacons de esta sección no afectan hoy al Terraform, que no tiene esa variable.
 
 > **Decisión requerida (1/3): ¿rotación automática de la CMK raíz?**
 >
@@ -331,10 +331,11 @@ El módulo `aws_storage` crea los buckets (el sufijo es el identificador de la c
 | `og-{env}-biometrics-{cuenta}` | Selfie y foto de referencia | Ídem, con retención propia |
 | `og-{env}-staging-{cuenta}` | Artefactos intermedios efímeros | Ídem, retención corta |
 | `og-{env}-evidence-{cuenta}` | Evidencias selladas | Ídem + **Object Lock** |
+| `og-{env}-specs-{cuenta}` | Especificaciones de flujo publicadas | Versionado, cifrado por defecto con la CMK de plataforma |
 
 Las claves de objeto de los tres primeros llevan el prefijo `tenants/<tenant>/...`, que es el que escribe el adaptador de almacenamiento y el que restringen las políticas ABAC (`tenants/${aws:PrincipalTag/TenantID}/*`). El adaptador usa el bucket de documentos para los documentos y el de biometría para la selfie y la foto de referencia.
 
-Las funciones Lambda reciben solo variables con prefijo `OG_` que `config.py` lee: `OG_ENVIRONMENT`, `OG_CLOUD_PROVIDER` (`aws`), `OG_REGION`, `OG_LOG_LEVEL`, `OG_SERVICE_NAME`, `OG_ARTIFACT_BUCKET` (bucket de documentos), `OG_BIOMETRICS_BUCKET` (bucket de biometría) y `OG_STORAGE_KMS_KEY_ARN`. Los nombres de tabla no se pasan: el código los arma como `og-{env}-{componente}`.
+Cada función Lambda recibe solo las variables `OG_` que su código lee; el detalle por función y sus permisos está en el README de `infra/terraform/modules/aws/compute`. Los nombres de tabla no se pasan: el código los arma como `og-{env}-{componente}`. Las subidas del cliente a `documents` y `biometrics` exigen `If-None-Match`.
 
 > **Decisión requerida: ¿Object Lock en modo de gobernanza o de cumplimiento?**
 >
@@ -349,7 +350,7 @@ Las funciones Lambda reciben solo variables con prefijo `OG_` que `config.py` le
 terraform apply -target=module.aws_identity
 ```
 
-Crea el pool de usuarios, el hook de generación de token y los roles con alcance de tenant.
+Crea el pool de usuarios (plan Essentials, o Plus con protección avanzada), el dominio, el servidor de recursos, dos clientes `client_credentials` por inquilino (solicitante y revisor), el disparador V3_0 (`pre_token_generation`) y los roles con alcance de tenant. Aplíquelo junto con `aws_compute`: se necesitan mutuamente.
 
 > **Decisión requerida: ¿un pool de usuarios compartido o uno por tenant?**
 >
@@ -381,6 +382,8 @@ Si esa verificación no pasa, **no continúe**. Un token sin tenant es una crede
 ```bash
 terraform apply -target=module.aws_compute
 ```
+
+El primer despliegue lleva cinco funciones zip (`pre-token-generation`, `authorizer`, `api`, `expire-sessions` y `gdpr-purge`, con manejadores en `onboarding_generico.handlers.aws.lambda_handlers`) y ninguna de imagen; cada una con su rol. Las de la tabla siguiente corresponden al diseño con saga.
 
 > **Decisión requerida: dimensionado de memoria de las funciones.**
 >
@@ -450,6 +453,21 @@ Ponga esa clave firmada en el `s3_key` de la función en `terraform.tfvars` y ap
 terraform apply   # ya sin -target: el resto en un solo plan
 ```
 
+**El orquestador está apagado por defecto** (`aws_enable_saga = false`): no se crean máquinas de estado, roles ni alarmas de la saga. Antes de encenderlo faltan los manejadores de sus pasos. La API publica las rutas de `api/openapi.yaml` más `GET /healthz`, con la caché del autorizador en 0.
+
+**Barrido de vencimiento.** Una regla programada invoca `expire-sessions` con `{"mode": "EXPIRY_SWEEP"}` cada 15 minutos (`aws_expiry_schedule_expression`). Recorre los inquilinos de `tenants` y exige que el principal `svc-gdpr` tenga la concesión `tenant:purge` en cada uno.
+
+**Claves de API.** Salvo `healthz`, las rutas exigen la cabecera `x-api-key` además del token. Terraform crea una clave y un plan de uso (límite de tasa y cuota) por cada entrada de `aws_tenant_usage_plans`; el operador entrega la clave al requirente por un canal seguro a partir de la salida `aws_tenant_api_key_values` (sensible). Un inquilino sin plan de uso no tiene clave y el gateway responde 403. La clave solo limita y mide el consumo: la identidad la da el token. `tenants` y `aws_tenant_usage_plans` deben nombrar los mismos inquilinos; si no, `terraform plan` falla.
+
+**Marcas de sellado.** Al purgar, la aplicación deja un objeto vacío en cada clave de subida entregada. En los depósitos de documentos y biometría esos objetos expiran pasado un día.
+
+**Límites y pendientes conocidos.**
+
+- Con un token propio y la clave de API de otro inquilino se consume la cuota ajena y se elude el límite propio, sin acceso a datos. Se corregiría atando la clave al inquilino en el autorizador.
+- El rol del operador que ejecutará el alta de inquilinos todavía no tiene política: se define en el PR del alta, cuando exista el adaptador y se sepa qué llama.
+- El barrido de vencimiento necesita la concesión `tenant:purge` del principal `svc-gdpr` en cada inquilino; la escribe el alta.
+- `OG_COGNITO_ALLOWED_CLIENT_IDS` viaja en las variables de entorno del autorizador, que tienen un tope de 4 KB en total. Estimación: unos 69 inquilinos. Cálculo: 4096 bytes, menos unos 370 de nombres y valores de las demás variables de esa función (entorno `prd`, región `us-east-1`), dividido por 54 bytes por inquilino (dos identificadores de 26 caracteres, cada uno con su coma). Antes de acercarse a esa cifra, la lista debe pasar a leerse del mapa cliente→inquilino que ya existe en la tabla `core`.
+
 > **Decisión requerida: ¿Standard puro o el patrón anidado Standard + Express?**
 >
 > **Recomendación: anidado.** El flujo necesita esperas largas y exactly-once sobre acciones no idempotentes, lo que exige Standard en el padre; los pasos automatizados de alto volumen son idempotentes y caben en los 5 minutos de Express.
@@ -472,6 +490,16 @@ aws cloudtrail put-event-selectors \
 ```
 
 Sin esto **no hay traza de quién leyó datos de qué tenant**, que es un fallo de cumplimiento silencioso.
+
+### 4.7 Declarado y hoy sin uso
+
+Recursos que Terraform declara o que el repositorio conserva y que el código actual no usa. No se borran; queda pendiente la decisión del titular.
+
+- Índice `GSI3-beacon` de la tabla `core`.
+- Módulo de red (`aws_networking`): las funciones no se conectan a la VPC.
+- Cliente de aplicación con SRP (`backend`): el disparador no emite token a ese flujo.
+- Rol tenant-scoped (ABAC), sus políticas y el proveedor OIDC de IAM.
+- `infra/terraform/policies/cognito-pre-token-generation.md`: describe el disparador V2.0.
 
 ## 5. Creación del primer tenant
 
@@ -527,46 +555,20 @@ Verificación del grant de KMS:
 
 ```bash
 aws kms list-grants --key-id "$OG_TENANT_CMK_ARN" --profile "$OG_PROFILE" \
-  | jq --arg t "$OG_TENANT" '.Grants[] | select(.Constraints.EncryptionContextEquals.tenant == $t)'
+  | jq --arg t "$OG_TENANT" '.Grants[] | select(.Constraints.EncryptionContextSubset.tenant == $t)'
 ```
 
 > ⚠️ **`CreateGrant` está limitado a 50 req/s**, cuota independiente de la de operaciones criptográficas. Los grants se crean **aquí**, en el aprovisionamiento, **nunca en el flujo de una petición**. Si ve errores de límite de tasa de `CreateGrant` en producción, es un defecto de código, no un problema de capacidad.
 
-### 5.1 Identidad del tenant: grupo y cliente de aplicación
+### 5.1 Identidad del tenant: cliente de aplicación
 
-El paso 6 del diagrama crea la identidad con la que el requirente llamará a la API. La pieza que hace funcionar toda la cadena de [05 §3](05-multitenancy-y-aislamiento.md) es que el **grupo lleve el rol tenant-scoped asociado** y que el *hook* de pre-generación de token resuelva el tenant a partir de él.
+Terraform crea dos clientes `client_credentials` por cada entrada de `tenants`, el solicitante (pide altas) y el revisor (las resuelve), y escribe en la tabla `core` qué inquilino corresponde a cada uno; no se crean clientes ni ítems a mano. Los identificadores salen así:
 
 ```bash
-# 1. Grupo del tenant en el pool de usuarios, con su rol asociado
-aws cognito-idp create-group \
-  --user-pool-id "$OG_USER_POOL_ID" \
-  --group-name "tenant-$OG_TENANT" \
-  --role-arn "$OG_TENANT_ROLE_ARN" \
-  --precedence 10 \
-  --profile "$OG_PROFILE"
-
-# 2. Cliente de aplicación con client_credentials para el requirente
-aws cognito-idp create-user-pool-client \
-  --user-pool-id "$OG_USER_POOL_ID" \
-  --client-name "og-$OG_ENV-$OG_TENANT" \
-  --generate-secret \
-  --allowed-o-auth-flows client_credentials \
-  --allowed-o-auth-scopes "onboarding/sessions.write" "onboarding/sessions.read" \
-  --allowed-o-auth-flows-user-pool-client \
-  --profile "$OG_PROFILE"
-
-# 3. Verificación: el token emitido DEBE llevar el claim de tenant
-./scripts/verify_tenant_token.sh --tenant "$OG_TENANT" --env "$OG_ENV"
+terraform output aws_tenant_client_ids
 ```
 
-**Resultado esperado del paso 3:**
-
-```
-[OK] token emitido
-[OK] claim tenant_id = acme
-[OK] principal_tags.TenantID = acme
-[OK] credenciales asumidas con aws:PrincipalTag/TenantID = acme
-```
+Sin ese ítem, el disparador de pre-generación de token no emite token (falla cerrado). El token se pide al dominio de Cognito con el alcance `og-{env}-api/invoke`.
 
 El autorizador se configura con `OG_COGNITO_USER_POOL_ID`, `OG_REGION` y, de forma opcional, `OG_COGNITO_ALLOWED_CLIENT_IDS` (identificadores separados por comas). Si la lista se define sin ningún elemento, la configuración es inválida y el autorizador deniega todo.
 
@@ -574,9 +576,8 @@ El autorizador se configura con `OG_COGNITO_USER_POOL_ID`, `OG_REGION` y, de for
 
 | Error frecuente | Causa | Qué hacer |
 |---|---|---|
-| El token se emite **sin** `tenant_id` | El *hook* de pre-generación no está asociado al pool, o resolvió `None` y devolvió el evento sin modificar | El *hook* debe **fallar cerrado**: si no hay tenant, no se emite token ([05 §3.1](05-multitenancy-y-aislamiento.md)). Un token sin `tenant_id` es una credencial universal en manos del primer componente que olvide comprobarlo |
-| `AccessDenied` al asumir el rol | Falta `sts:TagSession` en la *trust policy* del rol | Ver la *trust policy* de [05 §3.2](05-multitenancy-y-aislamiento.md). Sin ella, las etiquetas no viajan y **la política ABAC no se aplica** |
-| El token lleva el claim pero las operaciones fallan | Se está usando el token contra el plano de datos sin asumir el rol | El `TenantContext` se construye del token, pero las credenciales del plano de datos vienen de la asunción de rol |
+| No se emite token | Falta el ítem del mapa cliente → inquilino (cliente creado fuera de Terraform) | Crear el cliente con Terraform; no relajar el disparador |
+| La API responde 401 o 403 con un token válido | El cliente no figura en `OG_COGNITO_ALLOWED_CLIENT_IDS` o falta la concesión del principal | Revisar la salida `aws_tenant_client_ids` y las concesiones |
 
 ### 5.2 Registro del tenant en el Registro de Capacidades
 
@@ -695,7 +696,7 @@ export OG_API="https://${OG_API_HOST}"
 export OG_TOKEN="${OG_TENANT_TOKEN}"
 
 # 1. Salud (sin autenticación)
-curl -sS "${OG_API}/health" | jq .
+curl -sS "${OG_API}/v1/healthz" | jq .
 # {"status":"ok","version":"1.0.0","cell":"prd-eu"}
 
 # 2. Fail-closed: sin token debe dar 401

@@ -4,8 +4,8 @@
 # Cadena completa de aislamiento:
 #
 #   Cognito User Pool
-#     -> trigger "pre token generation" V2_0 que inyecta el claim
-#        https://aws.amazon.com/tags con principal_tags = { TenantID = [...] }
+#     -> trigger "pre token generation" V3_0 (hoy solo agrega `tenant_id` al token
+#        de acceso maquina a maquina; la federacion por session tags queda sin uso)
 #     -> el cliente llama a sts:AssumeRoleWithWebIdentity contra el rol
 #        tenant-scoped; la trust policy permite ADEMAS sts:TagSession, sin lo
 #        cual los principal tags se descartan en silencio
@@ -74,15 +74,14 @@ resource "aws_cognito_user_pool" "this" {
     }
   }
 
-  # Trigger V2 de generacion de token. `lambda_version = "V2_0"` es obligatorio:
-  # solo el evento V2 admite claimsAndScopeOverrideDetails y principal_tags.
-  dynamic "lambda_config" {
-    for_each = var.pre_token_generation_lambda_arn == null ? [] : [1]
-    content {
-      pre_token_generation_config {
-        lambda_arn     = var.pre_token_generation_lambda_arn
-        lambda_version = "V2_0"
-      }
+  # La personalizacion del token de acceso en `client_credentials` exige el evento V3_0,
+  # que a su vez exige el plan Essentials o Plus. La proteccion avanzada exige Plus.
+  user_pool_tier = var.advanced_security_mode == "OFF" ? "ESSENTIALS" : "PLUS"
+
+  lambda_config {
+    pre_token_generation_config {
+      lambda_arn     = var.pre_token_generation_lambda_arn
+      lambda_version = "V3_0"
     }
   }
 
@@ -122,10 +121,78 @@ resource "aws_cognito_user_pool_client" "backend" {
   write_attributes = ["email"]
 }
 
+# ---------------------------------------------------------------------------
+# Acceso maquina a maquina de los sistemas requirentes (`client_credentials`)
+#
+# Dos clientes por inquilino, por separacion de funciones: el solicitante pide altas y el
+# revisor las resuelve. Lo que puede hacer cada uno no vive en Cognito sino en las
+# concesiones que escribe la operacion de alta. El inquilino de cada cliente queda escrito
+# en la configuracion de plataforma (tabla core); sin ese dato no se emite token.
+# ---------------------------------------------------------------------------
+
+locals {
+  client_roles = ["requester", "reviewer"]
+
+  tenant_clients = {
+    for pair in setproduct(var.tenant_ids, local.client_roles) :
+    "${pair[0]}-${pair[1]}" => { tenant = pair[0], role = pair[1] }
+  }
+}
+
+resource "aws_cognito_user_pool_domain" "this" {
+  domain       = var.domain_prefix != "" ? var.domain_prefix : "${local.name}-${local.account_id}"
+  user_pool_id = aws_cognito_user_pool.this.id
+}
+
+resource "aws_cognito_resource_server" "api" {
+  identifier   = "${local.name}-api"
+  name         = "${local.name}-api"
+  user_pool_id = aws_cognito_user_pool.this.id
+
+  scope {
+    scope_name        = "invoke"
+    scope_description = "Invocar la API de onboarding"
+  }
+}
+
+resource "aws_cognito_user_pool_client" "tenant" {
+  for_each = local.tenant_clients
+
+  name         = "${local.name}-tenant-${each.key}"
+  user_pool_id = aws_cognito_user_pool.this.id
+
+  generate_secret                      = true
+  allowed_oauth_flows_user_pool_client = true
+  allowed_oauth_flows                  = ["client_credentials"]
+  allowed_oauth_scopes                 = aws_cognito_resource_server.api.scope_identifiers
+  explicit_auth_flows                  = ["ALLOW_REFRESH_TOKEN_AUTH"]
+  prevent_user_existence_errors        = "ENABLED"
+
+  access_token_validity = var.access_token_validity_minutes
+
+  token_validity_units {
+    access_token = "minutes"
+  }
+}
+
+# Mapa cliente -> inquilino que lee `pre_token_generation` (`DynamoDbConfigProvider.get`).
+# No guarda secretos: solo el identificador publico del cliente y su inquilino.
+resource "aws_dynamodb_table_item" "client_tenant" {
+  for_each = aws_cognito_user_pool_client.tenant
+
+  table_name = var.core_table_name
+  hash_key   = "PK"
+  range_key  = "SK"
+
+  item = jsonencode({
+    PK    = { S = "PLATFORM#CONFIG" }
+    SK    = { S = "KEY#cognito/clients/${each.value.id}/tenant_id" }
+    value = { S = local.tenant_clients[each.key].tenant }
+  })
+}
+
 # Permiso para que Cognito invoque la Lambda del trigger.
 resource "aws_lambda_permission" "pre_token_generation" {
-  count = var.pre_token_generation_lambda_arn == null ? 0 : 1
-
   statement_id  = "AllowCognitoInvokePreTokenGeneration"
   action        = "lambda:InvokeFunction"
   function_name = var.pre_token_generation_lambda_arn
@@ -276,23 +343,27 @@ data "aws_iam_policy_document" "tenant_s3" {
 
   # El cifrado de sobre ata el texto cifrado al tenant via encryption context.
   # Un error de alcance produce AccessDenied en decrypt, no una fuga.
-  statement {
-    sid    = "TenantScopedKmsUsage"
-    effect = "Allow"
+  # Sin llaves no hay sentencia: IAM rechaza una sentencia sin recursos.
+  dynamic "statement" {
+    for_each = length(var.tenant_kms_key_arns) > 0 ? [1] : []
+    content {
+      sid    = "TenantScopedKmsUsage"
+      effect = "Allow"
 
-    actions = [
-      "kms:Decrypt",
-      "kms:Encrypt",
-      "kms:GenerateDataKey",
-      "kms:DescribeKey",
-    ]
+      actions = [
+        "kms:Decrypt",
+        "kms:Encrypt",
+        "kms:GenerateDataKey",
+        "kms:DescribeKey",
+      ]
 
-    resources = var.tenant_kms_key_arns
+      resources = var.tenant_kms_key_arns
 
-    condition {
-      test     = "StringEquals"
-      variable = "kms:EncryptionContext:tenant"
-      values   = ["$${aws:PrincipalTag/TenantID}"]
+      condition {
+        test     = "StringEquals"
+        variable = "kms:EncryptionContext:tenant"
+        values   = ["$${aws:PrincipalTag/TenantID}"]
+      }
     }
   }
 }

@@ -24,7 +24,12 @@ variable "purge_function_name" {
 }
 
 variable "purge_function_role_name" {
-  description = "Nombre del rol de ejecucion de la funcion de purga. Este modulo le adjunta los unicos permisos de borrado de todo el sistema."
+  description = "Nombre del rol de ejecucion de la funcion de purga. Este modulo le adjunta los permisos de supresion."
+  type        = string
+}
+
+variable "keystore_table_arn" {
+  description = "ARN de la tabla de claves por inquilino (ADR-0019)."
   type        = string
 }
 
@@ -33,20 +38,10 @@ variable "erasable_bucket_arns" {
   type        = list(string)
 }
 
-variable "evidence_bucket_arn" {
-  description = "ARN del bucket WORM donde se escribe la evidencia de cada purga. La funcion solo puede escribir, nunca borrar."
-  type        = string
-}
-
 variable "tenant_kms_key_arns" {
   description = "ARNs de las CMK de tenant sobre las que la funcion puede programar destruccion. Es el mecanismo de crypto-shredding para los datos que no pueden borrarse fisicamente."
   type        = list(string)
   default     = []
-}
-
-variable "event_bus_arn" {
-  description = "ARN del bus de eventos de dominio donde se publican los eventos de supresion."
-  type        = string
 }
 
 variable "alarms_topic_arn" {

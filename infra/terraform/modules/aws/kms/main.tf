@@ -1,5 +1,5 @@
 # ---------------------------------------------------------------------------
-# Llaves KMS: una de plataforma y una CMK por tenant.
+# Llaves KMS: una de plataforma y una CMK por cada tenant del plan dedicado.
 #
 # CRYPTO-SHREDDING
 # ----------------
@@ -11,15 +11,10 @@
 # duro es 7: cualquier SLA de borrado prometido al cliente debe ser mayor que
 # `deletion_window_in_days` mas margen operativo.
 #
-# COSTE
-# -----
-# Cada CMK cuesta del orden de 1 USD/mes por su mera existencia, mas otro tanto
-# cuando la rotacion esta activa. Con miles de tenants esto deja de ser
-# despreciable. El patron alternativo es el HIERARCHICAL KEYRING: una sola CMK
-# de plataforma y una BRANCH KEY por tenant en DynamoDB (tabla `keystore` del
-# modulo `aws/data`), que da aislamiento criptografico por tenant sin coste por
-# llave. Use `var.tenants` para tenants regulados que exijan CMK demostrable y
-# branch keys para el resto.
+# QUE TENANTS TIENEN CMK
+# ----------------------
+# Solo los del plan dedicado (`tier` premium, dedicated o dedicado). Los demas cifran con la
+# CMK de plataforma y una clave versionada por tenant en la tabla `keystore` (ADR-0019).
 #
 # NO USE `CachingCryptoMaterialsManager`: en entornos concurrentes su expiracion
 # sin coordinacion provoca cache stampede (N hilos generan N data keys
@@ -34,6 +29,13 @@ locals {
   name       = "og-${var.env}"
   account_id = data.aws_caller_identity.current.account_id
   root_arn   = "arn:${data.aws_partition.current.partition}:iam::${data.aws_caller_identity.current.account_id}:root"
+
+  # Solo el plan dedicado tiene CMK propia; el resto usa la de la plataforma. Son los mismos
+  # planes que `DEDICATED_TIERS` en `adapters/aws/tenant_config.py`.
+  dedicated_tenants = {
+    for k, v in var.tenants : k => v
+    if contains(["premium", "dedicated", "dedicado"], lower(v.tier))
+  }
 }
 
 # ---------------------------------------------------------------------------
@@ -148,7 +150,7 @@ resource "aws_kms_alias" "platform" {
 # ---------------------------------------------------------------------------
 # CMK por tenant
 #
-# `for_each` sobre el mapa de tenants: agregar un tenant al mapa crea su llave
+# `for_each` sobre los tenants del plan dedicado: agregar uno crea su llave
 # y su alias sin tocar las de los demas. Cada llave se condiciona por
 # `kms:EncryptionContext:tenant`, de modo que el material cifrado queda atado
 # criptograficamente a su tenant: un error de alcance produce un fallo de
@@ -156,7 +158,7 @@ resource "aws_kms_alias" "platform" {
 # ---------------------------------------------------------------------------
 
 data "aws_iam_policy_document" "tenant_key" {
-  for_each = var.tenants
+  for_each = local.dedicated_tenants
 
   statement {
     sid       = "EnableIamUserPermissions"
@@ -201,7 +203,7 @@ data "aws_iam_policy_document" "tenant_key" {
 }
 
 resource "aws_kms_key" "tenant" {
-  for_each = var.tenants
+  for_each = local.dedicated_tenants
 
   description             = "CMK del tenant ${each.key} (${var.env}). Su destruccion implementa el crypto-shredding del tenant."
   deletion_window_in_days = var.deletion_window_in_days
@@ -220,7 +222,7 @@ resource "aws_kms_key" "tenant" {
 }
 
 resource "aws_kms_alias" "tenant" {
-  for_each = var.tenants
+  for_each = local.dedicated_tenants
 
   name          = "alias/${local.name}-tenant-${each.key}"
   target_key_id = aws_kms_key.tenant[each.key].key_id
@@ -236,7 +238,7 @@ resource "aws_kms_alias" "tenant" {
 # ---------------------------------------------------------------------------
 
 resource "aws_kms_grant" "tenant_data_access" {
-  for_each = var.tenant_grant_principal_arn == null ? {} : var.tenants
+  for_each = { for k, v in local.dedicated_tenants : k => v if var.tenant_grant_principal_arn != null }
 
   name              = "${local.name}-grant-${each.key}"
   key_id            = aws_kms_key.tenant[each.key].key_id
@@ -250,7 +252,8 @@ resource "aws_kms_grant" "tenant_data_access" {
   ]
 
   constraints {
-    encryption_context_equals = {
+    # `subset`: el codigo envia `tenant` y `purpose`; exigir igualdad rechazaria la llamada.
+    encryption_context_subset = {
       tenant = each.key
     }
   }

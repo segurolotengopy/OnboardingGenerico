@@ -28,6 +28,16 @@ output "staging_bucket_arn" {
   value       = aws_s3_bucket.this["staging"].arn
 }
 
+output "specs_bucket_name" {
+  description = "Nombre del bucket de especificaciones de flujo publicadas."
+  value       = aws_s3_bucket.this["specs"].bucket
+}
+
+output "specs_bucket_arn" {
+  description = "ARN del bucket de especificaciones de flujo publicadas."
+  value       = aws_s3_bucket.this["specs"].arn
+}
+
 output "evidence_bucket_name" {
   description = "Nombre del bucket WORM de evidencia de auditoria."
   value       = aws_s3_bucket.evidence.bucket

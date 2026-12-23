@@ -4,10 +4,11 @@
 
 - **Llave de plataforma** (`alias/og-{env}-platform`) con rotacion automatica anual, para el cifrado en
   reposo de tablas, buckets compartidos y log groups.
-- **Una CMK por tenant** mediante `for_each` sobre `var.tenants`, con alias
+- **Una CMK por tenant del plan dedicado** (`tier` `premium`, `dedicated` o `dedicado`), con alias
   `alias/og-{env}-tenant-<id>` y politica de llave que exige
   `kms:EncryptionContext:tenant = <tenant_id>`.
-- **Un grant por tenant** con `EncryptionContextEquals` hacia el rol tenant-scoped, opcional.
+- **Un grant por tenant dedicado** con `encryption_context_subset` hacia el rol tenant-scoped, opcional.
+  El codigo envia `tenant` y `purpose`; exigir igualdad rechazaria la llamada.
 
 ## Como se usa
 
@@ -27,8 +28,8 @@ module "kms" {
 }
 ```
 
-Agregar un tenant es agregar una entrada al mapa: `for_each` crea su llave, su alias y su grant sin
-tocar los de los demas tenants.
+Los tenants de los demas planes usan la llave de plataforma y una clave versionada propia en la tabla
+`keystore` (ADR-0019). Agregar un tenant dedicado crea su llave, alias y grant sin tocar los demas.
 
 ## Advertencias
 
@@ -39,8 +40,7 @@ tocar los de los demas tenants.
   esta via.
 - **Coste por llave.** Una CMK cuesta del orden de 1 USD/mes solo por existir, y la rotacion agrega otro
   tanto. Mil tenants con CMK dedicada son miles de dolares al mes antes de la primera operacion
-  criptografica. Para tenants no regulados use **branch keys del hierarchical keyring** sobre la tabla
-  `keystore` del modulo `aws/data`: mismo aislamiento criptografico, sin coste por llave.
+  criptografica. Por eso solo el plan dedicado tiene CMK propia.
 - **No use `CachingCryptoMaterialsManager`.** En entornos concurrentes, cuando expira una entrada de
   cache no hay coordinacion entre hilos y N hilos generan N data keys distintas. Ese es el problema,
   no la solucion. Use el **hierarchical keyring** (recomendacion de AWS) o una cache con carga atomica.
