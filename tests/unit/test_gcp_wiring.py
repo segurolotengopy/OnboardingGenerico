@@ -28,6 +28,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa  # noqa: E402
 from gcp_field_crypto_fake import RING, FakeKms, State  # noqa: E402
 from gcp_firestore_fake import FakeFirestore, InvalidArgument, PermissionDenied  # noqa: E402
 from gcp_firestore_review_fake import ReviewFirestore  # noqa: E402
+from image_headers import jpeg_bytes  # noqa: E402
 from test_gcp_ai import _document, _FakeAnthropic, _FakeDocumentAi, _tool  # noqa: E402
 from test_gcp_persistence import _Gcs  # noqa: E402
 
@@ -92,7 +93,7 @@ OCR_LINES = (
     "NACIONALIDAD UTO",
     *MRZ.split("\n"),
 )
-IMAGE = b"\xff\xd8\xff" + b"imagen-frontal"
+IMAGE = jpeg_bytes(1200, 800)
 ENV = {
     "OG_CLOUD_PROVIDER": "gcp",
     "OG_GCP_PROJECT": "p",

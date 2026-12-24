@@ -206,6 +206,10 @@ class JsonFormatter(logging.Formatter):
         payload: dict[str, Any] = {
             "timestamp": datetime.fromtimestamp(record.created, tz=UTC).isoformat(),
             "level": record.levelname,
+            # Cloud Logging solo toma la severidad de la clave `severity`; `level` queda en
+            # `jsonPayload`. Fuente (consultada el 24/12/2026):
+            # https://docs.cloud.google.com/logging/docs/structured-logging
+            "severity": record.levelname,
             "logger": record.name,
             "service": self.service_name,
             "message": record.getMessage(),

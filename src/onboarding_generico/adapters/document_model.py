@@ -170,13 +170,16 @@ def image_type(data: bytes) -> str:
 def image_block(data: bytes, *, max_bytes: int, max_side: int | None = None) -> dict[str, Any]:
     """Bloque de imagen en base64, reducida si supera `max_bytes` o `max_side` píxeles de lado.
 
-    Sin `max_side` no se miran las dimensiones. Con él se leen de la cabecera, sin decodificar.
+    Sin `max_side` no se miran las dimensiones. Con él se leen de la cabecera, sin decodificar,
+    y una imagen sin cabecera legible se rechaza.
     """
     media_type = image_type(data)
     too_wide = False
     if max_side is not None:
         header = read_header(data)
-        too_wide = header is not None and max(header.width, header.height) > max_side
+        if header is None:
+            raise ValidationError("la imagen del documento no se puede leer", field="image")
+        too_wide = max(header.width, header.height) > max_side
     if too_wide or len(data) > max_bytes:
         # Solo cambia la copia que se envía: el OCR y el retrato usan el objeto guardado.
         data = reduce_image(data, max_bytes=max_bytes, max_side=max_side)

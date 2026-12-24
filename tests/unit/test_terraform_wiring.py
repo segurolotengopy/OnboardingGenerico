@@ -1780,3 +1780,26 @@ def test_the_document_lifecycle_is_not_shorter_than_the_longest_retention_period
         text = _read(_TERRAFORM / "modules" / cloud / "storage" / "variables.tf")
         body = _block(text, 'variable "document_retention_days"')
         assert _attribute(body, "default").split()[0] == "null"
+
+
+# ---------------------------------------------------------------------------
+# Políticas de alerta de Google
+# ---------------------------------------------------------------------------
+
+
+def test_gcp_every_metric_filter_names_its_resource_type() -> None:
+    """Cloud Monitoring exige en una condición de umbral la métrica y el tipo de recurso."""
+    filters = [
+        line
+        for path in sorted((_TERRAFORM / "modules" / "gcp").rglob("*.tf"))
+        for line in _read(path).splitlines()
+        if "metric.type=" in line
+    ]
+    assert filters, "no se encontró ningún filtro de métrica en modules/gcp"
+    assert [line.strip() for line in filters if "resource.type=" not in line] == []
+
+    policy = _block(
+        _read(_TERRAFORM / "modules" / "gcp" / "gdpr" / "main.tf"),
+        'resource "google_monitoring_alert_policy" "purge_failures"',
+    )
+    assert r"resource.type=\"cloud_run_job\"" in policy

@@ -359,7 +359,7 @@ resource "google_monitoring_alert_policy" "purge_failures" {
     display_name = "Cualquier fallo de purga o de vencimiento"
 
     condition_threshold {
-      filter          = "metric.type=\"logging.googleapis.com/user/${google_logging_metric.purge_failures.name}\""
+      filter          = "metric.type=\"logging.googleapis.com/user/${google_logging_metric.purge_failures.name}\" AND resource.type=\"cloud_run_job\""
       comparison      = "COMPARISON_GT"
       threshold_value = 0
       duration        = "0s"
