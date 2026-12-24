@@ -25,6 +25,10 @@ from .document_fields import session_of, sniff_image_type
 #: Intentos para que una imagen mayor entre en el límite: lado mayor en píxeles y calidad JPEG.
 REDUCTIONS = ((4096, 92), (3072, 90), (2560, 85), (2048, 80), (1600, 75))
 
+#: Píxeles que se admite decodificar cuando se limita el lado (unos 360 MB en memoria). Una
+#: cabecera que declara más, o un lado nulo, se rechaza antes de decodificar.
+MAX_DECODED_PIXELS = 120_000_000
+
 TOOL_NAME = "emit_identity_claims"
 TOOL_INSTRUCTION = (
     f"Responda únicamente con una llamada a la herramienta {TOOL_NAME}. Si no puede leer un "
@@ -102,12 +106,29 @@ def image_type(data: bytes) -> str:
     return media_type
 
 
-def image_block(data: bytes, *, max_bytes: int) -> dict[str, Any]:
-    """Bloque de imagen en base64, reducida si el archivo supera `max_bytes`."""
+def image_block(data: bytes, *, max_bytes: int, max_side: int | None = None) -> dict[str, Any]:
+    """Bloque de imagen en base64, reducida si supera `max_bytes` o `max_side` píxeles de lado.
+
+    Sin `max_side` no se miran las dimensiones. Con él se leen de la cabecera, sin decodificar.
+    """
     media_type = image_type(data)
-    if len(data) > max_bytes:
+    too_wide = False
+    if max_side is not None:
+        size = _header_size(data)
+        if size is not None:
+            width, height = size
+            if not 0 < width * height <= MAX_DECODED_PIXELS:
+                raise ValidationError(
+                    "las dimensiones de la imagen del documento no son admisibles", field="image"
+                )
+            too_wide = max(width, height) > max_side
+        elif len(data) > max_bytes:
+            # Sin dimensiones conocidas no se decodifica: no se sabe cuánta memoria pediría.
+            raise ValidationError("la imagen del documento no se puede leer", field="image")
+    if too_wide or len(data) > max_bytes:
         # Solo cambia la copia que se envía: el OCR y el retrato usan el objeto guardado.
-        data, media_type = reduce_image(data, max_bytes=max_bytes), "image/jpeg"
+        data = reduce_image(data, max_bytes=max_bytes, max_side=max_side)
+        media_type = "image/jpeg"
     encoded = base64.b64encode(data).decode("ascii")
     return {
         "type": "image",
@@ -115,8 +136,8 @@ def image_block(data: bytes, *, max_bytes: int) -> dict[str, Any]:
     }
 
 
-def reduce_image(data: bytes, *, max_bytes: int) -> bytes:
-    """Copia JPEG que cabe en `max_bytes`, ya girada según la orientación EXIF."""
+def reduce_image(data: bytes, *, max_bytes: int, max_side: int | None = None) -> bytes:
+    """Copia JPEG que cabe en `max_bytes` y en `max_side`, girada según la orientación EXIF."""
     try:
         cv2 = importlib.import_module("cv2")
         numpy = importlib.import_module("numpy")
@@ -129,7 +150,7 @@ def reduce_image(data: bytes, *, max_bytes: int) -> bytes:
             raise ValidationError("la imagen del documento no se puede leer", field="image")
         height, width = image.shape[:2]
         for side, quality in REDUCTIONS:
-            scale = min(1.0, side / max(height, width))
+            scale = min(1.0, min(side, max_side or side) / max(height, width))
             resized = cv2.resize(
                 image,
                 (max(1, round(width * scale)), max(1, round(height * scale))),
@@ -143,6 +164,28 @@ def reduce_image(data: bytes, *, max_bytes: int) -> bytes:
         # Sin encadenar la causa: su mensaje puede describir el contenido.
         raise ValidationError("la imagen del documento no se puede leer", field="image") from None
     raise ValidationError("la imagen del documento es demasiado grande", field="image")
+
+
+def _header_size(data: bytes) -> tuple[int, int] | None:
+    """`(ancho, alto)` que declara la cabecera PNG o JPEG; `None` si no se puede leer."""
+    if data.startswith(b"\x89PNG"):
+        if data[12:16] != b"IHDR" or len(data) < 24:
+            return None
+        return int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
+    position = 2  # Tras el marcador de inicio del JPEG.
+    while position + 9 <= len(data) and data[position] == 0xFF:
+        marker = data[position + 1]
+        if marker == 0xFF:  # Relleno.
+            position += 1
+        elif marker == 0x01 or 0xD0 <= marker <= 0xD7:  # Marcadores sin longitud.
+            position += 2
+        elif 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):  # Inicio de trama.
+            height = int.from_bytes(data[position + 5 : position + 7], "big")
+            width = int.from_bytes(data[position + 7 : position + 9], "big")
+            return width, height
+        else:
+            position += 2 + int.from_bytes(data[position + 2 : position + 4], "big")
+    return None
 
 
 def _conforms(data: Any, schema: Mapping[str, Any]) -> bool:

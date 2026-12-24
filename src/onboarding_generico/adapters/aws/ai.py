@@ -61,6 +61,8 @@ _logger = get_logger("adapters.aws.ai")
 #: (https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_Message.html).
 #: Consultadas el 23/12/2026.
 MAX_IMAGE_BYTES = 3_750_000
+#: Lado máximo en píxeles: 8 000 según la misma página de Converse, consultada el 23/12/2026.
+MAX_IMAGE_SIDE = 8000
 
 
 class TextractOcr(OcrPort):
@@ -240,7 +242,11 @@ class BedrockLlm(LlmPort):
         return tool_claims(calls, payload.get("stop_reason"), schema, provider_id=self.PROVIDER_ID)
 
     def _image_block(self, tenant_id: TenantId, ref: ObjectRef) -> dict[str, Any]:
-        return image_block(self._storage.get(tenant_id, ref), max_bytes=MAX_IMAGE_BYTES)
+        return image_block(
+            self._storage.get(tenant_id, ref),
+            max_bytes=MAX_IMAGE_BYTES,
+            max_side=MAX_IMAGE_SIDE,
+        )
 
 
 #: Vigencia real del `SessionId` de Face Liveness: 3 minutos (documentación de AWS).
