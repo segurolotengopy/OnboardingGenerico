@@ -109,6 +109,12 @@ class Ref:
         check_document({**previous, **data})
         self._db.docs[self.path] = {**previous, **copy.deepcopy(data)}
 
+    def update(self, data: dict[str, Any]) -> None:
+        self._db.require_writable()
+        if self.path not in self._db.docs:
+            raise NotFound(self.path)
+        self.set(data, merge=True)
+
     def delete(self) -> None:
         self._db.require_writable()
         self._db.docs.pop(self.path, None)
@@ -214,6 +220,33 @@ class FakeTransaction:
         self.writes.append((ref, {}))
 
 
+class FakeBatch:
+    """Lote de escrituras: se aplican al confirmar, solo sobre su propia base."""
+
+    def __init__(self, db: FakeFirestore) -> None:
+        self._db = db
+        self._writes: list[Callable[[], None]] = []
+
+    def _add(self, ref: Ref, write: Callable[[], None]) -> None:
+        self._db.require_writable()
+        self._db.require_own(ref)
+        self._writes.append(write)
+
+    def set(self, ref: Ref, data: dict[str, Any], merge: bool = False) -> None:
+        self._add(ref, lambda: ref.set(data, merge=merge))
+
+    def update(self, ref: Ref, data: dict[str, Any]) -> None:
+        self._add(ref, lambda: ref.update(data))
+
+    def delete(self, ref: Ref) -> None:
+        self._add(ref, ref.delete)
+
+    def commit(self) -> None:
+        self._db.require_writable()
+        for write in self._writes:
+            write()
+
+
 class FakeFirestore:
     def __init__(self) -> None:
         self.docs: dict[str, dict[str, Any]] = {}
@@ -227,6 +260,14 @@ class FakeFirestore:
     def require_writable(self) -> None:
         if self.read_only:
             raise PermissionDenied("la identidad solo puede leer esta base")
+
+    def require_own(self, ref: Ref) -> None:
+        """El servicio no admite en una operación referencias de otra base."""
+        if ref._db is not self:
+            raise InvalidArgument("la referencia es de otra base")
+
+    def batch(self) -> FakeBatch:
+        return FakeBatch(self)
 
     def collection(self, name: str) -> Collection:
         return Collection(self, name)
