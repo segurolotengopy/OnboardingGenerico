@@ -162,6 +162,12 @@ Mismo orden que en AWS, con estas diferencias:
 - Los barridos programados (retención y vencimiento) y el trigger de supresión están apagados (§15).
 - Antes de desplegar, lea §14 (identidad, variables, claves y salud) y §15 (lo que todavía no funciona).
 
+### 4.0 Estado de Terraform: en otro proyecto
+
+El estado contiene identificadores y puede contener valores sensibles, y quien lo escriba decide qué aplica el siguiente despliegue. Su depósito vive en **un proyecto distinto** del que aloja el entorno (en la topología de §2.2, `og-shared-artifacts`), y **ninguna cuenta de ejecución del entorno** (API, purga, pasarela ni las de inquilino) recibe roles en ese proyecto ni sobre ese depósito. Un rol concedido en el proyecto del entorno, incluido el acceso a todos sus objetos de Storage, no lo alcanza.
+
+El depósito se crea fuera de este árbol, antes de `terraform init`, con versionado, acceso uniforme, prevención de acceso público en modo `enforced` y CMEK, y con acceso solo para quien despliega (`backend.tf.example`, opción B). Crear ese proyecto requiere la autorización del titular al desplegar; hoy no hay estado real.
+
 ### 4.1 `gcp_kms` — claves
 
 > **Decisión requerida: `destroy_scheduled_duration`.**
@@ -673,7 +679,7 @@ Con lo que hay hoy, un despliegue en Google **no atiende altas reales**.
 - **Base de plataforma, sin verificar en un proyecto real:** que la escritura con la identidad de la API y de la purga se rechace, y que la condición de IAM por base funcione con `roles/datastore.viewer`. **Riesgo residual:** la API sigue escribiendo sesiones, auditoría y claves de todos los inquilinos.
 - **Cuota gratuita (documentación consultada el 23/12/2026; no verificado en un proyecto real):** aplica a una sola base de Firestore por proyecto, la primera que se crea sin ella; la otra se cobra por uso. Las lecturas de plataforma quedan fuera de la cuota gratuita si esta recae en la base de operación ([cuotas](https://cloud.google.com/firestore/quotas)).
 - **Posible bloqueo previo al primer despliegue (misma página, no verificado en un proyecto real):** la cuota de bases con CMEK por proyecto es **0 por defecto** y se pide por formulario. Ya afectaba a la primera base; con dos bases (más las de inquilinos premium) hay que pedir las suficientes.
-- **Permiso de Vertex AI, sin verificar en un proyecto real que el permiso único baste:** la cuenta de la API invoca el modelo con un rol propio que solo tiene `aiplatform.endpoints.predict` (§4.3); no recibe ningún rol predefinido de Vertex AI.
+- **Permiso de Vertex AI, sin verificar en un proyecto real que el permiso único baste:** la cuenta de la API invoca el modelo con un rol propio que solo tiene `aiplatform.endpoints.predict` (§4.3); no recibe ningún rol predefinido de Vertex AI. El estado de Terraform va además en otro proyecto (§4.0).
 - **Límite conocido del registro de cambios** (anotado el 23/12/2026; mismo responsable): un `chain_break` falsificado sin hueco de numeración sigue mostrando una alteración solo como «reconocida».
 - **Prueba de vida y comparación de rostro:** la comparación (`InsightFaceMatch`) tampoco está configurada en Google. Por decisión del titular, Google queda «solo documento» hasta contratar un proveedor; un flujo con selfie no puede completarse. Un flujo solo documento puede terminar `APPROVED`, también con emisor `MIDDLEWARE`, sin comparar ningún rostro si el flujo publicado así lo define: es la consecuencia aceptada de «Google solo documento» y es política del núcleo, igual que en AWS.
 - **Barridos programados:** `enable_retention_sweep` y `enable_expiry_sweep` siguen apagados hasta que existan las concesiones de `svc-gdpr`. La alerta de fallos de purga no cubre el job `expire`.

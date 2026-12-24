@@ -113,6 +113,8 @@ El estado de Terraform contiene identificadores de recursos y, potencialmente, v
 
 > **El bucket de estado se aprovisiona FUERA del árbol de Terraform del entorno**, porque no puede depender de sí mismo. En producción vive además en **una cuenta distinta** de la del entorno, para que un incidente en `prd` no comprometa también su estado.
 
+> **Los roles de ejecución no acceden al bucket de estado.** Ni las funciones ni los demás roles que usa el sistema al funcionar reciben permisos sobre ese bucket o sobre su clave KMS: sus políticas no los nombran, y la política del bucket y de la clave no debe concederles acceso. Solo lo usa el rol de despliegue.
+
 ```bash
 export OG_ENV=prd
 export OG_REGION=eu-west-1
