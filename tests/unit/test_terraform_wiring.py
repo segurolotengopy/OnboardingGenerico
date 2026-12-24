@@ -1047,8 +1047,7 @@ _EXPECTED_POLICIES: dict[tuple[str, str], list[Statement]] = {
             (
                 "StringEquals",
                 "kms:ViaService",
-                '["dynamodb.${var.aws_region}.amazonaws.com",'
-                '"s3.${var.aws_region}.amazonaws.com"]',
+                '["dynamodb.${var.aws_region}.amazonaws.com","s3.${var.aws_region}.amazonaws.com"]',
             ),
         ),
     ],
@@ -1110,7 +1109,9 @@ def test_aws_the_provisioning_operator_role_only_exists_with_principals() -> Non
     principals = _block(trust, "principals")
     assert _attribute(principals, "type") == '"AWS"'
     assert _attribute(principals, "identifiers") == "var.provisioning_operator_principals"
-    variable = _block(_aws("identity", "variables.tf"), 'variable "provisioning_operator_principals"')
+    variable = _block(
+        _aws("identity", "variables.tf"), 'variable "provisioning_operator_principals"'
+    )
     assert _attribute(variable, "default") == "[]"
     # Ninguna función ni otro módulo recibe este rol.
     for path in _terraform_files():
