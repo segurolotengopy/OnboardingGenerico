@@ -19,9 +19,9 @@ No toca los expedientes decididos ni las sesiones terminales.
 from __future__ import annotations
 
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, cast
 
 from ..domain.enums import EventType, SessionState
 from ..domain.session import (
@@ -38,6 +38,7 @@ from .session_scan import SessionScan
 
 if TYPE_CHECKING:  # pragma: no cover
     from ..container import Container
+    from ..ports.repository import SessionPosition, SessionRepository
 
 _logger = get_logger("application.expire_stale_sessions")
 
@@ -144,6 +145,42 @@ def expire_tenants(container: Container, tenants: tuple[str, ...]) -> list[dict[
     return results
 
 
+class _UnreadableRecordError(Exception):
+    """La rotación no pudo leer un registro. Lleva solo un código: el texto puede citar el valor."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+class _RotationSessions:
+    """Lecturas de la rotación de vencidas: traduce el registro ilegible, y nada más."""
+
+    __slots__ = ("_sessions",)
+
+    def __init__(self, sessions: SessionRepository) -> None:
+        self._sessions = sessions
+
+    def list_by_state(
+        self,
+        tenant_id: TenantId,
+        state: SessionState,
+        *,
+        limit: int = 50,
+        older_than: datetime | None = None,
+        after: SessionPosition | None = None,
+    ) -> tuple[OnboardingSession, ...]:
+        try:
+            return self._sessions.list_by_state(
+                tenant_id, state, limit=limit, older_than=older_than, after=after
+            )
+        except ValidationError as exc:
+            raise _UnreadableRecordError(exc.code) from None
+        except ValueError as exc:
+            # Estado desconocido, fecha mal escrita o JSON inválido.
+            raise _UnreadableRecordError(type(exc).__name__) from None
+
+
 class ExpireStaleSessions:
     """Pasa a `EXPIRED` las sesiones sin decidir que vencieron o quedaron trabadas."""
 
@@ -236,7 +273,9 @@ class ExpireStaleSessions:
         se agrega a `crowded` y se sigue con las cabezas y los demás estados.
         """
         window = max(limit, SCAN_WINDOW)
-        scan = SessionScan(self._c, tenant_id, "overdue")
+        # Solo las lecturas de la rotación toleran un registro ilegible, no las del cursor.
+        sessions = cast("SessionRepository", _RotationSessions(self._c.sessions))
+        scan = SessionScan(replace(self._c, sessions=sessions), tenant_id, "overdue")
         found: dict[str, OnboardingSession] = {}
         for state in sorted(EXPIRABLE_STATES):
             head = self._c.sessions.list_by_state(tenant_id, state, limit=window)
@@ -249,7 +288,7 @@ class ExpireStaleSessions:
                     state, read_limit=window, keep=lambda s: s.is_overdue(now=now)
                 ):
                     found[session.session_id.value] = session
-            except ValidationError as exc:
+            except _UnreadableRecordError as exc:
                 # Sin identificador ni contenido: solo el comercio y el código.
                 _logger.warning(
                     "registro ilegible en la rotación de altas por vencer",

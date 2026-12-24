@@ -720,18 +720,25 @@ def _collecting(container: Container, tenant: TenantId, count: int) -> list[str]
     return ids
 
 
+@pytest.mark.parametrize(
+    ("error", "code"),
+    [
+        (ValidationError("contenido-ilegible"), "OG_VALIDATION"),
+        (ValueError("contenido-ilegible"), "ValueError"),
+    ],
+)
 def test_an_unreadable_record_behind_the_head_does_not_stop_the_sweep(
     container: Container,
     tenant: TenantId,
     monkeypatch: pytest.MonkeyPatch,
     log: io.StringIO,
+    error: Exception,
+    code: str,
 ) -> None:
     monkeypatch.setattr(expire_stale_sessions, "SCAN_WINDOW", 2)
     *_, bad = _collecting(container, tenant, 3)
     real = container.sessions
-    object.__setattr__(
-        container, "sessions", _Unreadable(real, bad, ValidationError("contenido-ilegible"))
-    )
+    object.__setattr__(container, "sessions", _Unreadable(real, bad, error))
     try:
         for _ in range(3):
             (overdue,) = _overdue(container, tenant, 1)
@@ -742,13 +749,18 @@ def test_an_unreadable_record_behind_the_head_does_not_stop_the_sweep(
 
     warnings = _records(log, "registro ilegible en la rotación de altas por vencer")
     assert len(warnings) == 2 and warnings[0]["level"] == "WARNING"
-    assert warnings[0]["fields"] == {"tenant": "acme", "code": "OG_VALIDATION"}
+    assert warnings[0]["fields"] == {"tenant": "acme", "code": code}
     assert bad not in log.getvalue() and "contenido-ilegible" not in log.getvalue()
 
 
 @pytest.mark.parametrize(
     ("position", "error"),
-    [(0, ValidationError("ilegible")), (2, TenantIsolationError("de otro comercio"))],
+    [
+        (0, ValidationError("ilegible")),
+        (0, ValueError("ilegible")),
+        (2, TenantIsolationError("de otro comercio")),
+        (2, RuntimeError("almacén caído")),
+    ],
 )
 def test_the_head_and_isolation_errors_still_fail_the_sweep(
     container: Container,
@@ -796,3 +808,27 @@ def test_a_state_that_used_up_its_reads_does_not_enter_the_second_round(
     assert result.sessions_expired == () and result.scan_limit_reached
     (warning,) = _records(log, "tope de lectura de trámites trabados alcanzado")
     assert warning["fields"]["full_states"] == 1
+
+
+def test_a_value_error_from_the_cursor_store_still_fails_the_sweep(
+    container: Container, tenant: TenantId, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(expire_stale_sessions, "SCAN_WINDOW", 2)
+    _live(container, 3)
+    real = container.idempotency
+
+    class _Broken:
+        def result_for(self, tenant_id: Any, scope: str, key: str) -> Any:
+            if key.startswith("overdue-"):
+                raise ValueError("cursor")
+            return real.result_for(tenant_id, scope, key)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(real, name)
+
+    object.__setattr__(container, "idempotency", _Broken())
+    try:
+        with pytest.raises(ValueError, match="cursor"):
+            _sweep(container, max_sessions=2)
+    finally:
+        object.__setattr__(container, "idempotency", real)
