@@ -305,3 +305,15 @@ variable "gcp_image_names" {
   type        = list(string)
   default     = []
 }
+
+variable "gcp_enable_retention_sweep" {
+  description = "Barrido de retencion de Google. Encender solo cuando todos los inquilinos de `tenants` tengan su alta aplicada en este entorno."
+  type        = bool
+  default     = false
+}
+
+variable "gcp_enable_expiry_sweep" {
+  description = "Vencimiento de sesiones de Google. Encender solo cuando todos los inquilinos de `tenants` tengan su alta aplicada en este entorno."
+  type        = bool
+  default     = false
+}
