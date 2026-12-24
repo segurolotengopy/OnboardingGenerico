@@ -56,6 +56,7 @@ from ..errors import (
 from ..observability import correlation_scope, get_logger
 from ..ports.repository import CLAIMS_SCOPE
 from .pending_audit import PendingAudit
+from .session_scan import SessionScan
 from .tenant_state import OFFBOARDING_SCOPE
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -87,8 +88,14 @@ _SEALED_BIOMETRIC_SLOTS: tuple[ArtifactSlot, ...] = (
     ArtifactSlot.LIVENESS_VIDEO,
 )
 
-#: Límite que pide todas las sesiones de un estado: el puerto no tiene cursor.
-_UNBOUNDED: int = 2**31 - 1
+#: Lecturas por estado y comercio en una pasada del barrido; la siguiente continúa donde quedó.
+SWEEP_READ_LIMIT: int = 2500
+
+#: Lecturas por estado en una baja pedida: es un acto expreso y el avance se guarda por página.
+OFFBOARDING_READ_LIMIT: int = 10_000
+
+#: Sesiones incompletas que el barrido purga por estado en una pasada.
+INCOMPLETE_TAKE_LIMIT: int = 500
 
 #: Estados con decisión: mientras quede un expediente en ellos, la clave no se destruye.
 _DECIDED_STATES: tuple[SessionState, ...] = (
@@ -162,6 +169,9 @@ class PurgeResult:
     unnotified: tuple[str, ...] = ()
     #: Código del error que dejó sin completar la baja del comercio; el resto del resultado vale.
     offboarding_error: str | None = None
+    #: Se llegó a un tope de lectura: `retained` y `unnotified` son parciales y la próxima
+    #: pasada continúa. No es un fallo.
+    scan_limit_reached: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -179,6 +189,7 @@ class PurgeResult:
             "failure_reasons": [dict(entry) for entry in self.failure_reasons],
             "unnotified": list(self.unnotified),
             "offboarding_error": self.offboarding_error,
+            "scan_limit_reached": self.scan_limit_reached,
         }
 
 
@@ -245,7 +256,14 @@ class PurgeTenantData:
         objects_deleted = 0
         records_deleted = 0
 
-        for session in self._sessions_to_purge(tenant_id, command, now):
+        # Cada clase de pasada lleva su cursor; el simulacro no lo mueve.
+        scan = SessionScan(
+            self._c,
+            tenant_id,
+            "offboarding" if offboarding else "retention",
+            save=not command.dry_run,
+        )
+        for session in self._sessions_to_purge(tenant_id, command, now, scan):
             # El pedido sobre una sola sesión no es un informe del comercio.
             if command.session_id is None and _is_unnotified(session, now):
                 unnotified.append(session.session_id.value)
@@ -447,6 +465,17 @@ class PurgeTenantData:
             records_deleted += 1
             purged.append(session.session_id.value)
 
+        limit_reached = scan.reads_capped or scan.takes_capped
+        # Una sesión creada o movida durante la baja puede quedar en un estado ya recorrido. La
+        # baja purga sin condición las incompletas y sin decidir: ningún resto queda sin aviso.
+        if not limit_reached and offboarding and not command.dry_run:
+            limit_reached = self._has_unpurged(tenant_id, (*INCOMPLETE_STATES, *UNDECIDED_STATES))
+        if limit_reached:
+            _logger.warning(
+                "tope de lectura de la purga alcanzado: la próxima corrida continúa",
+                tenant=tenant_id.value,
+            )
+
         # Sin la clave, un expediente que se debe conservar quedaría ilegible.
         key_withheld = command.shred_tenant_key and (
             bool(retained) or self._has_decided_files(tenant_id, purged, command.dry_run)
@@ -457,7 +486,7 @@ class PurgeTenantData:
                 retained_sessions=len(retained),
             )
         if key_withheld and not command.dry_run:
-            self._record_withheld_key(tenant_id, retained)
+            self._record_withheld_key(tenant_id, retained, complete=not limit_reached)
 
         # Lo que esta misma pasada purgó (o habría purgado) ya no espera ningún aviso.
         gone = {*purged, *already_purged}
@@ -479,35 +508,76 @@ class PurgeTenantData:
             key_withheld=key_withheld,
             failure_reasons=tuple(failure_reasons),
             unnotified=tuple(unnotified),
+            scan_limit_reached=limit_reached,
         )
 
     def _has_decided_files(self, tenant_id: TenantId, purged: list[str], dry_run: bool) -> bool:
         """`True` si queda algún expediente decidido (en un simulacro, sin contar los purgables)."""
-        # El simulacro no borra nada: hay que descartar los que la purga habría eliminado.
-        limit = _UNBOUNDED if dry_run else 1
+        # El simulacro no borra nada: hay que descartar los que la purga habría eliminado. A lo
+        # sumo `len(purged)` de las leídas son purgables: con una más, el resultado es exacto.
+        gone = set(purged)
+        limit = len(purged) + 1 if dry_run else 1
         return any(
-            session.session_id.value not in purged
+            session.session_id.value not in gone
             for state in _DECIDED_STATES
             for session in self._c.sessions.list_by_state(tenant_id, state, limit=limit)
         )
 
     def _sessions_to_purge(
-        self, tenant_id: TenantId, command: PurgeCommand, now: datetime
-    ) -> Iterator[Any]:
-        """Candidatas de la purga. En la baja se repite hasta que no quede ninguna nueva.
+        self, tenant_id: TenantId, command: PurgeCommand, now: datetime, scan: SessionScan
+    ) -> Iterator[OnboardingSession]:
+        """Candidatas de la purga, a medida que se recorren; ningún listado es ilimitado.
 
-        Sin decisión, el puerto lista como máximo 500 sesiones por estado.
+        Lo que supera los topes queda para las pasadas siguientes, desde donde quedó `scan`.
+        `BLOCKED` va antes que `RETAINED` porque la purga pasa expedientes de uno al otro.
+        La baja repite la vuelta mientras encuentre sesiones nuevas.
         """
+        if command.session_id:
+            session = self._c.sessions.find(tenant_id, SessionId(command.session_id))
+            if session is None:
+                raise ValidationError("la sesión indicada no existe", field="session_id")
+            yield session
+            return
+
+        offboarding = command.shred_tenant_key
+        read_limit = OFFBOARDING_READ_LIMIT if offboarding else SWEEP_READ_LIMIT
+        # En la baja no se espera antigüedad: no debe quedar ninguna sesión sin decidir.
+        cutoff = (
+            None if offboarding else now - timedelta(seconds=command.incomplete_older_than_seconds)
+        )
+
+        def due(session: OnboardingSession) -> bool:
+            # Un vencido por trabado espera desde que venció, no desde que se creó.
+            return cutoff is None or not _still_waiting(session, cutoff)
+
+        # En la baja también las sin decidir, y los decididos sin sellar pierden la biometría.
+        states = (
+            (*UNDECIDED_STATES, SessionState.BLOCKED, SessionState.RETAINED, SessionState.DECIDED)
+            if offboarding
+            else (SessionState.BLOCKED, SessionState.RETAINED)
+        )
+        # Lecturas que le quedan a cada estado: las vueltas de repaso gastan el mismo presupuesto.
+        budget = dict.fromkeys((*INCOMPLETE_STATES, *states), read_limit)
         seen: set[str] = set()
         while True:
-            fresh = [
-                session
-                for session in self._candidates(tenant_id, command, now)
-                if session.session_id.value not in seen
-            ]
-            yield from fresh
-            seen.update(session.session_id.value for session in fresh)
-            if not fresh or command.dry_run or not command.shred_tenant_key:
+            found = False
+            for state in budget:
+                incomplete = state in INCOMPLETE_STATES
+                for session in scan.walk(
+                    state,
+                    read_limit=budget[state],
+                    take_limit=INCOMPLETE_TAKE_LIMIT if incomplete and not offboarding else None,
+                    older_than=cutoff if incomplete else None,
+                    keep=due if incomplete else None,
+                ):
+                    if session.session_id.value not in seen:
+                        seen.add(session.session_id.value)
+                        found = True
+                        yield session
+                budget[state] -= scan.read
+            # La baja repite la vuelta mientras la anterior haya entregado alguna sesión nueva:
+            # pudo crearse o moverse otra a un estado ya recorrido. El presupuesto la acota.
+            if not found or not offboarding or command.dry_run:
                 return
 
     def _shred_key(self, tenant_id: TenantId) -> bool:
@@ -596,7 +666,7 @@ class PurgeTenantData:
             raise ConcurrencyError("la baja cambió entretanto: repita el pedido")
 
     def _record_withheld_key(
-        self, tenant_id: TenantId, retained: list[Mapping[str, str | None]]
+        self, tenant_id: TenantId, retained: list[Mapping[str, str | None]], *, complete: bool
     ) -> None:
         """Agrega al pedido pendiente, sin datos personales, por qué la clave se conserva."""
         record = self._offboarding(tenant_id)
@@ -611,9 +681,10 @@ class PurgeTenantData:
             str(record["suspension_id"]),
             requested_at=str(record["requested_at"]),
             reason=RETENTION_ACTIVE_CODE,
-            # Sin fecha si algún expediente no la tiene: no hay estimación que dar.
+            # Sin fecha si algún expediente no la tiene, o si no se vieron todos: no hay
+            # estimación que dar.
             purgeable_from=max(known).isoformat()
-            if known and len(known) == len(deadlines)
+            if complete and known and len(known) == len(deadlines)
             else None,
         )
         if replaced is None:
@@ -653,7 +724,9 @@ class PurgeTenantData:
         self, tenant_id: TenantId, suspension_id: str, result: PurgeResult
     ) -> PurgeResult:
         try:
-            if not self._may_shred(tenant_id, result):
+            # Un recorrido parcial pudo dejar sesiones: sin comprobarlo no se escribe `closing`.
+            # No va en `_may_shred`, que también se evalúa antes de purgar lo no decidido.
+            if not self._may_shred(tenant_id, result) or self._has_unpurged(tenant_id):
                 return result
             return replace(result, key_shredded=self._close_offboarding(tenant_id, suspension_id))
         except (OnboardingError, ValueError, KeyError) as exc:
@@ -756,9 +829,18 @@ class PurgeTenantData:
 
     def _still_closable(self, tenant_id: TenantId, suspension_id: str) -> bool:
         """Relectura tras guardar `closing`: misma suspensión y ninguna sesión sin purgar."""
-        return self._suspension_of(tenant_id) == suspension_id and not any(
+        return self._suspension_of(tenant_id) == suspension_id and not self._has_unpurged(tenant_id)
+
+    def _has_unpurged(
+        self, tenant_id: TenantId, states: tuple[SessionState, ...] | None = None
+    ) -> bool:
+        """`True` si queda alguna sesión sin purgar en `states` (por omisión, en cualquiera).
+
+        Basta una lectura de una sesión por estado.
+        """
+        return any(
             self._c.sessions.list_by_state(tenant_id, state, limit=1)
-            for state in SessionState
+            for state in states or SessionState
             if state is not SessionState.PURGED
         )
 
@@ -867,40 +949,6 @@ class PurgeTenantData:
         )
         self._c.human_review.discard_session_cases(tenant_id, session_id)
 
-    def _candidates(self, tenant_id: TenantId, command: PurgeCommand, now: datetime) -> list[Any]:
-        if command.session_id:
-            session = self._c.sessions.find(tenant_id, SessionId(command.session_id))
-            if session is None:
-                raise ValidationError("la sesión indicada no existe", field="session_id")
-            return [session]
-
-        offboarding = command.shred_tenant_key
-        # En la baja no se espera antigüedad: no debe quedar ninguna sesión sin decidir.
-        cutoff = (
-            None if offboarding else now - timedelta(seconds=command.incomplete_older_than_seconds)
-        )
-        candidates: list[Any] = []
-        states = (*INCOMPLETE_STATES, *UNDECIDED_STATES) if offboarding else INCOMPLETE_STATES
-        for state in states:
-            candidates.extend(
-                session
-                for session in self._c.sessions.list_by_state(
-                    tenant_id, state, limit=500, older_than=cutoff
-                )
-                # Un vencido por trabado espera desde que venció, no desde que se creó.
-                if cutoff is None or not _still_waiting(session, cutoff)
-            )
-        # Sin tope: los que no se purgan (limitados o bajo retención) no deben ocupar el cupo de
-        # los vencidos ni quedar fuera del informe.
-        for state in (SessionState.RETAINED, SessionState.BLOCKED):
-            candidates.extend(self._c.sessions.list_by_state(tenant_id, state, limit=_UNBOUNDED))
-        if offboarding:
-            # En la baja también los decididos sin sellar pierden la biometría.
-            candidates.extend(
-                self._c.sessions.list_by_state(tenant_id, SessionState.DECIDED, limit=_UNBOUNDED)
-            )
-        return candidates
-
 
 def _orphaned(record: Mapping[str, Any], now: datetime) -> bool:
     """`True` si el `closing` es tan antiguo que quien lo guardó ya no puede estar en curso."""
@@ -928,6 +976,7 @@ def _merge_results(first: PurgeResult, second: PurgeResult) -> PurgeResult:
         retained=(*first.retained, *second.retained),
         key_withheld=second.key_withheld,
         failure_reasons=(*first.failure_reasons, *second.failure_reasons),
+        scan_limit_reached=first.scan_limit_reached or second.scan_limit_reached,
     )
 
 

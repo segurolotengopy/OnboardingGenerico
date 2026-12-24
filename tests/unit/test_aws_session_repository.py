@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import operator
 import re
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -13,6 +14,7 @@ import pytest
 from onboarding_generico.adapters.aws import persistence
 from onboarding_generico.adapters.aws.persistence import (
     MAX_AGGREGATE_BYTES,
+    DynamoDbIdempotencyStore,
     DynamoDbSessionRepository,
 )
 from onboarding_generico.adapters.session_codec import SCHEMA_VERSION
@@ -102,9 +104,17 @@ class _FakeTable:
         rows = [i for i in self.items.values() if i.get(pk_attr) == pk_value]
         if m := re.search(r"begins_with\(SK, (:\w+)\)", expr):
             rows = [i for i in rows if str(i[sk_attr]).startswith(values[m.group(1)])]
-        elif m := re.search(r"(#?\w+) < (:\w+)", expr):
+        elif m := re.search(r"(#\w+) BETWEEN (:\w+) AND (:\w+)", expr):
             assert names[m.group(1)] == sk_attr
-            rows = [i for i in rows if str(i[sk_attr]) < values[m.group(2)]]
+            low, high = values[m.group(2)], values[m.group(3)]
+            # Como DynamoDB: un rango invertido es un error, no un resultado vacío.
+            if low > high:
+                raise _ClientError("ValidationException")
+            rows = [i for i in rows if low <= str(i[sk_attr]) <= high]
+        elif m := re.search(r"(#\w+) ([<>]) (:\w+)", expr):
+            assert names[m.group(1)] == sk_attr
+            compare = operator.lt if m.group(2) == "<" else operator.gt
+            rows = [i for i in rows if compare(str(i[sk_attr]), values[m.group(3)])]
         elif len(matches) > 1:
             rows = [i for i in rows if i.get(sk_attr) == values[matches[1][1]]]
         rows.sort(key=lambda i: str(i[sk_attr]), reverse=not kw.get("ScanIndexForward", True))
@@ -684,3 +694,28 @@ def test_hostile_subject_ref_cannot_reach_another_key(
     own = replace(_session(), subject=SubjectRef(hostile))
     repo.save(own)
     assert repo.list_by_subject(TENANT, SubjectRef(hostile)) == (own,)
+
+
+# ----------------------------------------------------------------------------
+# Reserva de claves de idempotencia
+# ----------------------------------------------------------------------------
+
+
+def test_reserve_is_false_only_when_the_key_exists(table: _FakeTable) -> None:
+    store = DynamoDbIdempotencyStore(Settings())
+    assert store.reserve(TENANT, "session", "k1") is True
+    assert store.reserve(TENANT, "session", "k1") is False
+
+
+@pytest.mark.parametrize(
+    "code", ["AccessDeniedException", "ProvisionedThroughputExceededException"]
+)
+def test_reserve_does_not_hide_other_errors(
+    table: _FakeTable, monkeypatch: pytest.MonkeyPatch, code: str
+) -> None:
+    def fail(**kw: Any) -> None:
+        raise _ClientError(code)
+
+    monkeypatch.setattr(table, "put_item", fail)
+    with pytest.raises(_ClientError):
+        DynamoDbIdempotencyStore(Settings()).reserve(TENANT, "session", "k1")

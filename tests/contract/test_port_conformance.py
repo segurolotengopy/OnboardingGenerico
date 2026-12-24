@@ -81,6 +81,7 @@ from onboarding_generico.ports.repository import (  # noqa: E402
     CapabilityRegistryRepository,
     IdempotencyStore,
     MutexLock,
+    SessionPosition,
     SessionRepository,
 )
 
@@ -242,6 +243,71 @@ def test_list_by_subject_contract(subject_sessions: SessionRepository) -> None:
     assert subject_sessions.list_by_subject(_ACME, subject) == tuple(expected)
     assert subject_sessions.list_by_subject(_ACME, SubjectRef("nadie")) == ()
     assert subject_sessions.list_by_subject(_ACME, SubjectRef(PURGED_SUBJECT)) == ()
+
+
+def _listed(number: int, minute: int, tenant_id: TenantId | None = None) -> OnboardingSession:
+    return OnboardingSession(
+        session_id=SessionId(f"{number:032x}"),
+        tenant_id=tenant_id or _ACME,
+        subject=SubjectRef("titular-1"),
+        country="MX",
+        document_type=DocumentType.INE_2019,
+        tier="standard",
+        spec_ref=FlowSpecRef("flujo", "1.0.0", "sha256:" + "0" * 64),
+        state=SessionState.EXPIRED,
+        version=1,
+        created_at=datetime(2026, 1, 1, tzinfo=UTC) + timedelta(minutes=minute),
+    )
+
+
+def _position(session: OnboardingSession) -> SessionPosition:
+    return SessionPosition(session.created_at, session.session_id)
+
+
+def test_list_by_state_cursor_contract(subject_sessions: SessionRepository) -> None:
+    # Varias con la misma fecha: el identificador desempata.
+    saved = [_listed((n * 7) % 11 + 1, minute=(n * 7) % 11 % 3) for n in range(11)]
+    for session in (*saved, _listed(100, 1, _OTHER)):
+        subject_sessions.save(session)
+    expected = sorted(saved, key=lambda s: (s.created_at, s.session_id.value))
+    state = SessionState.EXPIRED
+
+    walked: list[OnboardingSession] = []
+    after = None
+    while True:
+        page = subject_sessions.list_by_state(_ACME, state, limit=2, after=after)
+        walked.extend(page)
+        if len(page) < 2:
+            break
+        after = _position(page[-1])
+    assert walked == expected
+
+    cutoff = datetime(2026, 1, 1, 0, 2, tzinfo=UTC)
+    older = [s for s in expected if s.created_at < cutoff]
+    bounded = subject_sessions.list_by_state(
+        _ACME, state, older_than=cutoff, after=_position(expected[1])
+    )
+    assert list(bounded) == older[2:]
+    for late in (older[-1], expected[-1]):
+        assert (
+            subject_sessions.list_by_state(
+                _ACME, state, older_than=late.created_at, after=_position(late)
+            )
+            == ()
+        )
+    later = SessionPosition(cutoff + timedelta(minutes=5), SessionId("0" * 32))
+    assert subject_sessions.list_by_state(_ACME, state, older_than=cutoff, after=later) == ()
+
+    # La sesión de la posición cambió de estado: el recorrido sigue desde el mismo lugar.
+    gone = expected[4]
+    subject_sessions.save(replace(gone, state=SessionState.PURGED, version=2), expected_version=1)
+    rest = subject_sessions.list_by_state(_ACME, state, after=_position(gone))
+    assert list(rest) == expected[5:]
+
+
+def test_a_session_position_needs_a_timezone() -> None:
+    with pytest.raises(ValidationError):
+        SessionPosition(datetime(2026, 1, 1), SessionId("0" * 32))
 
 
 def test_stalled_expiry_survives_the_repository(subject_sessions: SessionRepository) -> None:

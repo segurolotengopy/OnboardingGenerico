@@ -35,6 +35,7 @@ from ...ports.repository import (
     FlowSpecRepository,
     IdempotencyStore,
     MutexLock,
+    SessionPosition,
     SessionRepository,
 )
 
@@ -127,6 +128,7 @@ class InMemorySessionRepository(SessionRepository):
         *,
         limit: int = 50,
         older_than: datetime | None = None,
+        after: SessionPosition | None = None,
     ) -> tuple[OnboardingSession, ...]:
         with self._lock:
             matches = [
@@ -135,8 +137,9 @@ class InMemorySessionRepository(SessionRepository):
                 if tid == tenant_id.value
                 and s.state is state
                 and (older_than is None or s.created_at < older_than)
+                and (after is None or (s.created_at, s.session_id.value) > after.order_key)
             ]
-        matches.sort(key=lambda s: s.created_at)
+        matches.sort(key=lambda s: (s.created_at, s.session_id.value))
         return tuple(matches[:limit])
 
     def list_by_subject(

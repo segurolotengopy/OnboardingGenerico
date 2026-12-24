@@ -67,6 +67,7 @@ from ...ports.repository import (
     FlowSpecRepository,
     IdempotencyStore,
     MutexLock,
+    SessionPosition,
     SessionRepository,
 )
 from ...ports.secrets import SecretsProvider
@@ -276,12 +277,28 @@ class FirestoreSessionRepository(SessionRepository):
         *,
         limit: int = 50,
         older_than: datetime | None = None,
+        after: SessionPosition | None = None,
     ) -> tuple[OnboardingSession, ...]:
+        """Por `created_at` y, a igual fecha, por identificador de documento (`__name__`).
+
+        Firestore agrega `__name__` al final de cada índice, así que no hace falta uno nuevo. El
+        cursor lleva la fecha y la referencia del documento, que no tiene que existir ya. La forma
+        de la consulta se comprobó sin conectarse con `google-cloud-firestore` 2.34.3.
+        """
         db = self._db()
-        query = _tenant_root(db, tenant_id).collection("sessions").where("state", "==", str(state))
+        sessions = _tenant_root(db, tenant_id).collection("sessions")
+        query = sessions.where("state", "==", str(state))
         if older_than is not None:
             query = query.where("created_at", "<", older_than)
-        query = query.order_by("created_at").limit(limit)
+        query = query.order_by("created_at").order_by("__name__")
+        if after is not None:
+            query = query.start_after(
+                {
+                    "created_at": after.created_at,
+                    "__name__": sessions.document(after.session_id.value),
+                }
+            )
+        query = query.limit(limit)
         return tuple(self._decode(tenant_id, document) for document in query.stream())
 
     def list_by_subject(

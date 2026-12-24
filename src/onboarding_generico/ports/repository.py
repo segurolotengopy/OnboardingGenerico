@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import abc
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
@@ -22,9 +23,26 @@ from ..domain.enums import Capability, SessionState
 from ..domain.events import AuditEvent
 from ..domain.session import OnboardingSession
 from ..domain.value_objects import ProviderRef, SessionId, SubjectRef, TenantId
+from ..errors import ValidationError
 
 #: Ámbito del almacén de idempotencia donde quedan los datos cifrados de una sesión.
 CLAIMS_SCOPE: str = "claims"
+
+
+@dataclass(frozen=True, slots=True)
+class SessionPosition:
+    """Lugar de una sesión en el orden de los listados: fecha de creación e identificador."""
+
+    created_at: datetime
+    session_id: SessionId
+
+    def __post_init__(self) -> None:
+        if self.created_at.tzinfo is None:
+            raise ValidationError("created_at debe tener zona horaria", field="created_at")
+
+    @property
+    def order_key(self) -> tuple[datetime, str]:
+        return self.created_at, self.session_id.value
 
 
 class SessionRepository(abc.ABC):
@@ -79,8 +97,14 @@ class SessionRepository(abc.ABC):
         *,
         limit: int = 50,
         older_than: datetime | None = None,
+        after: SessionPosition | None = None,
     ) -> tuple[OnboardingSession, ...]:
-        """Sesiones del tenant en un estado dado, de la más antigua a la más nueva."""
+        """Sesiones del tenant en un estado dado, de la más antigua a la más nueva.
+
+        El orden es por fecha de creación y, a igual fecha, por identificador. Con `after`,
+        solo las posteriores a esa posición, que no tiene que existir ya. Menos resultados que
+        `limit` significa que no hay más.
+        """
 
     @abc.abstractmethod
     def list_by_subject(
@@ -267,5 +291,6 @@ __all__ = [
     "FlowSpecRepository",
     "IdempotencyStore",
     "MutexLock",
+    "SessionPosition",
     "SessionRepository",
 ]

@@ -612,6 +612,75 @@ def test_skipped_files_never_hide_an_expired_one(
     assert len(result.retained) == 251 and len(result.skipped_blocked) == 250
 
 
+def _copies(client: _Client, state: SessionState, count: int) -> list[str]:
+    """Copias del expediente, creadas un día antes, en el estado pedido."""
+    template = client.session()
+    ids = []
+    for index in range(1, count + 1):
+        session_id = SessionId(f"{index:032x}")
+        client.c.sessions.save(
+            replace(
+                template,
+                session_id=session_id,
+                state=state,
+                created_at=template.created_at - timedelta(days=1, minutes=count - index),
+                external_ref=None,
+                attributes={},
+            )
+        )
+        ids.append(session_id.value)
+    return ids
+
+
+def _cap(monkeypatch: pytest.MonkeyPatch, limit: int) -> None:
+    monkeypatch.setattr(purge_tenant_data, "SWEEP_READ_LIMIT", limit, raising=False)
+
+
+def test_an_expired_file_behind_the_cap_is_purged_in_a_later_run(
+    approved: _Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    created = approved.session().created_at
+    _copies(approved, SessionState.RETAINED, 5)
+    _set_attributes(approved, relationship_ended_at=created.isoformat())
+    _clock(monkeypatch, created.replace(year=created.year + 10))
+    _cap(monkeypatch, 2)
+
+    first = _purge(approved, sweep=True)
+    assert first.sessions_purged == () and first.scan_limit_reached is True
+    second = _purge(approved, sweep=True)
+    assert second.sessions_purged == ()
+    third = _purge(approved, sweep=True)
+
+    assert third.sessions_purged == (approved.session_id,) and third.failed == ()
+
+
+def test_a_dry_run_does_not_move_the_cursor(
+    approved: _Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ids = _copies(approved, SessionState.RETAINED, 4)
+    _cap(monkeypatch, 2)
+
+    def listed(**options: Any) -> list[str | None]:
+        return [r["session_id"] for r in _purge(approved, sweep=True, **options).retained]
+
+    assert listed(dry_run=True) == ids[:2] == listed(dry_run=True)
+    assert listed() == ids[:2]
+    assert listed(dry_run=True) == ids[2:] == listed()
+
+
+def test_a_file_that_becomes_limited_during_the_run_is_reported_once(
+    approved: _Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    suspend(approved.c, approved.tenant)
+    requested_long_ago(approved.c, approved.tenant)
+
+    result = _purge(approved, sweep=True, shred_tenant_key=True)
+
+    assert approved.session().state is SessionState.BLOCKED
+    assert [r["session_id"] for r in result.retained] == [approved.session_id]
+    assert result.skipped_blocked == ()
+
+
 def _offboard(client: _Client, **options: Any) -> Any:
     """Baja de un comercio suspendido cuyo pedido ya tiene la antigüedad mínima."""
     suspend(client.c, client.tenant)

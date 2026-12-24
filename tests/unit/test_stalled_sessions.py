@@ -502,3 +502,36 @@ def test_a_corrupt_stalled_date_fails_alone(
     assert container.sessions.get(tenant, bad).state is SessionState.EXPIRED
     requested = _purge(container, tenant, monkeypatch, CREATED + 40 * DAY, session_id=bad.value)
     assert requested.sessions_purged == (bad.value,)
+
+
+def test_many_still_waiting_do_not_delay_one_that_is_due(
+    container: Container, tenant: TenantId, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = CREATED + 40 * DAY
+    # Más de 500, y creadas antes, que vencieron por trabadas hace poco: todavía esperan.
+    for number in range(1, 502):
+        _add(
+            container,
+            tenant,
+            SessionState.EXPIRED,
+            number,
+            stalled_at=(now - DAY).isoformat(),
+        )
+    due = _add(container, tenant, SessionState.EXPIRED, 502)
+
+    result = _purge(container, tenant, monkeypatch, now)
+
+    assert result.sessions_purged == (due.value,) and result.failed == ()
+
+
+def test_the_incomplete_take_limit_is_reported_and_the_next_run_goes_on(
+    container: Container, tenant: TenantId, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ids = [_add(container, tenant, SessionState.EXPIRED, n).value for n in (1, 2, 3)]
+    monkeypatch.setattr(purge_tenant_data, "INCOMPLETE_TAKE_LIMIT", 2, raising=False)
+
+    first = _purge(container, tenant, monkeypatch, CREATED + 40 * DAY)
+    second = _purge(container, tenant, monkeypatch, CREATED + 40 * DAY)
+
+    assert first.sessions_purged == tuple(ids[:2]) and first.scan_limit_reached is True
+    assert second.sessions_purged == (ids[2],) and second.scan_limit_reached is False

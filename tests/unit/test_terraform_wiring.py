@@ -983,7 +983,10 @@ _EXPECTED_POLICIES: dict[tuple[str, str], list[Statement]] = {
     ],
     ("compute", "authorizer"): [_allow("dynamodb:GetItem", _CORE)],
     ("compute", "expire_sessions"): [
-        _allow("dynamodb:GetItem dynamodb:Query dynamodb:PutItem", _CORE_AND_INDEXES)
+        _allow(
+            "dynamodb:GetItem dynamodb:Query dynamodb:PutItem dynamodb:UpdateItem",
+            _CORE_AND_INDEXES,
+        )
     ],
     ("compute", "gdpr_purge"): [
         _allow("dynamodb:PutItem dynamodb:DeleteItem", "[var.locks_table_arn]"),
