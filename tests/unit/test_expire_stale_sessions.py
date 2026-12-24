@@ -534,12 +534,56 @@ def test_the_window_is_never_smaller_than_the_session_cap(
     log: io.StringIO,
 ) -> None:
     monkeypatch.setattr(expire_stale_sessions, "SCAN_WINDOW", 1)
-    _live(container, 3)
+    _live(container, 2)
+    (overdue,) = _overdue(container, tenant, 1)
 
-    _sweep(container, max_sessions=3)
+    result = _sweep(container, max_sessions=3)
 
+    assert result.sessions_expired == (overdue,)
     (warning,) = _records(log, "tope de lectura de altas por vencer alcanzado")
     assert warning["fields"]["scan_window"] == 3
+
+
+def test_only_the_states_that_fill_the_rotating_window_are_counted(
+    container: Container,
+    tenant: TenantId,
+    monkeypatch: pytest.MonkeyPatch,
+    log: io.StringIO,
+) -> None:
+    monkeypatch.setattr(expire_stale_sessions, "SCAN_WINDOW", 2)
+    for session_id in _live(container, 3):
+        session = _get(container, tenant, session_id)
+        container.sessions.save(
+            dataclasses.replace(session, state=SessionState.COLLECTING, version=session.version + 1)
+        )
+    leaving, _ = _live(container, 2)
+    real = container.sessions
+
+    class _Shrinking:
+        """Una alta deja `CREATED` justo después de que se leyó su cabeza."""
+
+        def list_by_state(self, tenant_id: Any, state: SessionState, **kwargs: Any) -> Any:
+            page = real.list_by_state(tenant_id, state, **kwargs)
+            current = _get(container, tenant, leaving)
+            if state is SessionState.CREATED and current.state is SessionState.CREATED:
+                real.save(
+                    dataclasses.replace(
+                        current, state=SessionState.CANCELLED, version=current.version + 1
+                    )
+                )
+            return page
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(real, name)
+
+    object.__setattr__(container, "sessions", _Shrinking())
+    try:
+        _sweep(container, max_sessions=2)
+    finally:
+        object.__setattr__(container, "sessions", real)
+
+    (warning,) = _records(log, "tope de lectura de altas por vencer alcanzado")
+    assert warning["fields"]["full_states"] == 1
 
 
 def test_an_overdue_session_seen_twice_is_tried_once(
@@ -574,9 +618,7 @@ def _stall_many(
     container: Container, tenant: TenantId, count: int, state: SessionState
 ) -> list[str]:
     """Trabadas de un estado, de la más antigua a la más nueva."""
-    return [
-        _stall(container, tenant, timedelta(days=60 - n), state=state) for n in range(count)
-    ]
+    return [_stall(container, tenant, timedelta(days=60 - n), state=state) for n in range(count)]
 
 
 def test_one_stalled_state_does_not_use_the_whole_session_cap(
