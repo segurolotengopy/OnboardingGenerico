@@ -17,6 +17,8 @@ import importlib
 import inspect
 import pkgutil
 import sys
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -56,8 +58,20 @@ from onboarding_generico.crypto.envelope import (  # noqa: E402
     SystemRandom,
 )
 from onboarding_generico.crypto.material_cache import AtomicMaterialCache  # noqa: E402
-from onboarding_generico.domain.enums import ArtifactSlot, DecisionOutcome  # noqa: E402
-from onboarding_generico.domain.value_objects import ObjectRef, SessionId, TenantId  # noqa: E402
+from onboarding_generico.domain.enums import (  # noqa: E402
+    ArtifactSlot,
+    DecisionOutcome,
+    DocumentType,
+    SessionState,
+)
+from onboarding_generico.domain.session import PURGED_SUBJECT, OnboardingSession  # noqa: E402
+from onboarding_generico.domain.value_objects import (  # noqa: E402
+    FlowSpecRef,
+    ObjectRef,
+    SessionId,
+    SubjectRef,
+    TenantId,
+)
 from onboarding_generico.errors import DomainError, ValidationError  # noqa: E402
 from onboarding_generico.ports import ALL_PORTS  # noqa: E402
 from onboarding_generico.ports.human_review import HumanReviewPort  # noqa: E402
@@ -66,6 +80,7 @@ from onboarding_generico.ports.repository import (  # noqa: E402
     CapabilityRegistryRepository,
     IdempotencyStore,
     MutexLock,
+    SessionRepository,
 )
 
 _KEYS = LocalKeyProvider(b"clave-raiz-de-prueba-32-bytes-xx")
@@ -167,6 +182,42 @@ def test_session_repository_contract(tenant: TenantId) -> None:
     assert repository.find(tenant, missing) is None
     with pytest.raises(SessionNotFoundError):
         repository.get(tenant, missing)
+
+
+# R1.2 y R1.3 agregan aquí "dynamodb" y "firestore" cuando sus adaptadores listen por titular.
+@pytest.fixture(params=["memoria"])
+def subject_sessions(request: pytest.FixtureRequest) -> SessionRepository:
+    return inmemory.InMemorySessionRepository()
+
+
+def test_list_by_subject_contract(subject_sessions: SessionRepository) -> None:
+    subject = SubjectRef("titular-1")
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+
+    def _save(number: int, tenant_id: TenantId = _ACME, **changes: Any) -> OnboardingSession:
+        session = OnboardingSession(
+            session_id=SessionId(f"{number:032x}"),
+            tenant_id=tenant_id,
+            subject=subject,
+            country="MX",
+            document_type=DocumentType.INE_2019,
+            tier="standard",
+            spec_ref=FlowSpecRef("flujo", "1.0.0", "sha256:" + "0" * 64),
+            version=1,
+            created_at=start + timedelta(minutes=number),
+        )
+        return subject_sessions.save(replace(session, **changes))
+
+    # Más que una página habitual, guardadas en orden inverso al de antigüedad.
+    expected = [_save(number) for number in range(120, 0, -1)][::-1]
+    _save(500, _OTHER)
+    _save(501, subject=SubjectRef("titular-2"))
+    _save(502, state=SessionState.PURGED)
+    _save(503, state=SessionState.PURGED, subject=SubjectRef(PURGED_SUBJECT))
+
+    assert subject_sessions.list_by_subject(_ACME, subject) == tuple(expected)
+    assert subject_sessions.list_by_subject(_ACME, SubjectRef("nadie")) == ()
+    assert subject_sessions.list_by_subject(_ACME, SubjectRef(PURGED_SUBJECT)) == ()
 
 
 @pytest.fixture(params=["memoria", "gcs"])
@@ -581,7 +632,7 @@ def test_repository_port_exposes_no_dynamodb_primitives() -> None:
     docstrings sí nombran esas primitivas, precisamente para advertir de que
     no deben aparecer aquí.
     """
-    from onboarding_generico.ports.repository import FlowSpecRepository, SessionRepository
+    from onboarding_generico.ports.repository import FlowSpecRepository
 
     forbidden = (
         "begins_with",
@@ -597,7 +648,10 @@ def test_repository_port_exposes_no_dynamodb_primitives() -> None:
         "exclusive_start_key",
         "last_evaluated_key",
     )
-    surface: list[str] = []
+    # `list_by_subject` todavía no es abstracto: se inspecciona de forma explícita.
+    listing = inspect.signature(SessionRepository.list_by_subject).parameters
+    assert list(listing) == ["self", "tenant_id", "subject"]
+    surface: list[str] = ["list_by_subject", *listing]
     for port in (
         SessionRepository,
         CapabilityRegistryRepository,
