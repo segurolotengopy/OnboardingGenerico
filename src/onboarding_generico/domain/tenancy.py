@@ -65,7 +65,15 @@ def require_valid_jurisdiction(tenant_id: TenantId, config: Mapping[str, Any]) -
 
 #: Campos de la configuración que no son secretos: se muestran y quedan en el registro.
 PUBLIC_CONFIG_FIELDS: Final[frozenset[str]] = frozenset(
-    {"active", "jurisdiction", "decision_issuer", "thresholds", "retention", "tier"}
+    {
+        "active",
+        "suspension_id",
+        "jurisdiction",
+        "decision_issuer",
+        "thresholds",
+        "retention",
+        "tier",
+    }
 )
 
 #: Acciones del contrato de API.
