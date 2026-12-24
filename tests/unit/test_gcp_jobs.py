@@ -8,9 +8,11 @@ from datetime import timedelta
 from typing import Any
 
 import pytest
+from offboarding_support import suspend
 
 from onboarding_generico.application import StartSession, StartSessionCommand
 from onboarding_generico.application.purge_tenant_data import PurgeTenantData
+from onboarding_generico.application.tenant_state import OFFBOARDING_SCOPE
 from onboarding_generico.container import Container, provision_demo_tenant
 from onboarding_generico.domain.enums import SessionState
 from onboarding_generico.domain.value_objects import SessionId, TenantId, utc_now
@@ -192,3 +194,18 @@ def test_a_retained_file_with_biometrics_left_behind_fails_the_purge_job(
 
     command = ["purge", "--tenant-id", tenant.value, "--session-id", session_id.value]
     assert jobs.main(command) == 1
+
+
+def test_the_offboarding_is_asked_from_the_command_line_only_when_suspended(
+    container: Container, tenant: TenantId
+) -> None:
+    command = ["purge", "--tenant-id", tenant.value, "--shred-tenant-key"]
+    container.config.register_tenant(tenant)  # type: ignore[attr-defined]
+
+    assert jobs.main(command) == 1
+    suspend(container, tenant)
+    assert jobs.main(command) == 0
+
+    record = container.idempotency.result_for(tenant, OFFBOARDING_SCOPE, tenant.value)
+    assert record is not None and record["status"] == "pending"
+    assert not container.keys.is_shredded(tenant)

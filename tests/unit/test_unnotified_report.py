@@ -10,6 +10,7 @@ from datetime import timedelta
 from typing import Any
 
 import pytest
+from offboarding_support import suspend
 from test_record_relationship_end import CREATED, ENDED, SUBJECT, _add
 
 from onboarding_generico.application import purge_tenant_data
@@ -115,6 +116,7 @@ def test_what_the_same_run_purges_is_not_listed(
     )
     session_id = _add(container, tenant, 1)
     _clock(monkeypatch, timedelta(days=400))
+    suspend(container, tenant)
 
     result = _sweep(container, tenant, shred_tenant_key=True, dry_run=True)
 

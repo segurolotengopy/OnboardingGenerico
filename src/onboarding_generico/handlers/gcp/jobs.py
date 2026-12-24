@@ -5,12 +5,15 @@
     python -m onboarding_generico.handlers.gcp.jobs retention-sweep
     python -m onboarding_generico.handlers.gcp.jobs expire
     python -m onboarding_generico.handlers.gcp.jobs purge --tenant-id T [--session-id S] [--dry-run]
+    python -m onboarding_generico.handlers.gcp.jobs purge --tenant-id T --shred-tenant-key
 
 `retention-sweep` y `expire` recorren los inquilinos de `OG_TENANT_IDS`; el fallo de uno
 no detiene a los demás. `purge` atiende un solo inquilino, indicado de forma expresa: no
 hay forma de convertirlo en un barrido por omisión. La salida es distinta de cero si algo
 quedó sin completar. Con `--dry-run` no se borra nada: el registro cuenta lo que se purgaría
-y lista los expedientes sin aviso de fin de relación.
+y lista los expedientes sin aviso de fin de relación. `--shred-tenant-key` pide la baja de un
+comercio suspendido: la clave se destruye recién en un barrido, o al repetir el pedido,
+pasadas 2 horas (ADR-0024).
 """
 
 from __future__ import annotations
@@ -41,6 +44,7 @@ def _parser() -> argparse.ArgumentParser:
     purge.add_argument("--tenant-id", required=True)
     purge.add_argument("--session-id")
     purge.add_argument("--dry-run", action="store_true")
+    purge.add_argument("--shred-tenant-key", action="store_true")
     commands.add_parser("retention-sweep", help="barrido de retención")
     commands.add_parser("expire", help="vencimiento de sesiones sin decidir")
     return parser
@@ -55,11 +59,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.job == "retention-sweep":
             retention_sweep_job()
         else:
-            payload = {"tenant_id": args.tenant_id, "dry_run": args.dry_run}
+            payload = {
+                "tenant_id": args.tenant_id,
+                "dry_run": args.dry_run,
+                "shred_tenant_key": args.shred_tenant_key,
+            }
             # Ausente no es vacío: un `--session-id ""` se rechaza, no amplía la purga.
             if args.session_id is not None:
                 payload["session_id"] = args.session_id
-            if purge_job(payload)["failed"]:
+            outcome = purge_job(payload)
+            if outcome["failed"] or outcome.get("offboarding_error"):
                 _logger.error("trabajo sin completar", job=args.job, code="OG_PURGE_INCOMPLETE")
                 return 1
     except Exception as exc:

@@ -161,3 +161,36 @@ def test_apply_on_aws_needs_a_declared_destination_name(
     assert "OG_DESTINATION_NAME" in capsys.readouterr().err
     monkeypatch.setenv("OG_DESTINATION_NAME", "123456789012")
     assert script.main(onboard) == 2
+
+
+def test_suspend_simulates_and_applies_the_confirmed_hash(
+    script: ModuleType,
+    repository: InMemoryProvisioningRepository,
+    onboard: list[str],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert script.main(onboard) == 0
+    plan_hash = _hash(capsys.readouterr().out)
+    assert (
+        script.main([*onboard, "--apply", "--actor", "op", "--plan", plan_hash, "--allow-inmemory"])
+        == 0
+    )
+    capsys.readouterr()
+    suspend = [
+        "suspend",
+        "--tenant-id",
+        "acme",
+        "--requester-client",
+        "req",
+        "--reviewer-client",
+        "rev",
+    ]
+
+    assert script.main(suspend) == 0
+    output = capsys.readouterr().out
+    assert "configuración suspension_id" in output and "configuración active" in output
+    apply = [*suspend, "--apply", "--actor", "op", "--allow-inmemory", "--plan", _hash(output)]
+    assert script.main(apply) == 0
+
+    config = repository.snapshot().tenants["acme"].config
+    assert config["active"] is False and config["suspension_id"]

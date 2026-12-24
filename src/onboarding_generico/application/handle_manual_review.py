@@ -27,6 +27,7 @@ from ..errors import ConcurrencyError, DomainError, ValidationError
 from ..observability import correlation_scope, get_logger
 from ..ports.saga import ResumeToken
 from .pending_audit import PendingAudit
+from .tenant_state import assert_tenant_operational
 
 if TYPE_CHECKING:  # pragma: no cover
     from ..container import Container
@@ -128,6 +129,7 @@ class HandleManualReview:
         tenant_id = TenantId(command.tenant_id)
         with correlation_scope(correlation_id=command.correlation_id, tenant_id=tenant_id.value):
             self._c.authorization.assert_authorized(command.principal, tenant_id, "review:read")
+            assert_tenant_operational(self._c, tenant_id)
             while True:
                 case = self._c.human_review.next_case(tenant_id, command.reviewer)
                 if case is None:
@@ -194,6 +196,7 @@ class HandleManualReview:
         outcome = _coerce_outcome(command.outcome)
         with correlation_scope(correlation_id=command.correlation_id, tenant_id=tenant_id.value):
             self._c.authorization.assert_authorized(command.principal, tenant_id, "review:resolve")
+            assert_tenant_operational(self._c, tenant_id)
             case = self._c.human_review.get_case(tenant_id, command.case_id)
             if case is None:
                 raise DomainError("caso de revisión inexistente", case_id=command.case_id)

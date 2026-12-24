@@ -17,6 +17,9 @@ Tres realidades legales que este caso de uso codifica:
    ni declaró un plazo propio;
    antes, un pedido de borrado solo elimina la biometría y lo deja `BLOCKED`. Los plazos no están
    verificados con asesoría legal.
+   La baja exige un comercio suspendido y la clave se destruye con el protocolo `closing`
+   (ADR-0024): el pedido nunca la destruye en el acto; la completa el barrido, o el pedido
+   repetido, pasadas 2 horas y solo sin expedientes decididos.
 4. **La constancia de que la sesión existió sobrevive.** El log de auditoría
    no se borra: se conserva sin PII. Borrarlo destruiría la prueba de que la
    supresión se ejecutó. La sesión misma queda como una marca mínima (`PURGED`,
@@ -32,7 +35,7 @@ está documentado; verificarlo antes de comprometer un SLA de borrado.
 from __future__ import annotations
 
 from collections.abc import Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
@@ -44,6 +47,7 @@ from ..domain.value_objects import SessionId, TenantId, utc_now
 from ..errors import (
     ConcurrencyError,
     ConfigurationError,
+    DomainError,
     LockAcquisitionError,
     OnboardingError,
     ValidationError,
@@ -51,6 +55,7 @@ from ..errors import (
 from ..observability import correlation_scope, get_logger
 from ..ports.repository import CLAIMS_SCOPE
 from .pending_audit import PendingAudit
+from .tenant_state import OFFBOARDING_SCOPE
 
 if TYPE_CHECKING:  # pragma: no cover
     from ..container import Container
@@ -100,9 +105,12 @@ STALLED_AT_INVALID_CODE: str = "OG_STALLED_AT_INVALID"
 #: Motivo, sin datos personales, de un pedido omitido por la limitación del tratamiento.
 RESTRICTED_CODE: str = "OG_PROCESSING_RESTRICTED"
 
-#: Ámbito del almacén de idempotencia donde consta una baja con la clave retenida. Los
-#: resultados sin reserva no llevan caducidad en DynamoDB.
-OFFBOARDING_SCOPE: str = "offboarding"
+#: Antigüedad mínima del pedido de baja para destruir la clave: agota las peticiones en vuelo.
+OFFBOARDING_MIN_AGE: timedelta = timedelta(hours=2)
+
+#: A partir de esta antigüedad un `closing` se considera abandonado: supera las 6 horas que
+#: puede durar el trabajo de purga.
+CLOSING_ORPHAN_AFTER: timedelta = timedelta(hours=7)
 
 #: Recurso del mutex distribuido de la purga.
 PURGE_LOCK_RESOURCE: str = "gdpr-purge"
@@ -151,6 +159,8 @@ class PurgeResult:
     #: Expedientes retenidos o bloqueados, sin fecha de fin de relación y con más de
     #: `UNNOTIFIED_ALERT_DAYS` días. Es un informe: no son fallos ni se borran por esto.
     unnotified: tuple[str, ...] = ()
+    #: Código del error que dejó sin completar la baja del comercio; el resto del resultado vale.
+    offboarding_error: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -167,6 +177,7 @@ class PurgeResult:
             "key_withheld": self.key_withheld,
             "failure_reasons": [dict(entry) for entry in self.failure_reasons],
             "unnotified": list(self.unnotified),
+            "offboarding_error": self.offboarding_error,
         }
 
 
@@ -185,19 +196,38 @@ class PurgeTenantData:
             # Un identificador vacío contaría como pedido de borrado y recorrería todo el comercio.
             if command.session_id is not None and not command.session_id.strip():
                 raise ValidationError("identificador de sesión vacío", field="session_id")
+            # La baja es del comercio entero: se rechaza antes de escribir su constancia.
+            if command.session_id is not None and command.shred_tenant_key:
+                raise ValidationError(
+                    "la baja del comercio no admite una sesión", field="session_id"
+                )
 
+            # Antes de todo: la baja de un comercio activo se rechaza sin escribir nada.
+            suspension_id = self._require_suspended(tenant_id) if command.shred_tenant_key else None
+            token = self._acquire(tenant_id)
+            closing = None
             try:
-                token = self._c.locks.acquire(tenant_id, PURGE_LOCK_RESOURCE, ttl_seconds=300)
-            except LockAcquisitionError:
-                _logger.warning("ya hay una purga en curso para el tenant")
-                raise
-
-            try:
-                return self._run(tenant_id, command)
+                if suspension_id is not None and not command.dry_run:
+                    self._request_offboarding(tenant_id, suspension_id)
+                result = self._run(tenant_id, command)
+                # La baja se completa al terminar un barrido sin sesión ni simulacro.
+                if command.session_id is None and not command.dry_run:
+                    result, closing = self._prepare_closing(tenant_id, command, result)
             finally:
                 self._c.locks.release(tenant_id, PURGE_LOCK_RESOURCE, token)
 
+            if closing is not None:
+                result = self._finish_closing(tenant_id, closing, result)
+            return result
+
     # -- Interno -----------------------------------------------------------
+
+    def _acquire(self, tenant_id: TenantId) -> str:
+        try:
+            return self._c.locks.acquire(tenant_id, PURGE_LOCK_RESOURCE, ttl_seconds=300)
+        except LockAcquisitionError:
+            _logger.warning("ya hay una purga en curso para el tenant")
+            raise
 
     def _run(self, tenant_id: TenantId, command: PurgeCommand) -> PurgeResult:
         now = utc_now()
@@ -416,7 +446,6 @@ class PurgeTenantData:
             records_deleted += 1
             purged.append(session.session_id.value)
 
-        key_shredded = False
         # Sin la clave, un expediente que se debe conservar quedaría ilegible.
         key_withheld = command.shred_tenant_key and (
             bool(retained) or self._has_decided_files(tenant_id, purged, command.dry_run)
@@ -426,13 +455,8 @@ class PurgeTenantData:
                 "la clave del tenant no se destruye: quedan expedientes decididos",
                 retained_sessions=len(retained),
             )
-        # Destruir la clave con sesiones sin purgar dejaría datos cifrados a medio borrar.
-        if offboarding and not command.dry_run and not failed and not key_withheld:
-            key_shredded = self._shred_key(tenant_id)
-            if self._pending_offboarding(tenant_id) is not None:
-                self._record_offboarding(tenant_id, "completed")
-        elif key_withheld and not command.dry_run:
-            self._record_withheld_key(tenant_id, now, retained)
+        if key_withheld and not command.dry_run:
+            self._record_withheld_key(tenant_id, retained)
 
         # Lo que esta misma pasada purgó (o habría purgado) ya no espera ningún aviso.
         gone = {*purged, *already_purged}
@@ -445,7 +469,7 @@ class PurgeTenantData:
             sessions_purged=tuple(purged),
             objects_deleted=objects_deleted,
             records_deleted=records_deleted,
-            key_shredded=key_shredded,
+            key_shredded=False,
             skipped_blocked=tuple(blocked),
             dry_run=command.dry_run,
             skipped_purged=tuple(already_purged),
@@ -494,35 +518,204 @@ class PurgeTenantData:
         )
         return shredded
 
-    def _pending_offboarding(self, tenant_id: TenantId) -> Mapping[str, Any] | None:
-        record = self._c.idempotency.result_for(tenant_id, OFFBOARDING_SCOPE, tenant_id.value)
-        return record if record and record.get("status") == "pending" else None
+    # -- Baja del comercio (ADR-0024) ---------------------------------------
 
-    def _record_offboarding(self, tenant_id: TenantId, status: str, **details: str | None) -> None:
+    def _require_suspended(self, tenant_id: TenantId) -> str:
+        """Identificador de la suspensión vigente; rechaza un comercio que no está suspendido."""
+        suspension_id = self._suspension_of(tenant_id)
+        if suspension_id is None:
+            raise DomainError(
+                "la baja exige un comercio suspendido: suspéndalo antes",
+                tenant_id=tenant_id.value,
+            )
+        return suspension_id
+
+    def _suspension_of(self, tenant_id: TenantId) -> str | None:
+        config = self._c.config.get_tenant_config(tenant_id)
+        suspension_id = config.get("suspension_id")
+        if config.get("active") is not False or not isinstance(suspension_id, str):
+            return None
+        return suspension_id or None
+
+    def _offboarding(self, tenant_id: TenantId) -> Mapping[str, Any] | None:
+        return self._c.idempotency.result_for(tenant_id, OFFBOARDING_SCOPE, tenant_id.value)
+
+    def _record_offboarding(
+        self, tenant_id: TenantId, status: str, suspension_id: str, **details: str | None
+    ) -> None:
         self._c.idempotency.record_result(
-            tenant_id, OFFBOARDING_SCOPE, tenant_id.value, {"status": status, **details}
+            tenant_id,
+            OFFBOARDING_SCOPE,
+            tenant_id.value,
+            {"status": status, "suspension_id": suspension_id, **details},
         )
 
-    def _record_withheld_key(
-        self, tenant_id: TenantId, now: datetime, retained: list[Mapping[str, str | None]]
-    ) -> None:
-        """Constancia persistente, sin datos personales, de una baja con la clave retenida.
-
-        Es solo información para quien opera: nada actúa sobre ella. La clave se destruye
-        únicamente repitiendo la baja; el barrido periódico nunca destruye claves.
-        """
-        deadlines = [entry["purgeable_from"] for entry in retained]
-        known = [datetime.fromisoformat(d) for d in deadlines if d is not None]
-        previous = self._pending_offboarding(tenant_id)
+    def _request_offboarding(self, tenant_id: TenantId, suspension_id: str) -> None:
+        """Constancia `pending` del pedido. Repetirlo conserva la fecha del primero."""
+        now = utc_now()
+        record = self._offboarding(tenant_id) or {}
+        if self._complete_if_destroyed(tenant_id, record):
+            return
+        status = record.get("status")
+        same = record.get("suspension_id") == suspension_id
+        # `completed` es definitivo y un `closing` en curso no se pisa.
+        if status == "completed" or (status == "closing" and (same or not _orphaned(record, now))):
+            return
+        if status == "pending" and same:
+            return
+        # Los nulos explícitos borran datos de un pedido anterior en los almacenes que combinan.
         self._record_offboarding(
             tenant_id,
             "pending",
+            suspension_id,
+            requested_at=now.isoformat(),
+            reason=None,
+            purgeable_from=None,
+        )
+
+    def _record_withheld_key(
+        self, tenant_id: TenantId, retained: list[Mapping[str, str | None]]
+    ) -> None:
+        """Agrega al pedido pendiente, sin datos personales, por qué la clave se conserva."""
+        record = self._offboarding(tenant_id)
+        if record is None or record.get("status") != "pending":
+            return
+        deadlines = [entry["purgeable_from"] for entry in retained]
+        known = [datetime.fromisoformat(d) for d in deadlines if d is not None]
+        self._record_offboarding(
+            tenant_id,
+            "pending",
+            str(record["suspension_id"]),
+            requested_at=str(record["requested_at"]),
             reason=RETENTION_ACTIVE_CODE,
-            requested_at=previous["requested_at"] if previous else now.isoformat(),
             # Sin fecha si algún expediente no la tiene: no hay estimación que dar.
             purgeable_from=max(known).isoformat()
             if known and len(known) == len(deadlines)
             else None,
+        )
+
+    def _complete_if_destroyed(self, tenant_id: TenantId, record: Mapping[str, Any]) -> bool:
+        """Con la clave ya destruida, termina el paso 5: la constancia pasa a `completed`.
+
+        Nunca se reemplaza ni vuelve a `pending`, sea cual sea la suspensión: la API debe
+        seguir cerrada. Repetir la destrucción completa la que haya quedado a medias.
+        """
+        if record.get("status") not in {"pending", "closing"}:
+            return False
+        if not self._c.keys.is_shredded(tenant_id):
+            return False
+        self._shred_key(tenant_id)
+        self._record_offboarding(tenant_id, "completed", str(record["suspension_id"]))
+        return True
+
+    def _prepare_closing(
+        self, tenant_id: TenantId, command: PurgeCommand, result: PurgeResult
+    ) -> tuple[PurgeResult, str | None]:
+        """Condiciones y paso 1. Devuelve la suspensión cuya baja puede cerrarse, si la hay."""
+        try:
+            suspension_id = self._due_offboarding(tenant_id)
+            if suspension_id is None or not self._may_shred(tenant_id, result):
+                return result, None
+            if not command.shred_tenant_key:
+                # Paso 1: lo no decidido se purga con la lógica de la baja.
+                rest = self._run(tenant_id, replace(command, shred_tenant_key=True))
+                result = _merge_results(result, rest)
+        except (OnboardingError, ValueError, KeyError) as exc:
+            return _offboarding_failed(result, exc), None
+        return result, suspension_id
+
+    def _finish_closing(
+        self, tenant_id: TenantId, suspension_id: str, result: PurgeResult
+    ) -> PurgeResult:
+        try:
+            if not self._may_shred(tenant_id, result):
+                return result
+            return replace(result, key_shredded=self._close_offboarding(tenant_id, suspension_id))
+        except (OnboardingError, ValueError, KeyError) as exc:
+            return _offboarding_failed(result, exc)
+
+    def _due_offboarding(self, tenant_id: TenantId) -> str | None:
+        """Suspensión cuya baja ya puede completarse; limpia de paso un `closing` abandonado."""
+        record = self._offboarding(tenant_id)
+        if record is None or record.get("status") not in {"pending", "closing"}:
+            return None
+        if self._complete_if_destroyed(tenant_id, record):
+            return None
+        now = utc_now()
+        config = self._c.config.get_tenant_config(tenant_id)
+        if config.get("active") is not False:
+            # Reactivado con la clave intacta: vuelve a `pending`, que ya queda anulada.
+            if record["status"] == "closing" and _orphaned(record, now):
+                _logger.warning("se limpia un cierre de baja abandonado de un comercio activo")
+                self._record_offboarding(
+                    tenant_id,
+                    "pending",
+                    str(record["suspension_id"]),
+                    requested_at=str(record["requested_at"]),
+                )
+            return None
+        suspension_id = self._suspension_of(tenant_id)
+        if suspension_id is None or record.get("suspension_id") != suspension_id:
+            return None
+        if now - datetime.fromisoformat(str(record["requested_at"])) < OFFBOARDING_MIN_AGE:
+            _logger.info("baja registrada: la clave se destruye pasadas 2 horas del pedido")
+            return None
+        return suspension_id
+
+    def _may_shred(self, tenant_id: TenantId, result: PurgeResult) -> bool:
+        """Nada quedó sin purgar y no hay expedientes decididos, retenidos ni bloqueados."""
+        # Destruir la clave con sesiones sin purgar dejaría datos cifrados a medio borrar.
+        return not (
+            result.failed or result.key_withheld or self._has_decided_files(tenant_id, [], False)
+        )
+
+    def _close_offboarding(self, tenant_id: TenantId, suspension_id: str) -> bool:
+        """Pasos 2 a 5: cerrojo nuevo, `closing`, relectura, destrucción y `completed`."""
+        try:
+            token = self._acquire(tenant_id)
+        except LockAcquisitionError:
+            return False  # el pedido sigue pendiente: lo completa otra pasada.
+        try:
+            record = self._offboarding(tenant_id) or {}
+            if self._complete_if_destroyed(tenant_id, record):
+                return False
+            if (
+                record.get("status") not in {"pending", "closing"}
+                or record.get("suspension_id") != suspension_id
+                or self._suspension_of(tenant_id) != suspension_id
+            ):
+                return False
+            now = utc_now()
+            # Un `closing` reciente de otra pasada no se deshace aquí.
+            owns = record["status"] == "pending" or _orphaned(record, now)
+            requested_at = str(record["requested_at"])
+            self._record_offboarding(
+                tenant_id,
+                "closing",
+                suspension_id,
+                requested_at=requested_at,
+                closing_at=now.isoformat(),
+            )
+            if not self._still_closable(tenant_id, suspension_id):
+                _logger.warning("la baja no se completa: el comercio o sus sesiones cambiaron")
+                # Si entretanto otra pasada destruyó la clave, `closing` se conserva.
+                if owns and not self._c.keys.is_shredded(tenant_id):
+                    self._record_offboarding(
+                        tenant_id, "pending", suspension_id, requested_at=requested_at
+                    )
+                return False
+            shredded = self._shred_key(tenant_id)
+            self._record_offboarding(tenant_id, "completed", suspension_id)
+            return shredded
+        finally:
+            self._c.locks.release(tenant_id, PURGE_LOCK_RESOURCE, token)
+
+    def _still_closable(self, tenant_id: TenantId, suspension_id: str) -> bool:
+        """Relectura tras guardar `closing`: misma suspensión y ninguna sesión sin purgar."""
+        return self._suspension_of(tenant_id) == suspension_id and not any(
+            self._c.sessions.list_by_state(tenant_id, state, limit=1)
+            for state in SessionState
+            if state is not SessionState.PURGED
         )
 
     def _record_skipped_request(
@@ -665,6 +858,35 @@ class PurgeTenantData:
         return candidates
 
 
+def _orphaned(record: Mapping[str, Any], now: datetime) -> bool:
+    """`True` si el `closing` es tan antiguo que quien lo guardó ya no puede estar en curso."""
+    closing_at = datetime.fromisoformat(str(record["closing_at"]))
+    return now - closing_at >= CLOSING_ORPHAN_AFTER
+
+
+def _offboarding_failed(result: PurgeResult, exc: Exception) -> PurgeResult:
+    """La baja queda sin completar sin perder lo que el barrido ya hizo."""
+    code = str(getattr(exc, "code", type(exc).__name__))
+    _logger.error("la baja del comercio no se pudo completar", code=code)
+    return replace(result, offboarding_error=code)
+
+
+def _merge_results(first: PurgeResult, second: PurgeResult) -> PurgeResult:
+    """Une el barrido con la purga de lo no decidido que precede al cierre de una baja."""
+    return replace(
+        first,
+        sessions_purged=(*first.sessions_purged, *second.sessions_purged),
+        objects_deleted=first.objects_deleted + second.objects_deleted,
+        records_deleted=first.records_deleted + second.records_deleted,
+        skipped_blocked=tuple(dict.fromkeys((*first.skipped_blocked, *second.skipped_blocked))),
+        skipped_purged=(*first.skipped_purged, *second.skipped_purged),
+        failed=tuple(dict.fromkeys((*first.failed, *second.failed))),
+        retained=(*first.retained, *second.retained),
+        key_withheld=second.key_withheld,
+        failure_reasons=(*first.failure_reasons, *second.failure_reasons),
+    )
+
+
 def _still_waiting(session: OnboardingSession, cutoff: datetime) -> bool:
     """`True` si venció por trabado hace menos de lo que se espera para purgar."""
     try:
@@ -696,7 +918,9 @@ def _warn_unnotified(session_ids: list[str]) -> None:
 __all__ = [
     "BIOMETRIC_SLOTS",
     "CLAIMS_SCOPE",
+    "CLOSING_ORPHAN_AFTER",
     "INCOMPLETE_STATES",
+    "OFFBOARDING_MIN_AGE",
     "OFFBOARDING_SCOPE",
     "PURGE_LOCK_RESOURCE",
     "RESTRICTED_CODE",

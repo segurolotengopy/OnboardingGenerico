@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
+from offboarding_support import suspend
 
 from onboarding_generico.application import (
     AssignCaseCommand,
@@ -225,6 +226,8 @@ def test_an_erasure_request_does_not_wait(
     session_id = _add(container, tenant, SessionState.PENDING_REVIEW)
     expired = CREATED + 31 * DAY
     _sweep(container, tenant, monkeypatch, expired)
+    if request_kind == "offboarding":
+        suspend(container, tenant)
     options: dict[str, Any] = (
         {"shred_tenant_key": True}
         if request_kind == "offboarding"

@@ -34,6 +34,8 @@ make tf-fmt           # si tocó infraestructura
 
 No entregue código que no haya ejecutado.
 
+**Registro de vencimientos.** Todo servicio, cliente, credencial, certificado, saldo o excepción nuevos agrega o actualiza su fila en `~/SeguridadGeneral/05-vencimientos/registro.yml` (se envía a la sesión de Seguridad General, dueña del registro; solo nombres, nunca valores de secretos). Sin esa fila no hay «listo» ni pase a producción.
+
 ## Idioma
 
 Identificadores, nombres de archivo, ramas y mensajes de commit en **inglés**. Comentarios, docstrings y documentación en **español latinoamericano sin voseo**.
@@ -47,3 +49,5 @@ La sesión principal orquesta y no codifica tareas extensas por sí misma. El mo
 3. Al delegar, pasar rutas, el plan y el criterio de terminado; no pegar contenido extenso. Cada subagente vuelve a cargar este archivo y lee lo demás por ruta.
 4. No usar el modo rápido (*fast mode*) salvo pedido explícito: cuesta el doble por token.
 5. **Este archivo es estable.** No registrar aquí avances, estado, fechas de sesión ni pendientes (van en `CHANGELOG.md` y en los PR). Un `CLAUDE.md` que no cambia entre sesiones permite reutilizar la caché de contexto en la sesión principal y en cada subagente; cada edición la invalida.
+6. **Ningún texto le pasa comandos ni pasos al titular.** Los agentes, las guías y los informes entregan los pasos a la sesión principal, que los ejecuta. Al titular se le pide solo una decisión o una autorización, con un botón (`AskUserQuestion`) que diga qué pasa, qué cuesta y cómo se deshace.
+7. **Lo irrecuperable vive en la carpeta principal.** Respaldos, archivos de conexión y estado o planes de Terraform se escriben en la carpeta principal del proyecto (`dirname "$(git rev-parse --path-format=absolute --git-common-dir)"`), nunca solo en un worktree: un worktree se puede borrar y lo que git ignora se pierde sin aviso.

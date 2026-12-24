@@ -821,7 +821,10 @@ class DynamoDbIdempotencyStore(IdempotencyStore):
         return True
 
     def result_for(self, tenant_id: TenantId, scope: str, key: str) -> Mapping[str, Any] | None:
-        response = self._table().get_item(Key={"PK": _pk(tenant_id), "SK": f"IDEM#{scope}#{key}"})
+        # Lectura consistente: la API decide con la constancia de baja recién escrita.
+        response = self._table().get_item(
+            Key={"PK": _pk(tenant_id), "SK": f"IDEM#{scope}#{key}"}, ConsistentRead=True
+        )
         item = response.get("Item")
         return dict(item.get("result", {})) if item and "result" in item else None
 

@@ -26,7 +26,7 @@ import threading
 import time
 import traceback
 from collections.abc import Callable
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -50,6 +50,7 @@ from onboarding_generico.application import (  # noqa: E402
     SubmitSelfie,
     SubmitSelfieCommand,
 )
+from onboarding_generico.application.tenant_state import OFFBOARDING_SCOPE  # noqa: E402
 from onboarding_generico.composer.compiler import (  # noqa: E402
     ExecutionTier,
     FlowCompiler,
@@ -811,11 +812,21 @@ def _purge() -> None:
     )
 
     encrypted = container.cipher.encrypt_item(tenant, {"id_number": "D23145890"})
-    result = PurgeTenantData(container).execute(
-        PurgeCommand(tenant_id=tenant.value, principal=PRINCIPAL, shred_tenant_key=True)
-    )
+    # La baja exige suspender; la clave no se destruye en el acto del primer pedido (ADR-0024).
+    config = dict(container.config.get_tenant_config(tenant))
+    container.config.register_tenant(tenant, {**config, "active": False, "suspension_id": "r1"})
+    offboarding = PurgeCommand(tenant_id=tenant.value, principal=PRINCIPAL, shred_tenant_key=True)
+    result = PurgeTenantData(container).execute(offboarding)
     assert session_id in result.sessions_purged
-    assert result.key_shredded is True
+    assert result.key_shredded is False
+    requested = datetime.now(UTC) - timedelta(hours=3)
+    container.idempotency.record_result(
+        tenant,
+        OFFBOARDING_SCOPE,
+        tenant.value,
+        {"status": "pending", "suspension_id": "r1", "requested_at": requested.isoformat()},
+    )
+    assert PurgeTenantData(container).execute(offboarding).key_shredded is True
     marker = container.sessions.find(tenant, SessionId(session_id))
     assert marker is not None and marker.state is SessionState.PURGED
 

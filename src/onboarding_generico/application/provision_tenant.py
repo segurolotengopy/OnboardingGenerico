@@ -1,4 +1,4 @@
-"""Casos de uso: alta de un inquilino y publicación de un flujo global.
+"""Casos de uso: alta y suspensión de un inquilino y publicación de un flujo global.
 
 Planificar lee una foto, calcula los cambios, simula la foto resultante y compara la resolución
 de todos los inquilinos (ADR-0020). No escribe. Aplicar exige confirmar la huella del plan y la
@@ -211,7 +211,7 @@ class PlanTenantOnboarding:
         changes: list[ProvisioningChange] = []
 
         _check_clients(command, tenant_id, snapshot, blockers)
-        config = _plan_config(command, record, changes, blockers, notes)
+        config = _plan_config(command, record, snapshot.revision, changes, blockers, notes)
         _check_retention_period(config)
         if not record.registered:
             changes.append(TenantRegistration(tenant_id))
@@ -250,6 +250,53 @@ class PlanTenantOnboarding:
                 "la especificación pertenece a otro inquilino", field="metadata.tenant"
             )
         return _plan_publication(document, snapshot, changes, blockers, notes)
+
+
+class PlanTenantSuspension:
+    """Planifica la suspensión de un inquilino. No escribe.
+
+    `suspension_id` identifica esta suspensión con la revisión leída, sin marca de hora: el
+    plan se recalcula al aplicar y su huella debe ser la misma. Una baja pedida durante una
+    suspensión anterior queda anulada (ADR-0024).
+    """
+
+    __slots__ = ("_repository",)
+
+    def __init__(self, repository: ProvisioningRepository) -> None:
+        self._repository = repository
+
+    def execute(
+        self,
+        tenant_id: str,
+        *,
+        requester_client: str,
+        reviewer_client: str,
+        allow_dual_role: bool = False,
+    ) -> ProvisioningPlan:
+        command = OnboardingCommand(
+            tenant_id=TenantId(tenant_id).value,
+            requester_client=requester_client,
+            reviewer_client=reviewer_client,
+            allow_dual_role=allow_dual_role,
+        )
+        snapshot = self._repository.snapshot()
+        record = snapshot.tenants.get(command.tenant_id)
+        blockers: list[str] = []
+        notes: list[str] = []
+        changes: list[ProvisioningChange] = []
+        _check_clients(command, command.tenant_id, snapshot, blockers)
+        stored = record.config if record is not None else None
+        if stored is None:
+            blockers.append("el inquilino no existe: no hay nada que suspender")
+        elif stored.get("active", True) is False and stored.get("suspension_id"):
+            # Renovarlo anularía una baja ya pedida.
+            notes.append("el inquilino ya está suspendido")
+        else:
+            config = {**stored, "active": False, "suspension_id": _suspension_id(snapshot.revision)}
+            changes.append(TenantConfigChange(command.tenant_id, stored, config))
+        impacts = compare(snapshot, _project(snapshot, changes))
+        blockers.extend(_blocking_reasons(impacts))
+        return _plan(snapshot, changes, impacts, blockers, notes, {})
 
 
 class PlanGlobalPublication:
@@ -433,9 +480,14 @@ def _check_clients(
         blockers.append("solicitante y revisor son el mismo cliente (exige --allow-dual-role)")
 
 
+def _suspension_id(revision: int) -> str:
+    return f"r{revision}"
+
+
 def _plan_config(
     command: OnboardingCommand,
     record: TenantRecord,
+    revision: int,
     changes: list[ProvisioningChange],
     blockers: list[str],
     notes: list[str],
@@ -444,14 +496,22 @@ def _plan_config(
     was_active = stored is None or stored.get("active", True) is True
     config = merge_tenant_config(stored or {}, command.config)
     config["active"] = was_active or command.reactivate
-    if not config["active"]:
+    if config["active"]:
+        config.pop("suspension_id", None)
+    else:
+        # Un alta sobre un suspendido renueva la suspensión y anula una baja ya pedida.
+        if "suspension_id" in config:
+            config["suspension_id"] = _suspension_id(revision)
         notes.append("el inquilino sigue suspendido (reactivarlo exige --reactivate)")
     if stored is None:
         changes.append(TenantConfigChange(record.tenant_id, None, config))
         return config
     if config != dict(stored):
         differing = sorted(
-            name for name in set(config) | set(stored) if config.get(name) != stored.get(name)
+            name
+            for name in set(config) | set(stored)
+            # La suspensión la administra el alta: no exige --overwrite.
+            if name != "suspension_id" and config.get(name) != stored.get(name)
         )
         if command.reactivate and not was_active:
             differing = [name for name in differing if name != "active"]
@@ -856,6 +916,7 @@ __all__ = [
     "OnboardingCommand",
     "PlanGlobalPublication",
     "PlanTenantOnboarding",
+    "PlanTenantSuspension",
     "ProviderRequest",
     "ProvisioningPlan",
     "parse_providers",

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Alta de un inquilino y publicación de especificaciones globales (ADR-0020).
+"""Alta y suspensión de un inquilino y publicación de especificaciones globales (ADR-0020).
 
 Simula por defecto: muestra los cambios, su efecto en todos los inquilinos y una huella.
 Escribe solo con `--apply --plan <huella>`, que recalcula y rechaza si algo cambió.
@@ -8,6 +8,11 @@ Uso:
     python scripts/provision.py onboard --request alta.json [--spec flujo.json] \\
         --requester-client <id> --reviewer-client <id> [--apply --plan <huella> --actor <quién>]
     python scripts/provision.py publish-global --spec flujo.json [--apply ...]
+    python scripts/provision.py suspend --tenant-id T \\
+        --requester-client <id> --reviewer-client <id> [--apply ...]
+
+Suspender cierra la API al inquilino y es requisito de su baja (ADR-0024); se revierte con
+`onboard --reactivate`.
 
 Retención legal en `config` (plazos sin verificar con asesoría legal): rige el mayor entre el
 del país y `retention.kyc_file_retention_days`; `retention.regulated_entity: false` solo con
@@ -47,6 +52,7 @@ from onboarding_generico.application.provision_tenant import (
     OnboardingCommand,
     PlanGlobalPublication,
     PlanTenantOnboarding,
+    PlanTenantSuspension,
     ProvisioningPlan,
     parse_providers,
 )
@@ -126,6 +132,11 @@ def _parser() -> argparse.ArgumentParser:
         "publish-global", parents=[common], help="Publica una especificación GLOBAL."
     )
     publish.add_argument("--spec", required=True, type=Path)
+    suspend = commands.add_parser("suspend", parents=[common], help="Suspende un inquilino.")
+    suspend.add_argument("--tenant-id", required=True)
+    suspend.add_argument("--requester-client", required=True)
+    suspend.add_argument("--reviewer-client", required=True)
+    suspend.add_argument("--allow-dual-role", action="store_true")
     commands.add_parser("verify-chain", help="Verifica el registro de cambios completo. Solo lee.")
     return parser
 
@@ -147,6 +158,13 @@ def _load(path: Path) -> Mapping[str, Any]:
 def _plan(args: argparse.Namespace, repository: ProvisioningRepository) -> ProvisioningPlan:
     if args.command == "publish-global":
         return PlanGlobalPublication(repository).execute(_load(args.spec))
+    if args.command == "suspend":
+        return PlanTenantSuspension(repository).execute(
+            args.tenant_id,
+            requester_client=args.requester_client,
+            reviewer_client=args.reviewer_client,
+            allow_dual_role=args.allow_dual_role,
+        )
     request = _load(args.request)
     if set(request) - {"tenant_id", "config", "providers"}:
         raise ValidationError("el documento de alta tiene campos desconocidos", field="request")

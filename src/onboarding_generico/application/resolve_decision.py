@@ -39,6 +39,7 @@ from ..errors import DomainError
 from ..observability import correlation_scope, get_logger
 from ..ports.events_bus import IntegrationEvent
 from .pending_audit import PendingAudit
+from .tenant_state import assert_tenant_operational
 
 if TYPE_CHECKING:  # pragma: no cover
     from ..container import Container
@@ -103,6 +104,7 @@ class ResolveDecision:
             session_id=session_id.value,
         ):
             self._c.authorization.assert_authorized(command.principal, tenant_id, "session:decide")
+            assert_tenant_operational(self._c, tenant_id)
             session = self._c.sessions.get(tenant_id, session_id)
             self._assert_single_decision(session)
             self._assert_not_in_review(session)

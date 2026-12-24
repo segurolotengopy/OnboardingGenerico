@@ -242,6 +242,14 @@ class AuthorizationError(OnboardingError):
     http_status = 403
 
 
+class TenantSuspendedError(OnboardingError):
+    """El comercio está suspendido o dado de baja: no admite operaciones de trámite."""
+
+    code = "OG_TENANT_SUSPENDED"
+    retryable = False
+    http_status = 403
+
+
 class AuditChainError(DomainError):
     """La cadena de hash del log de auditoría no es consistente."""
 
@@ -345,5 +353,6 @@ __all__ = [
     "SpecValidationError",
     "SubjectNotFoundError",
     "TenantIsolationError",
+    "TenantSuspendedError",
     "ValidationError",
 ]

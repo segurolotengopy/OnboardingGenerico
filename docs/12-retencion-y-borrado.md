@@ -261,8 +261,9 @@ El plazo vence en `max(creación de la sesión, fin de la relación) + plazo` (u
 - Lo que queda bajo retención se informa en `retained` (`session_id`, `code: OG_RETENTION_ACTIVE`, `purgeable_from`, que es `null` sin fin registrado). No es un fallo: el lote no lo reintenta. **Nadie puede forzar el borrado total.**
 - Lo que no se pudo evaluar va a `failed`, con `code: OG_RETENTION_UNEVALUATED` en `failure_reasons`.
 - Un expediente `BLOCKED` no admite otra decisión ni nuevos artefactos.
-- La baja no destruye la clave del inquilino mientras quede un expediente `DECIDED`, `RETAINED` o `BLOCKED`, y lo informa con `key_withheld`. Deja además una constancia sin datos personales (ámbito `offboarding` del almacén de idempotencia: motivo, fecha del pedido y fecha estimada, si la hay) que es **solo informativa**: nada actúa sobre ella.
-- **El barrido periódico nunca destruye claves.** Paso manual: quien opera **repite la baja** cuando vence el último plazo; esa repetición purga lo vencido y destruye la clave.
+- La baja **exige un comercio suspendido** (`provision.py suspend`): pedirla sobre uno activo, o combinada con `session_id`, se rechaza sin escribir nada ([ADR-0024](adr/0024-destruccion-automatica-de-la-clave-del-comercio.md)).
+- La clave no se destruye mientras quede un expediente `DECIDED`, `RETAINED` o `BLOCKED`, y el pedido lo informa con `key_withheld`. El pedido deja una constancia `pending` sin datos personales (ámbito `offboarding` del almacén de idempotencia).
+- **El cierre es automático**: el barrido, o el pedido repetido, destruye la clave solo si la constancia es de la suspensión vigente, el comercio sigue suspendido, el pedido tiene al menos 2 horas y no queda nada sin purgar ni expedientes decididos, retenidos o bloqueados. El primer pedido nunca la destruye en el acto. Reactivar el comercio anula el pedido. **No hay ventana de arrepentimiento.**
 
 **Purga a medias.** Antes de borrar, la purga reserva el expediente (`purge_claimed`). Si el borrado falla, el barrido siguiente lo retoma y lo completa sin volver a evaluar la retención, porque la reserva solo se gana cuando la purga estaba permitida. Si vuelve a fallar, queda en `failed` y los demás expedientes siguen. Un vencido por trabado cuya fecha de vencimiento no se entiende queda en `failed` con `code: OG_STALLED_AT_INVALID`.
 
@@ -272,7 +273,7 @@ El plazo vence en `max(creación de la sesión, fin de la relación) + plazo` (u
 
 Pendiente y límites conocidos:
 
-- Automatizar el cierre de la baja queda para un PR posterior, con estas condiciones: solo con el comercio inactivo, y un alta nueva del comercio debe anular la baja pendiente.
+- El comercio suspendido tiene que seguir en `OG_TENANT_IDS` para que el barrido complete su baja. En Google, con el barrido apagado, la baja se completa repitiendo el pedido.
 - **Producción no vence los documentos por edad.** El ciclo de vida del almacén cuenta desde la carga, no desde el fin de la relación, así que en `prd` los depósitos de documentos ya no tienen esa regla en ninguna de las dos nubes: el plazo lo aplica solo la purga. La biometría no cambia (1095 días), y siguen las reglas de versiones no actuales, cargas incompletas, marcas vacías y transiciones.
 - Los ciclos de vida de documentos de `dev` (30 días) y `stg` (180) solo valen **sin datos reales**.
 - El barrido y la baja leen todos los expedientes retenidos y bloqueados del inquilino: el puerto no tiene cursor.

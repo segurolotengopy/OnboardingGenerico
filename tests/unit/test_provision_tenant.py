@@ -21,6 +21,7 @@ from onboarding_generico.application.provision_tenant import (
     OnboardingCommand,
     PlanGlobalPublication,
     PlanTenantOnboarding,
+    PlanTenantSuspension,
     ProviderRequest,
     ProvisioningPlan,
     parse_providers,
@@ -551,3 +552,52 @@ def test_the_merchant_api_cannot_write_the_tenant_configuration() -> None:
         text = source.read_text(encoding="utf-8")
         assert not [name for name in writers if name in text], source.name
     assert not {name for name in dir(ConfigProvider) if name.startswith(("put", "set", "register"))}
+
+
+def _suspend(state: ProvisioningSnapshot, repository: _Stub | None = None) -> ProvisioningPlan:
+    return PlanTenantSuspension(repository or _Stub(state)).execute(
+        "acme", requester_client="req", reviewer_client="rev"
+    )
+
+
+def _config_after(plan: ProvisioningPlan) -> Any:
+    (change,) = [c for c in plan.changes if isinstance(c, TenantConfigChange)]
+    return change.after
+
+
+def test_suspending_has_a_stable_hash_between_simulation_and_apply() -> None:
+    repository = _Stub(replace(_state(tenant_record("acme")), revision=7))
+
+    simulated = _suspend(repository.state, repository)
+    recomputed = _suspend(repository.state, repository)
+
+    assert simulated.plan_hash == recomputed.plan_hash and simulated.accepted
+    config = _config_after(simulated)
+    assert config["active"] is False and config["suspension_id"] == "r7"
+    ApplyProvisioningPlan(repository).execute(
+        recomputed, confirmed_hash=simulated.plan_hash, actor="operador"
+    )
+    assert len(repository.applied) == 1
+
+
+def test_suspending_twice_keeps_the_suspension_and_an_unknown_tenant_is_blocked() -> None:
+    record = tenant_record("acme")
+    config = {**(record.config or {}), "active": False, "suspension_id": "r3"}
+
+    again = _suspend(_state(replace(record, config=config)))
+
+    assert again.accepted and not again.changes
+    assert not _suspend(_state()).accepted
+
+
+def test_onboarding_a_suspended_tenant_renews_the_suspension_and_reactivating_drops_it() -> None:
+    record = tenant_record("acme")
+    config = {**(record.config or {}), "active": False, "suspension_id": "r3"}
+    state = replace(_state(replace(record, config=config)), revision=9)
+
+    kept = _plan(state, providers=(), spec_document=None)
+    woken = _plan(state, providers=(), spec_document=None, reactivate=True)
+
+    assert kept.accepted and _config_after(kept)["suspension_id"] == "r9"
+    assert woken.accepted and "suspension_id" not in _config_after(woken)
+    assert _config_after(woken)["active"] is True

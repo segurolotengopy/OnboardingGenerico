@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
+from offboarding_support import reactivate, requested_long_ago, suspend
 from test_flow_variants import PRINCIPAL, _Client
 
 from onboarding_generico.application import (
@@ -64,6 +65,8 @@ def test_an_undecided_session_is_cancelled_and_purged(
     photo = client.session().document_image
     assert photo is not None
     _force(client, state)
+    if by_tenant:
+        suspend(client.c, client.tenant)
 
     result = PurgeTenantData(client.c).execute(
         PurgeCommand(
@@ -610,6 +613,9 @@ def test_skipped_files_never_hide_an_expired_one(
 
 
 def _offboard(client: _Client, **options: Any) -> Any:
+    """Baja de un comercio suspendido cuyo pedido ya tiene la antigüedad mínima."""
+    suspend(client.c, client.tenant)
+    requested_long_ago(client.c, client.tenant)
     return _purge(client, sweep=True, shred_tenant_key=True, **options)
 
 
@@ -816,14 +822,16 @@ def test_a_withheld_key_without_an_end_date_has_no_estimate(approved: _Client) -
     assert _offboarding_record(approved)["purgeable_from"] is None
 
 
+@pytest.mark.parametrize("status", ["pending", "closing"])
 @pytest.mark.parametrize("scenario", ["no_sessions", "pending_expired", "active", "exempt"])
-def test_the_periodic_sweep_never_destroys_a_key(
-    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, scenario: str
+def test_the_sweep_never_destroys_the_key_of_an_active_tenant(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, scenario: str, status: str
 ) -> None:
     if scenario == "no_sessions":
         container: Container = request.getfixturevalue("container")
         tenant: TenantId = request.getfixturevalue("tenant")
         container.authorization.grant(PRINCIPAL, tenant, "*")  # type: ignore[attr-defined]
+        container.config.register_tenant(tenant)  # type: ignore[attr-defined]
     else:
         approved: _Client = request.getfixturevalue("approved")
         container, tenant = approved.c, approved.tenant
@@ -833,15 +841,25 @@ def test_the_periodic_sweep_never_destroys_a_key(
             _configure(approved, jurisdiction="MX", retention={"regulated_entity": False})
         if scenario == "pending_expired":
             assert _offboard(approved).key_withheld is True
+            reactivate(container, tenant)
         _clock(monkeypatch, created.replace(year=created.year + 10))
-    if scenario != "active":
-        # Una baja pendiente de hace mucho: el barrido no debe actuar sobre ella.
-        container.idempotency.record_result(
-            tenant,
-            OFFBOARDING_SCOPE,
-            tenant.value,
-            {"status": "pending", "requested_at": datetime.now(UTC).isoformat()},
-        )
+    # El peor resto posible: activo, con la suspensión anotada y una baja de hace mucho.
+    config = dict(container.config.get_tenant_config(tenant))
+    container.config.register_tenant(  # type: ignore[attr-defined]
+        tenant, {**config, "active": True, "suspension_id": "r1"}
+    )
+    long_ago = (datetime.now(UTC) - timedelta(days=30)).isoformat()
+    container.idempotency.record_result(
+        tenant,
+        OFFBOARDING_SCOPE,
+        tenant.value,
+        {
+            "status": status,
+            "suspension_id": "r1",
+            "requested_at": long_ago,
+            "closing_at": long_ago,
+        },
+    )
     failure = AssertionError("el barrido no destruye claves")
     object.__setattr__(
         container, "keys", _Cut(container.keys, "shred_tenant_key", 1, failure, False)

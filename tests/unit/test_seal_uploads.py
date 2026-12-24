@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from offboarding_support import requested_long_ago, suspend
 from test_aws_storage_delete_prefix import BIO, DOCS, KMS_ARN, _FakeS3
 from test_flow_variants import PRINCIPAL, _Client
 
@@ -38,6 +39,10 @@ def client(container: Container, tenant: TenantId, flow_spec_document: dict[str,
 
 
 def _purge(client: _Client, *, offboarding: bool = False) -> Any:
+    if offboarding:
+        # La baja exige suspensión; el pedido ya tiene antigüedad para que pudiera cerrarse.
+        suspend(client.c, client.tenant)
+        requested_long_ago(client.c, client.tenant)
     return PurgeTenantData(client.c).execute(
         PurgeCommand(
             tenant_id=client.tenant.value,

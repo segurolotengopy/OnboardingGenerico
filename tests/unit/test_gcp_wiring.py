@@ -56,7 +56,7 @@ from onboarding_generico.domain.value_objects import (  # noqa: E402
     TenantId,
     utc_now,
 )
-from onboarding_generico.errors import MissingDependencyError  # noqa: E402
+from onboarding_generico.errors import DomainError, MissingDependencyError  # noqa: E402
 from onboarding_generico.handlers.gcp import entrypoints as gcp  # noqa: E402
 from onboarding_generico.handlers.gcp import jobs  # noqa: E402
 
@@ -478,6 +478,16 @@ def test_a_document_only_onboarding_from_start_to_purge(
     persisted = repr(cloud.db.docs)
     assert "ERIKSSON" not in persisted and "D23145890" not in persisted
     assert "tenants/acme/keys/0000000001" in cloud.db.docs
+
+    # La baja exige un comercio suspendido.
+    with pytest.raises(DomainError):
+        gcp.purge_job({"tenant_id": "acme", "shred_tenant_key": True})
+    stored = dict(container.config.get_tenant_config(ACME))
+    cloud.platform.read_only = False  # lo escribe quien opera el alta, no la purga
+    tenant_config.FirestoreConfigProvider(container.settings).put_tenant_config(
+        ACME, {**stored, "active": False, "suspension_id": "r1"}
+    )
+    cloud.platform.read_only = True
 
     # Con el plazo vigente, la baja conserva el expediente decidido y la clave del inquilino.
     withheld = gcp.purge_job({"tenant_id": "acme", "shred_tenant_key": True})
