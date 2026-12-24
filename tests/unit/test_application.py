@@ -9,6 +9,7 @@ from datetime import timedelta
 from typing import Any
 
 import pytest
+from offboarding_support import requested_long_ago, suspend
 
 from onboarding_generico.application import (
     AssignCaseCommand,
@@ -1257,6 +1258,8 @@ def test_a_session_changed_during_the_sweep_is_reported_and_the_rest_continue(
         def __getattr__(self, name: str) -> Any:
             return getattr(real, name)
 
+    suspend(container, tenant)
+    requested_long_ago(container, tenant)
     hook = _ChangesFirst()
     object.__setattr__(container, "sessions", hook)
     try:
@@ -1323,6 +1326,8 @@ def test_purge_with_shredding_destroys_the_tenant_key(
     from onboarding_generico.errors import KeyDestroyedError
 
     encrypted = container.cipher.encrypt_item(tenant, {"id_number": "D23145890"})
+    suspend(container, tenant)
+    requested_long_ago(container, tenant)
     result = PurgeTenantData(container).execute(
         PurgeCommand(tenant_id=tenant.value, principal=TEST_PRINCIPAL, shred_tenant_key=True)
     )
