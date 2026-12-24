@@ -106,13 +106,21 @@ locals {
       "sessions"        = aws_api_gateway_resource.root["sessions"].id
       "reviews:next"    = aws_api_gateway_resource.root["reviews:next"].id
       "reviews:resolve" = aws_api_gateway_resource.root["reviews:resolve"].id
+
+      "subjects:relationship-ended" = aws_api_gateway_resource.root["subjects:relationship-ended"].id
     },
     { for k, v in aws_api_gateway_resource.session_action : k => v.id },
   )
 }
 
 resource "aws_api_gateway_resource" "root" {
-  for_each = toset(["sessions", "reviews:next", "reviews:resolve", "healthz"])
+  for_each = toset([
+    "sessions",
+    "reviews:next",
+    "reviews:resolve",
+    "subjects:relationship-ended",
+    "healthz",
+  ])
 
   rest_api_id = aws_api_gateway_rest_api.this.id
   parent_id   = aws_api_gateway_rest_api.this.root_resource_id

@@ -24,6 +24,7 @@ módulo se pueda importar sin el extra `gcp` instalado.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
@@ -36,6 +37,10 @@ from ...application.handle_manual_review import (
     ResolveCaseCommand,
 )
 from ...application.purge_tenant_data import PurgeCommand, PurgeTenantData
+from ...application.record_relationship_end import (
+    RecordRelationshipEnd,
+    RecordRelationshipEndCommand,
+)
 from ...application.request_upload import RequestUploadCommand, RequestUploadTarget
 from ...application.resolve_decision import ResolveDecision, ResolveDecisionCommand
 from ...application.start_liveness import StartLiveness, StartLivenessCommand
@@ -57,6 +62,12 @@ if TYPE_CHECKING:  # pragma: no cover
     from fastapi import Request
 
 _logger = get_logger("handlers.gcp")
+
+#: Ruta del aviso de fin de relación; se compara por igualdad.
+_RELATIONSHIP_ENDED_PATH = "/v1/subjects:relationship-ended"
+
+#: Tope del cuerpo del aviso, que solo tiene dos campos cortos.
+_MAX_NOTICE_BYTES = 4_096
 
 _container: Container | None = None
 #: Verificador de tokens; se reutiliza para conservar las claves públicas en memoria.
@@ -319,6 +330,21 @@ def create_app() -> Any:
         )
         return result.as_dict()
 
+    @app.post(_RELATIONSHIP_ENDED_PATH)
+    async def record_relationship_end(request: Request) -> dict[str, Any]:
+        # Sin el modelo de FastAPI: su error 422 repite el cuerpo recibido.
+        notice = _notice_body(await request.body())
+        result = RecordRelationshipEnd(container).execute(
+            RecordRelationshipEndCommand(
+                tenant_id=request.state.tenant_id,
+                subject_ref=notice["subject_ref"],
+                ended_at=notice["ended_at"],
+                principal=request.state.principal,
+                correlation_id=request.state.correlation_id,
+            )
+        )
+        return result.as_dict()
+
     return app
 
 
@@ -333,7 +359,29 @@ def _required(payload: Mapping[str, Any], name: str) -> Any:
     return payload[name]
 
 
+def _notice_body(raw: bytes) -> dict[str, Any]:
+    """Cuerpo del aviso de fin de relación: un objeto JSON acotado con sus dos campos.
+
+    Los errores nombran el campo, nunca su contenido.
+    """
+    if raw is None or len(raw) > _MAX_NOTICE_BYTES:
+        raise ValidationError("cuerpo ausente o demasiado grande", field="body")
+    try:
+        parsed = json.loads(raw)
+    except (ValueError, RecursionError):
+        raise ValidationError("el cuerpo debe ser un objeto JSON", field="body") from None
+    if not isinstance(parsed, dict):
+        raise ValidationError("el cuerpo debe ser un objeto JSON", field="body")
+    for name in ("subject_ref", "ended_at"):
+        if name not in parsed:
+            raise ValidationError(f"falta el campo '{name}'", field=name)
+    return parsed
+
+
 def _action_for(method: str, path: str) -> str:
+    # Por igualdad y antes de las reglas por fragmento: ninguna otra ruta obtiene esta acción.
+    if method == "POST" and path == _RELATIONSHIP_ENDED_PATH:
+        return "subjects:lifecycle"
     if path.endswith("/sessions") and method == "POST":
         return "session:create"
     if any(part in path for part in ("/artifacts", "/selfie", "/liveness", "/uploads")):

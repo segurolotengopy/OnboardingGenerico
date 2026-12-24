@@ -488,15 +488,15 @@ def test_a_document_only_onboarding_from_start_to_purge(
     assert not container.keys.is_shredded(ACME)
 
     # Vencido el plazo desde el fin de la relación, repetir la baja destruye la clave.
-    current = container.sessions.get(ACME, SessionId(session_id))
-    container.sessions.save(
-        replace(
-            current,
-            attributes={**current.attributes, "relationship_ended_at": utc_now().isoformat()},
-            version=current.version + 1,
-        ),
-        expected_version=current.version,
+    subject = container.sessions.get(ACME, SessionId(session_id)).subject.value
+    status, noticed = _post(
+        app,
+        "/v1/subjects:relationship-ended",
+        {"subject_ref": subject, "ended_at": utc_now().isoformat()},
+        REQUESTER,
     )
+    assert status == 200, noticed
+    assert noticed == {"updated": [session_id], "unchanged": [], "undecided": []}
     later = utc_now() + timedelta(days=4_000)
     monkeypatch.setattr(purge_tenant_data, "utc_now", lambda: later)
     assert gcp.purge_job({"tenant_id": "acme", "shred_tenant_key": True})["key_shredded"]

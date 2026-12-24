@@ -18,6 +18,7 @@ from onboarding_generico.application.handle_manual_review import (
     ResolveCaseResult,
     ReviewCaseView,
 )
+from onboarding_generico.application.record_relationship_end import RecordRelationshipEndResult
 from onboarding_generico.application.resolve_decision import ResolveDecisionResult
 from onboarding_generico.application.start_liveness import StartLivenessResult
 from onboarding_generico.application.start_session import StartSessionResult, UploadTarget
@@ -144,6 +145,7 @@ def test_paths_match_the_handlers(spec: dict[str, Any]) -> None:
         ("/sessions/{sessionId}/decision", "POST"),
         ("/reviews:next", "POST"),
         ("/reviews:resolve", "POST"),
+        ("/subjects:relationship-ended", "POST"),
         ("/healthz", "GET"),
     }
 
@@ -280,6 +282,18 @@ def test_review_routes_match_the_handler(spec: dict[str, Any]) -> None:
     assert "ReviewNextRequest" not in spec["components"]["schemas"]
     assert "requestBody" not in spec["paths"]["/reviews:next"]["post"]
     assert "204" in spec["paths"]["/reviews:next"]["post"]["responses"]
+
+
+def test_relationship_end_matches_the_request_and_response(spec: dict[str, Any]) -> None:
+    operation = spec["paths"]["/subjects:relationship-ended"]["post"]
+    assert {"200", "400", "401", "403", "404", "409"} == set(operation["responses"])
+    assert "parameters" in operation
+    assert all("subject" not in str(parameter) for parameter in operation["parameters"])
+    request = _schema(spec, "RelationshipEndedRequest")
+    assert set(request["required"]) == set(request["properties"]) == {"subject_ref", "ended_at"}
+    result = RecordRelationshipEndResult(updated=(), unchanged=(), undecided=())
+    schema = _schema(spec, "RelationshipEndedResult")
+    assert set(schema["required"]) == set(schema["properties"]) == set(result.as_dict())
 
 
 def test_identity_is_not_taken_from_the_request_body(spec: dict[str, Any]) -> None:
