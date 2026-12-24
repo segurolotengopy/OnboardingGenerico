@@ -16,8 +16,6 @@ dentro de la petición: por el estado del orquestador solo viaja el `ObjectRef`.
 
 from __future__ import annotations
 
-import base64
-import importlib
 import math
 import re
 from collections.abc import Mapping, Sequence
@@ -27,18 +25,24 @@ from ...config import Settings
 from ...domain.value_objects import Confidence, ObjectRef, TenantId
 from ...errors import (
     ConfigurationError,
-    MissingDependencyError,
     ProviderContractViolationError,
     ProviderError,
     ProviderThrottledError,
     ProviderUnavailableError,
-    TenantIsolationError,
     ValidationError,
 )
 from ...ports.llm import ExtractionResult, LlmPort, LlmUsage
 from ...ports.object_storage import ObjectStorage
 from ...ports.ocr import BoundingBox, OcrPort, OcrResult, TextBlock
-from ..document_fields import field_confidence, session_of, sniff_image_type
+from ..document_fields import field_confidence
+from ..document_model import (
+    TOOL_INSTRUCTION,
+    image_block,
+    image_type,
+    require_scope,
+    tool_claims,
+    tool_definition,
+)
 from ._client import documentai_client, require
 from .persistence import GcsObjectStorage
 
@@ -48,25 +52,8 @@ from .persistence import GcsObjectStorage
 #: se usa el menor. Consultadas el 23/12/2026.
 MAX_IMAGE_BYTES = 5_000_000
 
-#: Intentos para que una imagen mayor entre en el límite: lado mayor en píxeles y calidad JPEG.
-_REDUCTIONS = ((4096, 92), (3072, 90), (2560, 85), (2048, 80), (1600, 75))
-
-_TOOL_NAME = "emit_identity_claims"
-_TOOL_INSTRUCTION = (
-    f"Responda únicamente con una llamada a la herramienta {_TOOL_NAME}. Si no puede leer un "
-    "campo obligatorio, envíelo como texto vacío; si no puede leer uno opcional, omítalo. No "
-    "agregue campos."
-)
 #: Formas admitidas de `OG_VERTEX_LOCATION`.
 _LOCATION_RE = re.compile(r"us|eu|global|[a-z]+-[a-z]+[1-9][0-9]?")
-_JSON_TYPES: dict[str, type | tuple[type, ...]] = {
-    "string": str,
-    "boolean": bool,
-    "integer": int,
-    "number": (int, float),
-    "object": Mapping,
-    "array": list,
-}
 
 
 class DocumentAiOcr(OcrPort):
@@ -106,9 +93,9 @@ class DocumentAiOcr(OcrPort):
                 "no hay procesador de Document AI configurado",
                 variable="OG_DOCUMENTAI_PROCESSOR_ID",
             )
-        _require_scope(tenant_id, (ref,))
+        require_scope(tenant_id, (ref,))
         data = self._storage.get(tenant_id, ref)
-        mime_type = _image_type(data)
+        mime_type = image_type(data)
         name = (
             f"projects/{self._settings.gcp_project}/locations/{self._location}"
             f"/processors/{self._processor_id}"
@@ -181,12 +168,12 @@ class ClaudeOnVertexLlm(LlmPort):
         enable_prompt_cache: bool = False,
     ) -> ExtractionResult:
         self._require_configuration()
-        _require_scope(tenant_id, image_refs)
+        require_scope(tenant_id, image_refs)
         content: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
         for ref in image_refs:
             content.append(self._image_block(tenant_id, ref))
         # Va aparte del prompt, cuyo texto tras la primera línea es el del OCR.
-        content.append({"type": "text", "text": _TOOL_INSTRUCTION})
+        content.append({"type": "text", "text": TOOL_INSTRUCTION})
         if enable_prompt_cache:
             content[0]["cache_control"] = {"type": "ephemeral"}
 
@@ -199,13 +186,7 @@ class ClaudeOnVertexLlm(LlmPort):
                 model=self._model_id,
                 max_tokens=2048,
                 messages=[{"role": "user", "content": content}],
-                tools=[
-                    {
-                        "name": _TOOL_NAME,
-                        "description": "Emite los campos de identidad extraídos del documento.",
-                        "input_schema": dict(schema),
-                    }
-                ],
+                tools=[tool_definition(schema)],
                 # No se fuerza la herramienta: hay modelos que responden 400 si se fuerza.
                 # https://platform.claude.com/docs/en/agents-and-tools/tool-use/define-tools
                 # (consultada el 23/12/2026).
@@ -234,26 +215,14 @@ class ClaudeOnVertexLlm(LlmPort):
         )
 
     def _claims(self, response: Any, schema: Mapping[str, Any]) -> dict[str, Any]:
-        """Entrada de la única llamada a la herramienta, completa y conforme al esquema.
-
-        Cualquier otra cosa (texto libre, rechazo, respuesta cortada, otra herramienta, campos de
-        más, de menos o de otro tipo) es un incumplimiento del proveedor y no llega a decidirse.
-        """
         calls = [
-            block
+            (getattr(block, "name", ""), getattr(block, "input", None))
             for block in getattr(response, "content", None) or ()
             if getattr(block, "type", "") == "tool_use"
         ]
-        if (
-            len(calls) != 1
-            or getattr(calls[0], "name", "") != _TOOL_NAME
-            or getattr(response, "stop_reason", "") != "tool_use"
-            or not _conforms(getattr(calls[0], "input", None), schema)
-        ):
-            raise ProviderContractViolationError(
-                "el modelo no emitió la herramienta esperada", provider_id=self.PROVIDER_ID
-            )
-        return dict(calls[0].input)
+        return tool_claims(
+            calls, getattr(response, "stop_reason", ""), schema, provider_id=self.PROVIDER_ID
+        )
 
     def _require_configuration(self) -> None:
         if not self._model_id:
@@ -269,87 +238,7 @@ class ClaudeOnVertexLlm(LlmPort):
             )
 
     def _image_block(self, tenant_id: TenantId, ref: ObjectRef) -> dict[str, Any]:
-        data = self._storage.get(tenant_id, ref)
-        media_type = _image_type(data)
-        if len(data) > MAX_IMAGE_BYTES:
-            # Solo cambia la copia que se envía: el OCR y el retrato usan el objeto guardado.
-            data, media_type = _reduce(data), "image/jpeg"
-        encoded = base64.b64encode(data).decode("ascii")
-        return {
-            "type": "image",
-            "source": {"type": "base64", "media_type": media_type, "data": encoded},
-        }
-
-
-def _require_scope(tenant_id: TenantId, refs: Sequence[ObjectRef]) -> None:
-    """Todas las imágenes son del inquilino y de una sola sesión.
-
-    El puerto no recibe la sesión: aquí solo se impide mezclar sesiones en una llamada.
-    """
-    sessions: set[str] = set()
-    for ref in refs:
-        if not ref.key.startswith(f"tenants/{tenant_id.value}/"):
-            raise TenantIsolationError(
-                "la referencia apunta fuera del alcance del tenant", tenant_id=tenant_id.value
-            )
-        session = session_of(ref)
-        if session in ("", ".", ".."):
-            raise ValidationError("la imagen no pertenece a una sesión", field="image")
-        sessions.add(session)
-    if len(sessions) > 1:
-        raise ValidationError("las imágenes deben ser de la misma sesión", field="image")
-
-
-def _image_type(data: bytes) -> str:
-    """Tipo de la imagen según su contenido; la extensión y lo declarado no cuentan."""
-    media_type = sniff_image_type(data)
-    if not media_type.startswith("image/"):
-        raise ValidationError("la imagen del documento no es JPEG ni PNG", field="image")
-    return media_type
-
-
-def _conforms(data: Any, schema: Mapping[str, Any]) -> bool:
-    """Campos obligatorios presentes, ninguno de más, y tipo y catálogo de cada uno."""
-    if not isinstance(data, Mapping) or not set(schema.get("required", ())) <= set(data):
-        return False
-    properties = schema.get("properties", {})
-    for name, value in data.items():
-        rules = properties.get(name)
-        if rules is None or not isinstance(value, _JSON_TYPES.get(rules.get("type"), object)):
-            return False
-        if "enum" in rules and value not in rules["enum"]:
-            return False
-    return True
-
-
-def _reduce(data: bytes) -> bytes:
-    """Copia JPEG que cabe en `MAX_IMAGE_BYTES`, ya girada según la orientación EXIF."""
-    try:
-        cv2 = importlib.import_module("cv2")
-        numpy = importlib.import_module("numpy")
-    except ImportError as exc:
-        raise MissingDependencyError("opencv-python-headless", "aws-vision") from exc
-    try:
-        # `IMREAD_COLOR` aplica la orientación EXIF, que la copia ya no lleva.
-        image = cv2.imdecode(numpy.frombuffer(data, dtype=numpy.uint8), cv2.IMREAD_COLOR)
-        if image is None:
-            raise ValidationError("la imagen del documento no se puede leer", field="image")
-        height, width = image.shape[:2]
-        for side, quality in _REDUCTIONS:
-            scale = min(1.0, side / max(height, width))
-            resized = cv2.resize(
-                image,
-                (max(1, round(width * scale)), max(1, round(height * scale))),
-                interpolation=cv2.INTER_AREA,
-            )
-            done, buffer = cv2.imencode(".jpg", resized, [cv2.IMWRITE_JPEG_QUALITY, quality])
-            encoded: bytes = buffer.tobytes() if done else b""
-            if 0 < len(encoded) <= MAX_IMAGE_BYTES:
-                return encoded
-    except cv2.error:
-        # Sin encadenar la causa: su mensaje puede describir el contenido.
-        raise ValidationError("la imagen del documento no se puede leer", field="image") from None
-    raise ValidationError("la imagen del documento es demasiado grande", field="image")
+        return image_block(self._storage.get(tenant_id, ref), max_bytes=MAX_IMAGE_BYTES)
 
 
 def _service_error(exc: Exception, service: str, provider_id: str) -> ProviderError:

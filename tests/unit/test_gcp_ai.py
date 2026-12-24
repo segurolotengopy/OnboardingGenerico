@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 
+from onboarding_generico.adapters import document_model
 from onboarding_generico.adapters.gcp import ai
 from onboarding_generico.adapters.gcp.ai import ClaudeOnVertexLlm, DocumentAiOcr
 from onboarding_generico.adapters.providers.local_mrz import LocalMrzReader
@@ -548,7 +549,7 @@ class _FakeCv2:
 def _use_vision(monkeypatch: pytest.MonkeyPatch, cv2: Any) -> None:
     numpy = SimpleNamespace(uint8=None, frombuffer=lambda data, dtype: data)
     modules = {"cv2": cv2, "numpy": numpy}
-    monkeypatch.setattr(ai.importlib, "import_module", lambda name: modules[name])
+    monkeypatch.setattr(document_model.importlib, "import_module", lambda name: modules[name])
 
 
 @pytest.mark.parametrize("size", [6_000_000, 12_000_000])
@@ -587,7 +588,7 @@ def test_without_opencv_a_large_image_is_not_sent(monkeypatch: pytest.MonkeyPatc
     def _missing(name: str) -> Any:
         raise ImportError(name)
 
-    monkeypatch.setattr(ai.importlib, "import_module", _missing)
+    monkeypatch.setattr(document_model.importlib, "import_module", _missing)
     data = JPEG + bytes(6_000_000)
     fake = _FakeAnthropic(_tool(CLAIMS))
     with pytest.raises(MissingDependencyError):
