@@ -568,3 +568,87 @@ def test_the_oldest_overdue_wins_over_the_head(
     _age(container, tenant, newer)
 
     assert _sweep(container, max_sessions=1).sessions_expired == (older,)
+
+
+def _stall_many(
+    container: Container, tenant: TenantId, count: int, state: SessionState
+) -> list[str]:
+    """Trabadas de un estado, de la más antigua a la más nueva."""
+    return [
+        _stall(container, tenant, timedelta(days=60 - n), state=state) for n in range(count)
+    ]
+
+
+def test_one_stalled_state_does_not_use_the_whole_session_cap(
+    container: Container, tenant: TenantId
+) -> None:
+    failed = _stall_many(container, tenant, 6, SessionState.FAILED)
+    (processing,) = _stall_many(container, tenant, 1, SessionState.PROCESSING)
+
+    result = _sweep(container, max_sessions=4)
+
+    assert processing in result.sessions_expired
+    assert result.sessions_expired == (failed[0], processing, *failed[1:3])
+
+
+def test_every_stalled_state_gets_its_share_of_the_session_cap(
+    container: Container, tenant: TenantId
+) -> None:
+    states = sorted(expire_stale_sessions.STALLED_STATES)
+    ids = [_stall_many(container, tenant, 3, state) for state in states]
+
+    result = _sweep(container, max_sessions=4)
+
+    assert result.sessions_expired == tuple(batch[0] for batch in ids)
+
+
+def test_a_single_stalled_state_uses_the_whole_session_cap(
+    container: Container, tenant: TenantId
+) -> None:
+    failed = _stall_many(container, tenant, 6, SessionState.FAILED)
+
+    result = _sweep(container, max_sessions=5)
+
+    assert result.sessions_expired == tuple(failed[:5])
+    assert result.max_sessions_reached and not result.scan_limit_reached
+
+
+def test_the_second_round_stays_within_the_scan_limit(
+    container: Container, tenant: TenantId, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(expire_stale_sessions, "STALLED_SCAN_LIMIT", 8)
+    failed = _stall_many(container, tenant, 12, SessionState.FAILED)
+
+    result = _sweep(container, max_sessions=10)
+
+    # Primera vuelta: 2 (la parte del cupo de FAILED). Segunda: las 6 lecturas que quedan.
+    assert result.sessions_expired == tuple(failed[:8])
+    assert result.scan_limit_reached
+
+
+def test_a_stalled_session_changed_meanwhile_is_not_retried_in_the_second_round(
+    container: Container, tenant: TenantId
+) -> None:
+    failed = _stall_many(container, tenant, 3, SessionState.FAILED)
+    real = container.sessions
+    attempts: list[str] = []
+
+    class _Changed:
+        def save_with_audit(self, session: Any, events: Any, **kwargs: Any) -> Any:
+            attempts.append(session.session_id.value)
+            if session.session_id.value == failed[0]:
+                raise ConcurrencyError("cambió entretanto")
+            return real.save_with_audit(session, events, **kwargs)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(real, name)
+
+    object.__setattr__(container, "sessions", _Changed())
+    try:
+        result = _sweep(container, max_sessions=4)
+    finally:
+        object.__setattr__(container, "sessions", real)
+
+    assert attempts == failed
+    assert result.skipped_changed == (failed[0],)
+    assert result.sessions_expired == tuple(failed[1:])

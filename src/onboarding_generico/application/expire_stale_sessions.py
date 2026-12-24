@@ -269,6 +269,10 @@ class ExpireStaleSessions:
         Las lecturas de trabadas no pasan de `STALLED_SCAN_LIMIT`: cada estado recibe una parte
         igual de lo que queda, y lo que no usa pasa a los siguientes. Los estados que llenan su
         parte se agregan a `full`.
+
+        El cupo de trabadas también se reparte por partes iguales entre los estados; una segunda
+        vuelta entrega lo sobrante a los que llenaron su parte. Con un cupo menor que la cantidad
+        de estados (4) no hay reparto real; los manejadores usan siempre el tope por omisión.
         """
         due = self._overdue(tenant_id, limit, now, crowded)
         first = due[: limit - limit // STALLED_RESERVE_DIVISOR]
@@ -277,29 +281,41 @@ class ExpireStaleSessions:
 
         remaining = limit - len(first)
         budget = STALLED_SCAN_LIMIT
-        states = sorted(STALLED_STATES)
         scan = SessionScan(self._c, tenant_id, "stalled")
+        seen: set[str] = set()
 
         def stalled(session: OnboardingSession) -> bool:
-            return session.is_stalled(self._last_movement(tenant_id, session), now=now)
+            return session.session_id.value not in seen and session.is_stalled(
+                self._last_movement(tenant_id, session), now=now
+            )
 
-        for position, state in enumerate(states):
-            if remaining <= 0:
-                break
-            scan.reads_capped = False  # la marca se acumula: aquí interesa la de este estado
-            for session in scan.walk(
-                state,
-                read_limit=budget // (len(states) - position),
-                take_limit=remaining,
-                # Quien se creó hace menos del plazo no puede llevar tanto sin movimiento.
-                older_than=now - STALLED_AFTER,
-                keep=stalled,
-            ):
-                yield session, "stalled"
-                remaining -= 1
-            budget -= scan.read
-            if scan.reads_capped:
-                full.append(state)
+        pending = sorted(STALLED_STATES)
+        # Primera vuelta: cupo por partes iguales. Segunda: lo sobrante, para quien llenó su parte.
+        for fair in (True, False):
+            capped: list[SessionState] = []
+            for position, state in enumerate(pending):
+                if remaining <= 0:
+                    break
+                left = len(pending) - position
+                # Las marcas se acumulan: aquí interesan las de este recorrido.
+                scan.reads_capped = scan.takes_capped = False
+                for session in scan.walk(
+                    state,
+                    read_limit=budget // left,
+                    take_limit=max(1, remaining // left) if fair else remaining,
+                    # Quien se creó hace menos del plazo no puede llevar tanto sin movimiento.
+                    older_than=now - STALLED_AFTER,
+                    keep=stalled,
+                ):
+                    seen.add(session.session_id.value)
+                    yield session, "stalled"
+                    remaining -= 1
+                budget -= scan.read
+                if scan.reads_capped:
+                    full.append(state)
+                elif scan.takes_capped:
+                    capped.append(state)
+            pending = capped
 
         for _, session in due[len(first) : len(first) + remaining]:
             yield session, "ttl_expired"
