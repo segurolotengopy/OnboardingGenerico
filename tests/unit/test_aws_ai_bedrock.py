@@ -336,6 +336,28 @@ class _FakeCv2:
         return True, SimpleNamespace(tobytes=lambda: JPEG[:3] + bytes(length - 3))
 
 
+def _jpeg(width: int, height: int, size: int = 100) -> bytes:
+    """Cabecera JPEG sintética (APP0 y SOF0) rellenada hasta `size` bytes."""
+    app0 = b"\xff\xe0\x00\x04ab"
+    sof = b"\xff\xc0\x00\x0b\x08" + height.to_bytes(2, "big") + width.to_bytes(2, "big")
+    head = b"\xff\xd8" + app0 + sof + b"\x01\x01\x11\x00"
+    return head + bytes(size - len(head))
+
+
+def _png(width: int, height: int, size: int = 100) -> bytes:
+    head = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+    head += width.to_bytes(4, "big") + height.to_bytes(4, "big")
+    return head + bytes(size - len(head))
+
+
+def _use_vision(monkeypatch: pytest.MonkeyPatch) -> _FakeCv2:
+    cv2 = _FakeCv2()
+    numpy = SimpleNamespace(uint8=None, frombuffer=lambda data, dtype: data)
+    modules = {"cv2": cv2, "numpy": numpy}
+    monkeypatch.setattr(document_model.importlib, "import_module", lambda name: modules[name])
+    return cv2
+
+
 def _sent_image(fake: _FakeBedrock) -> tuple[str, bytes]:
     source = json.loads(fake.calls[0]["body"])["messages"][0]["content"][1]["source"]
     return source["media_type"], base64.b64decode(source["data"])
@@ -346,20 +368,17 @@ def test_an_image_at_the_limit_is_sent_as_it_is(monkeypatch: pytest.MonkeyPatch)
         raise AssertionError("no debe cargar OpenCV")
 
     monkeypatch.setattr(document_model.importlib, "import_module", _unused)
-    data = JPEG[:3] + bytes(3_750_000 - 3)
+    data = _jpeg(4000, 3000, 3_750_000)
     fake = _FakeBedrock(CLAIMS)
     _run(monkeypatch, fake, data)
     assert _sent_image(fake) == ("image/jpeg", data)
 
 
-@pytest.mark.parametrize("magic", [JPEG[:3], b"\x89PNG\r\n\x1a\n"])
-def test_an_image_over_the_limit_is_reduced(monkeypatch: pytest.MonkeyPatch, magic: bytes) -> None:
-    cv2 = _FakeCv2()
-    numpy = SimpleNamespace(uint8=None, frombuffer=lambda data, dtype: data)
-    modules = {"cv2": cv2, "numpy": numpy}
-    monkeypatch.setattr(document_model.importlib, "import_module", lambda name: modules[name])
+@pytest.mark.parametrize("build", [_jpeg, _png])
+def test_an_image_over_the_limit_is_reduced(monkeypatch: pytest.MonkeyPatch, build: Any) -> None:
+    cv2 = _use_vision(monkeypatch)
     fake = _FakeBedrock(CLAIMS)
-    _run(monkeypatch, fake, magic + bytes(3_750_001 - len(magic)))
+    _run(monkeypatch, fake, build(9000, 6000, 3_750_001))
     media_type, sent = _sent_image(fake)
     assert media_type == "image/jpeg" and 0 < len(sent) <= 3_750_000
     # Lados dentro de la primera medida que cabe, con la misma proporción.
@@ -373,7 +392,7 @@ def test_without_opencv_a_large_image_is_not_sent(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(document_model.importlib, "import_module", _missing)
     fake = _FakeBedrock(CLAIMS)
     with pytest.raises(MissingDependencyError):
-        _run(monkeypatch, fake, JPEG[:3] + bytes(3_750_001))
+        _run(monkeypatch, fake, _jpeg(4000, 3000, 3_750_001))
     assert fake.calls == []
 
 
@@ -391,4 +410,55 @@ def test_without_model_the_first_extraction_fails(monkeypatch: pytest.MonkeyPatc
     with pytest.raises(ConfigurationError) as caught:
         llm.extract_structured(TENANT, "p", IDENTITY_SCHEMA, image_refs=(REF,))
     assert caught.value.details["variable"] == "OG_BEDROCK_MODEL_ID"
+    assert fake.calls == []
+
+
+@pytest.mark.parametrize("build", [_jpeg, _png])
+@pytest.mark.parametrize(("width", "height"), [(8000, 100), (100, 8000)])
+def test_a_side_at_the_limit_is_sent_as_it_is(
+    monkeypatch: pytest.MonkeyPatch, build: Any, width: int, height: int
+) -> None:
+    cv2 = _use_vision(monkeypatch)
+    data = build(width, height)
+    fake = _FakeBedrock(CLAIMS)
+    _run(monkeypatch, fake, data)
+    assert _sent_image(fake)[1] == data and cv2.sizes == []
+
+
+@pytest.mark.parametrize("build", [_jpeg, _png])
+@pytest.mark.parametrize(("width", "height"), [(8001, 100), (100, 8001)])
+def test_one_pixel_over_the_side_is_reduced_even_if_the_bytes_fit(
+    monkeypatch: pytest.MonkeyPatch, build: Any, width: int, height: int
+) -> None:
+    cv2 = _use_vision(monkeypatch)
+    data = build(width, height)
+    fake = _FakeBedrock(CLAIMS)
+    _run(monkeypatch, fake, data)
+    media_type, sent = _sent_image(fake)
+    assert media_type == "image/jpeg" and sent != data
+    assert cv2.sizes and max(cv2.sizes[-1]) <= 8000
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        _jpeg(65535, 65535),
+        _png(2**31, 2**31),
+        _png(100_000, 2000),
+        _jpeg(0, 100),
+        # Grande en bytes y sin dimensiones legibles: tampoco se decodifica.
+        JPEG[:3] + bytes(3_750_001),
+    ],
+    ids=["jpeg", "png", "long", "zero", "unreadable"],
+)
+def test_absurd_dimensions_are_rejected_without_decoding(
+    monkeypatch: pytest.MonkeyPatch, data: bytes
+) -> None:
+    def _unused(name: str) -> Any:
+        raise AssertionError("no debe cargar OpenCV")
+
+    monkeypatch.setattr(document_model.importlib, "import_module", _unused)
+    fake = _FakeBedrock(CLAIMS)
+    with pytest.raises(ValidationError):
+        _run(monkeypatch, fake, data)
     assert fake.calls == []
