@@ -11,7 +11,7 @@ import hmac
 import json
 import logging
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from typing import Any
 
 import pytest
@@ -155,15 +155,19 @@ def test_the_tenant_never_comes_from_a_claim() -> None:
         {"aud": f"{AUDIENCE}/"},
         {"aud": [AUDIENCE, "otro-servicio"]},
         {"aud": None},
-        {"exp": int(time.time()) - 120},
+        # Los instantes se calculan dentro de la prueba: al recolectarlos, una batería lenta
+        # los dejaría en el pasado.
+        lambda now: {"exp": now - 120},
         {"exp": None},
-        {"exp": str(int(time.time()) + 600)},
-        {"nbf": int(time.time()) + 600},
-        {"iat": int(time.time()) + 600},
+        lambda now: {"exp": str(now + 600)},
+        lambda now: {"nbf": now + 600},
+        lambda now: {"iat": now + 600},
         {"sub": None},
     ],
 )
-def test_wrong_claims_are_rejected(overrides: dict[str, Any]) -> None:
+def test_wrong_claims_are_rejected(overrides: Any) -> None:
+    if callable(overrides):
+        overrides = overrides(int(time.time()))
     config = _config()
     _rejected(_verifier(config=config), _token(**overrides))
     assert config.asked == []
@@ -177,18 +181,21 @@ def test_a_small_clock_skew_is_tolerated() -> None:
 @pytest.mark.parametrize(
     "token",
     [
-        _token(FOREIGN_KEY),
-        _unsigned_token(),
-        _hmac_with_public_key_token(),
-        str(jwt.encode(_claims(), SIGNING_KEY, algorithm="RS512", headers={"kid": KID})),
-        _token(kid="otra"),
-        _token(kid=None),
+        # Se firman dentro de la prueba: uno vencido se rechazaría por otra razón.
+        lambda: _token(FOREIGN_KEY),
+        _unsigned_token,
+        _hmac_with_public_key_token,
+        lambda: str(jwt.encode(_claims(), SIGNING_KEY, algorithm="RS512", headers={"kid": KID})),
+        lambda: _token(kid="otra"),
+        lambda: _token(kid=None),
         "no-es-un-token",
         "",
         "a" * 9000,
     ],
 )
-def test_wrong_signature_algorithm_key_or_shape_is_rejected(token: str) -> None:
+def test_wrong_signature_algorithm_key_or_shape_is_rejected(token: Any) -> None:
+    if callable(token):
+        token = token()
     config = _config()
     _rejected(_verifier(config=config), token)
     assert config.asked == []
@@ -282,13 +289,14 @@ def test_a_weak_rsa_key_is_rejected_even_if_the_jwks_publishes_it() -> None:
 
 @pytest.mark.parametrize(
     "overrides",
-    [{"iat": None}, {"exp": int(time.time()) + 3_600 + 120}],
+    [lambda now: {"iat": None}, lambda now: {"iat": now, "exp": now + 3_600 + 120}],
+    ids=["sin-iat", "vida-excesiva"],
 )
 def test_a_token_without_iat_or_that_lives_too_long_is_rejected(
-    overrides: dict[str, Any],
+    overrides: Callable[[int], dict[str, Any]],
 ) -> None:
     config = _config()
-    _rejected(_verifier(config=config), _token(**overrides))
+    _rejected(_verifier(config=config), _token(**overrides(int(time.time()))))
     assert config.asked == []
 
 

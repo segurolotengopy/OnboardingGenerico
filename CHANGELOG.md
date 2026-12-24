@@ -7,6 +7,8 @@ Este proyecto sigue [Versionado Semántico](https://semver.org/lang/es/).
 
 ### Añadido
 
+- **Google, segunda base de Firestore para la plataforma** ([ADR-0023](docs/adr/0023-segunda-base-de-firestore-para-la-plataforma-en-google.md)): configuración y concesiones de inquilinos, catálogo, especificaciones, mapa de clientes y registro de cambios del alta pasan a una base que la API y la purga solo leen; solo escriben las personas o el grupo de `gcp_provisioning_operator_members` (vacía por defecto). **Cambio incompatible en Google:** `OG_FIRESTORE_PLATFORM_DATABASE` es obligatoria y distinta de `OG_FIRESTORE_DATABASE`. Las especificaciones publicadas guardan además `resolution_hash`. Sin verificar en un proyecto real.
+- **Cambio de comportamiento en las dos nubes, `verify-chain`:** un salto de numeración del registro de cambios es siempre un problema, aunque haya una ruptura reconocida. Tras reconocer el borrado de un registro, `verify-chain` termina en 1 de forma permanente; aplicar cambios no queda bloqueado.
 - **Google, IA:** Claude en Vertex recibe la imagen del documento y la confianza de cada campo se cruza con el texto del OCR (sin respaldo vale 0), como en AWS; Document AI usa el procesador configurado y la MRZ se lee con ese OCR. Variables nuevas `OG_VERTEX_MODEL_ID` (sin ella no se extrae ningún documento y Terraform no despliega el servicio; los trabajos de purga y vencimiento funcionan igual) y `OG_VERTEX_LOCATION` (por defecto `us`), que Terraform entrega. La herramienta no se fuerza y la respuesta se valida contra el esquema. Una foto mayor de 5 MB se reduce solo para el modelo. La imagen de la API instala OpenCV y numpy. Probado con dobles; sin llamadas reales a Google.
 - **Google, base:** `Settings` lee la base de Firestore, la cuenta firmante, el emisor, las claves y la audiencia de los tokens y el procesador de Document AI; Terraform entrega esas variables y `OG_TENANT_IDS`; índice de la cola de revisión, mapa de clientes en `platform_config` y dependencias de Google que faltaban.
 - **Google, persistencia:** dos depósitos (documentos y biometría), borrado de todas las generaciones, URL firmadas por IAM sin clave local, mutex transaccional, idempotencia que no oculta errores y specs publicadas verificadas por hash.
@@ -103,6 +105,13 @@ Este proyecto sigue [Versionado Semántico](https://semver.org/lang/es/).
 - `LivenessSessionTicket` figura en el contrato en `snake_case`, como ya respondía la API.
 - **`LivenessPort.get_result`** exige `session_id` (palabra clave).
 - **Integradores:** hay que crear la prueba de vida con `POST /v1/sessions/{id}/liveness` antes de enviar la selfie.
+
+### Pendiente
+
+Anotado el 23/12/2026; responsable: sesión principal de OnboardingGenerico.
+
+- **Bloqueo antes de datos reales en Google:** `modules/gcp/identity` da a la cuenta de la API `roles/aiplatform.user`, que incluye crear trabajos propios en Vertex. Esos trabajos corren con un agente de servicio de Google con acceso a los objetos de Storage de todo el proyecto: elude la separación por depósito y alcanzaría el estado de Terraform si vive en el mismo proyecto. Corrección prevista en un PR aparte: rol propio mínimo solo para invocar el modelo (permiso exacto por confirmar en la documentación oficial) y estado de Terraform en otro proyecto.
+- **Límite conocido:** un `chain_break` falsificado sin hueco de numeración sigue mostrando una alteración solo como «reconocida».
 
 ### Límites conocidos
 

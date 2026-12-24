@@ -192,6 +192,25 @@ def test_list_by_state_orders_filters_and_limits(repo: FirestoreSessionRepositor
     assert repo.find_by_external_ref(ACME, "inexistente") is None
 
 
+def test_there_is_one_client_per_database(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Alternar la base de operación y la de plataforma no crea un cliente en cada llamada."""
+    created: list[str] = []
+
+    class _Module:
+        def Client(self, *, project: str, database: str) -> object:  # noqa: N802 - SDK
+            created.append(database)
+            return object()
+
+    monkeypatch.setattr(_client, "require", lambda module, package: _Module())
+    _client.firestore_client.cache_clear()
+    try:
+        for index in range(10):
+            _client.firestore_client("proj", ("og-db", "og-plataforma")[index % 2])
+    finally:
+        _client.firestore_client.cache_clear()
+    assert created == ["og-db", "og-plataforma"]
+
+
 def test_every_store_uses_the_configured_database(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[tuple[str, str]] = []
     fake = _FakeFirestore()
@@ -201,13 +220,25 @@ def test_every_store_uses_the_configured_database(monkeypatch: pytest.MonkeyPatc
         return fake
 
     monkeypatch.setattr(persistence, "firestore_client", client)
-    settings = Settings(gcp_project="proj", firestore_database="og-db")
+    settings = Settings(
+        gcp_project="proj",
+        firestore_database="og-db",
+        firestore_platform_database="og-plataforma",
+    )
     FirestoreSessionRepository(settings).find(ACME, SessionId(SID))
     persistence.FirestoreCapabilityRegistry(settings).tenant_capabilities(ACME)
     persistence.FirestoreMutexLock(settings).is_held(ACME, "r")
     persistence.FirestoreIdempotencyStore(settings).result_for(ACME, "s", "k")
     persistence.FirestoreFlowSpecRepository(settings).get_version("acme:flujo", "1.0.0")
-    assert calls == [("proj", "og-db")] * 5
+    # Sesiones, mutex e idempotencia van a la base de operación; catálogo y specs, a la de
+    # plataforma.
+    assert calls == [
+        ("proj", "og-db"),
+        ("proj", "og-plataforma"),
+        ("proj", "og-db"),
+        ("proj", "og-db"),
+        ("proj", "og-plataforma"),
+    ]
 
 
 # ----------------------------------------------------------------------------

@@ -41,6 +41,11 @@ SUPPORTED_DECISION_ISSUERS: Final[frozenset[str]] = frozenset(
 _DESTINATION_RE = re.compile(r"[a-z][a-z0-9-]{1,62}")
 
 
+def _database_key(name: str) -> str:
+    """Nombre de base de Firestore para comparar: sin nombre es la base `(default)`."""
+    return name.strip().lower() or "(default)"
+
+
 def _get(env: Mapping[str, str], name: str, default: str) -> str:
     return env.get(ENV_PREFIX + name, default).strip()
 
@@ -125,6 +130,10 @@ class Settings:
     gcp_project: str = ""
     #: Base de datos de Firestore que usa el runtime de Google.
     firestore_database: str = "(default)"
+    #: Segunda base de Firestore, con la configuración de plataforma (configuración y concesiones
+    #: de inquilinos, catálogo, specs y registro de cambios). La API y la purga solo la leen
+    #: (ADR-0023). Sin valor por defecto: con `gcp` es obligatoria y distinta de la otra.
+    firestore_platform_database: str = ""
     #: Cuenta de servicio con la que se firman las URL en Google (sin clave local).
     signer_service_account: str = ""
     #: Emisor, claves públicas y audiencia de los tokens de los comercios en Google.
@@ -235,6 +244,16 @@ class Settings:
                 "OG_GCP_PROJECT es obligatorio con OG_CLOUD_PROVIDER=gcp",
                 variable=ENV_PREFIX + "GCP_PROJECT",
             )
+        if self.cloud_provider == "gcp" and (
+            not self.firestore_platform_database.strip()
+            or _database_key(self.firestore_platform_database)
+            == _database_key(self.firestore_database)
+        ):
+            raise ConfigurationError(
+                "OG_FIRESTORE_PLATFORM_DATABASE es obligatoria con OG_CLOUD_PROVIDER=gcp y debe "
+                "ser distinta de OG_FIRESTORE_DATABASE",
+                variable=ENV_PREFIX + "FIRESTORE_PLATFORM_DATABASE",
+            )
         if self.face_match_grey_band_low > self.face_match_min_similarity:
             raise ConfigurationError(
                 "El piso de la banda gris no puede superar el umbral de similitud",
@@ -279,6 +298,7 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         service_name=_get(source, "SERVICE_NAME", "onboarding-generico"),
         gcp_project=_get(source, "GCP_PROJECT", ""),
         firestore_database=_get(source, "FIRESTORE_DATABASE", "(default)"),
+        firestore_platform_database=_get(source, "FIRESTORE_PLATFORM_DATABASE", ""),
         signer_service_account=_get(source, "SIGNER_SERVICE_ACCOUNT", ""),
         oidc_issuer=_get(source, "OIDC_ISSUER", ""),
         oidc_jwks_uri=_get(source, "OIDC_JWKS_URI", ""),

@@ -25,7 +25,9 @@ def require(module_path: str, package_name: str) -> Any:
         raise MissingDependencyError(package_name, EXTRA) from exc
 
 
-@lru_cache(maxsize=1)
+# Caben las bases que usa un proceso (operación y plataforma): con una sola plaza, alternar
+# entre ellas crearía un cliente en cada llamada.
+@lru_cache(maxsize=4)
 def firestore_client(project: str, database: str = "(default)") -> Any:
     """Cliente de Firestore.
 

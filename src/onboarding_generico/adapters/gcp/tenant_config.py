@@ -1,7 +1,8 @@
 """Configuración de inquilinos y autorización sobre Firestore.
 
 Misma semántica que `adapters/aws/tenant_config.py`. Esquema de documentos que se lee (y que
-el alta de inquilinos en Google debe escribir):
+el alta de inquilinos en Google debe escribir). Todo vive en la base de plataforma
+(`firestore_platform_database`), que la API y la purga solo leen (ADR-0023):
 
 - ``tenants/{tenant_id}/meta/config``: configuración del inquilino.
 
@@ -84,17 +85,27 @@ class _FirestoreDocuments:
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
 
-    def _db(self) -> Any:
-        return firestore_client(self._settings.gcp_project, self._settings.firestore_database)
+    def _reader(self) -> Any:
+        """Base de plataforma, para leer: es todo lo que el runtime puede hacer en ella."""
+        return firestore_client(
+            self._settings.gcp_project, self._settings.firestore_platform_database
+        )
 
-    def _tenant_reference(self, tenant_id: TenantId, collection: str, document_id: str) -> Any:
-        root = self._db().collection("tenants").document(tenant_id.value)
+    def _writer(self) -> Any:
+        """Base de plataforma, para escribir: solo el alta (IAM rechaza al runtime, ADR-0023)."""
+        return firestore_client(
+            self._settings.gcp_project, self._settings.firestore_platform_database
+        )
+
+    @staticmethod
+    def _tenant_reference(db: Any, tenant_id: TenantId, collection: str, document_id: str) -> Any:
+        root = db.collection("tenants").document(tenant_id.value)
         return root.collection(collection).document(document_id)
 
     def _tenant_document(
         self, tenant_id: TenantId, collection: str, document_id: str
     ) -> Mapping[str, Any] | None:
-        snapshot = self._tenant_reference(tenant_id, collection, document_id).get()
+        snapshot = self._tenant_reference(self._reader(), tenant_id, collection, document_id).get()
         if not snapshot.exists:
             return None
         data: Mapping[str, Any] = snapshot.to_dict() or {}
@@ -112,7 +123,7 @@ class FirestoreConfigProvider(_FirestoreDocuments, ConfigProvider):
 
     def get(self, key: str, default: str | None = None) -> str | None:
         document_id = platform_document_id(key)
-        snapshot = self._db().collection("platform_config").document(document_id).get()
+        snapshot = self._reader().collection("platform_config").document(document_id).get()
         if not snapshot.exists:
             return default
         value = (snapshot.to_dict() or {})["value"]
@@ -163,7 +174,7 @@ class FirestoreConfigProvider(_FirestoreDocuments, ConfigProvider):
     ) -> None:
         """Alta o reemplazo de la configuración (aprovisionamiento, fuera del puerto)."""
         require_known_tier(tenant_id, config or {})
-        self._tenant_reference(tenant_id, "meta", "config").set(
+        self._tenant_reference(self._writer(), tenant_id, "meta", "config").set(
             tenant_config_document(tenant_id, {**DEFAULT_TENANT_CONFIG, **(config or {})})
         )
 
@@ -204,7 +215,7 @@ class FirestoreAuthorizationProvider(_FirestoreDocuments, AuthorizationProvider)
             raise ConfigurationError("acciones desconocidas", actions=sorted(unknown))
         if not _is_document_id(principal):
             raise ConfigurationError("principal no válido", field="principal")
-        self._tenant_reference(tenant_id, "grants", principal).set(
+        self._tenant_reference(self._writer(), tenant_id, "grants", principal).set(
             grant_document(principal, tenant_id, resolved)
         )
 

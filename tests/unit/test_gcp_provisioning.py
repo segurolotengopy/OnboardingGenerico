@@ -22,6 +22,7 @@ from onboarding_generico.adapters.aws.persistence import DynamoDbCapabilityRegis
 from onboarding_generico.adapters.aws.provisioning import DynamoDbProvisioningRepository
 from onboarding_generico.adapters.gcp import persistence, provisioning, tenant_config
 from onboarding_generico.adapters.gcp.identity import GoogleTokenVerifier
+from onboarding_generico.adapters.provisioning_common import record_digest
 from onboarding_generico.application.provision_tenant import (
     ApplyProvisioningPlan,
     OnboardingCommand,
@@ -56,7 +57,9 @@ from onboarding_generico.ports.provisioning import (
     TenantConfigChange,
 )
 
-SETTINGS = Settings(cloud_provider="gcp", gcp_project="proj")
+SETTINGS = Settings(
+    cloud_provider="gcp", gcp_project="proj", firestore_platform_database="plataforma"
+)
 TENANTS = ("acme", "globex", "initech")
 ACME = TenantId("acme")
 
@@ -68,8 +71,14 @@ def _bind_client(db: ProvisioningFirestore, client: str, tenant: str) -> None:
 
 def _install(monkeypatch: pytest.MonkeyPatch) -> ProvisioningFirestore:
     fake = ProvisioningFirestore()
+
+    def client(project: str, database: str = "(default)") -> ProvisioningFirestore:
+        # El alta y los lectores de plataforma nunca piden la base de operación.
+        assert database == SETTINGS.firestore_platform_database, database
+        return fake
+
     for module in (persistence, provisioning, tenant_config):
-        monkeypatch.setattr(module, "firestore_client", lambda *args: fake)
+        monkeypatch.setattr(module, "firestore_client", client)
     monkeypatch.setattr(
         provisioning, "firestore_transactional", lambda fn: lambda tx: fake.run(fn, tx)
     )
@@ -515,6 +524,12 @@ def test_an_acknowledged_break_is_written_and_the_chain_goes_on(
     assert {"expected_hash", "found_hash"} <= set(broken)
     report = _repository().verify_history()
     assert report.acknowledged == (f"CHANGE#{revision:010d}: restauración desde copia",)
+    gap = f"CHANGE#{revision:010d}: salto de numeración, se esperaba {revision - 1:010d}"
+    if how == "deleted":
+        # Reconocer el borrado no lo oculta: el número que falta sigue siendo un problema.
+        assert report.problems == (gap,)
+    elif how == "head":
+        assert report.problems == ()
     _onboard("initech", config={"thresholds": {"liveness_min": 0.5}}, overwrite=True)
 
 
@@ -529,6 +544,18 @@ def test_an_old_tampered_record_or_a_foreign_one_is_found_by_the_full_verificati
     problems = _repository().verify_history().problems
     assert any(p.startswith("CHANGE#0000000001") for p in problems)
     assert any("no encadena" in p for p in problems)
+
+
+def test_a_forged_chain_break_does_not_hide_a_deleted_record(db: ProvisioningFirestore) -> None:
+    for tenant in TENANTS:
+        _onboard(tenant)
+    del db.docs["platform_provisioning_changes/0000000002"]
+    third = db.docs["platform_provisioning_changes/0000000003"]
+    third["chain_break"] = json.dumps({"reason": "falso"})
+    third["change_hash"] = record_digest({k: v for k, v in third.items() if k != "change_hash"})
+    db.docs[_HEAD]["change_hash"] = third["change_hash"]
+    report = _repository().verify_history()
+    assert report.problems == ("CHANGE#0000000003: salto de numeración, se esperaba 0000000002",)
 
 
 @pytest.mark.parametrize("stored", ["no es JSON", "[1]"])
@@ -558,9 +585,11 @@ def test_the_destination_distinguishes_project_database_and_name(
     def destination(settings: Settings) -> str:
         return provisioning.FirestoreProvisioningRepository(settings).snapshot().destination
 
-    assert destination(SETTINGS) == "gcp:proj:(default)"
-    named = replace(SETTINGS, firestore_database="og", destination_name="cliente-a")
-    assert destination(named) == "gcp:proj:og:cliente-a"
+    assert destination(SETTINGS) == "gcp:proj:plataforma"
+    # La base de operación no forma parte del destino: el alta no la toca.
+    assert destination(replace(SETTINGS, firestore_database="otra")) == "gcp:proj:plataforma"
+    named = replace(SETTINGS, destination_name="cliente-a")
+    assert destination(named) == "gcp:proj:plataforma:cliente-a"
 
 
 @pytest.mark.parametrize("name", ["Foo/Bar", "salto\n", " Flujo", "", "x" * 129])
@@ -760,6 +789,28 @@ def test_a_damaged_document_only_affects_the_keys_its_resolution_declares(
     with pytest.raises(IntegrityError):
         registry.resolve(tenant_id="acme", country="PY", document_type="PASSPORT")
     _onboard(providers=_providers(("BO",)), spec_document=spec_document(countries=("BO",)))
+
+
+@pytest.mark.parametrize("how", ["resolution", "hash", "missing", "other-spec"])
+def test_an_altered_resolution_is_not_used(db: ProvisioningFirestore, how: str) -> None:
+    """Sin criterios fiables, la spec dañada bloquea todo su ámbito y no solo lo que declaren."""
+    _publish(spec_document(countries=("*",), priority=1))
+    _publish(spec_document(name="Rota", countries=("PY",)))
+    stored = db.docs["flow_specs/GLOBAL:Rota--1.0.0"]
+    if how == "resolution":
+        stored["resolution"] = stored["resolution"].replace("PY", "AR")
+    elif how == "hash":
+        stored["resolution_hash"] = "sha256:" + "0" * 64
+    elif how == "missing":
+        del stored["resolution_hash"]
+    else:
+        stored["content_hash"] = "sha256:" + "0" * 64
+    stored["document"] = "{"
+    specs = persistence.FirestoreFlowSpecRepository(SETTINGS)
+    (broken,) = [e for e in specs.published() if e.key == "GLOBAL:Rota"]
+    assert broken.resolution is None
+    with pytest.raises(IntegrityError):
+        _runtime_registry().resolve(tenant_id="acme", country="BO", document_type="PASSPORT")
 
 
 # -- Paridad con las pruebas de AWS ------------------------------------------------
@@ -1149,6 +1200,7 @@ def test_the_script_works_on_google(
 ) -> None:
     monkeypatch.setenv("OG_CLOUD_PROVIDER", "gcp")
     monkeypatch.setenv("OG_GCP_PROJECT", "proj")
+    monkeypatch.setenv("OG_FIRESTORE_PLATFORM_DATABASE", "plataforma")
     request = tmp_path / "alta.json"
     request.write_text(
         json.dumps(
@@ -1172,7 +1224,7 @@ def test_the_script_works_on_google(
     for command in (publish, onboard):
         assert script.main(command) == 0
         output = capsys.readouterr().out
-        assert "Destino: gcp:proj:(default)" in output
+        assert "Destino: gcp:proj:plataforma" in output
         found = re.search(r"Huella del plan: ([0-9a-f]{64})", output)
         assert found
         assert script.main([*command, "--apply", "--actor", "op", "--plan", found[1]]) == 0
@@ -1195,6 +1247,7 @@ def test_the_script_does_not_blame_aws_for_a_google_error(
 
     monkeypatch.setenv("OG_CLOUD_PROVIDER", "gcp")
     monkeypatch.setenv("OG_GCP_PROJECT", "proj")
+    monkeypatch.setenv("OG_FIRESTORE_PLATFORM_DATABASE", "plataforma")
     monkeypatch.setattr(provisioning, "firestore_client", fail)
     assert _script().main(["verify-chain"]) == 3
     error = capsys.readouterr().err

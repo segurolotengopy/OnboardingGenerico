@@ -71,6 +71,38 @@ resource "google_firestore_database" "shared" {
 }
 
 # ---------------------------------------------------------------------------
+# Base de datos de plataforma (ADR-0023)
+#
+# Firestore no tiene IAM por coleccion. Lo que la API y la purga solo deben leer
+# (configuracion y concesiones de inquilinos, catalogo, specs, mapa de clientes
+# y registro de cambios del alta) vive en una base aparte: ahi solo escribe quien
+# opera el alta. No lleva indices ni TTL: sus consultas no los necesitan.
+# ---------------------------------------------------------------------------
+
+resource "google_firestore_database" "platform" {
+  project     = var.project_id
+  name        = "${local.name}-platform"
+  location_id = var.location_id
+  type        = "FIRESTORE_NATIVE"
+
+  concurrency_mode                  = "OPTIMISTIC"
+  app_engine_integration_mode       = "DISABLED"
+  point_in_time_recovery_enablement = var.enable_point_in_time_recovery ? "POINT_IN_TIME_RECOVERY_ENABLED" : "POINT_IN_TIME_RECOVERY_DISABLED"
+  delete_protection_state           = var.enable_delete_protection ? "DELETE_PROTECTION_ENABLED" : "DELETE_PROTECTION_DISABLED"
+
+  dynamic "cmek_config" {
+    for_each = var.cmek_key_name == null ? [] : [var.cmek_key_name]
+    content {
+      kms_key_name = cmek_config.value
+    }
+  }
+
+  # La cuota gratuita es de una sola base por proyecto, la primera que se crea:
+  # que sea la de operacion, que concentra el trafico.
+  depends_on = [google_firestore_database.shared]
+}
+
+# ---------------------------------------------------------------------------
 # Bases de datos dedicadas por tenant premium
 # ---------------------------------------------------------------------------
 
@@ -117,7 +149,8 @@ resource "google_project_iam_member" "tenant_database_access" {
   }
 }
 
-# Lectura y escritura del runtime, limitadas a la base compartida.
+# Lectura y escritura del runtime, limitadas a la base compartida (operacion).
+# Sin la condicion, el rol alcanzaria tambien la base de plataforma.
 resource "google_project_iam_member" "runtime_database_access" {
   project = var.project_id
   role    = "roles/datastore.user"
@@ -127,6 +160,35 @@ resource "google_project_iam_member" "runtime_database_access" {
     title       = "solo-base-compartida"
     description = "Limita el acceso del runtime a la base de datos compartida."
     expression  = "resource.name == 'projects/${var.project_id}/databases/${google_firestore_database.shared.name}'"
+  }
+}
+
+# El runtime solo LEE la base de plataforma.
+resource "google_project_iam_member" "runtime_platform_access" {
+  project = var.project_id
+  role    = "roles/datastore.viewer"
+  member  = "serviceAccount:${var.runtime_service_account_email}"
+
+  condition {
+    title       = "solo-lectura-de-plataforma"
+    description = "Limita la lectura del runtime a la base de datos de plataforma."
+    expression  = "resource.name == 'projects/${var.project_id}/databases/${google_firestore_database.platform.name}'"
+  }
+}
+
+# Unica escritura sobre la base de plataforma: las personas o el grupo que
+# operan el alta de inquilinos. La lista nace vacia.
+resource "google_project_iam_member" "provisioning_operator" {
+  for_each = toset(var.provisioning_operator_members)
+
+  project = var.project_id
+  role    = "roles/datastore.user"
+  member  = each.value
+
+  condition {
+    title       = "alta-en-base-de-plataforma"
+    description = "Limita al operador del alta a la base de datos de plataforma."
+    expression  = "resource.name == 'projects/${var.project_id}/databases/${google_firestore_database.platform.name}'"
   }
 }
 
@@ -144,7 +206,7 @@ resource "google_firestore_document" "client_tenant" {
   for_each = var.client_subjects
 
   project     = var.project_id
-  database    = google_firestore_database.shared.name
+  database    = google_firestore_database.platform.name
   collection  = "platform_config"
   document_id = "google:clients:${each.key}:tenant_id"
   fields      = jsonencode({ value = { stringValue = each.value } })

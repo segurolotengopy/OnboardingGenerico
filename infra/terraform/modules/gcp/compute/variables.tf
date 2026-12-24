@@ -93,6 +93,11 @@ variable "firestore_database_name" {
   type        = string
 }
 
+variable "firestore_platform_database_name" {
+  description = "Nombre de la base de datos de Firestore de plataforma, que la API y los jobs solo leen."
+  type        = string
+}
+
 variable "documents_bucket_name" {
   description = "Nombre del bucket de imagenes de documentos."
   type        = string

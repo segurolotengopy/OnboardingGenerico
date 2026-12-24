@@ -58,7 +58,9 @@ def test_stale_revision_and_stale_value_write_nothing() -> None:
 def test_only_build_provisioning_chooses_the_adapter() -> None:
     built = build_provisioning(Settings())
     assert isinstance(built, InMemoryProvisioningRepository)
-    on_gcp = build_provisioning(Settings(cloud_provider="gcp", gcp_project="p"))
+    on_gcp = build_provisioning(
+        Settings(cloud_provider="gcp", gcp_project="p", firestore_platform_database="plataforma")
+    )
     assert isinstance(on_gcp, FirestoreProvisioningRepository)
 
 

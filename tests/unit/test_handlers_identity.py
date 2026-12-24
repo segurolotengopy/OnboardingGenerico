@@ -470,10 +470,17 @@ def test_gcp_does_not_start_without_identity_configuration(
         "oidc_jwks_uri": "https://www.googleapis.com/oauth2/v3/certs",
         missing: "",
     }
-    settings = replace(container.settings, cloud_provider="gcp", gcp_project="p", **values)
+    settings = replace(
+        container.settings,
+        cloud_provider="gcp",
+        gcp_project="p",
+        firestore_platform_database="plataforma",
+        **values,
+    )
     gcp.reset_container(replace(container, settings=settings))
-    with pytest.raises(ConfigurationError):
+    with pytest.raises(ConfigurationError) as excinfo:
         gcp.create_app()
+    assert excinfo.value.details["variable"] == f"OG_{missing.upper()}"
 
 
 def test_gcp_in_memory_development_starts_without_identity_configuration() -> None:

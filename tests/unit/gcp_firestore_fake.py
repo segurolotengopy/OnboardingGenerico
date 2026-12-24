@@ -42,6 +42,10 @@ class InvalidArgument(Exception):  # noqa: N818 - imita el nombre de google.api_
     pass
 
 
+class PermissionDenied(Exception):  # noqa: N818 - imita el nombre de google.api_core
+    pass
+
+
 def _size(value: Any, depth: int) -> int:
     """Tamaño aproximado de un valor; rechaza las formas que Firestore no admite."""
     if depth > _MAX_DEPTH:
@@ -93,17 +97,26 @@ class Ref:
         return Snapshot(self, self._db.docs.get(self.path))
 
     def create(self, data: dict[str, Any]) -> None:
+        self._db.require_writable()
         check_document(data)
         if self.path in self._db.docs:
             raise AlreadyExists(self.path)
         self._db.docs[self.path] = copy.deepcopy(data)
 
     def set(self, data: dict[str, Any], merge: bool = False) -> None:
+        self._db.require_writable()
         previous = self._db.docs.get(self.path, {}) if merge else {}
         check_document({**previous, **data})
         self._db.docs[self.path] = {**previous, **copy.deepcopy(data)}
 
+    def update(self, data: dict[str, Any]) -> None:
+        self._db.require_writable()
+        if self.path not in self._db.docs:
+            raise NotFound(self.path)
+        self.set(data, merge=True)
+
     def delete(self) -> None:
+        self._db.require_writable()
         self._db.docs.pop(self.path, None)
 
 
@@ -176,6 +189,8 @@ class Collection(Query):
 class FakeTransaction:
     def __init__(self, db: FakeFirestore) -> None:
         self._db = db
+        #: La base que abrió la transacción y que la confirma.
+        self.database = db
         self.writes: list[tuple[Ref, dict[str, Any]]] = []
         self.created: set[str] = set()
         self.deletes: set[str] = set()
@@ -196,15 +211,45 @@ class FakeTransaction:
 
     def set(self, ref: Ref, data: dict[str, Any], **kwargs: Any) -> None:
         assert not kwargs, "no se admite merge"
+        self._db.require_own(ref)
         self.writes.append((ref, data))
 
     def create(self, ref: Ref, data: dict[str, Any]) -> None:
+        self._db.require_own(ref)
         self.created.add(ref.path)
         self.writes.append((ref, data))
 
     def delete(self, ref: Ref) -> None:
+        self._db.require_own(ref)
         self.deletes.add(ref.path)
         self.writes.append((ref, {}))
+
+
+class FakeBatch:
+    """Lote de escrituras: se aplican al confirmar, solo sobre su propia base."""
+
+    def __init__(self, db: FakeFirestore) -> None:
+        self._db = db
+        self._writes: list[Callable[[], None]] = []
+
+    def _add(self, ref: Ref, write: Callable[[], None]) -> None:
+        self._db.require_writable()
+        self._db.require_own(ref)
+        self._writes.append(write)
+
+    def set(self, ref: Ref, data: dict[str, Any], merge: bool = False) -> None:
+        self._add(ref, lambda: ref.set(data, merge=merge))
+
+    def update(self, ref: Ref, data: dict[str, Any]) -> None:
+        self._add(ref, lambda: ref.update(data))
+
+    def delete(self, ref: Ref) -> None:
+        self._add(ref, ref.delete)
+
+    def commit(self) -> None:
+        self._db.require_writable()
+        for write in self._writes:
+            write()
 
 
 class FakeFirestore:
@@ -214,6 +259,20 @@ class FakeFirestore:
         self.abort_times = 0
         self.always_abort = False
         self.before_commit: Callable[[], None] | None = None
+        #: Imita una identidad con solo lectura sobre esta base (IAM): toda escritura falla.
+        self.read_only = False
+
+    def require_writable(self) -> None:
+        if self.read_only:
+            raise PermissionDenied("la identidad solo puede leer esta base")
+
+    def require_own(self, ref: Ref) -> None:
+        """El servicio no admite en una operación referencias de otra base."""
+        if ref._db is not self:
+            raise InvalidArgument("la referencia es de otra base")
+
+    def batch(self) -> FakeBatch:
+        return FakeBatch(self)
 
     def collection(self, name: str) -> Collection:
         return Collection(self, name)
@@ -223,6 +282,7 @@ class FakeFirestore:
 
     def run(self, fn: Callable[[Any], Any], tx: FakeTransaction) -> Any:
         """Imita `firestore.transactional`: reejecuta ante conflicto y aplica al final."""
+        self.require_writable()
         for _ in range(_MAX_ATTEMPTS):
             self.runs += 1
             tx.reset()

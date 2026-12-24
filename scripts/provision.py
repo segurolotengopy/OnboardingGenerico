@@ -21,8 +21,10 @@ instrucción escrita del responsable. Una jurisdicción sin ninguno de los dos p
 
 La configuración del proceso sale de las variables `OG_*`. En AWS: `OG_CLOUD_PROVIDER=aws`,
 `OG_ENVIRONMENT`, `OG_REGION`, `OG_SPECS_BUCKET` y, para aplicar, `OG_DESTINATION_NAME`. En
-Google: `OG_CLOUD_PROVIDER=gcp`, `OG_GCP_PROJECT` y, si no es la base por defecto,
-`OG_FIRESTORE_DATABASE`.
+Google: `OG_CLOUD_PROVIDER=gcp`, `OG_GCP_PROJECT`, `OG_FIRESTORE_PLATFORM_DATABASE` (la base de
+plataforma, la única que toca el alta) y, si la de operación no es la base por defecto,
+`OG_FIRESTORE_DATABASE`: ambas deben ser distintas. En Google, quien ejecuta necesita figurar en
+`provisioning_operator_members` de Terraform (ADR-0023).
 
 Códigos de salida: 0 correcto, 1 bloqueado, 2 entrada inválida, 3 error del proveedor de nube.
 """

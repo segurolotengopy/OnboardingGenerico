@@ -41,10 +41,10 @@ from ...ports.provisioning import (
     TenantRegistration,
 )
 from ..provisioning_common import (
-    break_reason,
     change_summary,
     materialized,
     record_digest,
+    verify_chain,
 )
 from ._client import client, resource
 from .persistence import (
@@ -290,31 +290,20 @@ class DynamoDbProvisioningRepository(ProvisioningRepository):
         """
         revision, head = self._revision()
         records = self._query("core", _CONTROL, "CHANGE#")
-        problems: list[str] = []
-        acknowledged: list[str] = []
-        previous, expected = "", 1
-        for stored in records:
-            sort_key = str(stored.get("SK", ""))
-            number = _number(stored)
-            if not _sound(stored) or int(stored.get("revision", 0)) != number:
-                problems.append(f"{sort_key}: el contenido no coincide con su hash")
-            if "chain_break" in stored:
-                reason = break_reason(stored["chain_break"])
-                if reason is None:
-                    problems.append(f"{sort_key}: el motivo de la ruptura no se puede leer")
-                else:
-                    acknowledged.append(f"{sort_key}: {reason}")
-            elif number != expected or stored.get("previous_hash") != previous:
-                problems.append(f"{sort_key}: no encadena con el registro anterior")
-            previous, expected = str(stored.get("change_hash", "")), number + 1
-        if revision != expected - 1 or head != previous:
-            problems.append("el ítem de revisión no coincide con el último registro")
+        acknowledged, problems = verify_chain(
+            (
+                (str(stored.get("SK", "")), _number(stored), _sound(stored), stored)
+                for stored in records
+            ),
+            revision=revision,
+            head=head,
+        )
         return HistoryReport(
             destination=self._destination(),
             revision=revision,
             records=len(records),
-            acknowledged=tuple(acknowledged),
-            problems=tuple(problems),
+            acknowledged=acknowledged,
+            problems=problems,
         )
 
     def _commit(

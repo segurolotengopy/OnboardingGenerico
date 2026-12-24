@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import asdict
 from typing import Any
 
@@ -34,6 +34,37 @@ def break_reason(stored: object) -> str | None:
     except (ValueError, RecursionError):
         return None
     return str(document.get("reason", "")) if isinstance(document, Mapping) else None
+
+
+def verify_chain(
+    records: Iterable[tuple[str, int, bool, Mapping[str, Any]]], *, revision: int, head: str
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Recorre el registro de cambios y devuelve `(rupturas reconocidas, problemas)`.
+
+    `records` son `(etiqueta, número, íntegro, registro)` en orden; cada nube decide la
+    integridad a su manera. Una ruptura reconocida dispensa de que el hash anterior coincida,
+    nunca de la numeración: un número que falta es siempre un problema.
+    """
+    problems: list[str] = []
+    acknowledged: list[str] = []
+    previous, expected = "", 1
+    for label, number, sound, stored in records:
+        if not sound or int(stored.get("revision", 0)) != number:
+            problems.append(f"{label}: el contenido no coincide con su hash")
+        if "chain_break" in stored:
+            reason = break_reason(stored["chain_break"])
+            if reason is None:
+                problems.append(f"{label}: el motivo de la ruptura no se puede leer")
+            else:
+                acknowledged.append(f"{label}: {reason}")
+            if number != expected:
+                problems.append(f"{label}: salto de numeración, se esperaba {expected:010d}")
+        elif number != expected or stored.get("previous_hash") != previous:
+            problems.append(f"{label}: no encadena con el registro anterior")
+        previous, expected = str(stored.get("change_hash", "")), number + 1
+    if revision != expected - 1 or head != previous:
+        problems.append("el ítem de revisión no coincide con el último registro")
+    return tuple(acknowledged), tuple(problems)
 
 
 def materialized(entry: PublishedSpec) -> PublishedSpec:
@@ -82,4 +113,4 @@ def change_summary(change: ProvisioningChange) -> dict[str, Any]:
     return {"type": type(change).__name__, **asdict(change)}
 
 
-__all__ = ["break_reason", "change_summary", "materialized", "record_digest"]
+__all__ = ["break_reason", "change_summary", "materialized", "record_digest", "verify_chain"]

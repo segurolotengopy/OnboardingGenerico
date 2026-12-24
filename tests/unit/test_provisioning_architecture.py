@@ -67,6 +67,68 @@ def test_no_new_caller_writes_outside_the_provisioning_operation() -> None:
     assert _callers({"publish"}) == PUBLISH_CALLERS
 
 
+_GCP = PACKAGE / "adapters" / "gcp"
+#: Las únicas funciones que piden el cliente de escritura de la base de plataforma.
+_PLATFORM_WRITERS = {
+    "persistence.py": {"register_provider", "bind_tenant", "publish"},
+    "tenant_config.py": {"put_tenant_config", "put_grant"},
+}
+
+
+def _functions_calling(names: set[str]) -> dict[str, list[ast.FunctionDef]]:
+    found: dict[str, list[ast.FunctionDef]] = {}
+    for path, tree in _trees(*sorted(_GCP.glob("*.py"))):
+        for function in ast.walk(tree):
+            if isinstance(function, ast.FunctionDef) and any(
+                isinstance(node, ast.Call)
+                and getattr(node.func, "attr", getattr(node.func, "id", "")) in names
+                for node in ast.walk(function)
+            ):
+                found.setdefault(path.name, []).append(function)
+    return found
+
+
+def test_only_the_provisioning_writes_ask_for_the_platform_writer() -> None:
+    callers = _functions_calling({"_platform_writer", "_writer"})
+    assert {
+        name: {function.name for function in functions} for name, functions in callers.items()
+    } == _PLATFORM_WRITERS
+
+
+def test_a_platform_reader_never_writes() -> None:
+    readers = _functions_calling({"_platform_reader", "_reader", "_tenant_document"})
+    assert set(readers) == {"persistence.py", "tenant_config.py"}
+    offending = [
+        f"{name}: {function.name} llama a {node.func.attr}"
+        for name, functions in readers.items()
+        for function in functions
+        for node in ast.walk(function)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr in {"set", "create", "update", "delete"}
+    ]
+    assert offending == []
+
+
+def test_only_the_platform_adapters_name_the_platform_database() -> None:
+    users = {
+        path.relative_to(PACKAGE).as_posix()
+        for path, tree in _trees(*sorted(PACKAGE.rglob("*.py")))
+        for node in ast.walk(tree)
+        if (isinstance(node, ast.Attribute) and node.attr == "firestore_platform_database")
+        or (
+            isinstance(node, ast.AnnAssign)
+            and getattr(node.target, "id", "") == "firestore_platform_database"
+        )
+    }
+    assert users == {
+        "config.py",
+        "adapters/gcp/persistence.py",
+        "adapters/gcp/tenant_config.py",
+        "adapters/gcp/provisioning.py",
+    }
+
+
 def test_the_api_handlers_do_not_know_the_provisioning_port() -> None:
     for path in (PACKAGE / "handlers").rglob("*.py"):
         assert "provisioning" not in path.read_text(encoding="utf-8").lower(), path.name
