@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 from collections.abc import Iterator
 from dataclasses import replace
@@ -21,6 +22,7 @@ from onboarding_generico.errors import (
     ValidationError,
 )
 from onboarding_generico.handlers.aws import lambda_handlers as aws
+from onboarding_generico.observability import configure_logging
 
 
 @pytest.fixture(autouse=True)
@@ -177,6 +179,103 @@ def test_the_direct_form_still_works_and_reports_failed(tenant: TenantId) -> Non
     assert body["failed"] == []
     with pytest.raises(ValidationError):
         aws.gdpr_purge({}, None)
+
+
+def _outcome(**changes: Any) -> dict[str, Any]:
+    return {
+        "sessions_purged": ["a", "b"],
+        "objects_deleted": 7,
+        "retained": [],
+        "failed": [],
+        "key_shredded": False,
+        "offboarding_error": None,
+        **changes,
+    }
+
+
+@pytest.fixture
+def log() -> Iterator[io.StringIO]:
+    stream = io.StringIO()
+    configure_logging(level="DEBUG", stream=stream)
+    yield stream
+    configure_logging(level="CRITICAL")
+
+
+@pytest.mark.parametrize(
+    ("changes", "code"),
+    [
+        ({"offboarding_error": "OG_CONFIGURATION"}, "OG_CONFIGURATION"),
+        ({"failed": ["c"]}, "OG_PURGE_INCOMPLETE"),
+    ],
+)
+def test_an_incomplete_direct_purge_fails_with_its_counts(
+    monkeypatch: pytest.MonkeyPatch,
+    tenant: TenantId,
+    log: io.StringIO,
+    changes: dict[str, Any],
+    code: str,
+) -> None:
+    monkeypatch.setattr(aws, "_purge", lambda command: _outcome(**changes))
+
+    with pytest.raises(aws.PurgeIncompleteError) as caught:
+        aws.gdpr_purge({"tenant_id": tenant.value}, None)
+
+    pending = len(changes.get("failed", []))
+    assert str(caught.value.message) == (
+        f"la purga quedó sin completar ({code}): 2 sesiones purgadas, "
+        f"7 objetos borrados, {pending} sin purgar"
+    )
+    fields = json.loads(log.getvalue().splitlines()[0])["fields"]
+    assert fields == {
+        "code": code,
+        "sessions_purged": 2,
+        "objects_deleted": 7,
+        "retained": 0,
+        "failed": pending,
+        "key_shredded": False,
+    }
+
+
+def test_every_failed_session_reaches_the_log(
+    monkeypatch: pytest.MonkeyPatch, tenant: TenantId, log: io.StringIO
+) -> None:
+    failed = [f"{number:032x}" for number in range(45)]
+    monkeypatch.setattr(aws, "_purge", lambda command: _outcome(failed=failed))
+
+    with pytest.raises(aws.PurgeIncompleteError):
+        aws.gdpr_purge({"tenant_id": tenant.value}, None)
+
+    logged = [
+        session_id
+        for line in log.getvalue().splitlines()
+        for session_id in json.loads(line)["fields"].get("session_ids", [])
+    ]
+    assert logged == failed
+
+
+def test_a_failed_direct_purge_never_names_the_subject(
+    container: Container, tenant: TenantId, monkeypatch: pytest.MonkeyPatch, log: io.StringIO
+) -> None:
+    session_id = _session(container, tenant)
+    session = container.sessions.get(tenant, SessionId(session_id))
+    container.sessions.save(
+        replace(session, external_ref="ref-secreta", version=session.version + 1)
+    )
+
+    def broken(tenant_id: TenantId, prefix: str) -> int:
+        raise RuntimeError("almacén caído")
+
+    monkeypatch.setattr(container.storage, "delete_prefix", broken)
+    event = {"tenant_id": tenant.value, "session_id": session_id}
+    with pytest.raises(RuntimeError):
+        aws.gdpr_purge(event, None)
+
+    with pytest.raises(aws.PurgeIncompleteError) as caught:
+        aws.gdpr_purge(event, None)
+
+    assert session_id in log.getvalue()
+    for text in (str(caught.value.to_dict()), log.getvalue()):
+        assert "subj-secreto" not in text and "ref-secreta" not in text
 
 
 @pytest.mark.parametrize("name", ["shred_tenant_key", "dry_run"])
