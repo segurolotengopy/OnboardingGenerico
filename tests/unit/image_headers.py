@@ -17,14 +17,15 @@ def jpeg_bytes(
     progressive: bool = False,
     sampling: tuple[int, ...] = (0x22, 0x11, 0x11),
     scanned: int | None = None,
+    scans: int = 1,
 ) -> bytes:
-    """JPEG con APP0, trama y primera pasada, rellenado hasta `size` bytes."""
+    """JPEG con APP0, trama y `scans` pasadas sin datos, rellenado hasta `size` bytes."""
     frame = bytes([8]) + height.to_bytes(2, "big") + width.to_bytes(2, "big")
     frame += bytes([len(sampling)])
     frame += b"".join(bytes([i + 1, factor, 0]) for i, factor in enumerate(sampling))
     scan = bytes([len(sampling) if scanned is None else scanned]) + bytes(5)
     data = b"\xff\xd8" + _segment(0xE0, b"ab")
-    data += _segment(0xC2 if progressive else 0xC0, frame) + _segment(0xDA, scan)
+    data += _segment(0xC2 if progressive else 0xC0, frame) + _segment(0xDA, scan) * scans
     return data + bytes(max(0, size - len(data)))
 
 
