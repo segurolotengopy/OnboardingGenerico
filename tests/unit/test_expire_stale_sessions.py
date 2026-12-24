@@ -452,3 +452,119 @@ def test_a_changed_session_also_uses_the_session_cap(
     result = _sweep(container, max_sessions=1)
 
     assert result.skipped_changed == (session_id,) and result.max_sessions_reached
+
+
+def _live(container: Container, count: int) -> list[str]:
+    """Altas vigentes: ocupan el principio del listado porque se crearon antes."""
+    return [_start(container) for _ in range(count)]
+
+
+def _cursors(container: Container, tenant: TenantId) -> list[Any]:
+    return [
+        container.idempotency.result_for(tenant, "scan-cursor", f"overdue-{state}")
+        for state in ("AWAITING_SUBJECT", "COLLECTING", "CREATED")
+    ]
+
+
+def test_an_overdue_session_behind_live_ones_expires_in_a_later_run(
+    container: Container,
+    tenant: TenantId,
+    monkeypatch: pytest.MonkeyPatch,
+    log: io.StringIO,
+) -> None:
+    monkeypatch.setattr(expire_stale_sessions, "SCAN_WINDOW", 2)
+    _live(container, 4)
+    (overdue,) = _overdue(container, tenant, 1)
+
+    runs = [_sweep(container, max_sessions=2) for _ in range(3)]
+
+    assert [r.sessions_expired for r in runs] == [(), (), (overdue,)]
+    assert all(r.scan_limit_reached for r in runs)
+    warnings = _records(log, "tope de lectura de altas por vencer alcanzado")
+    assert len(warnings) == 3 and warnings[0]["level"] == "WARNING"
+    assert warnings[0]["fields"] == {
+        "tenant": "acme",
+        "scan_window": 2,
+        "full_states": 1,
+    }
+
+
+def test_the_head_is_read_in_every_run_wherever_the_cursor_is(
+    container: Container, tenant: TenantId, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(expire_stale_sessions, "SCAN_WINDOW", 2)
+    first, *_ = _live(container, 6)
+    _sweep(container, max_sessions=2)
+    _sweep(container, max_sessions=2)
+
+    for _ in range(3):
+        _age(container, tenant, first, state=SessionState.CREATED)
+        assert _sweep(container, max_sessions=2).sessions_expired == (first,)
+        session = _get(container, tenant, first)
+        container.sessions.save(
+            dataclasses.replace(
+                session,
+                state=SessionState.CREATED,
+                expires_at=utc_now() + timedelta(hours=1),
+                version=session.version + 1,
+            )
+        )
+
+
+def test_below_the_window_no_cursor_is_saved_and_nothing_is_reported(
+    container: Container,
+    tenant: TenantId,
+    monkeypatch: pytest.MonkeyPatch,
+    log: io.StringIO,
+) -> None:
+    monkeypatch.setattr(expire_stale_sessions, "SCAN_WINDOW", 3)
+    _live(container, 2)
+
+    result = _sweep(container, max_sessions=2)
+
+    assert result.scan_limit_reached is False
+    assert _cursors(container, tenant) == [None, None, None]
+    assert _records(log, "tope de lectura de altas por vencer alcanzado") == []
+
+
+def test_the_window_is_never_smaller_than_the_session_cap(
+    container: Container,
+    tenant: TenantId,
+    monkeypatch: pytest.MonkeyPatch,
+    log: io.StringIO,
+) -> None:
+    monkeypatch.setattr(expire_stale_sessions, "SCAN_WINDOW", 1)
+    _live(container, 3)
+
+    _sweep(container, max_sessions=3)
+
+    (warning,) = _records(log, "tope de lectura de altas por vencer alcanzado")
+    assert warning["fields"]["scan_window"] == 3
+
+
+def test_an_overdue_session_seen_twice_is_tried_once(
+    container: Container, tenant: TenantId, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(expire_stale_sessions, "SCAN_WINDOW", 2)
+    ids = _overdue(container, tenant, 3)
+
+    # La cabeza y la primera ventana del cursor son las mismas dos sesiones.
+    result = _sweep(container, max_sessions=2)
+
+    assert result.sessions_expired == tuple(ids[:2])
+    assert result.skipped_changed == ()
+
+
+def test_the_oldest_overdue_wins_over_the_head(
+    container: Container, tenant: TenantId, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(expire_stale_sessions, "SCAN_WINDOW", 2)
+    newer = _start(container)
+    _live(container, 3)
+    older = _start(container)
+    _age(container, tenant, older, overdue=timedelta(hours=2))
+    _sweep(container, max_sessions=2)
+    _sweep(container, max_sessions=2)
+    _age(container, tenant, newer)
+
+    assert _sweep(container, max_sessions=1).sessions_expired == (older,)

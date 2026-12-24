@@ -48,8 +48,10 @@ DEFAULT_MAX_SESSIONS: Final[int] = 500
 #: vencidas no las dejen sin cupo. Lo que no usen vuelve a las vencidas.
 STALLED_RESERVE_DIVISOR: Final[int] = 5
 
-#: Mínimo de sesiones que se leen por estado. El puerto ordena por fecha de creación y no filtra
-#: por vencimiento: una ventana igual al tope podría llenarse de sesiones todavía vigentes.
+#: Mínimo de altas por vencer que se leen por estado. El puerto ordena por fecha de creación y no
+#: filtra por vencimiento: una ventana igual al tope podría llenarse de sesiones todavía vigentes.
+#: Se lee siempre la cabeza del listado y, si se llena, una ventana más que rota entre corridas
+#: (`SessionScan`): una vencida detrás de las vigentes se alcanza en un número finito de corridas.
 SCAN_WINDOW: Final[int] = 500
 
 #: Tope de trabadas que se leen por comercio, sumando sus estados. Cada una cuesta lecturas y los
@@ -77,7 +79,8 @@ class ExpireStaleSessionsResult:
     sessions_expired: tuple[str, ...]
     #: Sesiones que otra petición cambió durante el barrido; la siguiente corrida las revisa.
     skipped_changed: tuple[str, ...] = ()
-    #: Algún estado llenó su cupo de lectura: la corrida siguiente continúa donde quedó.
+    #: Algún estado llenó su cupo de lectura, de trabadas o de altas por vencer: la corrida
+    #: siguiente continúa donde quedó. Puede salir verdadera sin que falte nada.
     scan_limit_reached: bool = False
     #: La corrida venció tantas como su tope (contando las cambiadas): pueden quedar más.
     max_sessions_reached: bool = False
@@ -161,7 +164,9 @@ class ExpireStaleSessions:
             changed: list[str] = []
             now = utc_now()
             full: list[SessionState] = []
-            for session, reason in self._candidates(tenant_id, command.max_sessions, now, full):
+            crowded: list[SessionState] = []
+            candidates = self._candidates(tenant_id, command.max_sessions, now, full, crowded)
+            for session, reason in candidates:
                 audit = PendingAudit(self._c.sessions, tenant_id, session.session_id)
                 audit.append(
                     EventType.SESSION_STATE_CHANGED,
@@ -193,6 +198,13 @@ class ExpireStaleSessions:
                     full_states=len(full),
                     expired_count=len(expired),
                 )
+            if crowded:
+                _logger.warning(
+                    "tope de lectura de altas por vencer alcanzado",
+                    tenant=tenant_id.value,
+                    scan_window=max(command.max_sessions, SCAN_WINDOW),
+                    full_states=len(crowded),
+                )
             # Las cambiadas también ocuparon cupo.
             capped = len(expired) + len(changed) >= command.max_sessions
             if capped:
@@ -206,17 +218,50 @@ class ExpireStaleSessions:
                 tenant_id=tenant_id.value,
                 sessions_expired=tuple(expired),
                 skipped_changed=tuple(changed),
-                scan_limit_reached=bool(full),
+                scan_limit_reached=bool(full or crowded),
                 max_sessions_reached=capped,
             )
 
+    def _overdue(
+        self, tenant_id: TenantId, limit: int, now: datetime, crowded: list[SessionState]
+    ) -> list[tuple[datetime, OnboardingSession]]:
+        """Altas vencidas con su fecha, de la que venció antes a la que venció después.
+
+        Por estado lee la cabeza del listado, donde suele estar lo vencido, y, si se llena, otra
+        ventana que continúa donde quedó la anterior. La primera corrida con un cursor nuevo vuelve
+        a leer la cabeza. Los estados que llenan también esa ventana se agregan a `crowded`.
+        """
+        window = max(limit, SCAN_WINDOW)
+        scan = SessionScan(self._c, tenant_id, "overdue")
+        found: dict[str, OnboardingSession] = {}
+        for state in sorted(EXPIRABLE_STATES):
+            head = self._c.sessions.list_by_state(tenant_id, state, limit=window)
+            found.update((s.session_id.value, s) for s in head if s.is_overdue(now=now))
+            if len(head) < window:
+                continue
+            scan.reads_capped = False
+            for session in scan.walk(
+                state, read_limit=window, keep=lambda s: s.is_overdue(now=now)
+            ):
+                found[session.session_id.value] = session
+            if scan.reads_capped:
+                crowded.append(state)
+        return sorted(
+            ((s.expires_at or now, s) for s in found.values()), key=lambda entry: entry[0]
+        )
+
     def _candidates(
-        self, tenant_id: TenantId, limit: int, now: datetime, full: list[SessionState]
+        self,
+        tenant_id: TenantId,
+        limit: int,
+        now: datetime,
+        full: list[SessionState],
+        crowded: list[SessionState],
     ) -> Iterator[tuple[OnboardingSession, str]]:
         """Vencidas y trabadas con su motivo, hasta `limit` entre los dos grupos.
 
-        Primero las vencidas por fecha, de la que venció antes a la que venció después, sin usar
-        el cupo reservado. Con el cupo restante, las trabadas, por estado y fecha de creación, desde
+        Primero las vencidas por fecha (`_overdue`), de la que venció antes a la que venció
+        después, sin usar el cupo reservado. Con el cupo restante, las trabadas, por estado y fecha de creación, desde
         donde quedó la corrida anterior (`SessionScan`); se entregan a medida que se encuentran,
         así un corte por tiempo conserva lo avanzado. Lo que las trabadas no usen vuelve a las
         vencidas.
@@ -225,14 +270,7 @@ class ExpireStaleSessions:
         igual de lo que queda, y lo que no usa pasa a los siguientes. Los estados que llenan su
         parte se agregan a `full`.
         """
-        window = max(limit, SCAN_WINDOW)
-        due: list[tuple[datetime, OnboardingSession]] = [
-            (session.expires_at or now, session)
-            for state in sorted(EXPIRABLE_STATES)
-            for session in self._c.sessions.list_by_state(tenant_id, state, limit=window)
-            if session.is_overdue(now=now)
-        ]
-        due.sort(key=lambda entry: entry[0])
+        due = self._overdue(tenant_id, limit, now, crowded)
         first = due[: limit - limit // STALLED_RESERVE_DIVISOR]
         for _, session in first:
             yield session, "ttl_expired"
