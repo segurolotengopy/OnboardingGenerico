@@ -285,8 +285,18 @@ class ExpireStaleSessions:
         parte se agregan a `full`.
 
         El cupo de trabadas también se reparte por partes iguales entre los estados; una segunda
-        vuelta entrega lo sobrante a los que llenaron su parte. Con un cupo menor que la cantidad
-        de estados (4) no hay reparto real; los manejadores usan siempre el tope por omisión.
+        vuelta entrega lo sobrante a los que llenaron su parte.
+
+        Límites conocidos:
+
+        * Si en un estado entran en cada corrida tantas altas vigentes como la ventana de vencidas,
+          su cursor puede no dar la vuelta.
+        * Cuando las vencidas llenan su parte, con topes de 5 a 19 la reserva de trabadas es de 1 a
+          3 y no alcanza a los cuatro estados. Con un tope menor que 4 no hay reparto. Los
+          manejadores usan siempre el tope por omisión (500).
+        * Al cortar por cupo, las lecturas de trabadas pueden exceder `STALLED_SCAN_LIMIT` en menos
+          de una página por recorrido: la página se lee entera y solo se cuenta lo procesado. La
+          segunda vuelta agrega recorridos.
         """
         due = self._overdue(tenant_id, limit, now, crowded)
         first = due[: limit - limit // STALLED_RESERVE_DIVISOR]
