@@ -567,7 +567,7 @@ Esta es la tabla que se lleva a una auditoría, y la que hay que leer antes de r
 | **CI-12** | Recurso dedicado para tenants de alto valor | Plataforma | ✅ Tabla, bucket y CMK propios | ✅ Base de datos o proyecto propio (tope de 100 por proyecto) | Revisión de configuración |
 | **CI-13** | Perímetro contra exfiltración | Plataforma | ❌ Sin equivalente | ✅ **VPC Service Controls: ventaja de GCP** | Revisión de configuración |
 | **CI-14** | Auditoría del plano de datos con alerta de desalineación | Detección | ✅ Eventos de datos activados explícitamente | ✅ Data Access logs, **deshabilitados por defecto** | Verificación continua (§8.3) |
-| **CI-15** | Alarma sobre fallos de descifrado por contexto | Detección | ✅ | ✅ | RB-04 en [13 §5.2](13-observabilidad-y-sre.md) |
+| **CI-15** | Alarma sobre fallos de descifrado por contexto | Detección | ⚠️ La señal se registra; todavía no hay alarma | ✅ | RB-04 en [13 §5.2](13-observabilidad-y-sre.md) |
 | **CI-16** | Ausencia de PII en telemetría | Aplicación + Detección | ✅ | ✅ | A-18 |
 
 **Cómo se lee.** En AWS, el aislamiento cuenta con controles de los tres niveles y el criptográfico es redundante. En GCP, **los niveles de plataforma desaparecen para el plano de datos** (CI-01, CI-02, CI-03 y CI-11 degradan a aplicación) y CI-05 pasa de red de seguridad a **control principal**. De ahí la conclusión de §6.4: el puerto se diseña asumiendo el modelo GCP. Y de ahí también que A-06 sea la prueba más valiosa del conjunto: verifica CI-05, el único control que no cambia de nivel entre nubes.

@@ -21,7 +21,8 @@ from typing import Any, Final
 from ...config import Settings
 from ...domain.enums import DecisionOutcome
 from ...domain.value_objects import ObjectRef, SessionId, TenantId, utc_now
-from ...errors import ConcurrencyError, DomainError, TenantIsolationError, ValidationError
+from ...errors import ConcurrencyError, DomainError, ValidationError
+from ...observability import tenant_scope_error
 from ...ports.human_review import HumanReviewPort, ReviewCase, ReviewResolution
 from ._client import resource
 from .persistence import _error_code, _pk, _sortable
@@ -215,7 +216,7 @@ class DynamoDbHumanReview(HumanReviewPort):
             return None
         document = json.loads(str(item["case"]))
         if item.get("tenant_id") != tenant_id.value or document["tenant_id"] != tenant_id.value:
-            raise TenantIsolationError(
+            raise tenant_scope_error(
                 "el caso leído pertenece a otro inquilino", tenant_id=tenant_id.value
             )
         document["reasons"] = tuple(document["reasons"])

@@ -19,9 +19,9 @@ from ..domain.value_objects import ObjectRef, TenantId
 from ..errors import (
     MissingDependencyError,
     ProviderContractViolationError,
-    TenantIsolationError,
     ValidationError,
 )
+from ..observability import tenant_scope_error
 from .document_fields import session_of, sniff_image_type
 
 #: Intentos para que una imagen mayor entre en el límite: lado mayor en píxeles y calidad JPEG.
@@ -148,7 +148,7 @@ def require_scope(tenant_id: TenantId, refs: Sequence[ObjectRef]) -> None:
     sessions: set[str] = set()
     for ref in refs:
         if not ref.key.startswith(f"tenants/{tenant_id.value}/"):
-            raise TenantIsolationError(
+            raise tenant_scope_error(
                 "la referencia apunta fuera del alcance del tenant", tenant_id=tenant_id.value
             )
         session = session_of(ref)

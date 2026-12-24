@@ -95,7 +95,16 @@ Se habilitan en el Terraform base. Consideraciones:
 
 - **El coste puede ser significativo** en un middleware de alto volumen. Se usan filtros de exclusión para reducir ruido, pero **nunca se excluyen accesos a datos de tenant**.
 - La retención del bucket requerido de GCP es de **400 días y no es configurable**, lo que **supera** los 90 días del historial de eventos de la alternativa de AWS, donde para plazos mayores hace falta un rastro hacia almacenamiento de objetos.
-- La **alerta de desalineación** (accesos cuyo `tenant_id` en la ruta no coincide con el del token) es el control detectivo que compensa parcialmente la brecha de aislamiento en GCP ([05](05-multitenancy-y-aislamiento.md) §6.3, C4).
+- La **alerta de desalineación** es el control detectivo que compensa parcialmente la brecha de aislamiento en GCP ([05](05-multitenancy-y-aislamiento.md) §6.3, C4). Se apoya en el **rechazo por alcance**: un adaptador se niega a entregar o tocar un recurso fuera del comercio pedido (la ruta HTTP no lleva comercio; la identidad sale solo del token).
+
+**Señales de seguridad.** El código emite dos, con nivel `WARNING`, y se buscan en `jsonPayload.fields.event` (el comercio pedido va en `jsonPayload.tenant_id`):
+
+| Señal | Cuándo | Dónde puede ocurrir |
+|---|---|---|
+| `tenant_scope_mismatch` | Rechazo por alcance | Servicio y trabajos |
+| `decryption_failed` | Fallo de descifrado o de integridad en el cifrador de campos | Servicio |
+
+Una clave destruida (`KeyDestroyedError`) no produce ninguna de las dos: es lo normal tras una baja. En AWS las señales quedan en los registros, pero todavía no hay alarma sobre ellas.
 
 ## 3. Métricas y trazas
 
@@ -312,7 +321,7 @@ Una alerta de página sin runbook **no se despliega**. Es una regla, no una aspi
 
 #### RB-04 — Fallos de descifrado
 
-**Señales:** `crypto.decrypt_failures_by_context` > 0.
+**Señales:** `crypto.decrypt_failures_by_context` > 0. En los registros, `decryption_failed` en `jsonPayload.fields.event` (en AWS, `fields.event`); el rechazo por alcance es `tenant_scope_mismatch`. `KeyDestroyedError` no produce ninguna de las dos señales (ver §2.4).
 
 **Impacto:** **potencialmente un incidente de seguridad, no solo de disponibilidad.** Un fallo de descifrado es la manifestación esperada de un error de alcance de tenant ([06](06-criptografia-y-gestion-de-claves.md) §1, O1).
 

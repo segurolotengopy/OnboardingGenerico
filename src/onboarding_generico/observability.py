@@ -25,7 +25,9 @@ from collections.abc import Iterator, Mapping, MutableMapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Final
+
+from .errors import TenantIsolationError
 
 #: Claves cuyo valor jamás se escribe en un log.
 PII_KEYS: frozenset[str] = frozenset(
@@ -291,7 +293,26 @@ def get_logger(name: str, *, redact_pii: bool = True) -> StructuredLogger:
     return StructuredLogger(logging.getLogger(full_name), redact_pii=redact_pii)
 
 
+#: Los filtros de `modules/gcp/observability` buscan estos valores en `jsonPayload.fields.event`.
+EVENT_DECRYPTION_FAILED: Final[str] = "decryption_failed"
+EVENT_TENANT_SCOPE_MISMATCH: Final[str] = "tenant_scope_mismatch"
+
+
+def report_security_event(event: str, *, tenant_id: str, detail: str) -> None:
+    """Registra una señal de seguridad. `detail` es un texto fijo, nunca un dato recibido."""
+    with correlation_scope(tenant_id=tenant_id):
+        get_logger("security").warning("señal de seguridad", event=event, detail=detail)
+
+
+def tenant_scope_error(message: str, *, tenant_id: str, **details: Any) -> TenantIsolationError:
+    """Registra el cruce y devuelve el error, para lanzarlo con `raise`."""
+    report_security_event(EVENT_TENANT_SCOPE_MISMATCH, tenant_id=tenant_id, detail=message)
+    return TenantIsolationError(message, tenant_id=tenant_id, **details)
+
+
 __all__ = [
+    "EVENT_DECRYPTION_FAILED",
+    "EVENT_TENANT_SCOPE_MISMATCH",
     "PII_KEYS",
     "PII_KEY_FRAGMENTS",
     "REDACTED",
@@ -305,4 +326,6 @@ __all__ = [
     "is_sensitive_key",
     "new_correlation_id",
     "redact",
+    "report_security_event",
+    "tenant_scope_error",
 ]

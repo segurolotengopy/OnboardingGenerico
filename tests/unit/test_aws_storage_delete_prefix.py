@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import io
+import json
+import logging
+from collections.abc import Iterator
 from typing import Any
 
 import pytest
@@ -11,6 +15,7 @@ from onboarding_generico.adapters.aws.persistence import S3ObjectStorage
 from onboarding_generico.config import Settings, load_settings
 from onboarding_generico.domain.value_objects import ObjectRef, TenantId
 from onboarding_generico.errors import OnboardingError, TenantIsolationError, ValidationError
+from onboarding_generico.observability import configure_logging
 
 KMS_ARN = "arn:aws:kms:us-east-1:111122223333:key/11111111-2222-3333-4444-555555555555"
 DOCS = "og-docs"
@@ -319,3 +324,31 @@ def test_get_reads_an_object_up_to_the_limit_and_rejects_one_more_byte(
         over.get(TENANT, ref)
     assert caught.value.details["max_bytes"] == size - 1
     assert asked == [size + 1, size]
+
+
+@pytest.fixture
+def log() -> Iterator[io.StringIO]:
+    stream = io.StringIO()
+    configure_logging(level="DEBUG", stream=stream)
+    yield stream
+    configure_logging(level="CRITICAL")
+    logging.getLogger("onboarding_generico").setLevel("CRITICAL")
+
+
+@pytest.mark.parametrize("operation", ["exists", "delete_many"])
+def test_a_foreign_reference_is_discarded_and_signalled_once(
+    s3: _FakeS3, log: io.StringIO, operation: str
+) -> None:
+    keys = ["tenants/otro/sessions/x/DOC_FRONT", "tenants/otro/sessions/x/DOC_BACK"]
+    for key in keys:
+        s3.add(DOCS, key)
+    refs = [_ref(DOCS, key) for key in keys]
+    if operation == "exists":
+        assert _storage().exists(TENANT, refs[0]) is False
+    else:
+        assert _storage().delete_many(TENANT, refs) == 0
+
+    (record,) = [json.loads(line) for line in log.getvalue().splitlines()]
+    assert record["fields"]["event"] == "tenant_scope_mismatch"
+    assert record["tenant_id"] == TENANT.value and "otro" not in log.getvalue()
+    assert s3.delete_calls == []

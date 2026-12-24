@@ -31,6 +31,7 @@ from onboarding_generico.domain.value_objects import FlowSpecRef, SessionId, Sub
 from onboarding_generico.errors import (
     AuditSequenceConflictError,
     ConcurrencyError,
+    LockAcquisitionError,
     SessionNotFoundError,
     TenantIsolationError,
     ValidationError,
@@ -719,3 +720,74 @@ def test_reserve_does_not_hide_other_errors(
     monkeypatch.setattr(table, "put_item", fail)
     with pytest.raises(_ClientError):
         DynamoDbIdempotencyStore(Settings()).reserve(TENANT, "session", "k1")
+
+
+class _LockTable:
+    """Tabla de cerrojos: clave solo `PK` y las dos condiciones del adaptador, como texto."""
+
+    def __init__(self, error: str | None = None) -> None:
+        self.items: dict[str, dict[str, Any]] = {}
+        self.error = error
+
+    def Table(self, name: str) -> _LockTable:  # noqa: N802 - nombre de la API de boto3
+        return self
+
+    def get_item(self, **kw: Any) -> dict[str, Any]:
+        item = self.items.get(kw["Key"]["PK"])
+        return {"Item": dict(item)} if item else {}
+
+    def put_item(self, **kw: Any) -> None:
+        if self.error:
+            raise _ClientError(self.error)
+        condition = re.fullmatch(
+            r"attribute_not_exists\(PK\) OR expires_at (<=?) :now", kw["ConditionExpression"]
+        )
+        assert condition
+        expired = {"<": operator.lt, "<=": operator.le}[condition.group(1)]
+        current = self.items.get(kw["Item"]["PK"])
+        if current and not expired(current["expires_at"], kw["ExpressionAttributeValues"][":now"]):
+            raise _ClientError("ConditionalCheckFailedException")
+        self.items[kw["Item"]["PK"]] = dict(kw["Item"])
+
+    def delete_item(self, **kw: Any) -> None:
+        if self.error:
+            raise _ClientError(self.error)
+        assert kw["ConditionExpression"] == "fence_token = :t"
+        current = self.items.get(kw["Key"]["PK"])
+        if not current or current["fence_token"] != kw["ExpressionAttributeValues"][":t"]:
+            raise _ClientError("ConditionalCheckFailedException")
+        del self.items[kw["Key"]["PK"]]
+
+
+@pytest.mark.parametrize(
+    "code", ["AccessDeniedException", "ProvisionedThroughputExceededException"]
+)
+@pytest.mark.parametrize("operation", ["acquire", "release"])
+def test_lock_store_errors_propagate(
+    monkeypatch: pytest.MonkeyPatch, code: str, operation: str
+) -> None:
+    table = _LockTable(error=code)
+    monkeypatch.setattr(persistence, "resource", lambda service, region: table)
+    lock = persistence.DynamoDbMutexLock(Settings())
+
+    with pytest.raises(_ClientError) as caught:
+        if operation == "acquire":
+            lock.acquire(TENANT, "purge")
+        else:
+            lock.release(TENANT, "purge", "testigo")
+    assert caught.value.response["Error"]["Code"] == code
+
+
+def test_the_lock_can_be_taken_at_the_second_it_expires(monkeypatch: pytest.MonkeyPatch) -> None:
+    table = _LockTable()
+    monkeypatch.setattr(persistence, "resource", lambda service, region: table)
+    now = {"value": 1000.0}
+    monkeypatch.setattr("time.time", lambda: now["value"])
+    lock = persistence.DynamoDbMutexLock(Settings())
+    first = lock.acquire(TENANT, "purge", ttl_seconds=10)
+
+    now["value"] = 1009.0
+    with pytest.raises(LockAcquisitionError):
+        lock.acquire(TENANT, "purge")
+    now["value"] = 1010.0
+    assert lock.acquire(TENANT, "purge") != first

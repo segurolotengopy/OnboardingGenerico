@@ -31,6 +31,7 @@ from ...errors import (
     TenantIsolationError,
     ValidationError,
 )
+from ...observability import tenant_scope_error
 from ...ports.object_storage import ObjectStorage, PresignedUpload
 
 SCHEME: str = "mem"
@@ -71,7 +72,7 @@ class InMemoryObjectStorage(ObjectStorage):
         """Prefija con el tenant y rechaza escapes de ruta."""
         cleaned = key.lstrip("/")
         if ".." in cleaned.split("/"):
-            raise TenantIsolationError(
+            raise tenant_scope_error(
                 "la clave contiene un salto de directorio", tenant_id=tenant_id.value
             )
         prefix = f"tenants/{tenant_id.value}/"
@@ -83,12 +84,12 @@ class InMemoryObjectStorage(ObjectStorage):
         prefix = f"tenants/{tenant_id.value}/"
         if not ref.key.startswith(prefix):
             # Es la detección temprana; el cifrado con AAD es la red de abajo.
-            raise TenantIsolationError(
+            raise tenant_scope_error(
                 "la referencia apunta fuera del alcance del tenant",
                 tenant_id=tenant_id.value,
             )
         if ref.bucket != self.bucket:
-            raise TenantIsolationError(
+            raise tenant_scope_error(
                 "la referencia apunta a otro bucket", tenant_id=tenant_id.value, bucket=ref.bucket
             )
         return ref.key

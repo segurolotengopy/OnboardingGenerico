@@ -29,7 +29,8 @@ from ...domain.tenancy import (
     require_valid_jurisdiction,
 )
 from ...domain.value_objects import TenantId
-from ...errors import AuthorizationError, ConfigurationError, TenantIsolationError
+from ...errors import AuthorizationError, ConfigurationError
+from ...observability import tenant_scope_error
 from ...ports.config_port import AuthorizationProvider, ConfigProvider
 from ..inmemory.security import InMemoryAuthorizationProvider
 from ._client import resource
@@ -77,7 +78,7 @@ class _CoreTable:
         if item is None:
             return None
         if item.get("tenant_id") != tenant_id.value:
-            raise TenantIsolationError(
+            raise tenant_scope_error(
                 "el ítem leído pertenece a otro inquilino", tenant_id=tenant_id.value
             )
         return item

@@ -832,7 +832,7 @@ El paso 8 es el más importante de la verificación. **Debe devolver 404, no 403
 - [ ] Eventos de datos de CloudTrail habilitados sobre el almacén de objetos y el de dominio
 - [ ] Prueba A-18 (sin PII en telemetría) en verde, y detector continuo activo
 - [ ] Alarmas configuradas para los seis runbooks de [13](13-observabilidad-y-sre.md) §5.2
-- [ ] `crypto.decrypt_failures_by_context` con alarma en **cualquier valor > 0**
+- [ ] `crypto.decrypt_failures_by_context` con alarma en **cualquier valor > 0** (hoy ningún módulo crea la alarma)
 - [ ] Cuadro de mando de SLI/SLO publicado; presupuesto de error calculado
 - [ ] Prueba sintética diaria de la suite de aislamiento en producción
 
