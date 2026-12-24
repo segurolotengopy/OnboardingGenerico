@@ -44,7 +44,7 @@ SETTINGS = Settings(
     documentai_location="us",
     vertex_model_id="modelo-de-prueba",
 )
-JPEG = b"\xff\xd8\xff" + b"imagen sintetica"
+JPEG = jpeg_bytes(1200, 800)
 PNG = png_bytes(4, 4)
 
 # Datos inventados para la prueba: no corresponden a ninguna persona.
@@ -610,3 +610,31 @@ def test_without_opencv_a_large_image_is_not_sent(monkeypatch: pytest.MonkeyPatc
     with pytest.raises(MissingDependencyError):
         _extract(_llm(monkeypatch, fake, data), _ref(FRONT.key, data))
     assert fake.calls == []
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        jpeg_bytes(1200, 800, frame_marker=0xC3),
+        jpeg_bytes(1200, 800).partition(b"\xff\xda")[0],
+    ],
+    ids=["sof3", "cut-before-the-first-scan"],
+)
+def test_a_jpeg_without_a_readable_header_never_reaches_the_model(
+    monkeypatch: pytest.MonkeyPatch, data: bytes
+) -> None:
+    fake = _FakeAnthropic(_tool(CLAIMS))
+    with pytest.raises(ValidationError):
+        _extract(_llm(monkeypatch, fake, data), _ref(FRONT.key, data))
+    assert fake.calls == []
+
+
+@pytest.mark.parametrize("progressive", [False, True])
+def test_a_common_jpeg_is_sent_untouched(
+    monkeypatch: pytest.MonkeyPatch, progressive: bool
+) -> None:
+    data = jpeg_bytes(1200, 800, progressive=progressive)
+    fake = _FakeAnthropic(_tool(CLAIMS))
+    _extract(_llm(monkeypatch, fake, data), _ref(FRONT.key, data))
+    source = fake.calls[0]["messages"][0]["content"][1]["source"]
+    assert base64.b64decode(source["data"]) == data
