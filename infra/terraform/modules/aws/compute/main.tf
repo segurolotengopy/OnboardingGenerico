@@ -64,6 +64,8 @@ locals {
         OG_SPECS_BUCKET          = var.specs_bucket_name
         OG_EVENT_BUS_NAME        = var.event_bus_name
         OG_DEDICATED_KEY_TENANTS = join(",", sort(keys(var.dedicated_tenant_key_arns)))
+        # Solo la API lee documentos: los trabajos no dependen del modelo.
+        OG_BEDROCK_MODEL_ID = var.bedrock_model_id
       },
       var.enable_saga ? { OG_STATE_MACHINE_ARN = var.state_machine_arn } : {},
     )
@@ -91,9 +93,20 @@ locals {
     if contains(local.vision_handlers, reverse(split(".", function.handler))[0])
   ])
 
-  # Identificador del modelo que usa `BedrockLlm` cuando no se le indica otro. Por
-  # confirmar con una cuenta real (acceso al modelo y perfil de inferencia).
-  bedrock_model_id = "anthropic.claude-sonnet-4-5-v1:0"
+  # Un identificador con prefijo geografico es un perfil de inferencia; sin el, un modelo.
+  bedrock_geo_prefix   = "^(us-gov|us|eu|apac|jp|au|ca|in)[.]"
+  bedrock_uses_profile = can(regex(local.bedrock_geo_prefix, var.bedrock_model_id))
+  bedrock_base_model_id = (local.bedrock_uses_profile
+    ? replace(var.bedrock_model_id, "/${local.bedrock_geo_prefix}/", "")
+  : var.bedrock_model_id)
+  bedrock_source_model_arn = "arn:${local.partition}:bedrock:${data.aws_region.current.region}::foundation-model/${local.bedrock_base_model_id}"
+
+  # Del perfil: su ARN y el del modelo en la region de origen y en cada region de destino.
+  bedrock_profile_arn = one(data.aws_bedrock_inference_profile.extraction[*].inference_profile_arn)
+  bedrock_profile_model_arns = distinct(concat(
+    [local.bedrock_source_model_arn],
+    flatten([for profile in data.aws_bedrock_inference_profile.extraction : profile.models[*].model_arn]),
+  ))
 
   tenant_object_arns = [
     "${var.documents_bucket_arn}/tenants/*",
@@ -517,12 +530,51 @@ data "aws_iam_policy_document" "api" {
     resources = ["*"]
   }
 
-  statement {
-    sid       = "InvokeExtractionModel"
-    effect    = "Allow"
-    actions   = ["bedrock:InvokeModel"]
-    resources = ["arn:${local.partition}:bedrock:${data.aws_region.current.region}::foundation-model/${local.bedrock_model_id}"]
+  # Solo el modelo configurado. Con un perfil geografico hacen falta el perfil y el modelo en
+  # cada region a la que puede enrutar, este ultimo solo a traves de ese perfil:
+  # https://docs.aws.amazon.com/bedrock/latest/userguide/geographic-cross-region-inference.html
+  dynamic "statement" {
+    for_each = var.bedrock_model_id != "" && !local.bedrock_uses_profile ? [1] : []
+    content {
+      sid       = "InvokeExtractionModel"
+      effect    = "Allow"
+      actions   = ["bedrock:InvokeModel"]
+      resources = [local.bedrock_source_model_arn]
+    }
   }
+
+  dynamic "statement" {
+    for_each = local.bedrock_uses_profile ? [1] : []
+    content {
+      sid       = "InvokeExtractionProfile"
+      effect    = "Allow"
+      actions   = ["bedrock:InvokeModel"]
+      resources = [local.bedrock_profile_arn]
+    }
+  }
+
+  dynamic "statement" {
+    for_each = local.bedrock_uses_profile ? [1] : []
+    content {
+      sid       = "InvokeModelThroughProfile"
+      effect    = "Allow"
+      actions   = ["bedrock:InvokeModel"]
+      resources = local.bedrock_profile_model_arns
+
+      condition {
+        test     = "StringEquals"
+        variable = "bedrock:InferenceProfileArn"
+        values   = [local.bedrock_profile_arn]
+      }
+    }
+  }
+}
+
+# Regiones de destino del perfil, tal como las publica Bedrock.
+data "aws_bedrock_inference_profile" "extraction" {
+  count = local.bedrock_uses_profile ? 1 : 0
+
+  inference_profile_id = var.bedrock_model_id
 }
 
 locals {
@@ -626,6 +678,10 @@ resource "aws_lambda_function" "zip" {
   depends_on = [aws_cloudwatch_log_group.functions, aws_iam_role_policy.execution]
 
   lifecycle {
+    precondition {
+      condition     = each.key != "api" || var.bedrock_model_id != ""
+      error_message = "bedrock_model_id (aws_bedrock_model_id) es obligatorio para la funcion api, que lee documentos."
+    }
     precondition {
       condition = (contains(local.vision_functions, each.key)
         ? var.vision_zip_s3_key != null && each.value.s3_key == null

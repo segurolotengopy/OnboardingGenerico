@@ -17,6 +17,7 @@ import importlib
 import inspect
 import pkgutil
 import sys
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -369,6 +370,50 @@ def test_delete_prefix_treats_the_prefix_as_a_directory(
 
     assert prefix_storage.exists(tenant, removed) is False
     assert prefix_storage.exists(tenant, kept) is True
+
+
+@pytest.fixture(params=["memoria", "s3", "gcs"])
+def capped_storage(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> Callable[[int], ObjectStorage]:
+    """Los tres almacenes con el tope que pida la prueba, sobre los mismos objetos."""
+    if request.param == "memoria":
+        memory = inmemory.InMemoryObjectStorage(bucket="og-test-artifacts")
+
+        def _memory(limit: int) -> ObjectStorage:
+            memory._max_bytes = limit
+            return memory
+
+        return _memory
+    if request.param == "s3":
+        s3 = _FakeS3()
+        monkeypatch.setattr(dynamo_persistence, "client", lambda service, region: s3)
+        return lambda limit: dynamo_persistence.S3ObjectStorage(
+            Settings(
+                artifact_bucket=DOCS,
+                biometrics_bucket=BIO,
+                storage_kms_key_arn=KMS_ARN,
+                max_artifact_bytes=limit,
+            )
+        )
+    fake = _Gcs()
+    monkeypatch.setattr(gcp_persistence, "storage_client", lambda project: fake)
+    return lambda limit: gcp_persistence.GcsObjectStorage(
+        Settings(artifact_bucket="og-test-artifacts", max_artifact_bytes=limit)
+    )
+
+
+def test_get_rejects_an_object_over_the_limit_before_computing_anything(
+    capped_storage: Callable[[int], ObjectStorage], tenant: TenantId
+) -> None:
+    data = b"datos"  # el doble de S3 devuelve siempre este contenido
+    ref = capped_storage(len(data)).put(tenant, "docs/1", data)
+    assert capped_storage(len(data)).get(tenant, ref) == data
+    # Con el hash mal declarado sigue siendo un rechazo por tamaño: no se llegó a compararlo.
+    wrong = ObjectRef(uri=ref.uri, bucket=ref.bucket, key=ref.key, sha256="0" * 64)
+    for candidate in (ref, wrong):
+        with pytest.raises(ValidationError):
+            capped_storage(len(data) - 1).get(tenant, candidate)
 
 
 def test_object_storage_presign_roundtrip(tenant: TenantId) -> None:

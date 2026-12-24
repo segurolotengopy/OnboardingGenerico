@@ -423,7 +423,7 @@ def test_gcp_cloud_run_is_reachable_by_the_gateway_and_never_public() -> None:
 
 def test_gcp_runtime_and_purge_identities_have_separate_roles() -> None:
     identity = _gcp("identity")
-    for role in ("documentai.apiUser", "aiplatform.user", "iam.serviceAccountTokenCreator"):
+    for role in ("documentai.apiUser", "iam.serviceAccountTokenCreator"):
         assert f'"roles/{role}"' in identity
     assert 'resource "google_service_account" "purge"' in identity
     assert "cloudkms.admin" not in identity
@@ -437,6 +437,27 @@ def test_gcp_runtime_and_purge_identities_have_separate_roles() -> None:
         body = _env_module(env, "gcp_gdpr")
         purge = _attribute(body, "purge_service_account_email")
         assert purge == "module.gcp_identity[0].purge_service_account_email", env
+
+
+def test_gcp_the_api_account_can_only_invoke_the_model_on_vertex() -> None:
+    """Un rol predefinido de Vertex permite crear trabajos que leen todos los depósitos."""
+    for path in _terraform_files():
+        assert not re.search(r"roles/(aiplatform\.|ml\.|editor\b|owner\b)", _read(path)), path
+    identity = _gcp("identity")
+    role = _block(identity, 'resource "google_project_iam_custom_role" "vertex_predict"')
+    assert _expression(role, "permissions") == '["aiplatform.endpoints.predict"]'
+    grant = _block(identity, 'resource "google_project_iam_member" "runtime_vertex_predict"')
+    assert _attribute(grant, "role") == "google_project_iam_custom_role.vertex_predict.id"
+    assert _attribute(grant, "member") == (
+        '"serviceAccount:${google_service_account.runtime.email}"'
+    )
+    predefined = _block(identity, 'resource "google_project_iam_member" "runtime_ai"')
+    assert _expression(predefined, "for_each") == 'toset(["roles/documentai.apiUser"])'
+    # Ningún otro rol propio agrega permisos de Vertex.
+    everything = "".join(_read(path) for path in _terraform_files())
+    assert re.findall(r'"(aiplatform\.[A-Za-z]+\.[A-Za-z]+)"', everything) == [
+        "aiplatform.endpoints.predict"
+    ]
 
 
 def test_gcp_platform_key_is_granted_to_the_four_service_agents() -> None:
@@ -719,6 +740,7 @@ _AWS_FUNCTION_VARIABLES = {
         "OG_EVENT_BUS_NAME",
         "OG_DEDICATED_KEY_TENANTS",
         "OG_STATE_MACHINE_ARN",
+        "OG_BEDROCK_MODEL_ID",
     },
     "gdpr-purge": {"OG_TENANT_IDS", "OG_DEDICATED_KEY_TENANTS"},
     "expire-sessions": {"OG_TENANT_IDS"},
@@ -996,10 +1018,50 @@ _EXPECTED_POLICIES: dict[tuple[str, str], list[Statement]] = {
             "rekognition:CreateFaceLivenessSession rekognition:GetFaceLivenessSessionResults",
             '["*"]',
         ),
+        _allow("bedrock:InvokeModel", "[local.bedrock_source_model_arn]"),
+        _allow("bedrock:InvokeModel", "[local.bedrock_profile_arn]"),
         _allow(
             "bedrock:InvokeModel",
-            '["arn:${local.partition}:bedrock:${data.aws_region.current.region}'
-            '::foundation-model/${local.bedrock_model_id}"]',
+            "local.bedrock_profile_model_arns",
+            ("StringEquals", "bedrock:InferenceProfileArn", "[local.bedrock_profile_arn]"),
+        ),
+    ],
+    ("identity", "provisioning_operator"): [
+        _allow("dynamodb:GetItem dynamodb:Query", _CORE),
+        _allow(
+            "dynamodb:PutItem",
+            _CORE,
+            (
+                "ForAllValues:StringLike",
+                "dynamodb:LeadingKeys",
+                '["PLATFORM#TENANTS","PLATFORM#PROVISIONING","SPEC#*"]',
+            ),
+        ),
+        _allow(
+            "dynamodb:PutItem",
+            _CORE,
+            ("ForAllValues:StringLike", "dynamodb:LeadingKeys", '["TENANT#*"]'),
+            (
+                "ForAllValues:StringEquals",
+                "dynamodb:Attributes",
+                '["PK","SK","tenant_id","config","principal","actions",'
+                '"primary_provider","fallbacks"]',
+            ),
+            ("StringEqualsIfExists", "dynamodb:ReturnValues", '["NONE"]'),
+        ),
+        _allow(
+            "dynamodb:Query dynamodb:PutItem dynamodb:UpdateItem", "[var.capabilities_table_arn]"
+        ),
+        _allow("s3:ListBucket", "[var.specs_bucket_arn]"),
+        _allow("s3:GetObject s3:PutObject", '["${var.specs_bucket_arn}/*"]'),
+        _allow(
+            "kms:Decrypt kms:GenerateDataKey kms:DescribeKey",
+            _PLATFORM_KEY,
+            (
+                "StringEquals",
+                "kms:ViaService",
+                '["dynamodb.${var.aws_region}.amazonaws.com","s3.${var.aws_region}.amazonaws.com"]',
+            ),
         ),
     ],
     ("gdpr", "purge"): [
@@ -1039,6 +1101,162 @@ def test_aws_no_policy_escapes_the_comparison() -> None:
     assert _expression(_aws("compute"), "tenant_object_arns") == (
         '["${var.documents_bucket_arn}/tenants/*","${var.biometrics_bucket_arn}/tenants/*"]'
     )
+
+
+def test_aws_the_provisioning_operator_role_only_exists_with_principals() -> None:
+    identity = _aws("identity")
+    assert _attribute(identity, "provisioning_operator_enabled") == (
+        "length(var.provisioning_operator_principals) > 0"
+    )
+    for kind, name in (
+        ('resource "aws_iam_role"', "provisioning_operator"),
+        ('resource "aws_iam_role_policy"', "provisioning_operator"),
+        ('data "aws_iam_policy_document"', "provisioning_operator_trust"),
+    ):
+        body = _block(identity, f'{kind} "{name}"')
+        assert _attribute(body, "count") == "local.provisioning_operator_enabled ? 1 : 0", name
+    role = _block(identity, 'resource "aws_iam_role" "provisioning_operator"')
+    assert _attribute(role, "name") == '"${local.name}-provisioning-operator"'
+    trust = _block(identity, 'data "aws_iam_policy_document" "provisioning_operator_trust"')
+    assert _expression(trust, "actions") == '["sts:AssumeRole"]'
+    principals = _block(trust, "principals")
+    assert _attribute(principals, "type") == '"AWS"'
+    assert _attribute(principals, "identifiers") == "var.provisioning_operator_principals"
+    variable = _block(
+        _aws("identity", "variables.tf"), 'variable "provisioning_operator_principals"'
+    )
+    assert _attribute(variable, "default") == "[]"
+    # Ninguna función ni otro módulo recibe este rol.
+    for path in _terraform_files():
+        if "modules/aws/identity" not in path.as_posix():
+            assert "aws_iam_role.provisioning_operator" not in _read(path), path
+
+
+def test_aws_the_operator_tenant_writes_are_limited_to_control_item_attributes() -> None:
+    """Sin la condición de atributos se podría escribir una sesión `APPROVED`."""
+    from onboarding_generico.adapters.aws.persistence import binding_item
+    from onboarding_generico.adapters.aws.tenant_config import grant_item, tenant_config_item
+    from onboarding_generico.domain.enums import Capability
+    from onboarding_generico.domain.value_objects import TenantId
+
+    tenant = TenantId("acme")
+    written = {
+        *tenant_config_item(tenant, {}),
+        *grant_item("principal", tenant, []),
+        *binding_item(tenant, next(iter(Capability)), "proveedor", []),
+    }
+    statements = _statements("identity", "provisioning_operator")
+    tenant_writes = [
+        {variable: values for _, variable, values in conditions}
+        for _, actions, _, conditions in statements
+        if "dynamodb:PutItem" in actions and any("TENANT#" in values for _, _, values in conditions)
+    ]
+    assert len(tenant_writes) == 1
+    assert set(re.findall(r'"([^"]+)"', tenant_writes[0]["dynamodb:Attributes"])) == written
+
+
+def test_aws_the_operator_role_checks_the_account_and_the_second_factor() -> None:
+    identity = _aws("identity")
+    role = _block(identity, 'resource "aws_iam_role" "provisioning_operator"')
+    condition = _expression(_block(role, "precondition"), "condition")
+    assert "concat([local.account_id],var.provisioning_operator_trusted_accounts)" in condition
+    trust = _block(identity, 'data "aws_iam_policy_document" "provisioning_operator_trust"')
+    factor = _block(trust, 'dynamic "condition"')
+    assert _attribute(factor, "for_each") == "var.provisioning_operator_require_mfa ? [1] : []"
+    content = _block(factor, "content")
+    assert _attribute(content, "variable") == '"aws:MultiFactorAuthPresent"'
+    assert _expression(content, "values") == '["true"]'
+    variables = _aws("identity", "variables.tf")
+    assert (
+        _attribute(_block(variables, 'variable "provisioning_operator_require_mfa"'), "default")
+        == "true"
+    )
+    assert (
+        _attribute(
+            _block(variables, 'variable "provisioning_operator_trusted_accounts"'), "default"
+        )
+        == "[]"
+    )
+
+
+def test_aws_the_provisioning_operator_cannot_delete_scan_or_use_wildcards() -> None:
+    statements = _statements("identity", "provisioning_operator")
+    actions = {action for _, joined, _, _ in statements for action in joined.split(",")}
+    assert all("*" not in action for action in actions)
+    assert not actions & {
+        "dynamodb:DeleteItem",
+        "dynamodb:Scan",
+        "dynamodb:BatchWriteItem",
+        "s3:DeleteObject",
+        "s3:DeleteObjectVersion",
+    }
+    # El mapa cliente -> inquilino lo escribe Terraform, no el operador.
+    writes = [c for _, joined, _, c in statements if "dynamodb:PutItem" in joined and c]
+    assert writes and all("PLATFORM#CONFIG" not in values for c in writes for _, _, values in c)
+
+
+@pytest.mark.parametrize(
+    ("principal", "accepted"),
+    [
+        ("arn:aws:iam::123456789012:user/operadora", True),
+        ("arn:aws:iam::123456789012:role/alta-onboarding", True),
+        (
+            "arn:aws:iam::123456789012:role/aws-reserved/sso.amazonaws.com/"
+            "AWSReservedSSO_Alta_0123456789abcdef",
+            True,
+        ),
+        ("*", False),
+        ("123456789012", False),
+        ("arn:aws:iam::123456789012:root", False),
+        ("arn:aws:iam::*:role/alta", False),
+        ("arn:aws:iam::123456789012:role/*", False),
+        ("arn:aws:iam::123456789012:role/og-dev-api-execution", False),
+        ("arn:aws:iam::123456789012:role/x/og-prd-gdpr-purge-execution", False),
+        ("arn:aws:iam::123456789012:role/OG-Dev-API-Execution", False),
+        ("arn:aws:iam::123456789012:role/og-prd-tenant-scoped", False),
+        ("arn:aws:iam::123456789012:role/og-prd-platform", False),
+        ("arn:aws:iam::123456789012:role/og-prd-sfn-parent", False),
+        ("arn:aws:iam::123456789012:role/x/og-prd-gdpr-scheduler", False),
+        ("arn:aws:iam::123456789012:user/og-operadora", True),
+        ("arn:aws:sts::123456789012:assumed-role/alta/sesion", False),
+        ("lambda.amazonaws.com", False),
+        ("arn:aws:iam::123456789012:user/a\n", False),
+    ],
+)
+def test_aws_the_operator_list_only_admits_named_users_and_roles(
+    principal: str, accepted: bool
+) -> None:
+    """Aplica en Python las dos comprobaciones de la validación de Terraform."""
+    variables = _aws("identity", "variables.tf")
+    condition = _block(
+        _block(variables, 'variable "provisioning_operator_principals"'), "validation"
+    )
+    allowed, application = re.findall(r'regex\("(.+?)",', condition)
+    # En RE2 `$` es el final del texto (`\Z` en Python).
+    allowed, application = (p.removesuffix("$") + r"\Z" for p in (allowed, application))
+    valid = bool(re.search(allowed, principal)) and not re.search(application, principal.lower())
+    assert valid is accepted
+
+
+@pytest.mark.parametrize("env", _ENVS)
+def test_aws_the_provisioning_operator_is_wired_the_same_everywhere(env: str) -> None:
+    body = _env_module(env, "aws_identity")
+    expected = {
+        "provisioning_operator_principals": "var.aws_provisioning_operator_principals",
+        "provisioning_operator_trusted_accounts": (
+            "var.aws_provisioning_operator_trusted_accounts"
+        ),
+        "provisioning_operator_require_mfa": "var.aws_provisioning_operator_require_mfa",
+        "core_table_arn": "module.aws_data[0].core_table_arn",
+        "capabilities_table_arn": "module.aws_data[0].capabilities_table_arn",
+        "specs_bucket_arn": "module.aws_storage[0].specs_bucket_arn",
+        "platform_kms_key_arn": "module.aws_kms[0].platform_key_arn",
+    }
+    for name, value in expected.items():
+        assert _attribute(body, name) == value, name
+    declared = _read(_TERRAFORM / "envs" / env / "variables.tf")
+    variable = _block(declared, 'variable "aws_provisioning_operator_principals"')
+    assert _attribute(variable, "default") == "[]"
 
 
 def test_aws_no_function_can_write_platform_partitions() -> None:
@@ -1109,8 +1327,68 @@ def test_aws_dedicated_key_use_is_bound_to_its_tenant() -> None:
 
 
 def test_aws_model_permission_names_the_model_the_code_calls() -> None:
-    model = _attribute(_aws("compute"), "bedrock_model_id").strip('"')
-    assert f'model_id or "{model}"' in _read(_SRC / "adapters" / "aws" / "ai.py")
+    """El permiso y `OG_BEDROCK_MODEL_ID` salen de la misma variable, sin modelo fijo."""
+    compute = _aws("compute")
+    environment = _block(compute, "function_environment =")
+    assert _attribute(environment, "OG_BEDROCK_MODEL_ID") == "var.bedrock_model_id"
+    assert "settings.bedrock_model_id" in _read(_SRC / "adapters" / "aws" / "ai.py")
+    assert _attribute(compute, "bedrock_source_model_arn").endswith(
+        '::foundation-model/${local.bedrock_base_model_id}"'
+    )
+    assert not re.search(r"anthropic[.]claude-[a-z]+-[0-9]", compute)
+    profile = _block(compute, 'data "aws_bedrock_inference_profile" "extraction"')
+    assert _attribute(profile, "inference_profile_id") == "var.bedrock_model_id"
+    function = _block(compute, 'resource "aws_lambda_function" "zip"')
+    assert 'each.key != "api" || var.bedrock_model_id != ""' in function
+
+
+def test_aws_model_permission_has_no_wildcard() -> None:
+    compute = _aws("compute")
+    grants = [s for s in _statements("compute", "api") if "bedrock:" in s[1]]
+    assert len(grants) == 3
+    assert all(actions == "bedrock:InvokeModel" for _, actions, _, _ in grants)
+    assert all("*" not in resources for _, _, resources, _ in grants)
+    for name in ("bedrock_source_model_arn", "bedrock_profile_model_arns"):
+        assert not re.search(rf'{name}[^\n]*[*]"', compute), name
+    assert compute.count("bedrock:InvokeModel") == 3
+
+
+@pytest.mark.parametrize(
+    ("model", "accepted"),
+    [
+        ("", True),
+        ("anthropic.claude-ejemplo-1-v1:0", True),
+        ("us.anthropic.claude-ejemplo-1-v1:0", True),
+        ("eu.anthropic.claude-ejemplo-1", True),
+        ("*", False),
+        ("anthropic.claude-*", False),
+        ("global.anthropic.claude-ejemplo-1", False),
+        ("anthropic.claude-ejemplo-1 ", False),
+        ("anthropic.claude-ejemplo-1\n", False),
+        ("arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-ejemplo-1", False),
+        ("REEMPLAZAR-id-de-modelo-o-perfil-de-inferencia", False),
+    ],
+)
+def test_aws_the_model_variable_only_admits_claude_models_and_geographic_profiles(
+    model: str, accepted: bool
+) -> None:
+    """Aplica en Python la validación de Terraform."""
+    variable = _block(_aws("compute", "variables.tf"), 'variable "bedrock_model_id"')
+    found = re.search(r'regex\("(.+?)", var', variable)
+    assert found
+    # En RE2 `$` es el final del texto (`\Z` en Python).
+    pattern = found[1].removesuffix("$") + r"\Z"
+    assert (model == "" or bool(re.search(pattern, model))) is accepted
+
+
+@pytest.mark.parametrize("env", _ENVS)
+def test_aws_the_model_variable_is_wired_the_same_everywhere(env: str) -> None:
+    body = _env_module(env, "aws_compute")
+    assert _attribute(body, "bedrock_model_id") == "var.aws_bedrock_model_id"
+    declared = _read(_TERRAFORM / "envs" / env / "variables.tf")
+    assert _attribute(_block(declared, 'variable "aws_bedrock_model_id"'), "default") == '""'
+    example = _read(_TERRAFORM / "envs" / env / "terraform.tfvars.example")
+    assert _attribute(example, "aws_bedrock_model_id").startswith('"REEMPLAZAR-')
 
 
 def test_aws_saga_is_off_and_creates_nothing() -> None:
@@ -1262,6 +1540,7 @@ def test_aws_artifact_keys_are_guarded_by_preconditions() -> None:
     distinct = "each.value.s3_key!=var.vision_zip_s3_key"
     expected = {
         "zip": [
+            'each.key!="api"||var.bedrock_model_id!=""',
             "(contains(local.vision_functions,each.key)"
             "?var.vision_zip_s3_key!=null&&each.value.s3_key==null"
             ":each.value.s3_key!=null)",

@@ -325,3 +325,9 @@ def test_aws_requires_the_api_key_together_with_the_token(spec: dict[str, Any]) 
         if isinstance(operation, dict) and "security" in operation
     }
     assert open_routes == {"/healthz"}
+
+
+def test_assigning_a_review_names_both_actions(spec: dict[str, Any]) -> None:
+    """La ruta es `POST` (exige `review:resolve`) y el caso de uso exige `review:read`."""
+    description = spec["paths"]["/reviews:next"]["post"]["description"]
+    assert "`review:read`" in description and "`review:resolve`" in description

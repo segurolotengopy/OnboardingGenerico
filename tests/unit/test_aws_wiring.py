@@ -128,6 +128,7 @@ built = container.build_aws_container(Settings(cloud_provider="aws", storage_kms
 assert type(built.face_match).__name__ == "RekognitionFaceMatch"
 assert type(built.alignment).__name__ == "OpenCvAlignment"
 assert built.alignment._storage is built.storage
+assert built.llm._model_id == ""
 assert heavy() == [], heavy()
 """
     source = str(Path(__file__).resolve().parents[2] / "src")

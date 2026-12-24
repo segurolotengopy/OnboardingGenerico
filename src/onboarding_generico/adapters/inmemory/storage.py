@@ -29,6 +29,7 @@ from ...errors import (
     IntegrityError,
     ObjectNotFoundError,
     TenantIsolationError,
+    ValidationError,
 )
 from ...ports.object_storage import ObjectStorage, PresignedUpload
 
@@ -48,10 +49,16 @@ class _StoredObject:
 class InMemoryObjectStorage(ObjectStorage):
     """Almacén de objetos con prefijo obligatorio por tenant."""
 
-    __slots__ = ("_clock", "_lock", "_objects", "_presigned", "bucket")
+    __slots__ = ("_clock", "_lock", "_max_bytes", "_objects", "_presigned", "bucket")
 
-    def __init__(self, bucket: str = "og-dev-artifacts", clock: Any = None) -> None:
+    def __init__(
+        self,
+        bucket: str = "og-dev-artifacts",
+        clock: Any = None,
+        max_artifact_bytes: int = 12_000_000,
+    ) -> None:
         self.bucket = bucket
+        self._max_bytes = max_artifact_bytes
         self._objects: dict[str, _StoredObject] = {}
         self._presigned: dict[str, tuple[str, float, str]] = {}
         self._lock = threading.RLock()
@@ -121,6 +128,12 @@ class InMemoryObjectStorage(ObjectStorage):
             stored = self._objects.get(scoped)
         if stored is None or stored.sealed:
             raise ObjectNotFoundError("el objeto no existe", key=scoped)
+        if len(stored.data) > self._max_bytes:
+            raise ValidationError(
+                "el objeto supera el tamaño máximo admitido",
+                key=scoped,
+                max_bytes=self._max_bytes,
+            )
         if stored.sha256 != ref.sha256:
             raise IntegrityError(
                 "el sha256 del objeto no coincide con el declarado (invariante I6)",

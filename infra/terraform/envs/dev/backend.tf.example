@@ -60,4 +60,9 @@ terraform {
 #
 # Y en ambos casos: acceso restringido al rol de despliegue, con lectura
 # auditada. El estado de Terraform es un objetivo de alto valor.
+#
+#   GCS: el bucket va en OTRO proyecto, distinto del que aloja el entorno, y
+#        ninguna cuenta de ejecucion (API, purga, pasarela, inquilinos) recibe
+#        roles en ese proyecto ni sobre el bucket.
+#   S3:  ningun rol de ejecucion accede al bucket ni a su llave KMS.
 # ---------------------------------------------------------------------------

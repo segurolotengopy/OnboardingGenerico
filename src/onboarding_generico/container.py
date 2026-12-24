@@ -198,7 +198,9 @@ def build_inmemory_container(settings: Settings) -> Container:
         flow_specs=InMemoryFlowSpecRepository(),
         locks=InMemoryMutexLock(),
         idempotency=idempotency,
-        storage=InMemoryObjectStorage(bucket=settings.artifact_bucket),
+        storage=InMemoryObjectStorage(
+            bucket=settings.artifact_bucket, max_artifact_bytes=settings.max_artifact_bytes
+        ),
         keys=keys,
         cipher=cipher,
         field_policy=default_policy(),

@@ -585,7 +585,7 @@ class _ObjectBlob:
         generations = [g for n, g in self.bucket.objects if n == self.name]
         return self.bucket.objects[(self.name, max(generations))] if generations else None
 
-    def download_as_bytes(self) -> bytes:
+    def download_as_bytes(self, *, raw_download: bool = False) -> bytes:
         data = self._live()
         if data is None:
             raise NotFound(self.name)
@@ -594,6 +594,23 @@ class _ObjectBlob:
     def generate_signed_url(self, **kwargs: Any) -> str:
         self.bucket.gcs.signed.append((self.bucket.name, self.name, kwargs))
         return "https://example.invalid/u"
+
+
+def test_an_object_is_downloaded_without_decompressing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Un `Content-Encoding: gzip` no puede expandirse más allá del tamaño comprobado."""
+    gcs, asked = _Gcs(), []
+    monkeypatch.setattr(persistence, "storage_client", lambda project: gcs)
+    download = _ObjectBlob.download_as_bytes
+
+    def _spy(self: _ObjectBlob, **kwargs: Any) -> bytes:
+        asked.append(kwargs)
+        return download(self, **kwargs)
+
+    monkeypatch.setattr(_ObjectBlob, "download_as_bytes", _spy)
+    storage = persistence.GcsObjectStorage(Settings(artifact_bucket="a"))
+    ref = storage.put(persistence.TenantId("acme"), "sessions/s/DOC_FRONT", b"datos")
+    assert storage.get(persistence.TenantId("acme"), ref) == b"datos"
+    assert asked == [{"raw_download": True}]
 
 
 class _ObjectBucket:

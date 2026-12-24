@@ -51,6 +51,12 @@ variable "alarm_email_subscriptions" {
 # AWS
 # ---------------------------------------------------------------------------
 
+variable "aws_bedrock_model_id" {
+  description = "Modelo de Claude en Amazon Bedrock o perfil de inferencia geografico. Obligatorio si se despliega la funcion api."
+  type        = string
+  default     = ""
+}
+
 variable "aws_enable_saga" {
   description = "Crea el orquestador de AWS (Step Functions). Apagado: el primer despliegue va sin el."
   type        = bool
@@ -61,6 +67,24 @@ variable "aws_expiry_schedule_expression" {
   description = "Frecuencia del barrido que vence las sesiones sin decidir."
   type        = string
   default     = "rate(15 minutes)"
+}
+
+variable "aws_provisioning_operator_principals" {
+  description = "ARNs de usuarios o roles de IAM de las personas que operan el alta de inquilinos. Vacio: el rol del operador no se crea."
+  type        = list(string)
+  default     = []
+}
+
+variable "aws_provisioning_operator_trusted_accounts" {
+  description = "Cuentas ajenas cuyos usuarios o roles pueden operar el alta. Vacio: solo esta cuenta."
+  type        = list(string)
+  default     = []
+}
+
+variable "aws_provisioning_operator_require_mfa" {
+  description = "Exige segundo factor en la sesion para asumir el rol del operador. false solo con acceso federado."
+  type        = bool
+  default     = true
 }
 
 variable "aws_region" {

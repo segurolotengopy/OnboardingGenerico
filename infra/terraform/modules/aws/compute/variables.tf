@@ -243,3 +243,17 @@ variable "expiry_schedule_expression" {
   type        = string
   default     = "rate(15 minutes)"
 }
+
+variable "bedrock_model_id" {
+  description = "Modelo de Claude en Amazon Bedrock o perfil de inferencia geografico (con prefijo us., eu., apac., etc.). Obligatorio para la funcion api."
+  type        = string
+  default     = ""
+
+  # Sin comodines, espacios ni ARN. Los perfiles `global.` no se admiten: sacan el
+  # procesamiento de la geografia y su permiso es distinto.
+  validation {
+    condition = (var.bedrock_model_id == "" ||
+    can(regex("^((us-gov|us|eu|apac|jp|au|ca|in)[.])?anthropic[.]claude-[a-z0-9.-]+(:[0-9]+)?$", var.bedrock_model_id)))
+    error_message = "bedrock_model_id debe ser el identificador de un modelo anthropic.claude-* o de su perfil de inferencia geografico."
+  }
+}

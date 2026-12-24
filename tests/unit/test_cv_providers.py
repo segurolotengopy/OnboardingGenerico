@@ -5,11 +5,12 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
+from image_headers import jpeg_bytes, png_bytes
 
 from onboarding_generico.adapters.providers import cv_providers
 from onboarding_generico.adapters.providers.cv_providers import OpenCvAlignment
 from onboarding_generico.domain.value_objects import ObjectRef, TenantId
-from onboarding_generico.errors import MissingDependencyError
+from onboarding_generico.errors import MissingDependencyError, ValidationError
 
 TENANT = TenantId("acme")
 KEY = "tenants/acme/sessions/s/DOC_FRONT"
@@ -24,11 +25,6 @@ class _Grey:
         return type("_Mask", (), {"sum": lambda self: 100})()
 
 
-class _Laplacian:
-    def var(self) -> float:
-        return 400.0
-
-
 class _Image:
     shape = (1200, 1900, 3)
 
@@ -36,21 +32,31 @@ class _Image:
 class _Cv2:
     """Solo lo que se usa: cualquier intento de detectar contornos fallaría."""
 
+    IMREAD_GRAYSCALE = 0
     IMREAD_COLOR = 1
+    IMREAD_IGNORE_ORIENTATION = 128
     COLOR_BGR2GRAY = 6
-    CV_64F = 6
+    CV_16S = 3
 
     def __init__(self, image: Any) -> None:
         self.image = image
+        self.flags: list[int] = []
+        self.converted = 0
 
     def imdecode(self, buffer: Any, flags: int) -> Any:
+        self.flags.append(flags)
         return self.image
 
     def cvtColor(self, image: Any, code: int) -> _Grey:  # noqa: N802 - nombre de OpenCV
+        self.converted += 1
         return _Grey()
 
-    def Laplacian(self, grey: Any, depth: int) -> _Laplacian:  # noqa: N802 - nombre de OpenCV
-        return _Laplacian()
+    def Laplacian(self, grey: Any, depth: int) -> str:  # noqa: N802 - nombre de OpenCV
+        assert depth == self.CV_16S
+        return "laplaciano"
+
+    def meanStdDev(self, image: str) -> tuple[None, list[list[float]]]:  # noqa: N802
+        return None, [[20.0]]  # varianza 400
 
 
 class _Numpy:
@@ -61,13 +67,18 @@ class _Numpy:
 
 
 class _Storage:
+    def __init__(self, data: bytes | None = None) -> None:
+        self.data = jpeg_bytes(1900, 1200) if data is None else data
+
     def get(self, tenant_id: TenantId, ref: ObjectRef) -> bytes:
-        return b"imagen"
+        return self.data
 
 
-def _install(monkeypatch: pytest.MonkeyPatch, image: Any) -> None:
-    modules = {"cv2": _Cv2(image), "numpy": _Numpy()}
+def _install(monkeypatch: pytest.MonkeyPatch, image: Any) -> _Cv2:
+    cv2 = _Cv2(image)
+    modules = {"cv2": cv2, "numpy": _Numpy()}
     monkeypatch.setattr(cv_providers, "_require", lambda name, package: modules[name])
+    return cv2
 
 
 def test_measures_quality_and_returns_the_same_image(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -88,3 +99,73 @@ def test_without_storage_the_image_cannot_be_read(monkeypatch: pytest.MonkeyPatc
     _install(monkeypatch, _Image())
     with pytest.raises(MissingDependencyError):
         OpenCvAlignment().align(TENANT, REF)
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        jpeg_bytes(4000, 3000),  # 12 MP
+        jpeg_bytes(8000, 6000),  # 48 MP
+        jpeg_bytes(8160, 6120),  # 50 MP
+        jpeg_bytes(8160, 6120, progressive=True),
+        jpeg_bytes(8160, 6120, progressive=True, sampling=(0x11,) * 3),
+        png_bytes(8160, 6120),
+    ],
+    ids=["12mp", "48mp", "50mp", "50mp-progressive", "50mp-progressive-444", "50mp-png"],
+)
+def test_a_phone_photo_is_measured_in_colour_at_full_size(
+    monkeypatch: pytest.MonkeyPatch, data: bytes
+) -> None:
+    cv2 = _install(monkeypatch, _Image())
+    assert OpenCvAlignment(_Storage(data)).align(TENANT, REF).detected
+    assert cv2.flags == [cv2.IMREAD_COLOR | cv2.IMREAD_IGNORE_ORIENTATION]
+    assert cv2.converted == 1
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        jpeg_bytes(12001, 10000),
+        jpeg_bytes(12000, 8000),  # 96 MP: no entra en color a tamaño completo
+        png_bytes(12000, 10000),
+        png_bytes(65535, 65535),
+        jpeg_bytes(12000, 10000, progressive=True, sampling=(0x11, 0x11, 0x11)),
+        jpeg_bytes(12000, 10000, progressive=True, sampling=(0x11,) * 4),
+        png_bytes(100, 100, animated=True),
+    ],
+    ids=[
+        "over-120mp",
+        "96mp",
+        "120mp-png",
+        "absurd",
+        "progressive-444",
+        "progressive-cmyk",
+        "animated",
+    ],
+)
+def test_an_image_that_needs_too_much_memory_is_not_decoded(
+    monkeypatch: pytest.MonkeyPatch, data: bytes
+) -> None:
+    cv2 = _install(monkeypatch, _Image())
+    with pytest.raises(ValidationError):
+        OpenCvAlignment(_Storage(data)).align(TENANT, REF)
+    assert cv2.flags == []
+
+
+@pytest.mark.parametrize("data", [b"imagen", b"RIFF0000WEBP", b"\xff\xd8\xff" + bytes(100)])
+def test_without_a_readable_header_nothing_is_decoded(
+    monkeypatch: pytest.MonkeyPatch, data: bytes
+) -> None:
+    cv2 = _install(monkeypatch, _Image())
+    assert not OpenCvAlignment(_Storage(data)).align(TENANT, REF).detected
+    assert cv2.flags == []
+
+
+@pytest.mark.parametrize(("variance", "meets"), [(275.0, True), (274.9, False)])
+def test_the_sharpness_threshold_is_the_exact_variance(
+    monkeypatch: pytest.MonkeyPatch, variance: float, meets: bool
+) -> None:
+    cv2 = _install(monkeypatch, _Image())
+    monkeypatch.setattr(cv2, "meanStdDev", lambda image: (None, [[variance**0.5]]))
+    result = OpenCvAlignment(_Storage()).align(TENANT, REF)
+    assert result.meets(min_sharpness=0.55, max_glare=0.30, min_resolution_px=1000) is meets

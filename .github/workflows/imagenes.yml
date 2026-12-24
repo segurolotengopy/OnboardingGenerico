@@ -25,8 +25,6 @@ jobs:
         include:
           - imagen: api
             dockerfile: deploy/docker/Dockerfile.api
-          - imagen: inference
-            dockerfile: deploy/docker/Dockerfile.inference
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4
@@ -67,10 +65,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Se escanean las dos imágenes. Antes solo se cubría `api`, y la que
-        # quedaba fuera es justamente la de mayor superficie: `inference` carga
-        # bibliotecas de visión artificial y tiempo de ejecución de modelos.
-        imagen: [api, inference]
+        # Solo se publica `api`: `Dockerfile.inference` no es operativo.
+        imagen: [api]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Normalizar la referencia de la imagen

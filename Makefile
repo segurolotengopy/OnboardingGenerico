@@ -75,9 +75,8 @@ tf-plan:  ## Plan del entorno indicado (ENV=dev|stg|prd)
 
 # --- Contenedores ------------------------------------------------------------
 .PHONY: docker-build
-docker-build:  ## Construye las imagenes de la API y de inferencia
+docker-build:  ## Construye la imagen de la API
 	docker build -f deploy/docker/Dockerfile.api -t onboarding-generico/api:local .
-	docker build -f deploy/docker/Dockerfile.inference -t onboarding-generico/inference:local .
 
 .PHONY: up
 up:  ## Levanta el entorno local con adaptadores en memoria
