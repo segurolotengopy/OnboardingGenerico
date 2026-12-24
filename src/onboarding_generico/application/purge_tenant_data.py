@@ -613,7 +613,12 @@ class PurgeTenantData:
         states = (*INCOMPLETE_STATES, *UNDECIDED_STATES) if offboarding else INCOMPLETE_STATES
         for state in states:
             candidates.extend(
-                self._c.sessions.list_by_state(tenant_id, state, limit=500, older_than=cutoff)
+                session
+                for session in self._c.sessions.list_by_state(
+                    tenant_id, state, limit=500, older_than=cutoff
+                )
+                # Un vencido por trabado espera desde que venció, no desde que se creó.
+                if cutoff is None or session.stalled_at is None or session.stalled_at <= cutoff
             )
         # Sin tope: los que no se purgan (limitados o bajo retención) no deben ocupar el cupo de
         # los vencidos ni quedar fuera del informe.

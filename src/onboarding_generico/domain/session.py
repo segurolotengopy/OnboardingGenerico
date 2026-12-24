@@ -62,23 +62,32 @@ ALLOWED_TRANSITIONS: dict[SessionState, frozenset[SessionState]] = {
             SessionState.PENDING_REVIEW,
             SessionState.DECIDED,
             SessionState.FAILED,
+            SessionState.EXPIRED,
             SessionState.CANCELLED,
         }
     ),
     SessionState.AWAITING_SUBJECT: frozenset(
         {SessionState.PROCESSING, SessionState.EXPIRED, SessionState.CANCELLED}
     ),
-    SessionState.PENDING_REVIEW: frozenset({SessionState.IN_REVIEW, SessionState.CANCELLED}),
+    SessionState.PENDING_REVIEW: frozenset(
+        {SessionState.IN_REVIEW, SessionState.EXPIRED, SessionState.CANCELLED}
+    ),
     SessionState.IN_REVIEW: frozenset(
         {
             SessionState.PENDING_REVIEW,
             SessionState.PROCESSING,
             SessionState.DECIDED,
+            SessionState.EXPIRED,
             SessionState.CANCELLED,
         }
     ),
     SessionState.FAILED: frozenset(
-        {SessionState.PROCESSING, SessionState.DECIDED, SessionState.CANCELLED}
+        {
+            SessionState.PROCESSING,
+            SessionState.DECIDED,
+            SessionState.EXPIRED,
+            SessionState.CANCELLED,
+        }
     ),
     SessionState.DECIDED: frozenset({SessionState.RETAINED}),
     SessionState.RETAINED: frozenset({SessionState.BLOCKED, SessionState.PURGED}),
@@ -117,6 +126,19 @@ UNDECIDED_STATES: tuple[SessionState, ...] = (
 EXPIRABLE_STATES: frozenset[SessionState] = frozenset(
     {SessionState.CREATED, SessionState.COLLECTING, SessionState.AWAITING_SUBJECT}
 )
+
+#: Estados sin decisión que no vencen por la fecha de la sesión: vencen si se traban.
+STALLED_STATES: frozenset[SessionState] = frozenset(
+    {
+        SessionState.PROCESSING,
+        SessionState.PENDING_REVIEW,
+        SessionState.IN_REVIEW,
+        SessionState.FAILED,
+    }
+)
+
+#: Tiempo sin movimiento a partir del cual un trámite de `STALLED_STATES` vence.
+STALLED_AFTER: timedelta = timedelta(days=30)
 
 #: Estados terminales de un paso.
 STEP_TERMINAL_STATES: frozenset[StepState] = frozenset(
@@ -253,6 +275,10 @@ class OnboardingSession:
         """`True` si la sesión venció y todavía no se la marcó `EXPIRED`."""
         return self.state in EXPIRABLE_STATES and self.is_expired(now=now)
 
+    def is_stalled(self, last_movement: datetime, *, now: datetime) -> bool:
+        """`True` si es un trámite sin decisión y sin movimiento desde hace `STALLED_AFTER`."""
+        return self.state in STALLED_STATES and now - last_movement >= STALLED_AFTER
+
     def assert_not_expired(self, *, now: datetime | None = None) -> None:
         """Rechaza operar sobre una sesión vencida, la haya marcado el barrido o no."""
         if self.state is SessionState.EXPIRED or self.is_overdue(now=now):
@@ -300,6 +326,12 @@ class OnboardingSession:
                 "fecha de fin de relación inválida", field="relationship_ended_at"
             )
         return moment
+
+    @property
+    def stalled_at(self) -> datetime | None:
+        """Cuándo venció por trabado; `None` si no venció así."""
+        raw = self.attributes.get("stalled_at")
+        return datetime.fromisoformat(raw) if isinstance(raw, str) else None
 
     @property
     def is_claimed_for_purge(self) -> bool:
@@ -813,6 +845,18 @@ class OnboardingSession:
             return replace(self, version=self.version + 1)
         return self.transition_to(SessionState.IN_REVIEW)
 
+    def expire_stalled(self, now: datetime) -> OnboardingSession:
+        """Vence un trámite trabado y anota cuándo: el plazo de la purga cuenta desde ahí."""
+        if self.state not in STALLED_STATES:
+            raise DomainError(
+                "solo vence por inactividad un trámite sin decisión", state=str(self.state)
+            )
+        expired = self.transition_to(SessionState.EXPIRED)
+        return replace(
+            expired,
+            attributes={**self.attributes, "stalled_at": now.astimezone(UTC).isoformat()},
+        )
+
     def claim_for_purge(self) -> OnboardingSession:
         """Reserva la sesión antes de borrar nada: se guarda con la versión leída.
 
@@ -938,6 +982,8 @@ __all__ = [
     "ALLOWED_TRANSITIONS",
     "EXPIRABLE_STATES",
     "PURGED_SUBJECT",
+    "STALLED_AFTER",
+    "STALLED_STATES",
     "STEP_SATISFYING_STATES",
     "STEP_TERMINAL_STATES",
     "TERMINAL_STATES",

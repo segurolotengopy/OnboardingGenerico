@@ -230,6 +230,32 @@ def test_list_by_subject_contract(subject_sessions: SessionRepository) -> None:
     assert subject_sessions.list_by_subject(_ACME, SubjectRef(PURGED_SUBJECT)) == ()
 
 
+def test_stalled_expiry_survives_the_repository(subject_sessions: SessionRepository) -> None:
+    now = datetime(2026, 3, 1, 12, 0, tzinfo=UTC)
+    session = OnboardingSession(
+        session_id=SessionId(f"{1:032x}"),
+        tenant_id=_ACME,
+        subject=SubjectRef("titular-1"),
+        country="MX",
+        document_type=DocumentType.INE_2019,
+        tier="standard",
+        spec_ref=FlowSpecRef("flujo", "1.0.0", "sha256:" + "0" * 64),
+        state=SessionState.PENDING_REVIEW,
+        version=1,
+        created_at=datetime(2026, 1, 1, tzinfo=UTC),
+    )
+    subject_sessions.save(session)
+    subject_sessions.save(session.expire_stalled(now), expected_version=1)
+
+    stored = subject_sessions.get(_ACME, session.session_id)
+    assert stored.state is SessionState.EXPIRED and stored.stalled_at == now
+    listed = subject_sessions.list_by_state(_ACME, SessionState.EXPIRED, older_than=now)
+    assert [s.stalled_at for s in listed] == [now]
+
+    subject_sessions.save(stored.purge(now=now), expected_version=stored.version)
+    assert subject_sessions.get(_ACME, session.session_id).stalled_at is None
+
+
 @pytest.fixture(params=["memoria", "gcs"])
 def storage(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> ObjectStorage:
     if request.param == "memoria":
