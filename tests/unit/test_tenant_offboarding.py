@@ -918,3 +918,78 @@ def test_a_closing_that_cannot_be_written_stops_before_destroying(
 
     assert hook.fired and not result.key_shredded and not _shredded(container, tenant)
     assert _record(container, tenant) == (None if change == "removed" else newer)
+
+
+def _statuses_written(container: Container) -> list[str]:
+    """Registra los estados que la baja intenta guardar en su constancia."""
+    real = container.idempotency
+    written: list[str] = []
+
+    class _Recorder:
+        def __getattr__(self, name: str) -> Any:
+            return getattr(real, name)
+
+        def replace_result(
+            self, tenant_id: Any, scope: str, key: str, result: Any, **kw: Any
+        ) -> Any:
+            if scope == OFFBOARDING_SCOPE:
+                written.append(result["status"])
+            return real.replace_result(tenant_id, scope, key, result, **kw)
+
+    object.__setattr__(container, "idempotency", _Recorder())
+    return written
+
+
+@pytest.mark.parametrize("requested", [False, True], ids=["sweep", "repeated_request"])
+def test_a_partial_walk_never_closes_and_repeating_completes_it(
+    container: Container, tenant: TenantId, monkeypatch: pytest.MonkeyPatch, requested: bool
+) -> None:
+    ids = [_add(container, tenant, number) for number in (1, 2, 3)]
+    suspend(container, tenant)
+    container.idempotency.record_result(
+        tenant,
+        OFFBOARDING_SCOPE,
+        tenant.value,
+        {"status": "pending", "suspension_id": "r1", "requested_at": T0.isoformat()},
+    )
+    monkeypatch.setattr(purge_tenant_data, "OFFBOARDING_READ_LIMIT", 1, raising=False)
+    written = _statuses_written(container)
+    options: dict[str, Any] = {"shred_tenant_key": True} if requested else {}
+
+    first = _purge(container, tenant, monkeypatch, T0 + TWO_HOURS, **options)
+
+    assert not first.key_shredded and not _shredded(container, tenant)
+    assert first.scan_limit_reached is True and "closing" not in written
+    assert _record(container, tenant)["status"] == "pending"
+
+    for _ in ids:
+        last = _purge(container, tenant, monkeypatch, T0 + TWO_HOURS, **options)
+        if last.key_shredded:
+            break
+
+    assert last.key_shredded and _shredded(container, tenant)
+    assert all(container.sessions.get(tenant, i).state is SessionState.PURGED for i in ids)
+
+
+def test_a_withheld_key_after_a_partial_walk_gives_no_date(
+    container: Container, tenant: TenantId, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for number in (1, 2):
+        session_id = _add(container, tenant, number)
+        session = container.sessions.get(tenant, session_id)
+        container.sessions.save(
+            replace(
+                session,
+                state=SessionState.RETAINED,
+                attributes={"relationship_ended_at": T0.isoformat()},
+                version=2,
+            ),
+            expected_version=1,
+        )
+    suspend(container, tenant)
+    monkeypatch.setattr(purge_tenant_data, "OFFBOARDING_READ_LIMIT", 1, raising=False)
+
+    result = _request(container, tenant, monkeypatch, T0)
+
+    assert result.key_withheld and result.scan_limit_reached is True
+    assert _record(container, tenant)["purgeable_from"] is None

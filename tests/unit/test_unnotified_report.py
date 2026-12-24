@@ -101,7 +101,8 @@ def test_the_report_neither_writes_nor_deletes(
 
     result = _sweep(container, tenant, dry_run=dry_run)
 
-    assert result.unnotified == tuple(i.value for i in ids)
+    # La purga recorre los limitados antes que los retenidos.
+    assert result.unnotified == (ids[1].value, ids[0].value)
     assert _stored(container, tenant, *ids) == before
     state = container.sessions.get(tenant, expired).state
     assert state is (SessionState.EXPIRED if dry_run else SessionState.PURGED)
@@ -209,3 +210,18 @@ def test_the_google_job_passes_the_dry_run_flag(
 
     state = container.sessions.get(tenant, expired).state
     assert state is (SessionState.EXPIRED if dry_run else SessionState.PURGED)
+
+
+def test_a_partial_report_says_so_and_the_next_run_goes_on(
+    container: Container, tenant: TenantId, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ids = [_add(container, tenant, number).value for number in (1, 2, 3)]
+    monkeypatch.setattr(purge_tenant_data, "SWEEP_READ_LIMIT", 2, raising=False)
+    _clock(monkeypatch, timedelta(days=400))
+
+    first = _sweep(container, tenant)
+    second = _sweep(container, tenant)
+
+    assert first.unnotified == tuple(ids[:2])
+    assert first.as_dict()["scan_limit_reached"] is True
+    assert second.unnotified == (ids[2], ids[0])
