@@ -440,6 +440,7 @@ def _purge(command: PurgeCommand) -> dict[str, Any]:
         sessions_purged=len(result.sessions_purged),
         objects_deleted=result.objects_deleted,
         key_shredded=result.key_shredded,
+        dry_run=result.dry_run,
     )
     return result.as_dict()
 

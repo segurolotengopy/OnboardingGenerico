@@ -279,7 +279,8 @@ def gdpr_purge(event: Mapping[str, Any], context: Any) -> dict[str, Any]:
         if "Records" in event:
             return _purge_records(event["Records"])
         if event.get("mode") == "RETENTION_SWEEP":
-            return _ok(_purge_sweep())
+            # Sin esto, un simulacro pedido sobre el barrido borraría de verdad.
+            return _ok(_purge_sweep(dry_run=_flag(event, "dry_run")))
         if not event.get("tenant_id"):
             raise ValidationError("evento de purga no reconocido", field="tenant_id")
         session_id = event.get("session_id")
@@ -365,7 +366,7 @@ def _purge_records(records: Any) -> dict[str, Any]:
     return {"batchItemFailures": batch_failures, "results": results, "failed": failed}
 
 
-def _purge_sweep() -> dict[str, Any]:
+def _purge_sweep(*, dry_run: bool = False) -> dict[str, Any]:
     """Barrido de retención sobre los inquilinos configurados."""
     tenants = load_settings().tenant_ids
     if not tenants:
@@ -376,7 +377,7 @@ def _purge_sweep() -> dict[str, Any]:
     sessions_failed = 0
     for tenant in tenants:
         try:
-            outcome = _purge(PurgeCommand(tenant_id=tenant))
+            outcome = _purge(PurgeCommand(tenant_id=tenant, dry_run=dry_run))
         except Exception as exc:
             code = str(getattr(exc, "code", type(exc).__name__))
         else:

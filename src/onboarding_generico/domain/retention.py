@@ -60,6 +60,10 @@ EU_MEMBER_STATES: Final[frozenset[str]] = frozenset(
 #: Tope del plazo propio en la UE: 10 años en días. Tampoco está verificado con asesoría legal.
 _MAX_EU_DAYS: Final[int] = 3_653
 
+#: Antigüedad, desde la creación, a partir de la cual un expediente sin aviso de fin de relación
+#: figura en el informe de la purga. Solo informa: no acorta ni hace correr ningún plazo.
+UNNOTIFIED_ALERT_DAYS: Final[int] = 365
+
 #: Tope técnico del plazo propio: el mismo que admite el alta.
 MAX_OWN_DAYS: Final[int] = 36_500
 
@@ -143,6 +147,7 @@ class RetentionPolicy:
 __all__ = [
     "EU_MEMBER_STATES",
     "MAX_OWN_DAYS",
+    "UNNOTIFIED_ALERT_DAYS",
     "UNVERIFIED_KYC_FILE_YEARS",
     "RetentionPolicy",
 ]

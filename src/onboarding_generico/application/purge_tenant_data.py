@@ -38,7 +38,7 @@ from typing import TYPE_CHECKING, Any
 
 from ..crypto.material_cache import tenant_cache_prefix
 from ..domain.enums import ArtifactSlot, EventType, SessionState
-from ..domain.retention import RetentionPolicy
+from ..domain.retention import UNNOTIFIED_ALERT_DAYS, RetentionPolicy
 from ..domain.session import UNDECIDED_STATES, OnboardingSession
 from ..domain.value_objects import SessionId, TenantId, utc_now
 from ..errors import (
@@ -104,6 +104,9 @@ OFFBOARDING_SCOPE: str = "offboarding"
 #: Recurso del mutex distribuido de la purga.
 PURGE_LOCK_RESOURCE: str = "gdpr-purge"
 
+#: Identificadores por aviso: el registro recorta las listas más largas.
+_IDS_PER_WARNING: int = 20
+
 
 @dataclass(frozen=True, slots=True)
 class PurgeCommand:
@@ -142,6 +145,9 @@ class PurgeResult:
     key_withheld: bool = False
     #: Motivo (`session_id`, `code`) de los expedientes de `failed` cuyo plazo no se entendió.
     failure_reasons: tuple[Mapping[str, str], ...] = ()
+    #: Expedientes retenidos o bloqueados, sin fecha de fin de relación y con más de
+    #: `UNNOTIFIED_ALERT_DAYS` días. Es un informe: no son fallos ni se borran por esto.
+    unnotified: tuple[str, ...] = ()
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -157,6 +163,7 @@ class PurgeResult:
             "retained": [dict(entry) for entry in self.retained],
             "key_withheld": self.key_withheld,
             "failure_reasons": [dict(entry) for entry in self.failure_reasons],
+            "unnotified": list(self.unnotified),
         }
 
 
@@ -200,10 +207,14 @@ class PurgeTenantData:
         failed: list[str] = []
         retained: list[Mapping[str, str | None]] = []
         failure_reasons: list[Mapping[str, str]] = []
+        unnotified: list[str] = []
         objects_deleted = 0
         records_deleted = 0
 
         for session in self._sessions_to_purge(tenant_id, command, now):
+            # El pedido sobre una sola sesión no es un informe del comercio.
+            if command.session_id is None and _is_unnotified(session, now):
+                unnotified.append(session.session_id.value)
             if (
                 session.state is SessionState.BLOCKED
                 and "erasure_requested_at" not in session.attributes
@@ -390,6 +401,11 @@ class PurgeTenantData:
         elif key_withheld and not command.dry_run:
             self._record_withheld_key(tenant_id, now, retained)
 
+        # Lo que esta misma pasada purgó (o habría purgado) ya no espera ningún aviso.
+        gone = {*purged, *already_purged}
+        unnotified = [session_id for session_id in unnotified if session_id not in gone]
+        _warn_unnotified(unnotified)
+
         self._c.telemetry.increment("sessions_purged", value=len(purged))
         return PurgeResult(
             tenant_id=tenant_id.value,
@@ -404,6 +420,7 @@ class PurgeTenantData:
             retained=tuple(retained),
             key_withheld=key_withheld,
             failure_reasons=tuple(failure_reasons),
+            unnotified=tuple(unnotified),
         )
 
     def _has_decided_files(self, tenant_id: TenantId, purged: list[str], dry_run: bool) -> bool:
@@ -608,6 +625,25 @@ class PurgeTenantData:
                 self._c.sessions.list_by_state(tenant_id, SessionState.DECIDED, limit=_UNBOUNDED)
             )
         return candidates
+
+
+def _is_unnotified(session: OnboardingSession, now: datetime) -> bool:
+    """`True` si es un expediente antiguo del que el comercio no avisó el fin de la relación."""
+    return (
+        session.state in {SessionState.RETAINED, SessionState.BLOCKED}
+        and "relationship_ended_at" not in session.attributes
+        and now - session.created_at > timedelta(days=UNNOTIFIED_ALERT_DAYS)
+    )
+
+
+def _warn_unnotified(session_ids: list[str]) -> None:
+    """Avisa con la cantidad y los identificadores de sesión, sin datos del titular."""
+    for start in range(0, len(session_ids), _IDS_PER_WARNING):
+        _logger.warning(
+            "expedientes sin aviso de fin de relación",
+            unnotified=len(session_ids),
+            session_ids=session_ids[start : start + _IDS_PER_WARNING],
+        )
 
 
 __all__ = [
