@@ -195,7 +195,16 @@ def subject_sessions(
         return gcp_persistence.FirestoreSessionRepository(Settings())
     from test_aws_session_repository import _FakeResource, _FakeTable
 
-    table = _FakeTable()
+    class _UnorderedSubjectIndex(_FakeTable):
+        """Entrega GSI4 desordenado: el orden del puerto no puede depender del índice."""
+
+        def query(self, **kw: Any) -> dict[str, Any]:
+            response = super().query(**kw)
+            if kw.get("IndexName") == "GSI4":
+                response["Items"].sort(key=lambda item: item["SK"])
+            return response
+
+    table = _UnorderedSubjectIndex()
     monkeypatch.setattr(dynamo_persistence, "resource", lambda *a: _FakeResource(table))
     return dynamo_persistence.DynamoDbSessionRepository(Settings())
 
@@ -204,7 +213,9 @@ def test_list_by_subject_contract(subject_sessions: SessionRepository) -> None:
     subject = SubjectRef("titular-1")
     start = datetime(2026, 1, 1, tzinfo=UTC)
 
-    def _save(number: int, tenant_id: TenantId = _ACME, **changes: Any) -> OnboardingSession:
+    def _save(
+        number: int, tenant_id: TenantId = _ACME, age: int | None = None, **changes: Any
+    ) -> OnboardingSession:
         session = OnboardingSession(
             session_id=SessionId(f"{number:032x}"),
             tenant_id=tenant_id,
@@ -214,12 +225,14 @@ def test_list_by_subject_contract(subject_sessions: SessionRepository) -> None:
             tier="standard",
             spec_ref=FlowSpecRef("flujo", "1.0.0", "sha256:" + "0" * 64),
             version=1,
-            created_at=start + timedelta(minutes=number),
+            created_at=start + timedelta(minutes=number if age is None else age),
         )
         return subject_sessions.save(replace(session, **changes))
 
-    # Más que una página habitual, guardadas en orden inverso al de antigüedad.
-    expected = [_save(number) for number in range(120, 0, -1)][::-1]
+    # Más que una página habitual. La antigüedad no sigue ni al orden de guardado ni al del
+    # identificador: solo ordenar por fecha da el resultado esperado.
+    saved = [_save((i * 37) % 120 + 1, age=(i * 53) % 120) for i in range(120)]
+    expected = sorted(saved, key=lambda s: s.created_at)
     _save(500, _OTHER)
     _save(501, subject=SubjectRef("titular-2"))
     _save(502, state=SessionState.PURGED)
@@ -684,7 +697,7 @@ def test_repository_port_exposes_no_dynamodb_primitives() -> None:
         "exclusive_start_key",
         "last_evaluated_key",
     )
-    # `list_by_subject` todavía no es abstracto: se inspecciona de forma explícita.
+    # Además de recorrer los métodos abstractos, se fija la firma de `list_by_subject`.
     listing = inspect.signature(SessionRepository.list_by_subject).parameters
     assert list(listing) == ["self", "tenant_id", "subject"]
     surface: list[str] = ["list_by_subject", *listing]
