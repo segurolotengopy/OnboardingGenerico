@@ -126,7 +126,7 @@ class _Hook:
 
 
 def _writes(status: str) -> Callable[..., bool]:
-    """Coincide con el `record_result` que guarda la constancia en `status`."""
+    """Coincide con la escritura que guarda la constancia en `status`."""
     return lambda tenant, scope, key, result: (
         scope == OFFBOARDING_SCOPE and result["status"] == status
     )
@@ -221,7 +221,7 @@ def test_a_reactivation_between_closing_and_the_reread_keeps_the_key(
         with pytest.raises(TenantSuspendedError):
             assert_tenant_operational(container, tenant)
 
-    hook = _Hook(container.idempotency, "record_result", wake, when=_writes("closing"), after=True)
+    hook = _Hook(container.idempotency, "replace_result", wake, when=_writes("closing"), after=True)
     object.__setattr__(container, "idempotency", hook)
 
     result = _purge(container, tenant, monkeypatch, T0 + TWO_HOURS)
@@ -238,7 +238,7 @@ def test_a_request_in_flight_stops_the_closing(
     _request(container, tenant, monkeypatch, T0)
     hook = _Hook(
         container.idempotency,
-        "record_result",
+        "replace_result",
         lambda: _add(container, tenant, 7),
         when=_writes("closing"),
     )
@@ -266,8 +266,8 @@ def _closing_written(container: Container, tenant: TenantId) -> Callable[..., bo
 #: Corte en cada paso: `(puerto, método, condición, después de hacer la llamada)`.
 _CUTS: dict[str, tuple[str, str, str | None, bool]] = {
     "1_purge": ("storage", "delete_prefix", None, False),
-    "3_closing_not_written": ("idempotency", "record_result", "closing", False),
-    "3_closing_written": ("idempotency", "record_result", "closing", True),
+    "3_closing_not_written": ("idempotency", "replace_result", "closing", False),
+    "3_closing_written": ("idempotency", "replace_result", "closing", True),
     "4_reread": ("sessions", "list_by_state", "after_closing", False),
     "5_before_destroying": ("keys", "shred_tenant_key", None, False),
     "5_after_destroying": ("keys", "shred_tenant_key", None, True),

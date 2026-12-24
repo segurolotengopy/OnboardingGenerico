@@ -38,6 +38,7 @@ from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
 from ..crypto.material_cache import tenant_cache_prefix
 from ..domain.enums import ArtifactSlot, EventType, SessionState
@@ -540,20 +541,39 @@ class PurgeTenantData:
     def _offboarding(self, tenant_id: TenantId) -> Mapping[str, Any] | None:
         return self._c.idempotency.result_for(tenant_id, OFFBOARDING_SCOPE, tenant_id.value)
 
-    def _record_offboarding(
-        self, tenant_id: TenantId, status: str, suspension_id: str, **details: str | None
-    ) -> None:
+    def _complete_offboarding(self, tenant_id: TenantId, suspension_id: str) -> None:
+        """`completed` es incondicional: con la clave destruida debe ganar siempre."""
         self._c.idempotency.record_result(
             tenant_id,
             OFFBOARDING_SCOPE,
             tenant_id.value,
-            {"status": status, "suspension_id": suspension_id, **details},
+            {"status": "completed", "suspension_id": suspension_id},
         )
+
+    def _replace_offboarding(
+        self,
+        tenant_id: TenantId,
+        record: Mapping[str, Any] | None,
+        status: str,
+        suspension_id: str,
+        **details: str | None,
+    ) -> Mapping[str, Any] | None:
+        """Guarda la constancia solo si sigue siendo `record`; `None` si otro la cambió."""
+        replacement = {"status": status, "suspension_id": suspension_id, **details}
+        replaced = self._c.idempotency.replace_result(
+            tenant_id,
+            OFFBOARDING_SCOPE,
+            tenant_id.value,
+            replacement,
+            expected=record,
+        )
+        return replacement if replaced else None
 
     def _request_offboarding(self, tenant_id: TenantId, suspension_id: str) -> None:
         """Constancia `pending` del pedido. Repetirlo conserva la fecha del primero."""
         now = utc_now()
-        record = self._offboarding(tenant_id) or {}
+        current = self._offboarding(tenant_id)
+        record = current or {}
         if self._complete_if_destroyed(tenant_id, record):
             return
         status = record.get("status")
@@ -563,15 +583,17 @@ class PurgeTenantData:
             return
         if status == "pending" and same:
             return
-        # Los nulos explícitos borran datos de un pedido anterior en los almacenes que combinan.
-        self._record_offboarding(
+        replaced = self._replace_offboarding(
             tenant_id,
+            current,
             "pending",
             suspension_id,
             requested_at=now.isoformat(),
             reason=None,
             purgeable_from=None,
         )
+        if replaced is None:
+            raise ConcurrencyError("la baja cambió entretanto: repita el pedido")
 
     def _record_withheld_key(
         self, tenant_id: TenantId, retained: list[Mapping[str, str | None]]
@@ -582,8 +604,9 @@ class PurgeTenantData:
             return
         deadlines = [entry["purgeable_from"] for entry in retained]
         known = [datetime.fromisoformat(d) for d in deadlines if d is not None]
-        self._record_offboarding(
+        replaced = self._replace_offboarding(
             tenant_id,
+            record,
             "pending",
             str(record["suspension_id"]),
             requested_at=str(record["requested_at"]),
@@ -593,6 +616,8 @@ class PurgeTenantData:
             if known and len(known) == len(deadlines)
             else None,
         )
+        if replaced is None:
+            _logger.warning("la baja cambió entretanto: no se anota por qué se conserva la clave")
 
     def _complete_if_destroyed(self, tenant_id: TenantId, record: Mapping[str, Any]) -> bool:
         """Con la clave ya destruida, termina el paso 5: la constancia pasa a `completed`.
@@ -605,7 +630,7 @@ class PurgeTenantData:
         if not self._c.keys.is_shredded(tenant_id):
             return False
         self._shred_key(tenant_id)
-        self._record_offboarding(tenant_id, "completed", str(record["suspension_id"]))
+        self._complete_offboarding(tenant_id, str(record["suspension_id"]))
         return True
 
     def _prepare_closing(
@@ -647,12 +672,15 @@ class PurgeTenantData:
             # Reactivado con la clave intacta: vuelve a `pending`, que ya queda anulada.
             if record["status"] == "closing" and _orphaned(record, now):
                 _logger.warning("se limpia un cierre de baja abandonado de un comercio activo")
-                self._record_offboarding(
+                replaced = self._replace_offboarding(
                     tenant_id,
+                    record,
                     "pending",
                     str(record["suspension_id"]),
                     requested_at=str(record["requested_at"]),
                 )
+                if replaced is None:
+                    _logger.warning("la baja cambió entretanto: el cierre no se limpia")
             return None
         suspension_id = self._suspension_of(tenant_id)
         if suspension_id is None or record.get("suspension_id") != suspension_id:
@@ -689,23 +717,34 @@ class PurgeTenantData:
             # Un `closing` reciente de otra pasada no se deshace aquí.
             owns = record["status"] == "pending" or _orphaned(record, now)
             requested_at = str(record["requested_at"])
-            self._record_offboarding(
+            # `closing_id` distingue dos pasadas del mismo instante.
+            closing = self._replace_offboarding(
                 tenant_id,
+                record,
                 "closing",
                 suspension_id,
                 requested_at=requested_at,
                 closing_at=now.isoformat(),
+                closing_id=uuid4().hex,
             )
+            if closing is None:
+                _logger.warning("la baja no se completa: la constancia cambió entretanto")
+                return False
             if not self._still_closable(tenant_id, suspension_id):
                 _logger.warning("la baja no se completa: el comercio o sus sesiones cambiaron")
                 # Si entretanto otra pasada destruyó la clave, `closing` se conserva.
                 if owns and not self._c.keys.is_shredded(tenant_id):
-                    self._record_offboarding(
-                        tenant_id, "pending", suspension_id, requested_at=requested_at
+                    # Solo si el `closing` sigue siendo el propio: si no, se conserva.
+                    self._replace_offboarding(
+                        tenant_id,
+                        closing,
+                        "pending",
+                        suspension_id,
+                        requested_at=requested_at,
                     )
                 return False
             shredded = self._shred_key(tenant_id)
-            self._record_offboarding(tenant_id, "completed", suspension_id)
+            self._complete_offboarding(tenant_id, suspension_id)
             return shredded
         finally:
             self._c.locks.release(tenant_id, PURGE_LOCK_RESOURCE, token)
