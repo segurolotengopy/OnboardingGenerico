@@ -14,6 +14,7 @@ import pytest
 from onboarding_generico.adapters.aws import persistence
 from onboarding_generico.adapters.aws.persistence import (
     MAX_AGGREGATE_BYTES,
+    DynamoDbIdempotencyStore,
     DynamoDbSessionRepository,
 )
 from onboarding_generico.adapters.session_codec import SCHEMA_VERSION
@@ -693,3 +694,28 @@ def test_hostile_subject_ref_cannot_reach_another_key(
     own = replace(_session(), subject=SubjectRef(hostile))
     repo.save(own)
     assert repo.list_by_subject(TENANT, SubjectRef(hostile)) == (own,)
+
+
+# ----------------------------------------------------------------------------
+# Reserva de claves de idempotencia
+# ----------------------------------------------------------------------------
+
+
+def test_reserve_is_false_only_when_the_key_exists(table: _FakeTable) -> None:
+    store = DynamoDbIdempotencyStore(Settings())
+    assert store.reserve(TENANT, "session", "k1") is True
+    assert store.reserve(TENANT, "session", "k1") is False
+
+
+@pytest.mark.parametrize(
+    "code", ["AccessDeniedException", "ProvisionedThroughputExceededException"]
+)
+def test_reserve_does_not_hide_other_errors(
+    table: _FakeTable, monkeypatch: pytest.MonkeyPatch, code: str
+) -> None:
+    def fail(**kw: Any) -> None:
+        raise _ClientError(code)
+
+    monkeypatch.setattr(table, "put_item", fail)
+    with pytest.raises(_ClientError):
+        DynamoDbIdempotencyStore(Settings()).reserve(TENANT, "session", "k1")

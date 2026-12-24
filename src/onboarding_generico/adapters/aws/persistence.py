@@ -834,7 +834,10 @@ class DynamoDbIdempotencyStore(IdempotencyStore):
                 },
                 ConditionExpression="attribute_not_exists(SK)",
             )
-        except Exception:
+        except Exception as exc:
+            # Solo la condición fallida significa reservada; cualquier otro fallo se propaga.
+            if _error_code(exc) != "ConditionalCheckFailedException":
+                raise
             return False
         return True
 
