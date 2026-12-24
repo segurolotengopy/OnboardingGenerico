@@ -92,7 +92,7 @@ class SessionScan:
             )
             for session in page:
                 current = SessionPosition(session.created_at, session.session_id)
-                if wrapped and start is not None and current.sort_key > start.sort_key:
+                if wrapped and start is not None and current.order_key > start.order_key:
                     self._store(state, None)
                     return
                 self.read += 1

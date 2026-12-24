@@ -41,7 +41,7 @@ class SessionPosition:
             raise ValidationError("created_at debe tener zona horaria", field="created_at")
 
     @property
-    def sort_key(self) -> tuple[datetime, str]:
+    def order_key(self) -> tuple[datetime, str]:
         return self.created_at, self.session_id.value
 
 

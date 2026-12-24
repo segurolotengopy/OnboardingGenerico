@@ -137,7 +137,7 @@ class InMemorySessionRepository(SessionRepository):
                 if tid == tenant_id.value
                 and s.state is state
                 and (older_than is None or s.created_at < older_than)
-                and (after is None or (s.created_at, s.session_id.value) > after.sort_key)
+                and (after is None or (s.created_at, s.session_id.value) > after.order_key)
             ]
         matches.sort(key=lambda s: (s.created_at, s.session_id.value))
         return tuple(matches[:limit])
