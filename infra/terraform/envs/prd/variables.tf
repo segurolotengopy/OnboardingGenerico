@@ -299,16 +299,6 @@ variable "enable_internet_egress" {
   default     = false
 }
 
-variable "document_retention_days" {
-  description = "Dias de retencion de las imagenes de documentos de identidad. Debe derivarse de la obligacion KYC/AML de la jurisdiccion mas exigente entre los tenants del entorno, no de una cifra generica."
-  type        = number
-
-  validation {
-    condition     = var.document_retention_days >= 3653
-    error_message = "El ciclo de vida de documentos no puede ser menor que el plazo de retencion mas largo (3653 dias, sin verificar con asesoria legal)."
-  }
-}
-
 variable "biometric_retention_days" {
   description = "Dias de retencion de selfies, frames de vivacidad y embeddings. Suele ser menor que la del documento porque en varias jurisdicciones la biometria es dato de categoria especial."
   type        = number

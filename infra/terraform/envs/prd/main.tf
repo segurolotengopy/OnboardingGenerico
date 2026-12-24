@@ -193,7 +193,9 @@ module "aws_storage" {
   env         = var.env
   kms_key_arn = module.aws_kms[0].platform_key_arn
 
-  document_retention_days  = var.document_retention_days
+  # Sin vencimiento por edad: el plazo legal corre desde el fin de la relacion y lo aplica la
+  # purga. No lo convierta en variable.
+  document_retention_days  = null
   biometric_retention_days = var.biometric_retention_days
   staging_retention_days   = 7
 
@@ -444,7 +446,9 @@ module "gcp_storage" {
   bucket_name_suffix = var.gcp_project_id
   cmek_key_name      = module.gcp_kms[0].platform_key_id
 
-  document_retention_days  = var.document_retention_days
+  # Sin vencimiento por edad: el plazo legal corre desde el fin de la relacion y lo aplica la
+  # purga. No lo convierta en variable.
+  document_retention_days  = null
   biometric_retention_days = var.biometric_retention_days
   staging_retention_days   = 7
 
