@@ -301,3 +301,14 @@ def test_a_decryption_failure_leaves_the_signal_and_propagates(
     assert record["severity"] == "WARNING" and record["tenant_id"] == requested.value
     assert record["fields"]["event"] == "decryption_failed"
     assert "D23145890" not in log.getvalue()
+
+
+def test_the_signal_never_carries_the_error_details(log: io.StringIO) -> None:
+    class _DetailedKeys(_Keys):
+        def key_for_version(self, tenant_id: TenantId, version: int) -> TenantKey:
+            raise DecryptionError("texto fijo", missing="valor-centinela")
+
+    with pytest.raises(DecryptionError):
+        AesGcmFieldCipher(_DetailedKeys()).encrypt_item(TENANT, ITEM, record_id="s-1")
+
+    assert "texto fijo" in log.getvalue() and "valor-centinela" not in log.getvalue()

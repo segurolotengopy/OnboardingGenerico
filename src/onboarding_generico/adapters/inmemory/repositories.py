@@ -292,11 +292,11 @@ def _covers(allowed: Sequence[str], value: str | None) -> bool:
 
 
 class InMemoryMutexLock(MutexLock):
-    """Mutex con TTL y token de vallado monótono.
+    """Mutex con TTL y testigo de titularidad (*fencing token*).
 
-    El token es un contador global creciente: el escritor lo lleva y el
-    almacén rechaza tokens inferiores al último visto. Sin él, un proceso que
-    perdió el lock por expiración podría seguir escribiendo.
+    El testigo es opaco, distinto en cada adquisición, y solo sirve para que
+    libere el lock quien lo recibió: no permite rechazar las escrituras de un
+    titular cuyo lock venció.
     """
 
     __slots__ = ("_clock", "_fence", "_lock", "_locks")

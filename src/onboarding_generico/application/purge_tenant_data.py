@@ -218,6 +218,7 @@ class PurgeTenantData:
             suspension_id = self._require_suspended(tenant_id) if command.shred_tenant_key else None
             token = self._acquire(tenant_id)
             closing = None
+            released = True
             try:
                 if suspension_id is not None and not command.dry_run:
                     self._request_offboarding(tenant_id, suspension_id)
@@ -226,10 +227,10 @@ class PurgeTenantData:
                 if command.session_id is None and not command.dry_run:
                     result, closing = self._prepare_closing(tenant_id, command, result)
             finally:
-                self._release(tenant_id, token)
+                released = self._release(tenant_id, token)
 
             if closing is not None:
-                result = self._finish_closing(tenant_id, closing, result)
+                result = self._finish_closing(tenant_id, closing, result, released=released)
             return result
 
     # -- Interno -----------------------------------------------------------
@@ -241,18 +242,24 @@ class PurgeTenantData:
             _logger.warning("ya hay una purga en curso para el tenant")
             raise
 
-    def _release(self, tenant_id: TenantId, token: str) -> None:
-        """Suelta el cerrojo. Un fallo aquí no cambia el resultado: el cerrojo vence solo."""
+    def _release(self, tenant_id: TenantId, token: str) -> bool:
+        """Suelta el cerrojo. Un fallo aquí no cambia el resultado: el cerrojo vence solo.
+
+        Devuelve `False` solo si el almacén falló y el cerrojo pudo quedar tomado.
+        """
         try:
             released = self._c.locks.release(tenant_id, PURGE_LOCK_RESOURCE, token)
         except Exception as exc:
+            # Un `code` que no es texto podría traer datos del SDK.
+            code = getattr(exc, "code", None)
             _logger.warning(
                 "no se pudo soltar el cerrojo de la purga: vence solo",
-                code=str(getattr(exc, "code", type(exc).__name__)),
+                code=code if isinstance(code, str) else type(exc).__name__,
             )
-            return
+            return False
         if not released:
             _logger.warning("el cerrojo de la purga ya no era propio al soltarlo")
+        return True
 
     def _run(self, tenant_id: TenantId, command: PurgeCommand) -> PurgeResult:
         now = utc_now()
@@ -734,14 +741,15 @@ class PurgeTenantData:
         return result, suspension_id
 
     def _finish_closing(
-        self, tenant_id: TenantId, suspension_id: str, result: PurgeResult
+        self, tenant_id: TenantId, suspension_id: str, result: PurgeResult, *, released: bool
     ) -> PurgeResult:
         try:
             # Un recorrido parcial pudo dejar sesiones: sin comprobarlo no se escribe `closing`.
             # No va en `_may_shred`, que también se evalúa antes de purgar lo no decidido.
             if not self._may_shred(tenant_id, result) or self._has_unpurged(tenant_id):
                 return result
-            return replace(result, key_shredded=self._close_offboarding(tenant_id, suspension_id))
+            shredded = self._close_offboarding(tenant_id, suspension_id, released=released)
+            return replace(result, key_shredded=shredded)
         except (OnboardingError, ValueError, KeyError) as exc:
             return _offboarding_failed(result, exc)
 
@@ -783,11 +791,17 @@ class PurgeTenantData:
             result.failed or result.key_withheld or self._has_decided_files(tenant_id, [], False)
         )
 
-    def _close_offboarding(self, tenant_id: TenantId, suspension_id: str) -> bool:
+    def _close_offboarding(
+        self, tenant_id: TenantId, suspension_id: str, *, released: bool
+    ) -> bool:
         """Pasos 2 a 5: cerrojo nuevo, `closing`, relectura, destrucción y `completed`."""
         try:
             token = self._acquire(tenant_id)
         except LockAcquisitionError:
+            # Ocupado por el cerrojo que esta pasada no pudo soltar: se informa, porque si el
+            # fallo persiste la baja nunca se completa.
+            if not released:
+                raise
             return False  # el pedido sigue pendiente: lo completa otra pasada.
         try:
             record = self._offboarding(tenant_id) or {}
