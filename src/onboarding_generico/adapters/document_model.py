@@ -11,7 +11,7 @@ from __future__ import annotations
 import base64
 import importlib
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -68,8 +68,11 @@ _JPEG_PROGRESSIVE = (0xC2, 0xCA)
 #: Pasadas admitidas en un JPEG y producto admitido de píxeles por pasadas: libjpeg recorre la
 #: imagen entera en cada una, también si la pasada no aporta nada.
 MAX_JPEG_SCANS = 100
-MAX_JPEG_SCAN_PIXELS = 1_500_000_000
-#: Marcador JPEG dentro de los datos: salta `FF00`, los reinicios y el relleno.
+MAX_JPEG_SCAN_PIXELS = 1_200_000_000
+#: Marcadores admitidos en un JPEG, contados hasta la primera pasada y, si hay varias, hasta
+#: `FFD9`. Los reinicios, el relleno y `FF00` no cuentan.
+MAX_JPEG_SEGMENTS = 4096
+#: Marcador JPEG: salta `FF00`, los reinicios y el relleno.
 _JPEG_MARKER = re.compile(rb"\xff[\x01-\xcf\xd8-\xfe]")
 
 TOOL_NAME = "emit_identity_claims"
@@ -232,8 +235,9 @@ def read_header(data: bytes) -> ImageHeader | None:
 
     Es el paso previo a decodificar con OpenCV. Rechaza con `ValidationError` las dimensiones
     nulas o mayores que `MAX_DECODED_PIXELS`, los PNG mal formados o animados y los bloques PNG
-    fuera de la lista permitida o por encima de sus topes, y los JPEG con más pasadas que
-    `MAX_JPEG_SCANS` o cuyo producto de píxeles por pasadas supera `MAX_JPEG_SCAN_PIXELS`.
+    fuera de la lista permitida o por encima de sus topes, y los JPEG con más marcadores que
+    `MAX_JPEG_SEGMENTS`, con más pasadas que `MAX_JPEG_SCANS` o cuyo producto de píxeles por
+    pasadas supera `MAX_JPEG_SCAN_PIXELS`.
 
     Memoria medida el 23/12/2026 con OpenCV 5.1.0 (las versiones del zip de Lambda), un proceso
     por caso, pico de `ru_maxrss` con unos 45 MiB de intérprete y bibliotecas, imágenes de
@@ -252,18 +256,14 @@ def read_header(data: bytes) -> ImageHeader | None:
     Los coeficientes de un JPEG progresivo o de varias pasadas no se reducen con la escala: por
     eso se cuentan aparte y algunos se rechazan aunque no lleguen a `MAX_DECODED_PIXELS`.
 
-    Pasadas medidas el 24/12/2026 con OpenCV 5.1.0, `imdecode` en color, máquina cargada,
-    imágenes lisas con pasadas agregadas (vacías o repetidas) hasta acercarse a
-    `MAX_JPEG_SCAN_PIXELS`: 100 en 15 millones de píxeles, hasta 1,8 s; 29 en 50 millones,
-    hasta 1,7 s; 12 en 120 millones, hasta 1,9 s. Un progresivo corriente de Pillow trae 10
-    pasadas. No se midieron la codificación aritmética ni pasadas construidas a medida: el
-    tope acota cuántas veces se recorre la imagen, no lo que cuesta cada recorrido.
-
-    Con los topes actuales, los dos caminos del repositorio (medida de calidad y copia para el
-    modelo) medidos igual entre 40 y 120 millones de píxeles (PNG y JPEG secuencial o
-    progresivo): el máximo admitido es 546 MiB con 86 millones, y 556 MiB (583 MB) si además
-    el archivo pesa 12 MB. Ningún caso medido pasa de 600 MB. La medida de calidad rechaza
-    desde unos 86 millones (antes, si el JPEG es progresivo sin submuestreo de color).
+    Pasadas medidas el 24/12/2026 con OpenCV 5.1.0, `imdecode` en color y máquina cargada. La
+    codificación aritmética con datos al azar es el peor caso: en la revisión, 15 millones de
+    píxeles por 100 pasadas costó 6,6 s (5,2 s con intervalo de reinicio), y con Huffman hasta
+    1,6 s. Por eso `MAX_JPEG_SCAN_PIXELS` bajó de 1 500 a 1 200 millones (120 millones de
+    píxeles por 10 pasadas); a escala, aquel peor caso queda en unos 5,3 s. Con el tope actual,
+    otra serie aritmética (un canal; 12, 48 y 120 millones de píxeles) no pasó de 2,6 s. No se
+    midió en la nube. Un progresivo corriente de Pillow trae 10 pasadas (6 en grises, 18 en
+    CMYK, que así se admite hasta unos 66 millones de píxeles).
     """
     if data.startswith(b"\xff\xd8\xff"):
         header = _jpeg_header(data)
@@ -356,25 +356,34 @@ def _inflates(data: bytes, kind: bytes, start: int, end: int) -> bool:
     return keyword_end < 0 or data[keyword_end + 1 : keyword_end + 2] != b"\x00"
 
 
+def _jpeg_segments(data: bytes) -> Iterator[tuple[int, int]]:
+    """Cada marcador y la posición que le sigue, como los recorre libjpeg.
+
+    Los marcadores por debajo de `FFC0` y `FFD8` no llevan longitud: con intervalo de reinicio
+    libjpeg los descarta sin saltar nada, y saltarlo ocultaría las pasadas que vienen detrás.
+    Los demás se saltan por su longitud. Rechaza más de `MAX_JPEG_SEGMENTS`.
+    """
+    position, segments = 2, 0
+    while match := _JPEG_MARKER.search(data, position):
+        segments += 1
+        if segments > MAX_JPEG_SEGMENTS:
+            raise ValidationError(
+                "la imagen del documento tiene demasiados segmentos", field="image"
+            )
+        marker, position = data[match.end() - 1], match.end()
+        yield marker, position
+        if marker >= 0xC0 and marker != 0xD8:
+            position += max(int.from_bytes(data[position : position + 2], "big"), 2)
+
+
 def _jpeg_header(data: bytes) -> ImageHeader | None:
-    """Trama, primera pasada y número de pasadas de un JPEG, recorriendo como libjpeg."""
+    """Trama, primera pasada y número de pasadas de un JPEG."""
     frame: tuple[int, bytes] | None = None
-    position = 2
-    while True:
-        # Igual que libjpeg: los bytes ajenos entre segmentos y el relleno 0xFF se saltan.
-        position = data.find(b"\xff", position)
-        if position < 0:
-            return None
-        while position < len(data) and data[position] == 0xFF:
-            position += 1
-        if position >= len(data):
-            return None
-        marker = data[position]
-        position += 1
-        if marker in (0x00, 0x01) or 0xD0 <= marker <= 0xD8:  # Sin longitud.
-            continue
-        length = int.from_bytes(data[position : position + 2], "big")
-        segment = data[position + 2 : position + length]
+    segments = _jpeg_segments(data)
+    for marker, position in segments:
+        segment = data[
+            position + 2 : position + int.from_bytes(data[position : position + 2], "big")
+        ]
         if marker in _JPEG_FRAMES:
             frame = marker, segment
         elif marker == 0xDA:  # Primera pasada.
@@ -384,30 +393,25 @@ def _jpeg_header(data: bytes) -> ImageHeader | None:
             # Secuencial de una sola pasada: libjpeg no lee ninguna más.
             if header is None or not header.coefficient_bytes:
                 return header
-            return replace(header, scans=_count_scans(data, position + max(length, 2)))
+            return replace(header, scans=_count_scans(segments))
         elif marker == 0xD9:
             return None
-        position += max(length, 2)
+    return None
 
 
-def _count_scans(data: bytes, position: int) -> int:
-    """Pasadas desde `position`, que sigue a la cabecera de la primera, hasta `FFD9`.
+def _count_scans(segments: Iterator[tuple[int, int]]) -> int:
+    """Pasadas, contando la primera, en los marcadores que la siguen hasta `FFD9`.
 
-    Deja de contar al superar `MAX_JPEG_SCANS`. Los segmentos se saltan por su longitud.
+    Deja de contar al superar `MAX_JPEG_SCANS`.
     """
     scans = 1
-    while scans <= MAX_JPEG_SCANS:
-        match = _JPEG_MARKER.search(data, position)
-        if match is None:
-            break
-        marker, position = data[match.end() - 1], match.end()
+    for marker, _ in segments:
         if marker == 0xD9:
             break
-        if marker in (0x01, 0xD8):
-            continue
         if marker == 0xDA:
             scans += 1
-        position += max(int.from_bytes(data[position : position + 2], "big"), 2)
+            if scans > MAX_JPEG_SCANS:
+                break
     return scans
 
 
