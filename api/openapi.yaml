@@ -446,6 +446,79 @@ paths:
                 properties:
                   status: { type: string, enum: [ok] }
 
+  /subjects:relationship-ended:
+    post:
+      tags: [Sesiones]
+      operationId: recordRelationshipEnd
+      summary: Registra el fin de la relación comercial con un titular
+      description: |
+        El plazo de retención del expediente corre desde esta fecha, que solo conoce el comercio.
+        Se anota en los expedientes decididos del titular creados hasta `ended_at`. Requiere la acción
+        `subjects:lifecycle`. El `subject_ref` va solo en el cuerpo, nunca en la ruta ni en la
+        consulta.
+
+        **Efecto sobre el borrado:** si el comercio no está obligado a conservar el expediente
+        (`regulated_entity: false`) y no declaró un plazo propio, **pierde el expediente en el
+        primer barrido de retención posterior al aviso**.
+
+        Es repetible: la misma fecha no escribe nada. Una fecha solo se corrige hacia adelante;
+        una anterior a la registrada responde `409` (`OG_DOMAIN`) sin cambiar ningún expediente.
+
+        Las sesiones creadas después de `ended_at` son de una relación nueva: no se tocan, sea
+        cual sea su estado, y figuran en `later_relationship`. Sus expedientes siguen sin fecha
+        de vencimiento. La regla del `409` se evalúa solo sobre las sesiones que el aviso alcanza.
+        Si todas son posteriores, la respuesta es `200` con `updated` vacío.
+
+        **Atención:** el aviso alcanza a todo expediente **creado** hasta `ended_at`, aunque se haya
+        **decidido** después. Si ese expediente es de una relación nueva, informe una fecha anterior
+        a su creación o espere al fin de esa relación. En AWS la búsqueda usa un índice eventual:
+        una sesión creada segundos antes del aviso puede no figurar todavía; queda sin fecha y
+        aparece más adelante en el informe de expedientes sin aviso.
+
+        Un expediente que la purga ya reservó no se modifica y figura en `unchanged`. Las
+        sesiones sin decisión no se marcan y figuran en `undecided`; si se deciden después, hay
+        que repetir el aviso.
+
+        El cuerpo admite hasta 4096 bytes. Un cuerpo que no es un objeto JSON responde `400` en
+        las dos nubes.
+      parameters:
+        - $ref: '#/components/parameters/CorrelationId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RelationshipEndedRequest' }
+      responses:
+        '200':
+          description: |
+            Aviso registrado, o ya registrado con la misma fecha (no se escribe nada).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RelationshipEndedResult' }
+        '400':
+          description: |
+            Falta un campo, el cuerpo no es un objeto JSON o es demasiado grande, `subject_ref`
+            no es un texto de 1 a 128 caracteres, o `ended_at` es futura o no lleva zona
+            (`OG_VALIDATION`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404':
+          description: El titular no tiene expedientes en este inquilino (`OG_SUBJECT_NOT_FOUND`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '409':
+          description: |
+            La fecha es anterior a la registrada (`OG_DOMAIN`; no cambia nada), o hubo un cambio
+            simultáneo (`OG_CONCURRENCY`; puede haber quedado aplicada en parte: repita el aviso
+            completo).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+
 components:
 
   securitySchemes:
@@ -746,6 +819,41 @@ components:
         outcome: { type: string }
         session_state: { $ref: '#/components/schemas/SessionState' }
         resumed: { type: boolean, description: Indica si el flujo se reanudó. }
+
+    RelationshipEndedRequest:
+      type: object
+      required: [subject_ref, ended_at]
+      properties:
+        subject_ref:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: El seudónimo del titular usado al crear sus sesiones.
+        ended_at:
+          type: string
+          format: date-time
+          description: Fin de la relación comercial, con zona horaria y no futuro.
+
+    RelationshipEndedResult:
+      type: object
+      required: [updated, unchanged, undecided, later_relationship]
+      properties:
+        updated:
+          type: array
+          items: { type: string }
+          description: Sesiones en las que se anotó la fecha.
+        unchanged:
+          type: array
+          items: { type: string }
+          description: Sesiones que ya tenían esa fecha, o que una purga reservó.
+        undecided:
+          type: array
+          items: { type: string }
+          description: Sesiones sin decisión, que no se marcan.
+        later_relationship:
+          type: array
+          items: { type: string }
+          description: Sesiones creadas después de `ended_at`, que el aviso no toca.
 
   responses:
     BadRequest:

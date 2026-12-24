@@ -21,7 +21,7 @@
 |---|---|
 | [01 — Visión y alcance](01-vision-y-alcance.md) | Problema, propuesta de valor, actores, casos de uso CU-01..CU-12, requisitos RF-xx y RNF-xx con métricas objetivo, fuera de alcance y glosario bilingüe |
 | [02 — Arquitectura](02-arquitectura.md) | Principios, vistas C4 (contexto, contenedores, componentes), arquitectura hexagonal, catálogo de puertos con adaptadores AWS/GCP/local, flujo transaccional de una sesión |
-| [03 — Modelo de dominio](03-modelo-de-dominio.md) | Entidades e invariantes, máquinas de estado, esquema de tabla única con patrones de acceso AP-01..AP-20 y su traducción al modelo documental |
+| [03 — Modelo de dominio](03-modelo-de-dominio.md) | Entidades e invariantes, máquinas de estado, esquema de tabla única con patrones de acceso AP-01..AP-25 y su traducción al modelo documental |
 
 ### 1.2 El motor
 

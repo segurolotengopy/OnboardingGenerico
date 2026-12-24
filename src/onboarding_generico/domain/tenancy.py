@@ -75,6 +75,7 @@ TENANT_ACTIONS: Final[frozenset[str]] = frozenset(
         "session:read",
         "session:submit_artifact",
         "session:decide",
+        "subjects:lifecycle",
         "review:read",
         "review:resolve",
         "tenant:purge",
@@ -84,7 +85,13 @@ TENANT_ACTIONS: Final[frozenset[str]] = frozenset(
 
 #: Quien pide altas no resuelve sus revisiones: son dos clientes distintos.
 REQUESTER_ACTIONS: Final[frozenset[str]] = frozenset(
-    {"session:create", "session:read", "session:submit_artifact", "session:decide"}
+    {
+        "session:create",
+        "session:read",
+        "session:submit_artifact",
+        "session:decide",
+        "subjects:lifecycle",
+    }
 )
 REVIEWER_ACTIONS: Final[frozenset[str]] = frozenset({"review:read", "review:resolve"})
 

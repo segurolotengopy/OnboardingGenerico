@@ -35,6 +35,7 @@ locals {
     "/v1/sessions/{sessionId}/decision"  = { operation_id = "resolveDecision", success = "200" }
     "/v1/reviews:next"                   = { operation_id = "assignNextReview", success = "200" }
     "/v1/reviews:resolve"                = { operation_id = "resolveReview", success = "200" }
+    "/v1/subjects:relationship-ended"    = { operation_id = "recordRelationshipEnd", success = "200" }
   }
 
   session_id_parameter = {

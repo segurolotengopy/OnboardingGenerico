@@ -8,16 +8,27 @@ puede repetir sin efecto: lo ya vencido deja de estar en los estados que se revi
 Vence también una captura completa cuya decisión no se pidió: el comercio debe pedirla
 dentro del plazo de la sesión.
 
-No toca las sesiones en revisión, bloqueadas ni terminales.
+Un trámite trabado sin decisión (en proceso, en revisión humana o fallido) no vence por la
+fecha de la sesión: vence cuando pasa `STALLED_AFTER` sin movimiento, contado desde el
+último evento de auditoría o, si no hay, desde la creación. No cierra el caso de revisión:
+la asignación descarta los de sesiones cerradas y la purga borra el resto.
+
+No toca los expedientes decididos ni las sesiones terminales.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 from typing import TYPE_CHECKING, Any, Final
 
 from ..domain.enums import EventType, SessionState
-from ..domain.session import EXPIRABLE_STATES, OnboardingSession
+from ..domain.session import (
+    EXPIRABLE_STATES,
+    STALLED_AFTER,
+    STALLED_STATES,
+    OnboardingSession,
+)
 from ..domain.value_objects import TenantId, utc_now
 from ..errors import ConcurrencyError, ConfigurationError, OnboardingError, ValidationError
 from ..observability import correlation_scope, get_logger
@@ -113,7 +124,7 @@ def expire_tenants(container: Container, tenants: tuple[str, ...]) -> list[dict[
 
 
 class ExpireStaleSessions:
-    """Pasa a `EXPIRED` las sesiones sin decidir cuya fecha de vencimiento ya pasó."""
+    """Pasa a `EXPIRED` las sesiones sin decidir que vencieron o quedaron trabadas."""
 
     __slots__ = ("_c",)
 
@@ -130,7 +141,8 @@ class ExpireStaleSessions:
 
             expired: list[str] = []
             changed: list[str] = []
-            for session in self._candidates(tenant_id, command.max_sessions):
+            now = utc_now()
+            for session, reason in self._candidates(tenant_id, command.max_sessions, now):
                 audit = PendingAudit(self._c.sessions, tenant_id, session.session_id)
                 audit.append(
                     EventType.SESSION_STATE_CHANGED,
@@ -138,12 +150,14 @@ class ExpireStaleSessions:
                     attributes={
                         "previous_state": str(session.state),
                         "state": str(SessionState.EXPIRED),
-                        "reason": "ttl_expired",
+                        "reason": reason,
                     },
                 )
                 try:
                     audit.commit(
-                        session.transition_to(SessionState.EXPIRED),
+                        session.expire_stalled(now)
+                        if reason == "stalled"
+                        else session.transition_to(SessionState.EXPIRED),
                         expected_version=session.version,
                     )
                 except ConcurrencyError:
@@ -159,19 +173,31 @@ class ExpireStaleSessions:
                 skipped_changed=tuple(changed),
             )
 
-    def _candidates(self, tenant_id: TenantId, limit: int) -> list[OnboardingSession]:
-        """Vencidas de los tres estados, de la que venció antes a la que venció después."""
-        now = utc_now()
-        overdue = [
-            session
+    def _candidates(
+        self, tenant_id: TenantId, limit: int, now: datetime
+    ) -> list[tuple[OnboardingSession, str]]:
+        """Vencidas y trabadas con su motivo, de la que venció antes a la que venció después."""
+        window = max(limit, SCAN_WINDOW)
+        due: list[tuple[datetime, OnboardingSession, str]] = [
+            (session.expires_at or now, session, "ttl_expired")
             for state in sorted(EXPIRABLE_STATES)
-            for session in self._c.sessions.list_by_state(
-                tenant_id, state, limit=max(limit, SCAN_WINDOW)
-            )
+            for session in self._c.sessions.list_by_state(tenant_id, state, limit=window)
             if session.is_overdue(now=now)
         ]
-        overdue.sort(key=lambda s: s.expires_at or now)
-        return overdue[:limit]
+        for state in sorted(STALLED_STATES):
+            # Quien se creó hace menos del plazo no puede llevar tanto sin movimiento.
+            for session in self._c.sessions.list_by_state(
+                tenant_id, state, limit=window, older_than=now - STALLED_AFTER
+            ):
+                moved = self._last_movement(tenant_id, session)
+                if session.is_stalled(moved, now=now):
+                    due.append((moved + STALLED_AFTER, session, "stalled"))
+        due.sort(key=lambda entry: entry[0])
+        return [(session, reason) for _, session, reason in due[:limit]]
+
+    def _last_movement(self, tenant_id: TenantId, session: OnboardingSession) -> datetime:
+        trail = self._c.sessions.audit_trail(tenant_id, session.session_id)
+        return max((session.created_at, *(event.occurred_at for event in trail)))
 
 
 __all__ = [

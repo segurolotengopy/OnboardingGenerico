@@ -21,7 +21,7 @@ from typing import Any
 from ..domain.enums import Capability, SessionState
 from ..domain.events import AuditEvent
 from ..domain.session import OnboardingSession
-from ..domain.value_objects import ProviderRef, SessionId, TenantId
+from ..domain.value_objects import ProviderRef, SessionId, SubjectRef, TenantId
 
 #: Ámbito del almacén de idempotencia donde quedan los datos cifrados de una sesión.
 CLAIMS_SCOPE: str = "claims"
@@ -81,6 +81,15 @@ class SessionRepository(abc.ABC):
         older_than: datetime | None = None,
     ) -> tuple[OnboardingSession, ...]:
         """Sesiones del tenant en un estado dado, de la más antigua a la más nueva."""
+
+    @abc.abstractmethod
+    def list_by_subject(
+        self, tenant_id: TenantId, subject: SubjectRef
+    ) -> tuple[OnboardingSession, ...]:
+        """Todas las sesiones de un titular del tenant, de la más antigua a la más nueva.
+
+        El resultado es completo (sin límite) y no incluye las marcas de purga (`PURGED`).
+        """
 
     @abc.abstractmethod
     def find_by_external_ref(

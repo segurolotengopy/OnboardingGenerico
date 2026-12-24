@@ -62,23 +62,32 @@ ALLOWED_TRANSITIONS: dict[SessionState, frozenset[SessionState]] = {
             SessionState.PENDING_REVIEW,
             SessionState.DECIDED,
             SessionState.FAILED,
+            SessionState.EXPIRED,
             SessionState.CANCELLED,
         }
     ),
     SessionState.AWAITING_SUBJECT: frozenset(
         {SessionState.PROCESSING, SessionState.EXPIRED, SessionState.CANCELLED}
     ),
-    SessionState.PENDING_REVIEW: frozenset({SessionState.IN_REVIEW, SessionState.CANCELLED}),
+    SessionState.PENDING_REVIEW: frozenset(
+        {SessionState.IN_REVIEW, SessionState.EXPIRED, SessionState.CANCELLED}
+    ),
     SessionState.IN_REVIEW: frozenset(
         {
             SessionState.PENDING_REVIEW,
             SessionState.PROCESSING,
             SessionState.DECIDED,
+            SessionState.EXPIRED,
             SessionState.CANCELLED,
         }
     ),
     SessionState.FAILED: frozenset(
-        {SessionState.PROCESSING, SessionState.DECIDED, SessionState.CANCELLED}
+        {
+            SessionState.PROCESSING,
+            SessionState.DECIDED,
+            SessionState.EXPIRED,
+            SessionState.CANCELLED,
+        }
     ),
     SessionState.DECIDED: frozenset({SessionState.RETAINED}),
     SessionState.RETAINED: frozenset({SessionState.BLOCKED, SessionState.PURGED}),
@@ -117,6 +126,19 @@ UNDECIDED_STATES: tuple[SessionState, ...] = (
 EXPIRABLE_STATES: frozenset[SessionState] = frozenset(
     {SessionState.CREATED, SessionState.COLLECTING, SessionState.AWAITING_SUBJECT}
 )
+
+#: Estados sin decisión que no vencen por la fecha de la sesión: vencen si se traban.
+STALLED_STATES: frozenset[SessionState] = frozenset(
+    {
+        SessionState.PROCESSING,
+        SessionState.PENDING_REVIEW,
+        SessionState.IN_REVIEW,
+        SessionState.FAILED,
+    }
+)
+
+#: Tiempo sin movimiento a partir del cual un trámite de `STALLED_STATES` vence.
+STALLED_AFTER: timedelta = timedelta(days=30)
 
 #: Estados terminales de un paso.
 STEP_TERMINAL_STATES: frozenset[StepState] = frozenset(
@@ -253,6 +275,10 @@ class OnboardingSession:
         """`True` si la sesión venció y todavía no se la marcó `EXPIRED`."""
         return self.state in EXPIRABLE_STATES and self.is_expired(now=now)
 
+    def is_stalled(self, last_movement: datetime, *, now: datetime) -> bool:
+        """`True` si es un trámite sin decisión y sin movimiento desde hace `STALLED_AFTER`."""
+        return self.state in STALLED_STATES and now - last_movement >= STALLED_AFTER
+
     def assert_not_expired(self, *, now: datetime | None = None) -> None:
         """Rechaza operar sobre una sesión vencida, la haya marcado el barrido o no."""
         if self.state is SessionState.EXPIRED or self.is_overdue(now=now):
@@ -285,7 +311,8 @@ class OnboardingSession:
     def relationship_ended_at(self) -> datetime | None:
         """Fin de la relación comercial (ISO 8601 con zona); `None` si no está registrado.
 
-        Hoy ningún caso de uso lo registra: sin él, el plazo de retención no vence.
+        Lo registra el aviso del comercio (`with_relationship_end`): sin él, el plazo de
+        retención no vence.
         """
         raw = self.attributes.get("relationship_ended_at")
         if raw is None:
@@ -299,6 +326,25 @@ class OnboardingSession:
                 "fecha de fin de relación inválida", field="relationship_ended_at"
             )
         return moment
+
+    @property
+    def stalled_at(self) -> datetime | None:
+        """Cuándo venció por trabado (ISO 8601 con zona); `None` si no venció así."""
+        raw = self.attributes.get("stalled_at")
+        if raw is None:
+            return None
+        try:
+            moment = datetime.fromisoformat(raw)
+        except (TypeError, ValueError):
+            moment = None
+        if moment is None or moment.tzinfo is None:
+            raise ValidationError("fecha de vencimiento por trabado inválida", field="stalled_at")
+        return moment
+
+    @property
+    def is_claimed_for_purge(self) -> bool:
+        """`True` si una purga reservó el expediente: sus objetos pueden estar borrándose."""
+        return self.attributes.get("purge_claimed") is True
 
     @property
     def back_steps(self) -> frozenset[str]:
@@ -777,6 +823,27 @@ class OnboardingSession:
             version=self.version + 1,
         )
 
+    def with_relationship_end(self, ended_at: datetime) -> OnboardingSession:
+        """Anota en un expediente decidido el fin de la relación que informó el comercio.
+
+        Qué fecha puede reemplazar a cuál lo decide el caso de uso.
+        """
+        if self.state not in {SessionState.DECIDED, SessionState.RETAINED, SessionState.BLOCKED}:
+            raise DomainError(
+                "solo un expediente decidido registra el fin de la relación",
+                state=str(self.state),
+            )
+        if ended_at.tzinfo is None:
+            raise ValidationError(
+                "fecha de fin de relación inválida", field="relationship_ended_at"
+            )
+        moment = ended_at.astimezone(UTC).isoformat()
+        return replace(
+            self,
+            attributes={**self.attributes, "relationship_ended_at": moment},
+            version=self.version + 1,
+        )
+
     def claim_for_review(self) -> OnboardingSession:
         """Cada asignación avanza la versión, también si la sesión ya estaba en revisión.
 
@@ -786,15 +853,31 @@ class OnboardingSession:
             return replace(self, version=self.version + 1)
         return self.transition_to(SessionState.IN_REVIEW)
 
+    def expire_stalled(self, now: datetime) -> OnboardingSession:
+        """Vence un trámite trabado y anota cuándo: el plazo de la purga cuenta desde ahí."""
+        if self.state not in STALLED_STATES:
+            raise DomainError(
+                "solo vence por inactividad un trámite sin decisión", state=str(self.state)
+            )
+        expired = self.transition_to(SessionState.EXPIRED)
+        return replace(
+            expired,
+            attributes={**self.attributes, "stalled_at": now.astimezone(UTC).isoformat()},
+        )
+
     def claim_for_purge(self) -> OnboardingSession:
         """Reserva la sesión antes de borrar nada: se guarda con la versión leída.
 
         Sin decisión, la cancela; si ya estaba cerrada, solo avanza la versión. Quien tenga
-        una copia anterior ya no puede guardarla.
+        una copia anterior ya no puede guardarla. El expediente decidido, que no cambia de
+        estado, queda además anotado: quien lo lea después sabe que se está purgando.
         """
         if self.state in UNDECIDED_STATES:
             return self.transition_to(SessionState.CANCELLED)
-        return replace(self, version=self.version + 1)
+        attributes = self.attributes
+        if self.state in {SessionState.RETAINED, SessionState.BLOCKED}:
+            attributes = {**attributes, "purge_claimed": True}
+        return replace(self, attributes=attributes, version=self.version + 1)
 
     def purge(self, *, now: datetime | None = None) -> OnboardingSession:
         """Marca de purga: el registro mínimo del alta, sin datos personales.
@@ -907,6 +990,8 @@ __all__ = [
     "ALLOWED_TRANSITIONS",
     "EXPIRABLE_STATES",
     "PURGED_SUBJECT",
+    "STALLED_AFTER",
+    "STALLED_STATES",
     "STEP_SATISFYING_STATES",
     "STEP_TERMINAL_STATES",
     "TERMINAL_STATES",

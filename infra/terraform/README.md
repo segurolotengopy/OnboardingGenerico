@@ -137,8 +137,7 @@ produccion, en una cuenta o proyecto **distinto** del entorno.
 | Ventana de destruccion de llaves | 7 dias / 1 dia | 14 dias | 30 dias |
 | MFA en Cognito | OPTIONAL | ON | ON + seguridad avanzada ENFORCED |
 
-En `prd`, las variables con consecuencias irreversibles o regulatorias (`document_retention_days`,
-`biometric_retention_days`, `evidence_retention_years`, `key_administrator_arns`) **no tienen valor por
+En `prd`, las variables con consecuencias irreversibles o regulatorias (`biometric_retention_days`, `evidence_retention_years`, `key_administrator_arns`) **no tienen valor por
 defecto**: hay que declararlas de forma explicita para que la decision quede registrada en el control
 de versiones.
 

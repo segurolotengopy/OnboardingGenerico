@@ -98,7 +98,15 @@ def test_roundtrip_with_liveness_binding_and_root_fields(
     assert repo.find(ACME, session.session_id) == session
     assert repo.get(ACME, session.session_id) == session
     stored = db.docs[f"tenants/acme/sessions/{session.session_id.value}"]
-    assert set(stored) == {"state", "created_at", "external_ref", "version", "aggregate"}
+    assert set(stored) == {
+        "state",
+        "created_at",
+        "external_ref",
+        "version",
+        "subject_ref",
+        "aggregate",
+    }
+    assert stored["subject_ref"] == "sujeto-1"
     assert stored["state"] == str(session.state)
     assert stored["version"] == session.version
     assert stored["aggregate"]["attributes"]["liveness"]["consumed"] is False
@@ -152,6 +160,38 @@ def test_purged_session_keeps_empty_attributes(repo: FirestoreSessionRepository)
     restored = repo.get(ACME, session.session_id)
     assert set(restored.attributes) == {"purged_at"}
     assert restored == purged
+
+
+def test_purge_removes_the_subject_field(
+    repo: FirestoreSessionRepository, db: _FakeFirestore
+) -> None:
+    session = replace(_session(), state=SessionState.EXPIRED)
+    repo.save(session)
+    path = f"tenants/acme/sessions/{session.session_id.value}"
+    assert db.docs[path]["subject_ref"] == "sujeto-1"
+    repo.save(session.purge(), expected_version=session.version)
+    assert db.docs[path]["subject_ref"] is None
+    assert repo.list_by_subject(ACME, SubjectRef("sujeto-1")) == ()
+
+
+def test_list_by_subject_checks_the_subject_inside_the_aggregate(
+    repo: FirestoreSessionRepository, db: _FakeFirestore
+) -> None:
+    session = _session()
+    repo.save(session)
+    db.docs[f"tenants/acme/sessions/{session.session_id.value}"]["subject_ref"] = "sujeto-2"
+    assert repo.list_by_subject(ACME, SubjectRef("sujeto-2")) == ()
+
+
+def test_list_by_subject_rejects_a_document_of_another_tenant(
+    repo: FirestoreSessionRepository, db: _FakeFirestore
+) -> None:
+    session = _session(OTRO)
+    repo.save(session)
+    sid = session.session_id.value
+    db.docs[f"tenants/acme/sessions/{sid}"] = db.docs[f"tenants/otro/sessions/{sid}"]
+    with pytest.raises(TenantIsolationError):
+        repo.list_by_subject(ACME, SubjectRef("sujeto-1"))
 
 
 def test_tenant_isolation(repo: FirestoreSessionRepository) -> None:
@@ -226,6 +266,7 @@ def test_every_store_uses_the_configured_database(monkeypatch: pytest.MonkeyPatc
         firestore_platform_database="og-plataforma",
     )
     FirestoreSessionRepository(settings).find(ACME, SessionId(SID))
+    FirestoreSessionRepository(settings).list_by_subject(ACME, SubjectRef("sujeto-1"))
     persistence.FirestoreCapabilityRegistry(settings).tenant_capabilities(ACME)
     persistence.FirestoreMutexLock(settings).is_held(ACME, "r")
     persistence.FirestoreIdempotencyStore(settings).result_for(ACME, "s", "k")
@@ -233,6 +274,7 @@ def test_every_store_uses_the_configured_database(monkeypatch: pytest.MonkeyPatc
     # Sesiones, mutex e idempotencia van a la base de operación; catálogo y specs, a la de
     # plataforma.
     assert calls == [
+        ("proj", "og-db"),
         ("proj", "og-db"),
         ("proj", "og-plataforma"),
         ("proj", "og-db"),

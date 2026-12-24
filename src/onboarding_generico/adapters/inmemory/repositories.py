@@ -21,7 +21,7 @@ from typing import Any
 from ...domain.enums import Capability, SessionState
 from ...domain.events import AuditEvent
 from ...domain.session import OnboardingSession
-from ...domain.value_objects import ProviderRef, SessionId, TenantId
+from ...domain.value_objects import ProviderRef, SessionId, SubjectRef, TenantId
 from ...errors import (
     AuditSequenceConflictError,
     ConcurrencyError,
@@ -138,6 +138,20 @@ class InMemorySessionRepository(SessionRepository):
             ]
         matches.sort(key=lambda s: s.created_at)
         return tuple(matches[:limit])
+
+    def list_by_subject(
+        self, tenant_id: TenantId, subject: SubjectRef
+    ) -> tuple[OnboardingSession, ...]:
+        with self._lock:
+            matches = [
+                s
+                for (tid, _), s in self._sessions.items()
+                if tid == tenant_id.value
+                and s.subject == subject
+                and s.state is not SessionState.PURGED
+            ]
+        matches.sort(key=lambda s: (s.created_at, s.session_id.value))
+        return tuple(matches)
 
     def find_by_external_ref(
         self, tenant_id: TenantId, external_ref: str
