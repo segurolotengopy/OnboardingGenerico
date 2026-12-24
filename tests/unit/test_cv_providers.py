@@ -201,9 +201,10 @@ def _install_ocr(monkeypatch: pytest.MonkeyPatch) -> _Pillow:
         png_bytes(100, 100, animated=True),
         jpeg_bytes(100, 100, progressive=True, scans=101),
         jpeg_bytes(12001, 10000),
+        jpeg_bytes(10000, 9000),
         b"imagen",
     ],
-    ids=["animated-png", "101-scans", "over-120mp", "no-header"],
+    ids=["animated-png", "101-scans", "over-120mp", "too-large-in-colour", "no-header"],
 )
 def test_the_local_ocr_never_opens_an_image_it_cannot_trust(
     monkeypatch: pytest.MonkeyPatch, data: bytes

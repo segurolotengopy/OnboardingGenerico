@@ -205,6 +205,8 @@ def test_a_dry_run_sweep_delivers_its_report(
 
     with pytest.raises(aws.PurgeIncompleteError):
         aws.gdpr_purge({"mode": "RETENTION_SWEEP"}, None)
+    # El barrido real sigue avisando en ERROR: el nivel solo baja en simulacro.
+    assert "ERROR" in [json.loads(line)["level"] for line in log.getvalue().splitlines()]
 
 
 def test_a_dry_run_sweep_without_any_report_fails(
