@@ -51,6 +51,9 @@ from .persistence import GcsObjectStorage
 #: y Anthropic 10 MB en base64 (https://platform.claude.com/docs/en/build-with-claude/vision);
 #: se usa el menor. Consultadas el 23/12/2026.
 MAX_IMAGE_BYTES = 5_000_000
+#: Lado máximo en píxeles de cada imagen: 8 000
+#: (https://platform.claude.com/docs/en/build-with-claude/vision, consultada el 24/12/2026).
+MAX_IMAGE_SIDE = 8000
 
 #: Formas admitidas de `OG_VERTEX_LOCATION`.
 _LOCATION_RE = re.compile(r"us|eu|global|[a-z]+-[a-z]+[1-9][0-9]?")
@@ -238,7 +241,11 @@ class ClaudeOnVertexLlm(LlmPort):
             )
 
     def _image_block(self, tenant_id: TenantId, ref: ObjectRef) -> dict[str, Any]:
-        return image_block(self._storage.get(tenant_id, ref), max_bytes=MAX_IMAGE_BYTES)
+        return image_block(
+            self._storage.get(tenant_id, ref),
+            max_bytes=MAX_IMAGE_BYTES,
+            max_side=MAX_IMAGE_SIDE,
+        )
 
 
 def _service_error(exc: Exception, service: str, provider_id: str) -> ProviderError:

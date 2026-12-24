@@ -45,7 +45,7 @@ SETTINGS = Settings(
     vertex_model_id="modelo-de-prueba",
 )
 JPEG = b"\xff\xd8\xff" + b"imagen sintetica"
-PNG = b"\x89PNG\r\n\x1a\n" + b"imagen sintetica"
+PNG = png_bytes(4, 4)
 
 # Datos inventados para la prueba: no corresponden a ninguna persona.
 OCR_TEXT = (
@@ -568,6 +568,18 @@ def test_a_large_image_is_reduced_before_sending(
     assert 0 < len(base64.b64decode(source["data"])) <= ai.MAX_IMAGE_BYTES
     # Conserva la proporción y baja de escalón hasta caber.
     assert cv2.sizes == [(4096, 3072), (3072, 2304)]
+
+
+@pytest.mark.parametrize(("width", "height", "reduced"), [(9000, 10, True), (8000, 6000, False)])
+def test_a_light_image_is_reduced_only_beyond_the_maximum_side(
+    monkeypatch: pytest.MonkeyPatch, width: int, height: int, reduced: bool
+) -> None:
+    _use_vision(monkeypatch, _FakeCv2(bytes_per_pixel=0.1))
+    data = jpeg_bytes(width, height)
+    fake = _FakeAnthropic(_tool(CLAIMS))
+    _extract(_llm(monkeypatch, fake, data), _ref(FRONT.key, data))
+    source = fake.calls[0]["messages"][0]["content"][1]["source"]
+    assert (base64.b64decode(source["data"]) != data) is reduced
 
 
 @pytest.mark.parametrize(

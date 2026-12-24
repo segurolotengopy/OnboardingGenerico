@@ -1,4 +1,4 @@
-"""Bloques PNG que inflan la memoria, rechazados antes de decodificar."""
+"""Imágenes que inflan la memoria o la CPU, rechazadas antes de decodificar."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from image_headers import png_bytes, png_chunk
+from image_headers import jpeg_bytes, png_bytes, png_chunk
 
 from onboarding_generico.adapters import document_model
 from onboarding_generico.adapters.providers import cv_providers
@@ -68,6 +68,10 @@ class _Storage:
 def test_a_hostile_png_is_rejected_on_every_decoding_path(
     monkeypatch: pytest.MonkeyPatch, data: bytes
 ) -> None:
+    _assert_rejected_on_every_path(monkeypatch, data)
+
+
+def _assert_rejected_on_every_path(monkeypatch: pytest.MonkeyPatch, data: bytes) -> None:
     def _no_decoder(name: str, package: str = "") -> Any:
         return object()  # cualquier uso del decodificador fallaría con AttributeError
 
@@ -99,6 +103,189 @@ def test_the_compressed_chunks_are_bounded_and_counted() -> None:
     header = document_model.read_header(_png(one * 3))
     assert header is not None and header.metadata_bytes == 3 * len(one) * 1032
     assert document_model.MAX_PNG_COMPRESSED_BYTES * 1032 < 68_000_000
+
+
+def _filled(kind: bytes, length: int) -> bytes:
+    """Bloque de `length` bytes de cuerpo de relleno; el `iTXt` va sin comprimir."""
+    head = b"k\x00\x00\x00\x00\x00" if kind == b"iTXt" else b"k\x00\x00"
+    return png_chunk(kind, head + b"x" * (length - len(head)))
+
+
+def _compressed_itxt(length: int) -> bytes:
+    return png_chunk(b"iTXt", b"k\x00\x01\x00\x00\x00" + b"x" * (length - 6))
+
+
+_PLAIN_FULL = document_model.MAX_PNG_PLAIN_BYTES - 12
+_COMPRESSED_FULL = document_model.MAX_PNG_COMPRESSED_BYTES - 12
+
+
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        _filled(b"zTXt", 200_000),
+        _filled(b"iCCP", 200_000),
+        _compressed_itxt(200_000),
+        _filled(b"tEXt", 600_000) * 2,
+        _filled(b"zTXt", 40_000) * 2,
+        _filled(b"tEXt", _PLAIN_FULL + 1),
+        _filled(b"zTXt", _COMPRESSED_FULL + 1),
+    ],
+    ids=["ztxt", "iccp", "itxt-compressed", "two-text", "two-ztxt", "plain+1", "compressed+1"],
+)
+def test_the_png_chunks_over_their_bound_are_rejected(chunks: bytes) -> None:
+    with pytest.raises(ValidationError):
+        document_model.read_header(_png(chunks))
+
+
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        _filled(b"tEXt", 200_000),
+        _filled(b"iTXt", 200_000),
+        _filled(b"tEXt", 600_000),
+        _filled(b"zTXt", 40_000),
+        _filled(b"tEXt", _PLAIN_FULL),
+        _filled(b"zTXt", _COMPRESSED_FULL),
+        _filled(b"tEXt", _PLAIN_FULL) + _filled(b"zTXt", _COMPRESSED_FULL),
+    ],
+    ids=["text", "itxt-plain", "one-text", "one-ztxt", "plain", "compressed", "both-full"],
+)
+def test_the_png_chunks_within_their_bound_are_accepted(chunks: bytes) -> None:
+    assert document_model.read_header(_png(chunks)) is not None
+
+
+#: Cabecera de otra pasada, de un canal y sin datos.
+_SCAN = b"\xff\xda\x00\x08\x01" + bytes(5)
+
+
+def _hidden_scans(marker: int) -> bytes:
+    """Bloques encadenados: un marcador sin longitud seguido de `FFFF` y de pasadas.
+
+    Leído con longitud, cada `FFFF` saltaría 64 KB y ocultaría las pasadas.
+    """
+    return (bytes([0xFF, marker, 0xFF, 0xFF]) + _SCAN * 7) * 20
+
+
+def _with_dri(data: bytes) -> bytes:
+    """Con intervalo de reinicio de una MCU."""
+    return data[:2] + b"\xff\xdd\x00\x04\x00\x01" + data[2:]
+
+
+@pytest.mark.parametrize(
+    ("width", "height", "scans"),
+    [(1000, 1000, 100), (10_000, 5_000, 24), (12_000, 10_000, 10)],
+    ids=["100-scans", "50mp-24", "120mp-10"],
+)
+def test_a_progressive_jpeg_within_the_scan_bounds_is_accepted(
+    width: int, height: int, scans: int
+) -> None:
+    header = document_model.read_header(jpeg_bytes(width, height, progressive=True, scans=scans))
+    assert header is not None and header.scans == scans
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        jpeg_bytes(1000, 1000, progressive=True, scans=101),
+        jpeg_bytes(10_000, 5_000, progressive=True, scans=25),
+        jpeg_bytes(1000, 1000, scanned=1, scans=101),
+        _with_dri(jpeg_bytes(1000, 1000, progressive=True) + _hidden_scans(0x02)),
+        jpeg_bytes(1000, 1000, progressive=True) + _hidden_scans(0x02),
+        _with_dri(jpeg_bytes(1000, 1000, progressive=True) + _hidden_scans(0xBF)),
+    ],
+    ids=["101-scans", "50mp-25", "sequential-101", "hidden-dri", "hidden", "hidden-dri-bf"],
+)
+def test_a_jpeg_with_too_many_scans_is_rejected_on_every_decoding_path(
+    monkeypatch: pytest.MonkeyPatch, data: bytes
+) -> None:
+    _assert_rejected_on_every_path(monkeypatch, data)
+
+
+@pytest.mark.parametrize(
+    ("tail", "scans"),
+    [
+        (_SCAN * 2, 3),
+        (b"\xff\xe1\x00\x06\xff\xda\xff\xda" + _SCAN, 2),
+        (b"a\xff\x00b\xff\xd0c\xff\xff" + _SCAN, 2),
+        (b"\xff\xff" + _SCAN, 2),
+        (b"\xff\x01\xff\xd8" + _SCAN, 2),
+        (b"\xff\x02\xff\xff" + _SCAN, 2),
+        (b"\xff\xbf\xff\xff" + _SCAN, 2),
+        (_SCAN + b"\xff\xd9" + _SCAN * 200, 2),
+        (b"datos sin fin", 1),
+        (b"\xff\xe1\xff\xff", 1),
+    ],
+    ids=[
+        "plain",
+        "inside-app1",
+        "stuffed",
+        "fill",
+        "no-length",
+        "ff02",
+        "ffbf",
+        "after-eoi",
+        "no-eoi",
+        "cut",
+    ],
+)
+@pytest.mark.parametrize("mode", [{"progressive": True}, {"scanned": 1}], ids=["prog", "seq"])
+def test_only_the_scans_libjpeg_would_read_are_counted(
+    mode: dict[str, Any], tail: bytes, scans: int
+) -> None:
+    header = document_model.read_header(jpeg_bytes(1000, 1000, **mode) + tail)
+    assert header is not None and header.scans == scans
+
+
+def test_a_single_scan_sequential_jpeg_is_not_read_further() -> None:
+    header = document_model.read_header(jpeg_bytes(1000, 1000) + _SCAN * 200)
+    assert header is not None and header.scans == 1
+
+
+@pytest.mark.parametrize("marker", [0x01, 0x02, 0xBF])
+def test_a_marker_without_length_does_not_hide_the_first_scan(marker: int) -> None:
+    data = jpeg_bytes(9000, 10)
+    header = document_model.read_header(data[:2] + bytes([0xFF, marker, 0xFF, 0xFF]) + data[2:])
+    assert header is not None and (header.width, header.height) == (9000, 10)
+
+
+#: `COM` de longitud nula.
+_EMPTY = b"\xff\xfe\x00\x00"
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        jpeg_bytes(1000, 1000)[:2] + _EMPTY * 5000 + jpeg_bytes(1000, 1000)[2:],
+        jpeg_bytes(1000, 1000)[:2] + b"\xff\x01" * 5000 + jpeg_bytes(1000, 1000)[2:],
+        jpeg_bytes(1000, 1000, progressive=True) + _EMPTY * 5000,
+    ],
+    ids=["com-before-scan", "tem-before-scan", "com-between-scans"],
+)
+def test_a_jpeg_with_too_many_segments_is_rejected(
+    monkeypatch: pytest.MonkeyPatch, data: bytes
+) -> None:
+    with pytest.raises(ValidationError, match="demasiados segmentos"):
+        document_model.read_header(data)
+    _assert_rejected_on_every_path(monkeypatch, data)
+
+
+def test_the_segment_bound_is_exact_and_skips_restarts_and_fill() -> None:
+    data = jpeg_bytes(1000, 1000)  # APP0, trama y pasada: tres marcadores.
+    full = _EMPTY * (document_model.MAX_JPEG_SEGMENTS - 3)
+    noise = b"\xff\xd0\xff\x00\xff\xff" * 10_000
+    assert document_model.read_header(data[:2] + full + noise + data[2:]) is not None
+    with pytest.raises(ValidationError):
+        document_model.read_header(data[:2] + full + _EMPTY + data[2:])
+
+
+def test_a_progressive_jpeg_with_tables_per_scan_and_thumbnail_is_accepted() -> None:
+    thumbnail = jpeg_bytes(160, 120) + b"\xff\xd9"
+    exif = b"Exif\x00\x00" + thumbnail
+    app1 = b"\xff\xe1" + (len(exif) + 2).to_bytes(2, "big") + exif
+    table = b"\xff\xc4\x00\x15" + bytes(19)
+    data = jpeg_bytes(1000, 1000, progressive=True) + (table + _SCAN) * 99 + b"\xff\xd9"
+    header = document_model.read_header(data[:2] + app1 + data[2:])
+    assert header is not None and (header.width, header.height, header.scans) == (1000, 1000, 100)
 
 
 _PEAK = """
