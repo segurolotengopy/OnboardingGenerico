@@ -838,6 +838,36 @@ class DynamoDbIdempotencyStore(IdempotencyStore):
             ExpressionAttributeValues={":r": dict(result)},
         )
 
+    def replace_result(
+        self,
+        tenant_id: TenantId,
+        scope: str,
+        key: str,
+        result: Mapping[str, Any],
+        *,
+        expected: Mapping[str, Any] | None,
+    ) -> bool:
+        values: dict[str, Any] = {":r": dict(result)}
+        if expected is None:
+            condition = "attribute_not_exists(#r)"
+        else:
+            condition = "#r = :expected"
+            values[":expected"] = dict(expected)
+        try:
+            self._table().update_item(
+                Key={"PK": _pk(tenant_id), "SK": f"IDEM#{scope}#{key}"},
+                UpdateExpression="SET #r = :r",
+                ConditionExpression=condition,
+                ExpressionAttributeNames={"#r": "result"},
+                ExpressionAttributeValues=values,
+            )
+        except Exception as exc:
+            if _error_code(exc) != "ConditionalCheckFailedException":
+                raise
+            # Un reintento del SDK falla la condición si la primera escritura sí entró.
+            return self.result_for(tenant_id, scope, key) == dict(result)
+        return True
+
 
 class DynamoDbFlowSpecRepository(FlowSpecRepository):
     """Specs publicadas: cabecera en DynamoDB, artefactos compilados en S3.
