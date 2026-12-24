@@ -224,6 +224,23 @@ class IdempotencyStore(abc.ABC):
     ) -> None:
         """Asocia el resultado a una clave ya reservada."""
 
+    @abc.abstractmethod
+    def replace_result(
+        self,
+        tenant_id: TenantId,
+        scope: str,
+        key: str,
+        result: Mapping[str, Any],
+        *,
+        expected: Mapping[str, Any] | None,
+    ) -> bool:
+        """Reemplaza el resultado completo solo si el guardado es igual a `expected`.
+
+        `expected=None` significa que no hay resultado, esté o no reservada la clave. Devuelve
+        `True` si queda guardado `result`, y `False`, sin escribir, si otro lo cambió. Cualquier
+        otro fallo se propaga.
+        """
+
 
 class FlowSpecRepository(abc.ABC):
     """Almacén de especificaciones de flujo publicadas (plano de control)."""
