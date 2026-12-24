@@ -47,8 +47,11 @@ DEFAULT_MAX_SESSIONS: Final[int] = 500
 #: por vencimiento: una ventana igual al tope podría llenarse de sesiones todavía vigentes.
 SCAN_WINDOW: Final[int] = 500
 
-#: Las trabadas se leen sin tope: las antiguas con movimiento reciente no deben llenar la ventana.
-_UNBOUNDED: Final[int] = 2**31 - 1
+#: Tope de trabadas que se leen por comercio, sumando sus estados. Cada una cuesta lecturas y los
+#: comercios se barren uno tras otro: sin tope, uno con muchas sesiones antiguas agota el tiempo del
+#: trabajo y deja sin vencer las suyas y las de los demás. Es amplio para que las antiguas con
+#: movimiento reciente no oculten fácilmente a una trabada.
+STALLED_SCAN_LIMIT: Final[int] = 5000
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,6 +72,8 @@ class ExpireStaleSessionsResult:
     sessions_expired: tuple[str, ...]
     #: Sesiones que otra petición cambió durante el barrido; la siguiente corrida las revisa.
     skipped_changed: tuple[str, ...] = ()
+    #: Algún estado llenó su cupo de lectura: pueden quedar trabadas sin revisar.
+    scan_limit_reached: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -77,6 +82,7 @@ class ExpireStaleSessionsResult:
             "expired_count": len(self.sessions_expired),
             "skipped_changed": list(self.skipped_changed),
             "skipped_count": len(self.skipped_changed),
+            "scan_limit_reached": self.scan_limit_reached,
         }
 
 
@@ -146,7 +152,8 @@ class ExpireStaleSessions:
             expired: list[str] = []
             changed: list[str] = []
             now = utc_now()
-            for session, reason in self._candidates(tenant_id, command.max_sessions, now):
+            full: list[SessionState] = []
+            for session, reason in self._candidates(tenant_id, command.max_sessions, now, full):
                 audit = PendingAudit(self._c.sessions, tenant_id, session.session_id)
                 audit.append(
                     EventType.SESSION_STATE_CHANGED,
@@ -170,21 +177,34 @@ class ExpireStaleSessions:
                     continue
                 expired.append(session.session_id.value)
 
+            if full:
+                _logger.warning(
+                    "tope de lectura de trámites trabados alcanzado",
+                    tenant=tenant_id.value,
+                    scan_limit=STALLED_SCAN_LIMIT,
+                    full_states=len(full),
+                    expired_count=len(expired),
+                )
             self._c.telemetry.increment("sessions_expired", value=len(expired))
             return ExpireStaleSessionsResult(
                 tenant_id=tenant_id.value,
                 sessions_expired=tuple(expired),
                 skipped_changed=tuple(changed),
+                scan_limit_reached=bool(full),
             )
 
     def _candidates(
-        self, tenant_id: TenantId, limit: int, now: datetime
+        self, tenant_id: TenantId, limit: int, now: datetime, full: list[SessionState]
     ) -> Iterator[tuple[OnboardingSession, str]]:
         """Vencidas y trabadas con su motivo, hasta `limit` entre los dos grupos.
 
         Primero las vencidas por fecha, de la que venció antes a la que venció después. Con el
         cupo restante, las trabadas, por estado y fecha de creación; se entregan a medida que
         se encuentran, así un corte por tiempo conserva lo avanzado.
+
+        Las lecturas de trabadas no pasan de `STALLED_SCAN_LIMIT`: cada estado recibe una parte
+        igual de lo que queda, y lo que no usa pasa a los siguientes. Los estados que llenan su
+        parte se agregan a `full`.
         """
         window = max(limit, SCAN_WINDOW)
         due: list[tuple[datetime, OnboardingSession]] = [
@@ -198,13 +218,20 @@ class ExpireStaleSessions:
             yield session, "ttl_expired"
 
         remaining = limit - len(due[:limit])
-        for state in sorted(STALLED_STATES):
+        budget = STALLED_SCAN_LIMIT
+        states = sorted(STALLED_STATES)
+        for position, state in enumerate(states):
             if remaining <= 0:
                 return
+            share = budget // (len(states) - position)
             # Quien se creó hace menos del plazo no puede llevar tanto sin movimiento.
-            for session in self._c.sessions.list_by_state(
-                tenant_id, state, limit=_UNBOUNDED, older_than=now - STALLED_AFTER
-            ):
+            found = self._c.sessions.list_by_state(
+                tenant_id, state, limit=share, older_than=now - STALLED_AFTER
+            )
+            budget -= len(found)
+            if len(found) >= share:
+                full.append(state)
+            for session in found:
                 if not session.is_stalled(self._last_movement(tenant_id, session), now=now):
                     continue
                 yield session, "stalled"

@@ -26,6 +26,7 @@ from onboarding_generico.application import (
     SubmitSelfieCommand,
     expire_stale_sessions,
 )
+from onboarding_generico.application.expire_stale_sessions import expire_tenants
 from onboarding_generico.container import Container
 from onboarding_generico.domain.enums import EventType, SessionState
 from onboarding_generico.domain.events import AuditChain, verify_chain
@@ -141,16 +142,25 @@ def test_the_sweep_ignores_live_sessions_and_honours_the_cap(
     assert _get(container, tenant, live).state is SessionState.CREATED
 
 
-def _stall(container: Container, tenant: TenantId, age: timedelta, *, moved: bool = False) -> str:
-    """Sesión en proceso creada hace `age`; con `moved`, con un evento de auditoría reciente."""
-    template = _get(container, tenant, _start(container))
+def _stall(
+    container: Container,
+    tenant: TenantId,
+    age: timedelta,
+    *,
+    moved: bool = False,
+    state: SessionState = SessionState.PROCESSING,
+) -> str:
+    """Sesión sin decisión creada hace `age`; con `moved`, con un evento de auditoría reciente."""
+    # `_start` abre siempre en `acme`: la copia es la que se guarda en `tenant`.
+    template = _get(container, TenantId("acme"), _start(container))
     # Identificador propio: sin los eventos del alta, el movimiento cuenta desde la creación.
     session_id = uuid4().hex
     container.sessions.save(
         dataclasses.replace(
             template,
+            tenant_id=tenant,
             session_id=SessionId(session_id),
-            state=SessionState.PROCESSING,
+            state=state,
             created_at=utc_now() - age,
         )
     )
@@ -179,6 +189,37 @@ def test_a_stalled_session_behind_a_full_window_still_expires(
     stalled = _stall(container, tenant, timedelta(days=40))
 
     assert _sweep(container, max_sessions=2).sessions_expired == (stalled,)
+
+
+def test_a_tenant_over_the_scan_limit_does_not_stop_the_next_one(
+    container: Container,
+    tenant: TenantId,
+    other_tenant: TenantId,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(expire_stale_sessions, "STALLED_SCAN_LIMIT", 4)
+    for name in (tenant, other_tenant):
+        container.authorization.grant("svc-gdpr", name, {"tenant:purge"})  # type: ignore[attr-defined]
+    crowded = [_stall(container, tenant, timedelta(days=60 - n)) for n in range(6)]
+    waiting = _stall(container, other_tenant, timedelta(days=40))
+
+    first, second = expire_tenants(container, (tenant.value, other_tenant.value))
+
+    assert first["sessions_expired"] == crowded[:4] and first["scan_limit_reached"] is True
+    assert second["sessions_expired"] == [waiting] and second["scan_limit_reached"] is False
+
+
+def test_one_state_does_not_use_the_whole_scan_limit(
+    container: Container, tenant: TenantId, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(expire_stale_sessions, "STALLED_SCAN_LIMIT", 4)
+    for days in (60, 59, 58, 57, 56):
+        _stall(container, tenant, timedelta(days=days), moved=True, state=SessionState.FAILED)
+    stalled = _stall(container, tenant, timedelta(days=40))
+
+    result = _sweep(container)
+
+    assert result.sessions_expired == (stalled,) and result.scan_limit_reached
 
 
 def test_the_cap_covers_overdue_and_stalled_sessions_together(
