@@ -125,7 +125,8 @@ class Query:
         self._db = db
         self._collection = collection
         self._filters: list[tuple[str, str, Any]] = []
-        self._order: str | None = None
+        self._orders: list[str] = []
+        self._after: dict[str, Any] | None = None
         self._fields: list[str] | None = None
         self._limit: int | None = None
 
@@ -134,7 +135,14 @@ class Query:
         return self
 
     def order_by(self, field: str) -> Query:
-        self._order = field
+        self._orders.append(field)
+        return self
+
+    def start_after(self, cursor: dict[str, Any]) -> Query:
+        # Como el SDK: el cursor nombra exactamente los campos ordenados.
+        if set(cursor) != set(self._orders):
+            raise InvalidArgument("el cursor no coincide con el orden pedido")
+        self._after = dict(cursor)
         return self
 
     def select(self, fields: list[str]) -> Query:
@@ -144,6 +152,10 @@ class Query:
     def limit(self, n: int) -> Query:
         self._limit = n
         return self
+
+    def _position(self, path: str, data: dict[str, Any]) -> tuple[Any, ...]:
+        """Valores de la fila en el orden pedido; `__name__` es la ruta del documento."""
+        return tuple(path if field == "__name__" else data[field] for field in self._orders)
 
     def _snapshot(self, ref: Ref, data: dict[str, Any]) -> Snapshot:
         """Con `select`, solo los campos pedidos; `select([])` no trae ninguno."""
@@ -166,9 +178,14 @@ class Query:
             ]
         # Firestore devuelve por identificador de documento, que además desempata el orden pedido.
         rows.sort(key=lambda row: row[0])
-        order = self._order
-        if order is not None:
-            rows.sort(key=lambda row: row[1][order])
+        if self._orders:
+            rows.sort(key=lambda row: self._position(*row))
+        if self._after is not None:
+            start = tuple(
+                value.path if field == "__name__" else value
+                for field, value in ((f, self._after[f]) for f in self._orders)
+            )
+            rows = [row for row in rows if self._position(*row) > start]
         if self._limit is not None:
             rows = rows[: self._limit]
         for path, data in rows:

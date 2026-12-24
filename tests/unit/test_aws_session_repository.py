@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import operator
 import re
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -102,9 +103,17 @@ class _FakeTable:
         rows = [i for i in self.items.values() if i.get(pk_attr) == pk_value]
         if m := re.search(r"begins_with\(SK, (:\w+)\)", expr):
             rows = [i for i in rows if str(i[sk_attr]).startswith(values[m.group(1)])]
-        elif m := re.search(r"(#?\w+) < (:\w+)", expr):
+        elif m := re.search(r"(#\w+) BETWEEN (:\w+) AND (:\w+)", expr):
             assert names[m.group(1)] == sk_attr
-            rows = [i for i in rows if str(i[sk_attr]) < values[m.group(2)]]
+            low, high = values[m.group(2)], values[m.group(3)]
+            # Como DynamoDB: un rango invertido es un error, no un resultado vacío.
+            if low > high:
+                raise _ClientError("ValidationException")
+            rows = [i for i in rows if low <= str(i[sk_attr]) <= high]
+        elif m := re.search(r"(#\w+) ([<>]) (:\w+)", expr):
+            assert names[m.group(1)] == sk_attr
+            compare = operator.lt if m.group(2) == "<" else operator.gt
+            rows = [i for i in rows if compare(str(i[sk_attr]), values[m.group(3)])]
         elif len(matches) > 1:
             rows = [i for i in rows if i.get(sk_attr) == values[matches[1][1]]]
         rows.sort(key=lambda i: str(i[sk_attr]), reverse=not kw.get("ScanIndexForward", True))

@@ -61,6 +61,7 @@ from ...ports.repository import (
     FlowSpecRepository,
     IdempotencyStore,
     MutexLock,
+    SessionPosition,
     SessionRepository,
 )
 from ...ports.secrets import SecretsProvider
@@ -402,12 +403,16 @@ class DynamoDbSessionRepository(SessionRepository):
         *,
         limit: int = 50,
         older_than: datetime | None = None,
+        after: SessionPosition | None = None,
     ) -> tuple[OnboardingSession, ...]:
         """PA-09: `Query` paginada sobre GSI1, de la más antigua a la más reciente.
 
         El índice solo da identificadores: cada sesión se relee con `find` (lectura
         consistente) y se descarta si ya cambió de estado o desapareció, porque un GSI
         es eventualmente consistente.
+
+        El límite inferior de `after` termina en `#`, que excluye a esa misma sesión porque el
+        identificador tiene siempre 32 caracteres hexadecimales.
         """
         if limit <= 0:
             return ()
@@ -417,8 +422,21 @@ class DynamoDbSessionRepository(SessionRepository):
         if older_than is not None:
             if older_than.tzinfo is None:
                 raise ValidationError("older_than debe tener zona horaria", field="older_than")
+            # Un `BETWEEN` invertido es un error, y en ese rango no hay nada.
+            if after is not None and after.created_at >= older_than:
+                return ()
             names["#sk"] = "GSI1SK"
             values[":older"] = _sortable(older_than)
+        if after is not None:
+            names["#sk"] = "GSI1SK"
+            values[":after"] = f"{_sortable(after.created_at)}#{after.session_id.value}#"
+        # La clave de orden admite una sola condición. Ninguna clave es igual a `:older`, que no
+        # lleva `#`, así que los extremos incluidos de `BETWEEN` no agregan resultados.
+        if after is not None and older_than is not None:
+            condition += " AND #sk BETWEEN :after AND :older"
+        elif after is not None:
+            condition += " AND #sk > :after"
+        elif older_than is not None:
             condition += " AND #sk < :older"
         found: list[OnboardingSession] = []
         start_key: dict[str, Any] | None = None
