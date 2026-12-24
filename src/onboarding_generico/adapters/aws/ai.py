@@ -18,7 +18,6 @@ Tres advertencias que este módulo respeta y que conviene no perder:
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import math
 import uuid
@@ -44,10 +43,24 @@ from ...ports.llm import ExtractionResult, LlmPort, LlmUsage
 from ...ports.object_storage import ObjectStorage
 from ...ports.ocr import BoundingBox, OcrPort, OcrResult, TextBlock
 from ..document_fields import field_confidence, session_of, sniff_image_type
+from ..document_model import (
+    TOOL_INSTRUCTION,
+    image_block,
+    require_scope,
+    tool_claims,
+    tool_definition,
+)
 from ._client import client
 from .persistence import S3ObjectStorage
 
 _logger = get_logger("adapters.aws.ai")
+
+#: Tamaño máximo del archivo de imagen para Claude en Amazon Bedrock. Anthropic documenta 5 MB
+#: en base64 (https://platform.claude.com/docs/en/build-with-claude/vision), que son 3 750 000
+#: bytes del archivo; Converse documenta 3,75 MB
+#: (https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_Message.html).
+#: Consultadas el 23/12/2026.
+MAX_IMAGE_BYTES = 3_750_000
 
 
 class TextractOcr(OcrPort):
@@ -114,6 +127,10 @@ class BedrockLlm(LlmPort):
     Este es el componente que elimina la brecha de cobertura documental fuera
     de EE. UU.: tiene paridad total con Vertex AI en GCP, de modo que el
     diferenciador del producto es portable.
+
+    El modelo sale de `Settings.bedrock_model_id` (`OG_BEDROCK_MODEL_ID`) y se comprueba en la
+    primera extracción, no al construir: los trabajos de purga y vencimiento usan el mismo
+    contenedor y no dependen del modelo.
     """
 
     __slots__ = ("_model_id", "_settings", "_storage")
@@ -124,7 +141,7 @@ class BedrockLlm(LlmPort):
         self, settings: Settings, model_id: str = "", storage: ObjectStorage | None = None
     ) -> None:
         self._settings = settings
-        self._model_id = model_id or "anthropic.claude-sonnet-4-5-v1:0"
+        self._model_id = model_id or settings.bedrock_model_id
         self._storage = storage or S3ObjectStorage(settings)
 
     def extract_structured(
@@ -139,24 +156,29 @@ class BedrockLlm(LlmPort):
     ) -> ExtractionResult:
         import json
 
+        if not self._model_id:
+            raise ConfigurationError(
+                "no hay modelo de Claude en Amazon Bedrock configurado",
+                variable="OG_BEDROCK_MODEL_ID",
+            )
+        require_scope(tenant_id, image_refs)
         content: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
         for ref in image_refs:
             # El binario se lee aquí, dentro del adaptador, y se envía en base64: la API de
             # mensajes de Claude en Bedrock solo documenta ese tipo de origen. Por el estado
             # del orquestador sigue viajando únicamente el `ObjectRef`.
             content.append(self._image_block(tenant_id, ref))
+        # Va aparte del prompt, cuyo texto tras la primera línea es el del OCR.
+        content.append({"type": "text", "text": TOOL_INSTRUCTION})
         body: dict[str, Any] = {
             "anthropic_version": "bedrock-2023-05-31",
             "max_tokens": 2048,
             "messages": [{"role": "user", "content": content}],
-            "tools": [
-                {
-                    "name": "emit_identity_claims",
-                    "description": "Emite los campos de identidad extraídos del documento.",
-                    "input_schema": dict(schema),
-                }
-            ],
-            "tool_choice": {"type": "tool", "name": "emit_identity_claims"},
+            "tools": [tool_definition(schema)],
+            # No se fuerza la herramienta: hay modelos que responden 400 si se fuerza.
+            # https://platform.claude.com/docs/en/agents-and-tools/tool-use/define-tools
+            # (consultada el 23/12/2026).
+            "tool_choice": {"type": "auto"},
         }
         if enable_prompt_cache:
             # Máximo 4 checkpoints por petición; el mínimo por checkpoint es de
@@ -168,21 +190,15 @@ class BedrockLlm(LlmPort):
             response = client("bedrock-runtime", self._settings.region).invoke_model(
                 modelId=self._model_id, body=json.dumps(body)
             )
+            raw = response["body"].read()
         except Exception as exc:
             raise ProviderUnavailableError(
                 "Bedrock no respondió", provider_id=self.PROVIDER_ID
             ) from exc
 
-        payload = json.loads(response["body"].read())
-        tool_use = next(
-            (block for block in payload.get("content", []) if block.get("type") == "tool_use"), None
-        )
-        if tool_use is None:
-            raise ProviderContractViolationError(
-                "el modelo no emitió la herramienta esperada", provider_id=self.PROVIDER_ID
-            )
+        payload = self._payload(raw)
+        data = self._claims(payload, schema)
         usage = payload.get("usage", {})
-        data = dict(tool_use.get("input", {}))
         # Contrato con la aplicación: la primera línea del prompt es la instrucción y el resto
         # es el texto del OCR. Sin texto, ningún campo queda confirmado.
         confidences = field_confidence(data, schema, prompt.partition("\n")[2])
@@ -200,19 +216,31 @@ class BedrockLlm(LlmPort):
             model_id=self._model_id,
         )
 
+    def _payload(self, raw: bytes) -> Mapping[str, Any]:
+        import json
+
+        try:
+            payload = json.loads(raw)
+        except ValueError:
+            # Sin encadenar la causa: conserva la respuesta, que puede traer datos personales.
+            payload = None
+        if not isinstance(payload, Mapping):
+            raise ProviderContractViolationError(
+                "Bedrock devolvió una respuesta inválida", provider_id=self.PROVIDER_ID
+            )
+        return payload
+
+    def _claims(self, payload: Mapping[str, Any], schema: Mapping[str, Any]) -> dict[str, Any]:
+        content = payload.get("content")
+        calls = [
+            (block.get("name"), block.get("input"))
+            for block in (content if isinstance(content, list) else ())
+            if isinstance(block, Mapping) and block.get("type") == "tool_use"
+        ]
+        return tool_claims(calls, payload.get("stop_reason"), schema, provider_id=self.PROVIDER_ID)
+
     def _image_block(self, tenant_id: TenantId, ref: ObjectRef) -> dict[str, Any]:
-        data = self._storage.get(tenant_id, ref)
-        media_type = sniff_image_type(data)
-        if not media_type.startswith("image/"):
-            raise ValidationError("la imagen del documento no es JPEG ni PNG", field="image")
-        return {
-            "type": "image",
-            "source": {
-                "type": "base64",
-                "media_type": media_type,
-                "data": base64.b64encode(data).decode("ascii"),
-            },
-        }
+        return image_block(self._storage.get(tenant_id, ref), max_bytes=MAX_IMAGE_BYTES)
 
 
 #: Vigencia real del `SessionId` de Face Liveness: 3 minutos (documentación de AWS).
@@ -456,15 +484,16 @@ class RekognitionFaceMatch(FaceMatchPort):
         s3 = client("s3", self._settings.region)
         try:
             version = str(s3.head_object(Bucket=bucket, Key=ref.key).get("VersionId") or "")
-            data = (
-                s3.get_object(Bucket=bucket, Key=ref.key, VersionId=version)["Body"].read()
+            body = (
+                s3.get_object(Bucket=bucket, Key=ref.key, VersionId=version)["Body"]
                 if version not in ("", "null")
                 else None
             )
         except Exception as exc:
             raise ObjectNotFoundError("el objeto no existe", key=ref.key) from exc
-        if data is None:
+        if body is None:
             raise IntegrityError("el objeto no tiene una versión que fijar", key=ref.key)
+        data = self._storage._read_bounded(body, ref.key)
         if hashlib.sha256(data).hexdigest() != ref.sha256:
             raise IntegrityError(
                 "el sha256 del objeto no coincide con el declarado (invariante I6)", key=ref.key

@@ -9,7 +9,9 @@ from typing import Any
 
 import pytest
 
+from onboarding_generico.adapters.aws.ai import BedrockLlm
 from onboarding_generico.application import StartSession, StartSessionCommand
+from onboarding_generico.config import Settings
 from onboarding_generico.container import Container, provision_demo_tenant
 from onboarding_generico.domain.enums import SessionState
 from onboarding_generico.domain.value_objects import SessionId, TenantId
@@ -252,3 +254,23 @@ def test_the_default_source_is_the_platform_configuration(container: Container) 
         aws.pre_token_generation(_token_event("client-acme"), None)
     container.config._platform["cognito/clients/client-acme/tenant_id"] = "acme"  # type: ignore[attr-defined]
     assert aws.pre_token_generation(_token_event("client-acme"), None)["response"]
+
+
+def test_the_jobs_do_not_need_a_bedrock_model(
+    monkeypatch: pytest.MonkeyPatch, container: Container, tenant: TenantId
+) -> None:
+    """Purga, barrido, pedido de borrado y vencimiento con el adaptador de Bedrock sin modelo."""
+    assert Settings().bedrock_model_id == ""
+    aws.reset_container(replace(container, llm=BedrockLlm(Settings())))
+    monkeypatch.setenv("OG_TENANT_IDS", tenant.value)
+    session_id = _session(container, tenant)
+
+    erasure = aws.gdpr_purge({"Records": [_record("1", tenant.value, session_id)]}, None)
+    assert erasure["batchItemFailures"] == []
+    assert erasure["results"][0]["sessions_purged"] == [session_id]
+
+    sweep = json.loads(aws.gdpr_purge({"mode": "RETENTION_SWEEP"}, None)["body"])
+    assert sweep["failed"] == []
+    direct = aws.gdpr_purge({"tenant_id": tenant.value, "dry_run": True}, None)
+    assert json.loads(direct["body"])["failed"] == []
+    assert aws.expire_sessions({"mode": "EXPIRY_SWEEP"}, None)["statusCode"] == 200

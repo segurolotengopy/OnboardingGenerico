@@ -1,6 +1,10 @@
 # =============================================================================
 # Imagen del plano de inferencia: visión artificial y modelos ONNX.
 #
+# NO OPERATIVO: el paquete no tiene todavía un servicio de inferencia que esta
+# imagen pueda arrancar. No se construye en el CI, en el Makefile ni en el
+# entorno local, y el contenedor termina con error al iniciarse.
+#
 # Advertencias de despliegue, aprendidas de las diferencias reales entre nubes:
 #
 #  - AWS Lambda admite imágenes de hasta 10 GB descomprimidas y asigna CPU de
@@ -75,10 +79,5 @@ COPY --chown=appuser:appuser deploy/docker/models.README.md /app/models/README.m
 USER appuser
 EXPOSE 8080
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
-    CMD curl -fsS http://localhost:8080/health || exit 1
-
-# El precalentamiento de los modelos ocurre en la importación del módulo, fuera
-# del manejador, para que suceda una sola vez por contenedor y quede en caché
-# caliente para las invocaciones siguientes.
-CMD ["python", "-m", "onboarding_generico.handlers.gcp.entrypoints", "--inference"]
+# Sin `HEALTHCHECK`: no hay servicio que comprobar.
+CMD ["sh", "-c", "echo 'Imagen de inferencia no operativa: no hay servicio de inferencia implementado.' >&2; exit 1"]

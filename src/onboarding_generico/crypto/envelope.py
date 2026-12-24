@@ -15,20 +15,19 @@ equivocado produce `DecryptionError`, no una fuga.
 solo con la biblioteca estándar (`hmac`, `hashlib`, `secrets`): AES-SIV en
 modo *encrypt-then-MAC* no está en stdlib, así que se usa un cifrado de flujo
 derivado por HKDF-SHA256 más un HMAC-SHA256 sobre `(nonce || AAD || cifrado)`.
-Es correcta y suficiente para pruebas y desarrollo local, y **no sustituye** a
-AWS Database Encryption SDK ni a Tink en producción: la clase
-`EnvelopeCipher` es el punto de extensión, y los adaptadores de nube la
-reemplazan conservando el mismo contrato de AAD.
+Es correcta y suficiente para pruebas y desarrollo local, y **no se usa en
+producción**: AWS (ADR-0019) y Google (ADR-0022) usan el cifrador propio
+`AesGcmFieldCipher` (`adapters/aead.py`), con el mismo contrato de AAD.
 
-Diferencias reales que conviene tener presentes al portar (brecha 4):
+Ese cifrador, como esta referencia, resuelve por su cuenta lo que hay que
+tener presente al portar (brecha 4):
 
-- Tink cubre el cifrado de sobre y el AAD, pero **no** la firma del registro
-  completo, ni los atributos firmados-pero-no-cifrados, ni los *searchable
-  encryption beacons*. Los beacons se reimplementan aquí como HMAC
-  determinista con clave por tenant (`beacon`), asumiendo el análisis de fuga
-  de frecuencia.
-- Tink **no trae caché de material criptográfico**; sin ella, la latencia de
-  KMS por operación hace inviable el sistema. Ver `material_cache.py`.
+- Además del cifrado de sobre y el AAD, la firma del registro completo, los
+  atributos firmados pero no cifrados y los *searchable encryption beacons*.
+  Los beacons son un HMAC determinista con clave por tenant (`beacon`), que
+  asume el análisis de fuga de frecuencia.
+- La caché de material criptográfico; sin ella, la latencia de KMS por
+  operación hace inviable el sistema. Ver `material_cache.py`.
 """
 
 from __future__ import annotations
@@ -262,9 +261,8 @@ class LocalKeyProvider(KeyProvider):
 class EnvelopeCipher:
     """Cifrado de sobre autenticado con AAD.
 
-    Punto de extensión: los adaptadores de nube (`dbesdk_cipher`,
-    `tink_cipher`) sustituyen esta clase conservando la firma y, sobre todo,
-    la semántica del AAD.
+    Implementación de referencia para pruebas y desarrollo local. Los adaptadores de AWS y
+    Google usan `AesGcmFieldCipher` (ADR-0019 y ADR-0022), con la misma semántica del AAD.
     """
 
     __slots__ = ("_keys", "_random")
@@ -333,9 +331,9 @@ class EnvelopeFieldCipher(FieldCipher):
     - `SIGN_ONLY`: el valor viaja en claro pero entra en la firma del registro.
     - `DO_NOTHING`: ni se cifra ni se firma (metadatos volátiles).
 
-    La firma del registro es lo que el AWS Database Encryption SDK aporta y
-    Tink no: sin ella, un atacante con escritura podría alterar un atributo
-    `SIGN_ONLY` sin que nada lo detecte.
+    La firma del registro impide que un atacante con escritura altere un atributo
+    `SIGN_ONLY` sin que nada lo detecte. El cifrador propio de AWS y Google (ADR-0019 y
+    ADR-0022) también firma el registro.
     """
 
     __slots__ = ("_cipher", "_keys", "_policy")
