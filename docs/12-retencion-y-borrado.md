@@ -278,8 +278,11 @@ Pendiente y límites conocidos:
 - **Producción no vence los documentos por edad.** El ciclo de vida del almacén cuenta desde la carga, no desde el fin de la relación, así que en `prd` los depósitos de documentos ya no tienen esa regla en ninguna de las dos nubes: el plazo lo aplica solo la purga. La biometría no cambia (1095 días), y siguen las reglas de versiones no actuales, cargas incompletas, marcas vacías y transiciones.
 - Los ciclos de vida de documentos de `dev` (30 días) y `stg` (180) solo valen **sin datos reales**.
 - **La purga lee con tope y rota.** Ningún listado por estado es ilimitado: el barrido lee hasta 2500 sesiones por estado y comercio (`SWEEP_READ_LIMIT`) y purga hasta 500 incompletas por estado (`INCOMPLETE_TAKE_LIMIT`); la baja pedida lee hasta 10 000 (`OFFBOARDING_READ_LIMIT`). Cada pasada sigue donde quedó la anterior y da la vuelta al llegar al final, así que N expedientes de un estado se cubren en unas N/2500 pasadas del barrido. El cursor guarda una fecha y un identificador de sesión, sin datos del titular; el simulacro no lo mueve.
+- **La baja repasa lo que aparece durante la pasada.** Repite la vuelta mientras encuentre sesiones nuevas, con el mismo presupuesto de lecturas por estado. Si al terminar queda alguna incompleta o sin decidir, el resultado lleva `scan_limit_reached`.
 - Cuando se llega a un tope, el resultado lleva `scan_limit_reached` y el registro un aviso: no es un fallo. `retained`, `skipped_blocked` y `unnotified` son entonces parciales, y la constancia de la baja no estima `purgeable_from`.
-- **Repita la baja mientras `scan_limit_reached` sea verdadero.** La clave no se destruye ni se escribe `closing` mientras quede una sesión sin purgar, aunque la pasada no la haya leído.
+- **Repita la baja mientras `scan_limit_reached` sea verdadero y la pasada anterior haya purgado algo.** Si es verdadero sin haber purgado nada y `failed` está vacío, lo leído está retenido por su plazo (`key_withheld`) y el barrido lo purga al vencer. La marca puede salir verdadera sin que falte nada: con tantas sesiones en un estado como el tope o, en la baja, con más de la mitad, porque el repaso gasta el mismo presupuesto.
+- Con más de 10 000 expedientes en un estado, complete además tantos pedidos como tramos de 10 000 haya: el borrado de la biometría de un expediente bajo retención ocurre cuando un pedido lo lee, y el barrido no lo hace.
+- La clave no se destruye ni se escribe `closing` mientras quede una sesión sin purgar, aunque la pasada no la haya leído.
 
 ## 6. Mecanismos de purga
 

@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import dataclasses
+import io
+import json
+import logging
+from collections.abc import Iterator
 from datetime import timedelta
 from typing import Any
 from uuid import uuid4
@@ -37,8 +41,18 @@ from onboarding_generico.errors import (
     DomainError,
     ValidationError,
 )
+from onboarding_generico.observability import configure_logging
 
 PRINCIPAL = "svc-requester"
+
+
+@pytest.fixture
+def log() -> Iterator[io.StringIO]:
+    stream = io.StringIO()
+    configure_logging(level="DEBUG", stream=stream)
+    yield stream
+    configure_logging(level="CRITICAL")
+    logging.getLogger("onboarding_generico").setLevel("CRITICAL")
 
 
 def _start(container: Container) -> str:
@@ -366,3 +380,75 @@ def test_a_stalled_session_behind_the_scan_limit_expires_in_the_next_run(
 
     assert first.sessions_expired == () and first.scan_limit_reached
     assert second.sessions_expired == (stalled,)
+
+
+def _records(log: io.StringIO, message: str) -> list[dict[str, Any]]:
+    records = [json.loads(line) for line in log.getvalue().splitlines()]
+    return [r for r in records if r["message"] == message]
+
+
+def test_the_states_share_the_scan_limit(
+    container: Container, tenant: TenantId, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(expire_stale_sessions, "STALLED_SCAN_LIMIT", 4)
+    for state in (SessionState.FAILED, SessionState.IN_REVIEW, SessionState.PENDING_REVIEW):
+        _stall(container, tenant, timedelta(days=60), moved=True, state=state)
+    _stall(container, tenant, timedelta(days=60), moved=True)
+    _stall(container, tenant, timedelta(days=40))
+
+    # A `PROCESSING` le queda una sola lectura: la de la sesión con movimiento reciente.
+    result = _sweep(container)
+
+    assert result.sessions_expired == () and result.scan_limit_reached
+
+
+def test_only_the_states_that_fill_their_share_are_counted(
+    container: Container,
+    tenant: TenantId,
+    monkeypatch: pytest.MonkeyPatch,
+    log: io.StringIO,
+) -> None:
+    monkeypatch.setattr(expire_stale_sessions, "STALLED_SCAN_LIMIT", 4)
+    for days in (60, 59):
+        _stall(container, tenant, timedelta(days=days), moved=True, state=SessionState.FAILED)
+
+    _sweep(container)
+
+    (warning,) = _records(log, "tope de lectura de trámites trabados alcanzado")
+    assert warning["level"] == "WARNING" and warning["fields"]["full_states"] == 1
+
+
+@pytest.mark.parametrize(("count", "reached"), [(1, False), (2, True)])
+def test_reaching_the_session_cap_is_reported(
+    container: Container, tenant: TenantId, log: io.StringIO, count: int, reached: bool
+) -> None:
+    _overdue(container, tenant, count)
+
+    result = _sweep(container, max_sessions=2)
+
+    assert result.max_sessions_reached is reached
+    assert result.as_dict()["max_sessions_reached"] is reached
+    warnings = _records(log, "tope de sesiones por corrida alcanzado")
+    assert [r["level"] for r in warnings] == (["WARNING"] if reached else [])
+
+
+def test_a_changed_session_also_uses_the_session_cap(
+    container: Container, tenant: TenantId, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (session_id,) = _overdue(container, tenant, 1)
+
+    def changed(*args: Any, **kwargs: Any) -> None:
+        raise ConcurrencyError("cambió")
+
+    class _Conflicting:
+        def __init__(self, real: Any) -> None:
+            self.real = real
+
+        def __getattr__(self, name: str) -> Any:
+            return changed if name == "save_with_audit" else getattr(self.real, name)
+
+    object.__setattr__(container, "sessions", _Conflicting(container.sessions))
+
+    result = _sweep(container, max_sessions=1)
+
+    assert result.skipped_changed == (session_id,) and result.max_sessions_reached

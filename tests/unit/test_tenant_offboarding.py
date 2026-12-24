@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import io
+import json
+import logging
 import threading
 from collections.abc import Callable, Iterator
 from dataclasses import replace
@@ -34,11 +37,22 @@ from onboarding_generico.errors import (
 from onboarding_generico.handlers.aws import lambda_handlers as aws
 from onboarding_generico.handlers.gcp import entrypoints as gcp
 from onboarding_generico.handlers.gcp import jobs
+from onboarding_generico.observability import configure_logging
 
 PRINCIPAL = "svc-gdpr"
 T0 = datetime(2026, 3, 1, 12, 0, tzinfo=UTC)
 TWO_HOURS = timedelta(hours=2)
 TICK = timedelta(microseconds=1)
+_CAP_WARNING = "tope de lectura de la purga alcanzado: la próxima corrida continúa"
+
+
+@pytest.fixture
+def log() -> Iterator[io.StringIO]:
+    stream = io.StringIO()
+    configure_logging(level="DEBUG", stream=stream)
+    yield stream
+    configure_logging(level="CRITICAL")
+    logging.getLogger("onboarding_generico").setLevel("CRITICAL")
 
 
 @pytest.fixture(autouse=True)
@@ -993,3 +1007,166 @@ def test_a_withheld_key_after_a_partial_walk_gives_no_date(
 
     assert result.key_withheld and result.scan_limit_reached is True
     assert _record(container, tenant)["purgeable_from"] is None
+
+
+class _Injecting:
+    """Repositorio que ejecuta `action` una vez, al listar por primera vez el estado `on`."""
+
+    def __init__(self, real: Any, on: SessionState, action: Callable[[], None]) -> None:
+        self.real, self.on, self.action = real, on, action
+        self.fired = False
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.real, name)
+
+    def list_by_state(self, tenant_id: Any, state: SessionState, **kw: Any) -> Any:
+        found = self.real.list_by_state(tenant_id, state, **kw)
+        if state is self.on and not self.fired:
+            self.fired = True
+            self.action()
+        return found
+
+
+def _inject(container: Container, on: SessionState, action: Callable[[], None]) -> _Injecting:
+    injecting = _Injecting(container.sessions, on, action)
+    object.__setattr__(container, "sessions", injecting)
+    return injecting
+
+
+def _move(
+    container: Container, tenant: TenantId, session_id: SessionId, state: SessionState
+) -> None:
+    session = container.sessions.get(tenant, session_id)
+    container.sessions.save(
+        replace(session, state=state, version=session.version + 1),
+        expected_version=session.version,
+    )
+
+
+@pytest.mark.parametrize("change", ["created", "moved"])
+def test_a_session_appearing_in_a_walked_state_is_purged_in_the_same_pass(
+    container: Container, tenant: TenantId, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    first = _add(container, tenant, 1)
+    late = SessionId(f"{2:032x}")
+    if change == "moved":
+        _add(container, tenant, 2)
+        _move(container, tenant, late, SessionState.FAILED)
+        # `COLLECTING` se recorre antes que `FAILED`.
+        action = lambda: _move(container, tenant, late, SessionState.COLLECTING)  # noqa: E731
+        on = SessionState.PROCESSING
+    else:
+        action = lambda: _add(container, tenant, 2)  # noqa: E731
+        on = SessionState.DECIDED
+    suspend(container, tenant)
+    injected = _inject(container, on, action)
+
+    result = _request(container, tenant, monkeypatch, T0)
+
+    assert injected.fired and result.failed == ()
+    assert sorted(result.sessions_purged) == [first.value, late.value]
+    assert result.scan_limit_reached is False
+
+
+def test_a_leftover_of_the_offboarding_is_never_silent(
+    container: Container,
+    tenant: TenantId,
+    monkeypatch: pytest.MonkeyPatch,
+    log: io.StringIO,
+) -> None:
+    suspend(container, tenant)
+    # Sin nada que purgar no hay vuelta de repaso: queda el aviso.
+    _inject(container, SessionState.DECIDED, lambda: _add(container, tenant, 1))
+
+    result = _request(container, tenant, monkeypatch, T0)
+
+    assert result.sessions_purged == () and result.scan_limit_reached is True
+    assert _CAP_WARNING in log.getvalue()
+
+
+def test_the_repeated_rounds_share_the_read_budget(
+    container: Container, tenant: TenantId, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _add(container, tenant, 1)
+    suspend(container, tenant)
+    monkeypatch.setattr(purge_tenant_data, "OFFBOARDING_READ_LIMIT", 3)
+    real = container.sessions
+    numbers = iter(range(2, 20))
+
+    class _Endless(_Injecting):
+        def list_by_state(self, tenant_id: Any, state: SessionState, **kw: Any) -> Any:
+            found = self.real.list_by_state(tenant_id, state, **kw)
+            # Cada vuelta deja una sesión nueva en un estado ya recorrido.
+            if state is SessionState.DECIDED and kw.get("limit") != 1:
+                _add(container, tenant, next(numbers))
+            return found
+
+    object.__setattr__(container, "sessions", _Endless(real, SessionState.DECIDED, lambda: None))
+
+    result = _request(container, tenant, monkeypatch, T0)
+
+    assert len(result.sessions_purged) == 3 and result.scan_limit_reached is True
+
+
+def test_a_dry_run_sees_a_limited_file_behind_a_purgeable_one(
+    container: Container, tenant: TenantId, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for number in (1, 2):
+        session_id = _add(container, tenant, number)
+        _move(container, tenant, session_id, SessionState.BLOCKED)
+    purgeable = container.sessions.get(tenant, SessionId(f"{1:032x}"))
+    container.sessions.save(
+        replace(
+            purgeable,
+            attributes={
+                "erasure_requested_at": T0.isoformat(),
+                "relationship_ended_at": T0.isoformat(),
+            },
+            version=purgeable.version + 1,
+        ),
+        expected_version=purgeable.version,
+    )
+    suspend(container, tenant)
+
+    later = T0.replace(year=T0.year + 20)
+    result = _purge(container, tenant, monkeypatch, later, shred_tenant_key=True, dry_run=True)
+
+    assert result.sessions_purged == (purgeable.session_id.value,) and result.retained == ()
+    assert result.key_withheld is True
+
+
+def test_the_offboarding_does_not_use_the_cursor_of_the_sweep(
+    container: Container, tenant: TenantId, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ids = [_add(container, tenant, number) for number in (1, 2, 3, 4)]
+    for session_id in ids:
+        _move(container, tenant, session_id, SessionState.RETAINED)
+    monkeypatch.setattr(purge_tenant_data, "SWEEP_READ_LIMIT", 2)
+    monkeypatch.setattr(purge_tenant_data, "OFFBOARDING_READ_LIMIT", 2)
+    first_two = [i.value for i in ids[:2]]
+
+    swept = _purge(container, tenant, monkeypatch, T0)
+    suspend(container, tenant)
+    requested = _request(container, tenant, monkeypatch, T0)
+
+    assert [r["session_id"] for r in swept.retained] == first_two
+    assert [r["session_id"] for r in requested.retained] == first_two
+
+
+@pytest.mark.parametrize("limit", [1, 10])
+def test_the_purge_warns_only_when_it_reaches_a_limit(
+    container: Container,
+    tenant: TenantId,
+    monkeypatch: pytest.MonkeyPatch,
+    log: io.StringIO,
+    limit: int,
+) -> None:
+    for number in (1, 2):
+        _move(container, tenant, _add(container, tenant, number), SessionState.RETAINED)
+    monkeypatch.setattr(purge_tenant_data, "SWEEP_READ_LIMIT", limit)
+
+    _purge(container, tenant, monkeypatch, T0)
+
+    records = [json.loads(line) for line in log.getvalue().splitlines()]
+    warnings = [r for r in records if r["message"] == _CAP_WARNING]
+    assert [r["level"] for r in warnings] == (["WARNING"] if limit == 1 else [])

@@ -466,6 +466,10 @@ class PurgeTenantData:
             purged.append(session.session_id.value)
 
         limit_reached = scan.reads_capped or scan.takes_capped
+        # Una sesión creada o movida durante la baja puede quedar en un estado ya recorrido. La
+        # baja purga sin condición las incompletas y sin decidir: ningún resto queda sin aviso.
+        if not limit_reached and offboarding and not command.dry_run:
+            limit_reached = self._has_unpurged(tenant_id, (*INCOMPLETE_STATES, *UNDECIDED_STATES))
         if limit_reached:
             _logger.warning(
                 "tope de lectura de la purga alcanzado: la próxima corrida continúa",
@@ -526,6 +530,7 @@ class PurgeTenantData:
 
         Lo que supera los topes queda para las pasadas siguientes, desde donde quedó `scan`.
         `BLOCKED` va antes que `RETAINED` porque la purga pasa expedientes de uno al otro.
+        La baja repite la vuelta mientras encuentre sesiones nuevas.
         """
         if command.session_id:
             session = self._c.sessions.find(tenant_id, SessionId(command.session_id))
@@ -545,30 +550,35 @@ class PurgeTenantData:
             # Un vencido por trabado espera desde que venció, no desde que se creó.
             return cutoff is None or not _still_waiting(session, cutoff)
 
-        walks = [
-            scan.walk(
-                state,
-                read_limit=read_limit,
-                take_limit=None if offboarding else INCOMPLETE_TAKE_LIMIT,
-                older_than=cutoff,
-                keep=due,
-            )
-            for state in INCOMPLETE_STATES
-        ]
         # En la baja también las sin decidir, y los decididos sin sellar pierden la biometría.
         states = (
             (*UNDECIDED_STATES, SessionState.BLOCKED, SessionState.RETAINED, SessionState.DECIDED)
             if offboarding
             else (SessionState.BLOCKED, SessionState.RETAINED)
         )
-        walks.extend(scan.walk(state, read_limit=read_limit) for state in states)
+        # Lecturas que le quedan a cada estado: las vueltas de repaso gastan el mismo presupuesto.
+        budget = dict.fromkeys((*INCOMPLETE_STATES, *states), read_limit)
         seen: set[str] = set()
-        # `walk` no lee nada hasta que se lo recorre: el orden de las lecturas es el de la lista.
-        for walk in walks:
-            for session in walk:
-                if session.session_id.value not in seen:
-                    seen.add(session.session_id.value)
-                    yield session
+        while True:
+            found = False
+            for state in budget:
+                incomplete = state in INCOMPLETE_STATES
+                for session in scan.walk(
+                    state,
+                    read_limit=budget[state],
+                    take_limit=INCOMPLETE_TAKE_LIMIT if incomplete and not offboarding else None,
+                    older_than=cutoff if incomplete else None,
+                    keep=due if incomplete else None,
+                ):
+                    if session.session_id.value not in seen:
+                        seen.add(session.session_id.value)
+                        found = True
+                        yield session
+                budget[state] -= scan.read
+            # La baja repite la vuelta mientras la anterior haya entregado alguna sesión nueva:
+            # pudo crearse o moverse otra a un estado ya recorrido. El presupuesto la acota.
+            if not found or not offboarding or command.dry_run:
+                return
 
     def _shred_key(self, tenant_id: TenantId) -> bool:
         shredded = self._c.keys.shred_tenant_key(tenant_id)
@@ -821,11 +831,16 @@ class PurgeTenantData:
         """Relectura tras guardar `closing`: misma suspensión y ninguna sesión sin purgar."""
         return self._suspension_of(tenant_id) == suspension_id and not self._has_unpurged(tenant_id)
 
-    def _has_unpurged(self, tenant_id: TenantId) -> bool:
-        """`True` si queda alguna sesión sin purgar. Basta una lectura de una sesión por estado."""
+    def _has_unpurged(
+        self, tenant_id: TenantId, states: tuple[SessionState, ...] | None = None
+    ) -> bool:
+        """`True` si queda alguna sesión sin purgar en `states` (por omisión, en cualquiera).
+
+        Basta una lectura de una sesión por estado.
+        """
         return any(
             self._c.sessions.list_by_state(tenant_id, state, limit=1)
-            for state in SessionState
+            for state in states or SessionState
             if state is not SessionState.PURGED
         )
 
