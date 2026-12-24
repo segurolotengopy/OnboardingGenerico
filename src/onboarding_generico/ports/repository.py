@@ -82,17 +82,14 @@ class SessionRepository(abc.ABC):
     ) -> tuple[OnboardingSession, ...]:
         """Sesiones del tenant en un estado dado, de la más antigua a la más nueva."""
 
+    @abc.abstractmethod
     def list_by_subject(
         self, tenant_id: TenantId, subject: SubjectRef
     ) -> tuple[OnboardingSession, ...]:
         """Todas las sesiones de un titular del tenant, de la más antigua a la más nueva.
 
         El resultado es completo (sin límite) y no incluye las marcas de purga (`PURGED`).
-
-        Todavía no es abstracto porque los adaptadores de AWS y Google no lo implementan;
-        cuando lo hagan, debe marcarse con `@abc.abstractmethod`.
         """
-        raise NotImplementedError("el adaptador no implementa el listado por titular")
 
     @abc.abstractmethod
     def find_by_external_ref(
