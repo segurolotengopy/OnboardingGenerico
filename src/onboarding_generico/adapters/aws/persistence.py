@@ -1106,10 +1106,25 @@ class S3ObjectStorage(ObjectStorage):
             )
         except Exception as exc:
             raise ObjectNotFoundError("el objeto no existe", key=ref.key) from exc
-        data: bytes = response["Body"].read()
+        data = self._read_bounded(response["Body"], ref.key)
         if hashlib.sha256(data).hexdigest() != ref.sha256:
             raise IntegrityError(
                 "el sha256 del objeto no coincide con el declarado (invariante I6)", key=ref.key
+            )
+        return data
+
+    def _read_bounded(self, body: Any, key: str) -> bytes:
+        """Contenido del objeto, sin traer a memoria más de un byte por encima del tope.
+
+        La URL de subida de S3 no limita el tamaño: se comprueba aquí, antes del hash.
+        """
+        limit = self._settings.max_artifact_bytes
+        data: bytes = body.read(limit + 1)
+        if len(data) > limit:
+            raise ValidationError(
+                "el objeto supera el tamaño máximo admitido",
+                key=key,
+                max_bytes=limit,
             )
         return data
 

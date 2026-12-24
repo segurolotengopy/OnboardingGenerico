@@ -106,7 +106,7 @@ class FieldCipher(abc.ABC):
         """Índice determinista para consultas de igualdad sobre campo cifrado.
 
         Reimplementa los *searchable encryption beacons* del AWS Database
-        Encryption SDK, que **no tienen equivalente en Tink**. El beacon es un
+        Encryption SDK en los cifradores propios (ADR-0019 y ADR-0022). El beacon es un
         HMAC con clave del tenant; el tenant va como primera parte, de modo
         que el índice sigue siendo tenant-scoped. Asumir el análisis de fuga
         de frecuencia es responsabilidad del diseño del campo indexado.

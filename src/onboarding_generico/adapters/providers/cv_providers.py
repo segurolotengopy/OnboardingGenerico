@@ -33,7 +33,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from ...domain.value_objects import Confidence, ObjectRef, TenantId
-from ...errors import MissingDependencyError
+from ...errors import MissingDependencyError, ValidationError
 from ...ports.face_match import FaceMatchPort, FaceMatchResult
 from ...ports.imaging import (
     AlignmentResult,
@@ -42,6 +42,7 @@ from ...ports.imaging import (
     ForgeryResult,
 )
 from ...ports.ocr import OcrPort, OcrResult, TextBlock
+from ..document_model import read_header, require_full_size
 
 EXTRA_CV: str = "cv"
 
@@ -65,6 +66,11 @@ class OpenCvAlignment(DocumentAlignmentPort):
     mide por la resolución de la foto completa: no se sabe qué parte de ella
     ocupa el documento.
 
+    Solo lee PNG y JPEG, y mira la cabecera antes de decodificar (`document_model.read_header`):
+    una imagen que no se puede decodificar en color a tamaño completo, o con metadatos que
+    inflan la memoria, se rechaza con `ValidationError`. Las tres medidas no dependen de la
+    orientación EXIF, que no se aplica.
+
     Necesita el almacén para leer la imagen, porque el puerto entrega una
     referencia y no los bytes.
     """
@@ -83,20 +89,29 @@ class OpenCvAlignment(DocumentAlignmentPort):
         if self._storage is None:
             raise MissingDependencyError("object_storage", "core")
         raw = self._storage.get(tenant_id, ref)
-        buffer = numpy.frombuffer(raw, dtype=numpy.uint8)
-        image = cv2.imdecode(buffer, cv2.IMREAD_COLOR)
+        header = read_header(raw)
+        image = None
+        if header is not None:
+            require_full_size(header)
+            buffer = numpy.frombuffer(raw, dtype=numpy.uint8)
+            image = cv2.imdecode(buffer, cv2.IMREAD_COLOR | cv2.IMREAD_IGNORE_ORIENTATION)
         if image is None:
             return AlignmentResult(aligned=ref, detected=False, provider_id=self.PROVIDER_ID)
 
+        shortest = int(min(image.shape[:2]))
         grey = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-        sharpness = float(cv2.Laplacian(grey, cv2.CV_64F).var())
+        del image  # La copia en color ya no hace falta y ocupa lo que más.
+        # `CV_16S` contiene el laplaciano exacto de 8 bits en la cuarta parte que `CV_64F`, y
+        # `meanStdDev` no crea copias intermedias: el valor es la misma varianza.
+        deviation = cv2.meanStdDev(cv2.Laplacian(grey, cv2.CV_16S))[1]
+        sharpness = float(deviation[0][0]) ** 2
         glare = float((grey > 245).sum()) / float(grey.size)
         return AlignmentResult(
             aligned=ref,
             detected=True,
             sharpness=_normalize_sharpness(sharpness),
             glare=glare,
-            resolution_px=int(min(image.shape[:2])),
+            resolution_px=shortest,
             provider_id=self.PROVIDER_ID,
         )
 
@@ -167,6 +182,10 @@ class InsightFaceMatch(FaceMatchPort):
     def _embed(self, session: Any, numpy: Any, tenant_id: TenantId, ref: ObjectRef) -> Any:
         cv2 = _require("cv2", "opencv-python-headless")
         raw = self._storage.get(tenant_id, ref)
+        header = read_header(raw)
+        if header is None:
+            raise ValidationError("la imagen del documento no se puede leer", field="image")
+        require_full_size(header)
         image = cv2.imdecode(numpy.frombuffer(raw, dtype=numpy.uint8), cv2.IMREAD_COLOR)
         resized = cv2.resize(image, (112, 112))
         tensor = ((resized.astype("float32") - 127.5) / 128.0).transpose(2, 0, 1)[None, ...]

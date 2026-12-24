@@ -162,6 +162,12 @@ Mismo orden que en AWS, con estas diferencias:
 - Los barridos programados (retención y vencimiento) y el trigger de supresión están apagados (§15).
 - Antes de desplegar, lea §14 (identidad, variables, claves y salud) y §15 (lo que todavía no funciona).
 
+### 4.0 Estado de Terraform: en otro proyecto
+
+El estado contiene identificadores y puede contener valores sensibles, y quien lo escriba decide qué aplica el siguiente despliegue. Su depósito vive en **un proyecto distinto** del que aloja el entorno (en la topología de §2.2, `og-shared-artifacts`), y **ninguna cuenta de ejecución del entorno** (API, purga, pasarela ni las de inquilino) recibe roles en ese proyecto ni sobre ese depósito. Un rol concedido en el proyecto del entorno, incluido el acceso a todos sus objetos de Storage, no lo alcanza.
+
+El depósito se crea fuera de este árbol, antes de `terraform init`, con versionado, acceso uniforme, prevención de acceso público en modo `enforced` y CMEK, y con acceso solo para quien despliega (`backend.tf.example`, opción B). Crear ese proyecto requiere la autorización del titular al desplegar; hoy no hay estado real.
+
 ### 4.1 `gcp_kms` — claves
 
 > **Decisión requerida: `destroy_scheduled_duration`.**
@@ -244,6 +250,8 @@ gcloud storage buckets describe "gs://og-${OG_ENV}-artifacts" \
 > Límites de tasa relevantes: 45.000 inicios de sesión por minuto con token personalizado, 18.000 intercambios de token por minuto, y **creación de cuentas limitada a 100 por hora y por dirección IP**.
 
 **Diferencia con AWS que afecta al código:** los claims personalizados se establecen mediante la API de gestión de usuarios, no con el mecanismo de grupos de Cognito. **El puerto debe normalizar a un `TenantContext` propio**, que es lo que ya hace por diseño. Nótese que Identity Platform no soporta funciones de bloqueo por tenant, por lo que el equivalente al hook de generación de token **vive en el servicio de Cloud Run**, no en el proveedor de identidad — lo que hace aún más crítica la verificación fail-closed en el núcleo.
+
+**Permisos de IA de la cuenta de la API.** Recibe `roles/documentai.apiUser` y un rol propio de proyecto (`og_{env}_vertex_predict`) con el único permiso `aiplatform.endpoints.predict`, el que exige [`publishers.models.rawPredict`](https://docs.cloud.google.com/vertex-ai/docs/reference/rest/v1/projects.locations.publishers.models/rawPredict). Ningún rol predefinido de Vertex AI. **Sin verificar en un proyecto real que el permiso único baste.**
 
 ### 4.4 `gcp_compute` — Cloud Run
 
@@ -358,15 +366,11 @@ Este es el apartado que no tiene equivalente en la guía de AWS, y el motivo por
 | **C3** | Base de datos o proyecto dedicado para tenants de alto valor | Solo para tier `DEDICADO`; tope de **100 bases de datos por proyecto** |
 | **C4** | Auditoría del plano de datos con alerta de desalineación | §9 |
 
+⚠️ **No disponible:** no existe un comando que verifique C2 contra un proyecto desplegado. Lo que hay son pruebas locales con dobles, que no sustituyen esa verificación:
+
 ```bash
-# Verificación de C2 — el control que de verdad cambia el resultado
-python -m onboarding_generico.tools.verify_isolation \
-  --backend gcp --project "$OG_PROJECT" \
-  --tenant-a acme --tenant-b globex
-# Esperado:
-#   [OK] cifrado tenant A -> descifrado tenant A: correcto
-#   [OK] cifrado tenant A -> descifrado tenant B: FALLO CRIPTOGRAFICO (esperado)
-#   [OK] repositorio con contexto cruzado: SessionNotFound
+# Verificación de C2 en local: una clave copiada a otro tenant no abre
+python -m pytest tests/unit/test_gcp_field_crypto.py
 ```
 
 ### 5.3 Identidad federada con atributo de tenant
@@ -554,8 +558,8 @@ gcloud projects get-iam-policy "$OG_PROJECT" --format=json \
   && echo "OK: auditoria de Firestore activa" \
   || echo "FALLO: sin traza de acceso a datos"
 
-# GCP-3: aislamiento criptográfico (el control determinante)
-python -m onboarding_generico.tools.verify_isolation --backend gcp --project "$OG_PROJECT"
+# GCP-3: aislamiento criptográfico (el control determinante): NO DISPONIBLE contra un proyecto
+# desplegado. Solo hay pruebas locales con dobles (§5.2).
 ```
 
 ## 12. Checklist adicional de "listo para producción" en GCP
@@ -671,7 +675,7 @@ Con lo que hay hoy, un despliegue en Google **no atiende altas reales**.
 - **Base de plataforma, sin verificar en un proyecto real:** que la escritura con la identidad de la API y de la purga se rechace, y que la condición de IAM por base funcione con `roles/datastore.viewer`. **Riesgo residual:** la API sigue escribiendo sesiones, auditoría y claves de todos los inquilinos.
 - **Cuota gratuita (documentación consultada el 23/12/2026; no verificado en un proyecto real):** aplica a una sola base de Firestore por proyecto, la primera que se crea sin ella; la otra se cobra por uso. Las lecturas de plataforma quedan fuera de la cuota gratuita si esta recae en la base de operación ([cuotas](https://cloud.google.com/firestore/quotas)).
 - **Posible bloqueo previo al primer despliegue (misma página, no verificado en un proyecto real):** la cuota de bases con CMEK por proyecto es **0 por defecto** y se pide por formulario. Ya afectaba a la primera base; con dos bases (más las de inquilinos premium) hay que pedir las suficientes.
-- **🔴 Bloqueo antes de datos reales, permiso de Vertex AI** (anotado el 23/12/2026; responsable: sesión principal de OnboardingGenerico): `modules/gcp/identity` da a la cuenta de la API `roles/aiplatform.user`, que incluye crear trabajos propios en Vertex. Esos trabajos corren con un agente de servicio de Google con acceso a los objetos de Storage de todo el proyecto: elude la separación por depósito y alcanzaría el estado de Terraform si vive en el mismo proyecto. Corrección prevista en un PR aparte: un rol propio mínimo solo para invocar el modelo (permiso exacto por confirmar en la documentación oficial) y el estado de Terraform en otro proyecto.
+- **Permiso de Vertex AI, sin verificar en un proyecto real que el permiso único baste:** la cuenta de la API invoca el modelo con un rol propio que solo tiene `aiplatform.endpoints.predict` (§4.3); no recibe ningún rol predefinido de Vertex AI. El estado de Terraform va además en otro proyecto (§4.0).
 - **Límite conocido del registro de cambios** (anotado el 23/12/2026; mismo responsable): un `chain_break` falsificado sin hueco de numeración sigue mostrando una alteración solo como «reconocida».
 - **Prueba de vida y comparación de rostro:** la comparación (`InsightFaceMatch`) tampoco está configurada en Google. Por decisión del titular, Google queda «solo documento» hasta contratar un proveedor; un flujo con selfie no puede completarse. Un flujo solo documento puede terminar `APPROVED`, también con emisor `MIDDLEWARE`, sin comparar ningún rostro si el flujo publicado así lo define: es la consecuencia aceptada de «Google solo documento» y es política del núcleo, igual que en AWS.
 - **Barridos programados:** `enable_retention_sweep` y `enable_expiry_sweep` siguen apagados hasta que existan las concesiones de `svc-gdpr`. La alerta de fallos de purga no cubre el job `expire`.
@@ -679,7 +683,7 @@ Con lo que hay hoy, un despliegue en Google **no atiende altas reales**.
 - **Retención legal:** el job de purga termina con código distinto de cero solo si quedó algo en `failed`; un expediente conservado por ley (`retained`) no es un error. En `prd` los documentos no vencen por edad: el plazo lo aplica solo la purga, así que no corre mientras el barrido de retención siga apagado.
 - **Publicación de imágenes:** ningún flujo publica en Artifact Registry (`imagenes.yml` publica en GHCR); hay que construir y subir la imagen de la API a mano. Los jobs usan la misma imagen que el servicio.
 - **Orquestador:** apagado. Si se enciende, la cuenta de ejecución necesitará `roles/run.invoker` sobre los servicios que llame (`invoker_members`), también sobre la API, que ya no lo recibe por ser la de la pasarela.
-- **Comandos de esta guía que no existen todavía:** `onboarding_generico.tools.*` (§5.2, §6 y §11) y `deploy/gcp/Dockerfile.worker` (§10).
+- **Comandos de esta guía que no existen todavía:** no hay verificación de aislamiento contra un proyecto desplegado (§5.2 y §11), ni existe `deploy/gcp/Dockerfile.worker` (§10).
 - **Solo se confirma con un proyecto real:** que Document AI y Claude respondan (modelo habilitado, región y cuota), que la pasarela acepte los tokens y las rutas con `:`, la salud desde fuera, la firma de URL por IAM, los permisos efectivos de cada identidad, los índices y la contención de Firestore, y la destrucción programada en KMS.
 
 ---

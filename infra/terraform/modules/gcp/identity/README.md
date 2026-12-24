@@ -6,8 +6,15 @@
 - **Cuenta de servicio del runtime**, **cuenta propia de API Gateway** (solo invoca el servicio
   expuesto), **cuenta propia de la purga** y **una cuenta de servicio
   dedicada por tenant premium**.
-- Para el runtime: `roles/documentai.apiUser`, `roles/aiplatform.user` y
-  `roles/iam.serviceAccountTokenCreator` sobre si mismo (firma de URL).
+- Para el runtime: `roles/documentai.apiUser`, un rol propio de proyecto
+  (`og_{env}_vertex_predict`) con el unico permiso `aiplatform.endpoints.predict` para invocar el
+  modelo, y `roles/iam.serviceAccountTokenCreator` sobre si mismo (firma de URL). Ningun rol
+  predefinido de Vertex AI. **Sin verificar en un proyecto real que el permiso unico baste.**
+  Quien despliega necesita poder crear roles propios (`iam.roles.create`). Un rol propio borrado se puede
+  restaurar durante 7 dias; despues se elimina en unos 30 dias, y su identificador puede quedar
+  bloqueado hasta 44 dias desde el borrado, de modo que tras un `destroy` volver a crearlo puede
+  fallar ([roles propios](https://docs.cloud.google.com/iam/docs/creating-custom-roles),
+  consultada el 23/12/2026).
 - **Workload Identity Federation**: pool, proveedor OIDC con `attribute_mapping` y
   `attribute_condition`, y vinculacion de cada tenant premium a su cuenta de servicio mediante
   `principalSet://.../attribute.tenant/<valor>`.

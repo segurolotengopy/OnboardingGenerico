@@ -40,6 +40,15 @@ key_administrator_arns = [
   # "arn:aws:iam::000000000000:role/REEMPLAZAR-security-admin",
 ]
 
+# Personas que operan el alta de inquilinos (docs/16 §5): asumen el rol
+# og-{env}-provisioning-operator. ARN de usuarios o roles de IAM de esta cuenta, nunca un rol og-*.
+# Vacio: el rol no se crea.
+aws_provisioning_operator_principals = [
+  # "arn:aws:iam::123456789012:role/REEMPLAZAR-alta-onboarding",
+]
+# aws_provisioning_operator_trusted_accounts = [] # cuentas ajenas, p. ej. "123456789012"
+# aws_provisioning_operator_require_mfa      = true # false solo con acceso federado
+
 aws_artifacts_bucket_name = "REEMPLAZAR-og-artifacts-dev"
 
 # Firma de codigo (ADR-0018, docs/16): cada `s3_key` debe apuntar al objeto FIRMADO por
@@ -48,6 +57,10 @@ aws_artifacts_bucket_name = "REEMPLAZAR-og-artifacts-dev"
 # `api` mide la calidad de la foto del documento: no declara `s3_key` y usa el zip con vision
 # (`build_lambda_zip.py --variant vision`), firmado con el mismo perfil.
 aws_vision_zip_s3_key = "lambdas/api-vision-v1.zip"
+
+# Claude en Amazon Bedrock (docs/16 §4.5): modelo o perfil de inferencia geografico.
+# Obligatorio para la funcion api. El marcador se rechaza en `plan` hasta reemplazarlo.
+aws_bedrock_model_id = "REEMPLAZAR-id-de-modelo-o-perfil-de-inferencia"
 
 aws_zip_functions = {
   "pre-token-generation" = {

@@ -382,7 +382,8 @@ paths:
       summary: Asigna al revisor el siguiente caso de la cola
       description: |
         Toma el siguiente caso por prioridad y SLA. Si la cola está vacía responde `204` sin
-        cuerpo. Requiere la acción `review:read`. El revisor es el principal autenticado: no se
+        cuerpo. Requiere las acciones `review:read` y `review:resolve`, porque asignar modifica el
+        caso. El revisor es el principal autenticado: no se
         lee del cuerpo, que no lleva campos.
       parameters:
         - $ref: '#/components/parameters/CorrelationId'

@@ -112,3 +112,59 @@ variable "core_table_name" {
   description = "Nombre de la tabla core, donde se escribe el mapa cliente -> inquilino."
   type        = string
 }
+
+variable "provisioning_operator_principals" {
+  description = "ARNs de los usuarios o roles de IAM de las personas que pueden asumir el rol del operador del alta. Lista vacia significa que el rol no se crea."
+  type        = list(string)
+  default     = []
+
+  # Solo usuarios y roles nombrados: sin comodines, sin la raiz ni la cuenta entera
+  # y sin ningun rol de la aplicacion (prefijo `og-`).
+  validation {
+    condition = alltrue([
+      for principal in var.provisioning_operator_principals :
+      can(regex("^arn:aws[a-z-]*:iam::[0-9]{12}:(user|role)/[A-Za-z0-9+=,.@_/-]+$", principal)) &&
+      !can(regex(":role/(.*/)?og-[^/]*$", lower(principal)))
+    ])
+    error_message = "Cada principal debe ser el ARN de un usuario o rol de IAM de una persona: sin comodines, sin la raiz de la cuenta y sin roles de la aplicacion (og-)."
+  }
+}
+
+variable "provisioning_operator_trusted_accounts" {
+  description = "Cuentas ajenas, ademas de la actual, cuyos usuarios o roles pueden figurar en provisioning_operator_principals."
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition = alltrue([
+      for account in var.provisioning_operator_trusted_accounts : can(regex("^[0-9]{12}$", account))
+    ])
+    error_message = "Cada cuenta son 12 digitos."
+  }
+}
+
+variable "provisioning_operator_require_mfa" {
+  description = "Exige aws:MultiFactorAuthPresent para asumir el rol del operador. Con acceso federado (IAM Identity Center) la clave no existe: ponga false y exija el segundo factor en el proveedor de identidad."
+  type        = bool
+  default     = true
+}
+
+variable "core_table_arn" {
+  description = "ARN de la tabla core, que escribe el operador del alta."
+  type        = string
+}
+
+variable "capabilities_table_arn" {
+  description = "ARN de la tabla del registro de capacidades."
+  type        = string
+}
+
+variable "specs_bucket_arn" {
+  description = "ARN del deposito de especificaciones publicadas."
+  type        = string
+}
+
+variable "platform_kms_key_arn" {
+  description = "ARN de la llave KMS de plataforma, con la que se cifran esas tablas y ese deposito."
+  type        = string
+}

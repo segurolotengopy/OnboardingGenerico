@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -319,3 +320,27 @@ def test_the_boxes_of_the_document_faces_are_returned(monkeypatch: pytest.Monkey
     box = BoundingBox(left=0.1, top=0.2, width=0.3, height=0.4)
     assert result.target_faces == (DocumentFace(box, 0.99), DocumentFace(box, None))
     assert "target_faces" not in result.audit_summary()
+
+
+def test_an_object_over_the_limit_is_not_read_whole(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = _install(monkeypatch, _response(97.0))
+    size = max(len(_content(REFERENCE.key)), len(_content(FRONT.key)))
+    settings = replace(SETTINGS, max_artifact_bytes=size - 1)
+    with pytest.raises(ValidationError):
+        RekognitionFaceMatch(settings).compare(TENANT, REFERENCE, FRONT, threshold=0.82)
+    assert fake.calls == []
+
+
+@pytest.mark.parametrize("error", [OSError("conexión cortada"), TimeoutError()])
+def test_a_network_error_while_reading_is_retryable(
+    monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    class _Cut:
+        def read(self, amt: int) -> bytes:
+            raise error
+
+    fake = _install(monkeypatch, _response(97.0))
+    monkeypatch.setattr(fake, "get_object", lambda **kwargs: {"Body": _Cut()})
+    with pytest.raises(ProviderUnavailableError) as caught:
+        _compare()
+    assert caught.value.retryable and fake.calls == []

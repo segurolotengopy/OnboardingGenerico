@@ -419,3 +419,164 @@ resource "aws_iam_role" "platform" {
 
   tags = var.tags
 }
+
+# ---------------------------------------------------------------------------
+# Rol del operador del alta de inquilinos (ADR-0020)
+#
+# Lo asumen PERSONAS para ejecutar `scripts/provision.py`; ninguna funcion lo usa.
+# Cada permiso corresponde a una llamada de `adapters/aws/provisioning.py`. Las
+# escrituras transaccionales se autorizan por la accion de cada operacion (`Put`,
+# `Update`). El mapa de clientes (`PLATFORM#CONFIG`) se lee, pero no se escribe.
+#
+# En las particiones de inquilino solo se admiten los atributos de los items que el
+# alta escribe (configuracion, concesiones y vinculos): no alcanzan para una sesion.
+# Riesgo residual: `TENANT#*` incluye las sesiones y la auditoria del inquilino; IAM
+# no filtra por la clave de ordenacion, asi que se pueden sobrescribir o leer.
+# ---------------------------------------------------------------------------
+
+locals {
+  provisioning_operator_enabled = length(var.provisioning_operator_principals) > 0
+}
+
+data "aws_iam_policy_document" "provisioning_operator_trust" {
+  count = local.provisioning_operator_enabled ? 1 : 0
+
+  statement {
+    effect  = "Allow"
+    actions = ["sts:AssumeRole"]
+
+    principals {
+      type        = "AWS"
+      identifiers = var.provisioning_operator_principals
+    }
+
+    # Con acceso federado la clave no viene en la sesion: ver docs/16 §5.
+    dynamic "condition" {
+      for_each = var.provisioning_operator_require_mfa ? [1] : []
+      content {
+        test     = "Bool"
+        variable = "aws:MultiFactorAuthPresent"
+        values   = ["true"]
+      }
+    }
+  }
+}
+
+data "aws_iam_policy_document" "provisioning_operator" {
+  statement {
+    sid       = "ReadControlPlane"
+    effect    = "Allow"
+    actions   = ["dynamodb:GetItem", "dynamodb:Query"]
+    resources = [var.core_table_arn]
+  }
+
+  statement {
+    sid       = "WriteControlPlanePartitions"
+    effect    = "Allow"
+    actions   = ["dynamodb:PutItem"]
+    resources = [var.core_table_arn]
+
+    condition {
+      test     = "ForAllValues:StringLike"
+      variable = "dynamodb:LeadingKeys"
+      values   = ["PLATFORM#TENANTS", "PLATFORM#PROVISIONING", "SPEC#*"]
+    }
+  }
+
+  # Atributos de los items `META`, `GRANT#` y `CAP#` de `adapters/aws/provisioning.py`,
+  # incluidos los de sus expresiones de condicion.
+  # https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/specifying-conditions.html
+  statement {
+    sid       = "WriteTenantControlItems"
+    effect    = "Allow"
+    actions   = ["dynamodb:PutItem"]
+    resources = [var.core_table_arn]
+
+    condition {
+      test     = "ForAllValues:StringLike"
+      variable = "dynamodb:LeadingKeys"
+      values   = ["TENANT#*"]
+    }
+
+    condition {
+      test     = "ForAllValues:StringEquals"
+      variable = "dynamodb:Attributes"
+      values = [
+        "PK", "SK", "tenant_id", "config", "principal", "actions", "primary_provider", "fallbacks",
+      ]
+    }
+
+    # Que una escritura no devuelva el item anterior.
+    condition {
+      test     = "StringEqualsIfExists"
+      variable = "dynamodb:ReturnValues"
+      values   = ["NONE"]
+    }
+  }
+
+  statement {
+    sid       = "CapabilityCatalog"
+    effect    = "Allow"
+    actions   = ["dynamodb:Query", "dynamodb:PutItem", "dynamodb:UpdateItem"]
+    resources = [var.capabilities_table_arn]
+  }
+
+  statement {
+    sid       = "ListSpecs"
+    effect    = "Allow"
+    actions   = ["s3:ListBucket"]
+    resources = [var.specs_bucket_arn]
+  }
+
+  statement {
+    sid       = "ReadAndUploadSpecs"
+    effect    = "Allow"
+    actions   = ["s3:GetObject", "s3:PutObject"]
+    resources = ["${var.specs_bucket_arn}/*"]
+  }
+
+  # La llave de plataforma cifra las dos tablas y el deposito: solo a traves de ellos.
+  statement {
+    sid       = "PlatformKeyThroughTablesAndBucket"
+    effect    = "Allow"
+    actions   = ["kms:Decrypt", "kms:GenerateDataKey", "kms:DescribeKey"]
+    resources = [var.platform_kms_key_arn]
+
+    condition {
+      test     = "StringEquals"
+      variable = "kms:ViaService"
+      values   = ["dynamodb.${var.aws_region}.amazonaws.com", "s3.${var.aws_region}.amazonaws.com"]
+    }
+  }
+}
+
+resource "aws_iam_role" "provisioning_operator" {
+  count = local.provisioning_operator_enabled ? 1 : 0
+
+  name               = "${local.name}-provisioning-operator"
+  description        = "Rol que asumen las personas que operan el alta de inquilinos."
+  assume_role_policy = data.aws_iam_policy_document.provisioning_operator_trust[0].json
+
+  tags = var.tags
+
+  lifecycle {
+    precondition {
+      condition = alltrue([
+        for principal in var.provisioning_operator_principals :
+        contains(
+          concat([local.account_id], var.provisioning_operator_trusted_accounts),
+          split(":", principal)[4],
+        )
+      ])
+      error_message = "Cada principal del operador debe ser de esta cuenta o de una declarada en provisioning_operator_trusted_accounts."
+    }
+  }
+}
+
+resource "aws_iam_role_policy" "provisioning_operator" {
+  count = local.provisioning_operator_enabled ? 1 : 0
+
+  name   = "${local.name}-provisioning-operator"
+  role   = aws_iam_role.provisioning_operator[0].id
+  policy = data.aws_iam_policy_document.provisioning_operator.json
+}

@@ -10,7 +10,7 @@ from onboarding_generico.adapters.aws import persistence
 from onboarding_generico.adapters.aws.persistence import S3ObjectStorage
 from onboarding_generico.config import Settings, load_settings
 from onboarding_generico.domain.value_objects import ObjectRef, TenantId
-from onboarding_generico.errors import OnboardingError, TenantIsolationError
+from onboarding_generico.errors import OnboardingError, TenantIsolationError, ValidationError
 
 KMS_ARN = "arn:aws:kms:us-east-1:111122223333:key/11111111-2222-3333-4444-555555555555"
 DOCS = "og-docs"
@@ -98,8 +98,8 @@ class _Body:
     def __init__(self, data: bytes) -> None:
         self._data = data
 
-    def read(self) -> bytes:
-        return self._data
+    def read(self, amt: int | None = None) -> bytes:
+        return self._data[:amt]
 
 
 @pytest.fixture()
@@ -296,3 +296,26 @@ def test_delete_prefix_treats_the_prefix_as_a_directory(s3: _FakeS3) -> None:
     assert _storage().delete_prefix(TENANT, "a/b") == 2
     for bucket in (DOCS, BIO):
         assert [e[0] for e in s3.entries[bucket]] == ["tenants/acme/a/bc/uno"]
+
+
+def test_get_reads_an_object_up_to_the_limit_and_rejects_one_more_byte(
+    s3: _FakeS3, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asked: list[int | None] = []
+    read = _Body.read
+
+    def _spy(self: _Body, amt: int | None = None) -> bytes:
+        asked.append(amt)
+        return read(self, amt)
+
+    monkeypatch.setattr(_Body, "read", _spy)
+    s3.add(DOCS, f"tenants/acme/sessions/{SID}/DOC_FRONT")
+    ref = _ref(DOCS, f"tenants/acme/sessions/{SID}/DOC_FRONT")
+    size = len(b"datos")
+    at_limit = S3ObjectStorage(Settings(artifact_bucket=DOCS, max_artifact_bytes=size))
+    assert at_limit.get(TENANT, ref) == b"datos"
+    over = S3ObjectStorage(Settings(artifact_bucket=DOCS, max_artifact_bytes=size - 1))
+    with pytest.raises(ValidationError) as caught:
+        over.get(TENANT, ref)
+    assert caught.value.details["max_bytes"] == size - 1
+    assert asked == [size + 1, size]

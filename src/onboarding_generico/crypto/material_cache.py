@@ -20,9 +20,8 @@ Las dos soluciones correctas son:
    módulo: al fallar, un único hilo carga y los demás esperan a ese resultado
    en vez de disparar cargas paralelas.
 
-En GCP el problema es más agudo: **Tink no trae caché de material
-criptográfico integrado** y sin ella la latencia de KMS por operación hace
-inviable el sistema. Esta clase cubre ambas nubes.
+Los cifradores propios de AWS (ADR-0019) y Google (ADR-0022) usan esta caché:
+sin ella, la latencia de KMS por operación hace inviable el sistema.
 
 Garantía que ofrece esta implementación
 ---------------------------------------

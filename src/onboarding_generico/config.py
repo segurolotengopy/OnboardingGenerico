@@ -143,6 +143,9 @@ class Settings:
     #: Procesador de Document AI y su ubicación.
     documentai_processor_id: str = ""
     documentai_location: str = "us"
+    #: Identificador del modelo de Claude en Amazon Bedrock (modelo o perfil de inferencia).
+    #: Sin valor por defecto; se comprueba en la primera extracción.
+    bedrock_model_id: str = ""
     #: Identificador del modelo de Claude en Vertex AI. Sin valor por defecto: se elige uno
     #: disponible en `vertex_location`.
     vertex_model_id: str = ""
@@ -305,6 +308,7 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         oidc_audience=_get(source, "OIDC_AUDIENCE", ""),
         documentai_processor_id=_get(source, "DOCUMENTAI_PROCESSOR_ID", ""),
         documentai_location=_get(source, "DOCUMENTAI_LOCATION", "us"),
+        bedrock_model_id=_get(source, "BEDROCK_MODEL_ID", ""),
         vertex_model_id=_get(source, "VERTEX_MODEL_ID", ""),
         vertex_location=_get(source, "VERTEX_LOCATION", "us"),
         cognito_user_pool_id=_get(source, "COGNITO_USER_POOL_ID", ""),
