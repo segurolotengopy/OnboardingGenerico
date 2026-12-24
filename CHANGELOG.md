@@ -136,6 +136,8 @@ Anotado el 23/12/2026; responsable: sesión principal de OnboardingGenerico.
 - **Retención legal:** los plazos siguen sin verificar con asesoría legal y nada de la retención se probó en una nube real.
 - **Defecto anterior, barrido de purga** (23/12/2026; responsable: sesión de OnboardingGenerico): una sesión `EXPIRED` cuyo borrado falla siempre corta en cada pasada el barrido de su comercio (`application/purge_tenant_data.py`).
 - **Defecto menor anterior** (23/12/2026; responsable: sesión de OnboardingGenerico): un `relationship_ended_at` alterado a mano hace que el aviso de ese titular responda 400.
+- **Defecto anterior, tiempo de decodificación** (23/12/2026; responsable: sesión de OnboardingGenerico): la memoria al decodificar una imagen ya está acotada, pero el tiempo no. Un JPEG progresivo con miles de pasadas vacías tarda varios segundos en decodificarse aunque pese poco (medido con OpenCV 5.1.0 en x86-64: 50 MP con 1000 pasadas, unos 9 s; 1 MP con pasadas hasta 12 MB, más de 150 s de CPU), por encima del tiempo límite de la función. Falta limitar las pasadas antes de decodificar (`adapters/document_model.py`).
+- **Pruebas por agregar** (23/12/2026; responsable: sesión de OnboardingGenerico): el recorrido de bloques PNG no tiene un caso entre 100 KB y 1 MiB que distinga los bloques comprimidos de los planos ni uno que compruebe la suma de metadatos.
 
 ### Límites conocidos
 
