@@ -55,6 +55,14 @@ Este proyecto sigue [Versionado Semántico](https://semver.org/lang/es/).
 - **Repetir la prueba de vida** (`LivenessResult.retry_allowed`, `liveness.retry_allowed` en la respuesta de la selfie): la persona puede crear otra si la anterior no llegó a evaluarse (creada, en curso o vencida) o si AWS la dio por superada sin entregar la foto. Tras un puntaje bajo, un reto distinto, un `FAILED` o una inyección detectada, no.
 - La auditoría registra la creación, el uso y la anulación de cada prueba de vida con un hash, nunca con su identificador.
 - `api/openapi.yaml` documenta `POST /sessions/{sessionId}/selfie` y enumera las rutas del contrato que todavía no coinciden con el código.
+- **Retención legal: fin de la relación comercial y vencimiento de trámites trabados** ([`docs/12`](docs/12-retencion-y-borrado.md) §5). Sustituye lo dicho en esta sección sobre que faltaba registrar el fin de la relación y sobre el ciclo de vida de documentos de producción (3653 días). Probado con dobles; nada se ejecutó en una nube real.
+  - **Aviso por titular:** `POST /v1/subjects:relationship-ended` en AWS y Google, con `subject_ref` y `ended_at` en el cuerpo. Exige el permiso `subjects:lifecycle`: **las altas existentes deben republicarse con `--overwrite` para concederlo.** La fecha, con zona y no futura, se copia a cada expediente decidido; solo se corrige hacia adelante (una anterior responde 409) y repetir la misma no escribe. La respuesta lista las sesiones en `updated`, `unchanged` y `undecided`.
+  - **Búsqueda por titular:** índice nuevo en AWS (GSI4) y campo `subject_ref` en el documento de la sesión en Google.
+  - **Informe `unnotified`:** el resultado de la purga lista los expedientes retenidos o bloqueados sin fecha de fin de relación y con más de 365 días. Informa, no borra. En Google, `jobs purge` admite `--dry-run`.
+  - **Defecto corregido en AWS:** el barrido de retención (`RETENTION_SWEEP`) ignoraba `dry_run` y **borraba de verdad** cuando se pedía un simulacro. Ahora lo respeta.
+  - **Producción sin vencimiento por edad en documentos**, en ambas nubes: se elimina la variable `document_retention_days` del entorno `prd`. La biometría no cambia.
+  - **Trámites trabados:** una sesión en `PROCESSING`, `PENDING_REVIEW`, `IN_REVIEW` o `FAILED` vence a los 30 días sin movimiento y se purga 7 días después. Los expedientes decididos no cambian.
+  - **Carrera corregida entre el aviso y la purga:** la purga anota la reserva del expediente (`purge_claimed`) y el aviso ya no cambia la fecha de uno que se está borrando.
 
 ### Corregido
 
@@ -112,6 +120,8 @@ Anotado el 23/12/2026; responsable: sesión principal de OnboardingGenerico.
 
 - **Bloqueo antes de datos reales en Google:** `modules/gcp/identity` da a la cuenta de la API `roles/aiplatform.user`, que incluye crear trabajos propios en Vertex. Esos trabajos corren con un agente de servicio de Google con acceso a los objetos de Storage de todo el proyecto: elude la separación por depósito y alcanzaría el estado de Terraform si vive en el mismo proyecto. Corrección prevista en un PR aparte: rol propio mínimo solo para invocar el modelo (permiso exacto por confirmar en la documentación oficial) y estado de Terraform en otro proyecto.
 - **Límite conocido:** un `chain_break` falsificado sin hueco de numeración sigue mostrando una alteración solo como «reconocida».
+- **Retención en Google:** los barridos de vencimiento y de retención están apagados en los tres entornos (`infra/terraform/envs/*/main.tf`), así que ni el vencimiento, la purga programada ni el informe corren ahí hasta encenderlos.
+- **Retención legal:** los plazos siguen sin verificar con asesoría legal y nada de la retención se probó en una nube real.
 
 ### Límites conocidos
 
