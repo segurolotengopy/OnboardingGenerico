@@ -743,6 +743,11 @@ class PurgeTenantData:
                         requested_at=requested_at,
                     )
                 return False
+            # Una pasada detenida mucho tiempo puede haber perdido su `closing`: otra pudo
+            # limpiarlo tras una reactivación, o escribir el suyo. Sin el propio no se destruye.
+            if self._offboarding(tenant_id) != closing:
+                _logger.warning("la baja no se completa: la constancia cambió antes de destruir")
+                return False
             shredded = self._shred_key(tenant_id)
             self._complete_offboarding(tenant_id, suspension_id)
             return shredded

@@ -827,3 +827,94 @@ def test_two_passes_in_the_same_instant_write_different_closings(
 
     assert closings[0]["closing_at"] == closings[1]["closing_at"]
     assert closings[0] != closings[1]
+
+
+@pytest.mark.parametrize("other", ["cleans_after_reactivation", "writes_its_own_closing"])
+def test_a_pass_that_lost_its_closing_never_destroys_the_key(
+    container: Container, tenant: TenantId, monkeypatch: pytest.MonkeyPatch, other: str
+) -> None:
+    suspend(container, tenant)
+    _request(container, tenant, monkeypatch, T0)
+    clock = _expiring_locks(container)
+    real_keys = container.keys
+
+    def overtake() -> None:
+        clock[0] += _LOCK_EXPIRED
+        if other == "cleans_after_reactivation":
+            reactivate(container, tenant)
+            _purge(container, tenant, monkeypatch, T0 + TWO_HOURS + timedelta(hours=7))
+            assert _record(container, tenant)["status"] == "pending"
+            return
+        # La otra pasada se corta antes de destruir y deja su `closing`, del mismo instante.
+        object.__setattr__(container, "keys", _Hook(real_keys, "shred_tenant_key", _fail))
+        with pytest.raises(_PowerCutError):
+            _purge(container, tenant, monkeypatch, T0 + TWO_HOURS)
+        object.__setattr__(container, "keys", real_keys)
+
+    hook = _Hook(
+        container.sessions, "list_by_state", overtake, when=_closing_written(container, tenant)
+    )
+    object.__setattr__(container, "sessions", hook)
+
+    result = _purge(container, tenant, monkeypatch, T0 + TWO_HOURS)
+
+    assert hook.fired and not result.key_shredded and not _shredded(container, tenant)
+    if other == "cleans_after_reactivation":
+        assert _record(container, tenant)["status"] == "pending"
+        assert_tenant_operational(container, tenant)
+    else:
+        assert _record(container, tenant)["status"] == "closing"
+
+
+def test_cleaning_an_abandoned_closing_never_replaces_a_newer_one(
+    container: Container, tenant: TenantId, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    old = {
+        "status": "closing",
+        "suspension_id": "r1",
+        "requested_at": T0.isoformat(),
+        "closing_at": T0.isoformat(),
+        "closing_id": "a",
+    }
+    newer = {**old, "closing_at": (T0 + timedelta(hours=7)).isoformat(), "closing_id": "b"}
+    store = container.idempotency
+    store.record_result(tenant, OFFBOARDING_SCOPE, tenant.value, old)
+
+    def another_closing() -> None:
+        store.record_result(tenant, OFFBOARDING_SCOPE, tenant.value, newer)
+
+    hook = _OnStatusWrite(store, "pending", another_closing)
+    object.__setattr__(container, "idempotency", hook)
+
+    _purge(container, tenant, monkeypatch, T0 + timedelta(hours=7))
+
+    assert hook.fired and _record(container, tenant) == newer
+
+
+@pytest.mark.parametrize("change", ["requested_again", "removed"])
+def test_a_closing_that_cannot_be_written_stops_before_destroying(
+    container: Container, tenant: TenantId, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    suspend(container, tenant)
+    _request(container, tenant, monkeypatch, T0)
+    store = container.idempotency
+    newer = {
+        "status": "pending",
+        "suspension_id": "r1",
+        "requested_at": (T0 + timedelta(hours=1)).isoformat(),
+    }
+
+    def another_writer() -> None:
+        if change == "removed":
+            # La API puede borrar entradas de este almacén (ADR-0024, constancia borrada).
+            store._entries.clear()  # type: ignore[attr-defined]
+        else:
+            store.record_result(tenant, OFFBOARDING_SCOPE, tenant.value, newer)
+
+    hook = _OnStatusWrite(store, "closing", another_writer)
+    object.__setattr__(container, "idempotency", hook)
+
+    result = _purge(container, tenant, monkeypatch, T0 + TWO_HOURS)
+
+    assert hook.fired and not result.key_shredded and not _shredded(container, tenant)
+    assert _record(container, tenant) == (None if change == "removed" else newer)
