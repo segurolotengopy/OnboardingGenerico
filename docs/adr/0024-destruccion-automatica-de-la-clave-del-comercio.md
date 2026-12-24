@@ -53,12 +53,14 @@ El alta de comercios no puede escribir en la base de operación de Google ([ADR-
 Se adopta la opción B.
 
 - **Suspensión.** `provision.py suspend` deja `active: false` y `suspension_id` (la revisión de la foto leída, sin marca de hora, para que la huella del plan sea estable). Reactivar elimina `suspension_id`. Un comercio suspendido no puede iniciar, subir, enviar documento, prueba de vida ni selfie, decidir ni revisar (403 `OG_TENANT_SUSPENDED`). El aviso de fin de relación, la purga y el vencimiento siguen permitidos.
-- **La baja exige suspensión.** Pedirla (`shred_tenant_key`) sobre un comercio activo se rechaza sin escribir nada. El pedido deja una constancia `pending` con el `suspension_id` vigente en la base de operación. Si el comercio se reactiva, la constancia queda anulada: no coincide con ninguna suspensión posterior.
+- **La baja exige suspensión.** Pedirla (`shred_tenant_key`) sobre un comercio activo se rechaza sin escribir nada. El pedido deja una constancia `pending` con el `suspension_id` vigente en la base de operación. Si el comercio se reactiva, la constancia queda anulada: no coincide con ninguna suspensión posterior. La baja es del comercio entero: un pedido con `session_id` se rechaza sin escribir nada.
 - **Cuatro condiciones para destruir**, iguales para el pedido repetido y para el barrido: constancia `pending` con el `suspension_id` vigente; `active` es `false`; la baja se pidió hace al menos 2 horas; nada quedó sin purgar y no existe ningún expediente `DECIDED`, `RETAINED` ni `BLOCKED`. Por lo tanto, el primer pedido nunca destruye la clave.
 - **Secuencia:** (1) purgar lo no decidido; (2) soltar y volver a tomar el cerrojo de la purga; (3) guardar `closing`; (4) releer la configuración y las sesiones, y volver a `pending` si algo cambió; (5) destruir la clave y guardar `completed`.
 - **La API** lee primero `active` y después la constancia, con lecturas consistentes, y rechaza `closing` y `completed`. Con ese orden, si la API vio al comercio reactivado, o bien ve `closing`, o bien la purga relee la configuración después y ve la reactivación.
 - **Un `closing` huérfano** se retoma si el comercio sigue suspendido con el mismo `suspension_id`. Si el comercio está activo y la clave existe, pasadas 7 horas la constancia vuelve a `pending` (que queda anulada). El margen supera la duración máxima del trabajo de purga.
 - Una constancia `completed` no se reemplaza nunca.
+- **Con la clave ya destruida**, una constancia `pending` o `closing` nunca se reemplaza ni vuelve a `pending`: se repite la destrucción (completa la que haya quedado a medias) y pasa a `completed`, sea cual sea el `suspension_id` y aunque el comercio figure activo. La API queda cerrada.
+- Un error de dominio o de configuración al completar la baja no tumba el barrido: la baja queda sin cerrar y el resultado lo informa en `offboarding_error`.
 
 ## Consecuencias
 
@@ -71,13 +73,14 @@ Se adopta la opción B.
 
 - **No hay ventana de arrepentimiento.** En AWS las claves del comercio se borran de `keystore` en el acto, y en Google se programa la destrucción en KMS, pero las claves envueltas ya se borraron: cancelar la destrucción en KMS no recupera nada.
 - La destrucción puede ocurrir en un barrido, sin una persona presente. Suspender y pedir la baja son los dos actos que la autorizan.
-- **Constancia falsificada.** La API escribe en la base de operación; comprometida, podría crear una constancia `pending`. Solo serviría con el comercio ya suspendido, sin expedientes decididos y pasadas 2 horas. El riesgo se acepta.
+- **Constancia falsificada o borrada.** La API escribe y borra en el almacén donde consta la baja. Comprometida, puede: (a) crear una constancia `pending` con un `requested_at` falso y antiguo, que **anula la espera de 2 horas**; destruye la clave en la pasada siguiente, pero solo si el comercio está suspendido con ese `suspension_id` (la API no escribe la configuración) y no quedan expedientes decididos, retenidos ni bloqueados ni fallos de purga; (b) crear una constancia `completed` falsa, que **cierra la API de un comercio activo** y hace que una baja legítima se omita sin aviso, porque `completed` no se reemplaza; (c) borrar la constancia y anular una baja pedida. El código no detecta ninguno de los tres casos. El riesgo se acepta.
 - El comercio suspendido tiene que seguir en `OG_TENANT_IDS` para que el barrido lo recorra.
 - En Google el informe y el cierre no corren hasta encender `enable_retention_sweep`; la baja se completa repitiendo el pedido.
 
 ### Qué no garantiza
 
 - Que una petición que pasó la comprobación antes de la suspensión no escriba después: las 2 horas agotan las que están en vuelo, y la relectura descarta el cierre si aparece una sesión.
+- **Carrera tras vencer el cerrojo.** El puerto de idempotencia no tiene escritura condicionada. Si una pasada se detiene más que la duración del cerrojo (300 s) entre leer `pending` y guardar `closing`, puede devolver a `pending` la constancia mientras otra pasada, que ya releyó, está por destruir la clave. Si además el comercio se reactivó en ese intervalo, la API lo atiende hasta que termine la destrucción y se guarde `completed`.
 - Que la destrucción en KMS haya terminado cuando se guarda `completed`: rige el plazo que fije Terraform en cada entorno.
 
 ## Criterios de revisión

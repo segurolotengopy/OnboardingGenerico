@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -21,8 +22,11 @@ from onboarding_generico.config import load_settings
 from onboarding_generico.container import Container
 from onboarding_generico.domain.enums import DocumentType, SessionState
 from onboarding_generico.domain.session import FlowSpecRef, OnboardingSession
-from onboarding_generico.domain.value_objects import SessionId, SubjectRef, TenantId
-from onboarding_generico.errors import DomainError, TenantSuspendedError
+from onboarding_generico.domain.value_objects import SessionId, SubjectRef, TenantId, utc_now
+from onboarding_generico.errors import DomainError, TenantSuspendedError, ValidationError
+from onboarding_generico.handlers.aws import lambda_handlers as aws
+from onboarding_generico.handlers.gcp import entrypoints as gcp
+from onboarding_generico.handlers.gcp import jobs
 
 PRINCIPAL = "svc-gdpr"
 T0 = datetime(2026, 3, 1, 12, 0, tzinfo=UTC)
@@ -124,7 +128,11 @@ def _writes(status: str) -> Callable[..., bool]:
 
 
 @pytest.mark.parametrize("dry_run", [False, True])
-@pytest.mark.parametrize("config", [{}, {"active": False}], ids=["active", "no_suspension_id"])
+@pytest.mark.parametrize(
+    "config",
+    [{}, {"suspension_id": "r1"}, {"active": False}],
+    ids=["active", "active_with_leftover_id", "no_suspension_id"],
+)
 def test_an_offboarding_without_suspension_is_rejected_and_writes_nothing(
     container: Container,
     tenant: TenantId,
@@ -189,14 +197,21 @@ def test_reactivating_and_suspending_again_does_not_revive_the_request(
     assert _purge(container, tenant, monkeypatch, later + TWO_HOURS).key_shredded
 
 
+@pytest.mark.parametrize("leftover_id", [False, True])
 def test_a_reactivation_between_closing_and_the_reread_keeps_the_key(
-    container: Container, tenant: TenantId, monkeypatch: pytest.MonkeyPatch
+    container: Container, tenant: TenantId, monkeypatch: pytest.MonkeyPatch, leftover_id: bool
 ) -> None:
     suspend(container, tenant)
     _request(container, tenant, monkeypatch, T0)
 
     def wake() -> None:
-        reactivate(container, tenant)
+        if leftover_id:
+            # Activo con el identificador de la suspensión sin borrar.
+            container.config.register_tenant(  # type: ignore[attr-defined]
+                tenant, {"active": True, "suspension_id": "r1"}
+            )
+        else:
+            reactivate(container, tenant)
         # La API ya ve activo al comercio, pero también `closing`: rechaza.
         with pytest.raises(TenantSuspendedError):
             assert_tenant_operational(container, tenant)
@@ -326,11 +341,11 @@ def test_an_abandoned_closing_of_an_active_tenant_is_cleared_after_seven_hours(
     limit = T0 + timedelta(hours=7)
 
     _purge(container, tenant, monkeypatch, limit - TICK)
-    assert _record(container, tenant)["status"] == "closing"
+    assert _record(container, tenant)["status"] == ("completed" if destroyed else "closing")
 
     _purge(container, tenant, monkeypatch, limit)
     # Con la clave ya destruida, la API sigue cerrada.
-    assert _record(container, tenant)["status"] == ("closing" if destroyed else "pending")
+    assert _record(container, tenant)["status"] == ("completed" if destroyed else "pending")
 
 
 def test_a_completed_offboarding_is_never_replaced(
@@ -363,3 +378,167 @@ def test_aws_reads_the_offboarding_record_consistently(monkeypatch: pytest.Monke
 
     assert store.result_for(TenantId("acme"), OFFBOARDING_SCOPE, "acme") is None
     assert reads[0]["ConsistentRead"] is True
+
+
+@pytest.mark.parametrize("handler", ["use_case", "aws", "gcp_job", "gcp_command"])
+@pytest.mark.parametrize("exists", [False, True])
+def test_an_offboarding_about_one_session_is_rejected_and_never_closes(
+    container: Container,
+    tenant: TenantId,
+    monkeypatch: pytest.MonkeyPatch,
+    handler: str,
+    exists: bool,
+) -> None:
+    session_id = _add(container, tenant) if exists else SessionId("f" * 32)
+    suspend(container, tenant)
+    payload = {"tenant_id": tenant.value, "session_id": session_id.value, "shred_tenant_key": True}
+    aws.reset_container(container)
+    gcp.reset_container(container)
+    try:
+        if handler == "gcp_command":
+            argv = ["purge", "--tenant-id", tenant.value, "--session-id", session_id.value]
+            assert jobs.main([*argv, "--shred-tenant-key"]) == 1
+        else:
+            with pytest.raises(ValidationError):
+                if handler == "aws":
+                    aws.gdpr_purge(payload, None)
+                elif handler == "gcp_job":
+                    gcp.purge_job(payload)
+                else:
+                    _request_one(container, tenant, monkeypatch, session_id)
+    finally:
+        aws.reset_container(None)
+        gcp.reset_container(None)
+
+    assert _record(container, tenant) is None
+    later = utc_now() + timedelta(days=15 * 365)
+    assert not _purge(container, tenant, monkeypatch, later).key_shredded
+    assert not _shredded(container, tenant)
+
+
+def _request_one(
+    container: Container, tenant: TenantId, monkeypatch: pytest.MonkeyPatch, session_id: SessionId
+) -> None:
+    _purge(container, tenant, monkeypatch, T0, session_id=session_id.value, shred_tenant_key=True)
+
+
+def test_with_the_key_destroyed_a_new_request_never_reopens_the_api(
+    container: Container, tenant: TenantId, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    suspend(container, tenant, "r1")
+    _request(container, tenant, monkeypatch, T0)
+    real = container.keys
+    hook = _Hook(real, "shred_tenant_key", _fail, after=True)
+    # Corte justo después de destruir la clave.
+    object.__setattr__(container, "keys", hook)
+    with pytest.raises(_PowerCutError):
+        _purge(container, tenant, monkeypatch, T0 + TWO_HOURS)
+    object.__setattr__(container, "keys", real)
+    assert _record(container, tenant)["status"] == "closing"
+
+    reactivate(container, tenant)
+    suspend(container, tenant, "r2")
+    _request(container, tenant, monkeypatch, T0 + timedelta(days=1))
+    reactivate(container, tenant)
+
+    assert _record(container, tenant) == {"status": "completed", "suspension_id": "r1"}
+    with pytest.raises(TenantSuspendedError):
+        assert_tenant_operational(container, tenant)
+
+
+@pytest.mark.parametrize("status", ["pending", "closing"])
+def test_the_sweep_completes_the_record_of_a_destroyed_key(
+    container: Container, tenant: TenantId, monkeypatch: pytest.MonkeyPatch, status: str
+) -> None:
+    container.idempotency.record_result(
+        tenant,
+        OFFBOARDING_SCOPE,
+        tenant.value,
+        {
+            "status": status,
+            "suspension_id": "r1",
+            "requested_at": T0.isoformat(),
+            "closing_at": T0.isoformat(),
+        },
+    )
+    container.keys.shred_tenant_key(tenant)
+
+    _purge(container, tenant, monkeypatch, T0 + TICK)
+
+    assert _record(container, tenant) == {"status": "completed", "suspension_id": "r1"}
+
+
+def test_an_invalid_configuration_does_not_lose_the_sweep(
+    container: Container, tenant: TenantId, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    suspend(container, tenant)
+    _request(container, tenant, monkeypatch, T0)
+    session_id = _add(container, tenant)
+    # Un trámite vencido que el barrido purga antes de evaluar la baja.
+    expired = container.sessions.get(tenant, session_id).transition_to(SessionState.EXPIRED)
+    container.sessions.save(expired, expected_version=1)
+    container.config.register_tenant(  # type: ignore[attr-defined]
+        tenant, {"active": False, "suspension_id": "r1", "jurisdiction": "no válida"}
+    )
+
+    result = _purge(container, tenant, monkeypatch, T0 + timedelta(days=30))
+
+    assert result.sessions_purged == (session_id.value,)
+    assert result.offboarding_error == "OG_CONFIGURATION" and not result.key_shredded
+    assert result.as_dict()["offboarding_error"] == result.offboarding_error
+    assert not _shredded(container, tenant)
+    assert _record(container, tenant)["status"] == "pending"
+
+
+def test_the_api_reads_the_active_flag_before_the_record(
+    container: Container, tenant: TenantId
+) -> None:
+    def close() -> None:
+        container.idempotency.record_result(
+            tenant, OFFBOARDING_SCOPE, tenant.value, {"status": "closing"}
+        )
+
+    # La purga guarda `closing` entre las dos lecturas de la API.
+    hook = _Hook(container.config, "is_tenant_active", close, after=True)
+    object.__setattr__(container, "config", hook)
+
+    with pytest.raises(TenantSuspendedError):
+        assert_tenant_operational(container, tenant)
+    assert hook.fired
+
+
+def _assert_untouched(container: Container, tenant: TenantId, session_id: SessionId) -> None:
+    assert container.sessions.get(tenant, session_id).state is SessionState.PENDING_REVIEW
+    assert not _shredded(container, tenant)
+
+
+def test_an_annulled_offboarding_does_not_purge_live_sessions(
+    container: Container, tenant: TenantId, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    suspend(container, tenant, "r1")
+    _request(container, tenant, monkeypatch, T0)
+    reactivate(container, tenant)
+    session_id = _add(container, tenant)
+    suspend(container, tenant, "r2")
+
+    _purge(container, tenant, monkeypatch, T0 + timedelta(days=1))
+
+    _assert_untouched(container, tenant, session_id)
+
+
+def test_a_failure_in_the_sweep_stops_the_closing_before_purging_more(
+    container: Container, tenant: TenantId, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    suspend(container, tenant)
+    _request(container, tenant, monkeypatch, T0)
+    session_id = _add(container, tenant, 1)
+    broken = _add(container, tenant, 2)
+    expired = container.sessions.get(tenant, broken).transition_to(SessionState.EXPIRED)
+    container.sessions.save(
+        replace(expired, attributes={"stalled_at": "no es una fecha"}), expected_version=1
+    )
+
+    result = _purge(container, tenant, monkeypatch, T0 + timedelta(days=30))
+
+    assert result.failed == (broken.value,)
+    _assert_untouched(container, tenant, session_id)

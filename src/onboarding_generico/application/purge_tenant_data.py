@@ -159,6 +159,8 @@ class PurgeResult:
     #: Expedientes retenidos o bloqueados, sin fecha de fin de relación y con más de
     #: `UNNOTIFIED_ALERT_DAYS` días. Es un informe: no son fallos ni se borran por esto.
     unnotified: tuple[str, ...] = ()
+    #: Código del error que dejó sin completar la baja del comercio; el resto del resultado vale.
+    offboarding_error: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -175,6 +177,7 @@ class PurgeResult:
             "key_withheld": self.key_withheld,
             "failure_reasons": [dict(entry) for entry in self.failure_reasons],
             "unnotified": list(self.unnotified),
+            "offboarding_error": self.offboarding_error,
         }
 
 
@@ -193,6 +196,11 @@ class PurgeTenantData:
             # Un identificador vacío contaría como pedido de borrado y recorrería todo el comercio.
             if command.session_id is not None and not command.session_id.strip():
                 raise ValidationError("identificador de sesión vacío", field="session_id")
+            # La baja es del comercio entero: se rechaza antes de escribir su constancia.
+            if command.session_id is not None and command.shred_tenant_key:
+                raise ValidationError(
+                    "la baja del comercio no admite una sesión", field="session_id"
+                )
 
             # Antes de todo: la baja de un comercio activo se rechaza sin escribir nada.
             suspension_id = self._require_suspended(tenant_id) if command.shred_tenant_key else None
@@ -204,19 +212,12 @@ class PurgeTenantData:
                 result = self._run(tenant_id, command)
                 # La baja se completa al terminar un barrido sin sesión ni simulacro.
                 if command.session_id is None and not command.dry_run:
-                    closing = self._due_offboarding(tenant_id)
-                if closing is not None and self._may_shred(tenant_id, result):
-                    if not command.shred_tenant_key:
-                        # Paso 1: lo no decidido se purga con la lógica de la baja.
-                        rest = self._run(tenant_id, replace(command, shred_tenant_key=True))
-                        result = _merge_results(result, rest)
-                else:
-                    closing = None
+                    result, closing = self._prepare_closing(tenant_id, command, result)
             finally:
                 self._c.locks.release(tenant_id, PURGE_LOCK_RESOURCE, token)
 
-            if closing is not None and self._may_shred(tenant_id, result):
-                result = replace(result, key_shredded=self._close_offboarding(tenant_id, closing))
+            if closing is not None:
+                result = self._finish_closing(tenant_id, closing, result)
             return result
 
     # -- Interno -----------------------------------------------------------
@@ -553,6 +554,8 @@ class PurgeTenantData:
         """Constancia `pending` del pedido. Repetirlo conserva la fecha del primero."""
         now = utc_now()
         record = self._offboarding(tenant_id) or {}
+        if self._complete_if_destroyed(tenant_id, record):
+            return
         status = record.get("status")
         same = record.get("suspension_id") == suspension_id
         # `completed` es definitivo y un `closing` en curso no se pisa.
@@ -591,20 +594,58 @@ class PurgeTenantData:
             else None,
         )
 
+    def _complete_if_destroyed(self, tenant_id: TenantId, record: Mapping[str, Any]) -> bool:
+        """Con la clave ya destruida, termina el paso 5: la constancia pasa a `completed`.
+
+        Nunca se reemplaza ni vuelve a `pending`, sea cual sea la suspensión: la API debe
+        seguir cerrada. Repetir la destrucción completa la que haya quedado a medias.
+        """
+        if record.get("status") not in {"pending", "closing"}:
+            return False
+        if not self._c.keys.is_shredded(tenant_id):
+            return False
+        self._shred_key(tenant_id)
+        self._record_offboarding(tenant_id, "completed", str(record["suspension_id"]))
+        return True
+
+    def _prepare_closing(
+        self, tenant_id: TenantId, command: PurgeCommand, result: PurgeResult
+    ) -> tuple[PurgeResult, str | None]:
+        """Condiciones y paso 1. Devuelve la suspensión cuya baja puede cerrarse, si la hay."""
+        try:
+            suspension_id = self._due_offboarding(tenant_id)
+            if suspension_id is None or not self._may_shred(tenant_id, result):
+                return result, None
+            if not command.shred_tenant_key:
+                # Paso 1: lo no decidido se purga con la lógica de la baja.
+                rest = self._run(tenant_id, replace(command, shred_tenant_key=True))
+                result = _merge_results(result, rest)
+        except (OnboardingError, ValueError, KeyError) as exc:
+            return _offboarding_failed(result, exc), None
+        return result, suspension_id
+
+    def _finish_closing(
+        self, tenant_id: TenantId, suspension_id: str, result: PurgeResult
+    ) -> PurgeResult:
+        try:
+            if not self._may_shred(tenant_id, result):
+                return result
+            return replace(result, key_shredded=self._close_offboarding(tenant_id, suspension_id))
+        except (OnboardingError, ValueError, KeyError) as exc:
+            return _offboarding_failed(result, exc)
+
     def _due_offboarding(self, tenant_id: TenantId) -> str | None:
         """Suspensión cuya baja ya puede completarse; limpia de paso un `closing` abandonado."""
         record = self._offboarding(tenant_id)
         if record is None or record.get("status") not in {"pending", "closing"}:
             return None
+        if self._complete_if_destroyed(tenant_id, record):
+            return None
         now = utc_now()
         config = self._c.config.get_tenant_config(tenant_id)
         if config.get("active") is not False:
             # Reactivado con la clave intacta: vuelve a `pending`, que ya queda anulada.
-            if (
-                record["status"] == "closing"
-                and _orphaned(record, now)
-                and not self._c.keys.is_shredded(tenant_id)
-            ):
+            if record["status"] == "closing" and _orphaned(record, now):
                 _logger.warning("se limpia un cierre de baja abandonado de un comercio activo")
                 self._record_offboarding(
                     tenant_id,
@@ -636,6 +677,8 @@ class PurgeTenantData:
             return False  # el pedido sigue pendiente: lo completa otra pasada.
         try:
             record = self._offboarding(tenant_id) or {}
+            if self._complete_if_destroyed(tenant_id, record):
+                return False
             if (
                 record.get("status") not in {"pending", "closing"}
                 or record.get("suspension_id") != suspension_id
@@ -655,7 +698,8 @@ class PurgeTenantData:
             )
             if not self._still_closable(tenant_id, suspension_id):
                 _logger.warning("la baja no se completa: el comercio o sus sesiones cambiaron")
-                if owns:
+                # Si entretanto otra pasada destruyó la clave, `closing` se conserva.
+                if owns and not self._c.keys.is_shredded(tenant_id):
                     self._record_offboarding(
                         tenant_id, "pending", suspension_id, requested_at=requested_at
                     )
@@ -818,6 +862,13 @@ def _orphaned(record: Mapping[str, Any], now: datetime) -> bool:
     """`True` si el `closing` es tan antiguo que quien lo guardó ya no puede estar en curso."""
     closing_at = datetime.fromisoformat(str(record["closing_at"]))
     return now - closing_at >= CLOSING_ORPHAN_AFTER
+
+
+def _offboarding_failed(result: PurgeResult, exc: Exception) -> PurgeResult:
+    """La baja queda sin completar sin perder lo que el barrido ya hizo."""
+    code = str(getattr(exc, "code", type(exc).__name__))
+    _logger.error("la baja del comercio no se pudo completar", code=code)
+    return replace(result, offboarding_error=code)
 
 
 def _merge_results(first: PurgeResult, second: PurgeResult) -> PurgeResult:

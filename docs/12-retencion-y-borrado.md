@@ -261,7 +261,7 @@ El plazo vence en `max(creación de la sesión, fin de la relación) + plazo` (u
 - Lo que queda bajo retención se informa en `retained` (`session_id`, `code: OG_RETENTION_ACTIVE`, `purgeable_from`, que es `null` sin fin registrado). No es un fallo: el lote no lo reintenta. **Nadie puede forzar el borrado total.**
 - Lo que no se pudo evaluar va a `failed`, con `code: OG_RETENTION_UNEVALUATED` en `failure_reasons`.
 - Un expediente `BLOCKED` no admite otra decisión ni nuevos artefactos.
-- La baja **exige un comercio suspendido** (`provision.py suspend`): pedirla sobre uno activo se rechaza sin escribir nada ([ADR-0024](adr/0024-destruccion-automatica-de-la-clave-del-comercio.md)).
+- La baja **exige un comercio suspendido** (`provision.py suspend`): pedirla sobre uno activo, o combinada con `session_id`, se rechaza sin escribir nada ([ADR-0024](adr/0024-destruccion-automatica-de-la-clave-del-comercio.md)).
 - La clave no se destruye mientras quede un expediente `DECIDED`, `RETAINED` o `BLOCKED`, y el pedido lo informa con `key_withheld`. El pedido deja una constancia `pending` sin datos personales (ámbito `offboarding` del almacén de idempotencia).
 - **El cierre es automático**: el barrido, o el pedido repetido, destruye la clave solo si la constancia es de la suspensión vigente, el comercio sigue suspendido, el pedido tiene al menos 2 horas y no queda nada sin purgar ni expedientes decididos, retenidos o bloqueados. El primer pedido nunca la destruye en el acto. Reactivar el comercio anula el pedido. **No hay ventana de arrepentimiento.**
 
