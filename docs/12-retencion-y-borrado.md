@@ -187,6 +187,10 @@ La respuesta lista las sesiones en `updated`, `unchanged`, `undecided` y `later_
 
 **Sesiones posteriores a la fecha** (decisión del titular del proyecto): las creadas después de `ended_at` son de una relación nueva. No se tocan, sea cual sea su estado, sus expedientes siguen sin vencer y aparecen en `unnotified` cuando corresponda. Un aviso viejo o repetido nunca acorta su plazo.
 
+> ⚠️ **Cuenta la fecha de creación, no la de decisión.** El aviso alcanza a todo expediente creado hasta `ended_at`, aunque se haya decidido después. Si ese expediente es de una relación nueva, el comercio debe informar una fecha anterior a su creación o esperar al fin de esa relación.
+>
+> En AWS la búsqueda por titular usa un índice eventual: una sesión creada segundos antes del aviso puede no figurar todavía. Queda sin fecha y aparece más adelante en el informe de expedientes sin aviso (§5.2).
+
 | Caso | Resultado |
 |---|---|
 | Fecha futura o sin zona, campo ausente o inválido | `400` |

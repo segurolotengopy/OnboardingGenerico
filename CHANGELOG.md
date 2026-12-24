@@ -123,6 +123,8 @@ Anotado el 23/12/2026; responsable: sesión principal de OnboardingGenerico.
 - **Retención en Google:** los barridos de vencimiento y de retención están apagados en los tres entornos (`infra/terraform/envs/*/main.tf`), así que ni el vencimiento, la purga programada ni el informe corren ahí hasta encenderlos.
 - **Trámites trabados:** el barrido mira hasta 500 sesiones antiguas por comercio y estado; más que eso con movimiento reciente puede demorar el vencimiento de una trabada.
 - **Retención legal:** los plazos siguen sin verificar con asesoría legal y nada de la retención se probó en una nube real.
+- **Defecto anterior, barrido de purga** (23/12/2026; responsable: sesión de OnboardingGenerico): una sesión `EXPIRED` cuyo borrado falla siempre corta en cada pasada el barrido de su comercio (`application/purge_tenant_data.py`).
+- **Defecto menor anterior** (23/12/2026; responsable: sesión de OnboardingGenerico): un `relationship_ended_at` alterado a mano hace que el aviso de ese titular responda 400.
 
 ### Límites conocidos
 

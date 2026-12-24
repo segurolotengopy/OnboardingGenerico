@@ -469,6 +469,12 @@ paths:
         de vencimiento. La regla del `409` se evalúa solo sobre las sesiones que el aviso alcanza.
         Si todas son posteriores, la respuesta es `200` con `updated` vacío.
 
+        **Atención:** el aviso alcanza a todo expediente **creado** hasta `ended_at`, aunque se haya
+        **decidido** después. Si ese expediente es de una relación nueva, informe una fecha anterior
+        a su creación o espere al fin de esa relación. En AWS la búsqueda usa un índice eventual:
+        una sesión creada segundos antes del aviso puede no figurar todavía; queda sin fecha y
+        aparece más adelante en el informe de expedientes sin aviso.
+
         Un expediente que la purga ya reservó no se modifica y figura en `unchanged`. Las
         sesiones sin decisión no se marcan y figuran en `undecided`; si se deciden después, hay
         que repetir el aviso.

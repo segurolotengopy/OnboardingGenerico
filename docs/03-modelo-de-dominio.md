@@ -9,7 +9,7 @@
 | **Audiencia** | Arquitectura, desarrollo |
 | **Documentos relacionados** | [00 — Índice](00-indice.md) · [02 — Arquitectura](02-arquitectura.md) · [04 — Motor de composición](04-motor-de-composicion.md) · [05 — Multitenancy](05-multitenancy-y-aislamiento.md) · [12 — Retención y borrado](12-retencion-y-borrado.md) |
 
-**Resumen ejecutivo.** Define las entidades del dominio —`Tenant`, `FlowSpec`, `Session`, `Step`, `Artifact`, `Evidence`, `IdentityClaimSet`, `BiometricTemplate`, `Decision`, `AuditEvent`— con sus invariantes, el diagrama de clases y la máquina de estados de la sesión. Después baja al diseño físico: la tabla única de DynamoDB con sus patrones de acceso AP-01..AP-20, sus índices y sus directivas de cifrado, la resolución del conflicto entre beacons y `LeadingKeys`, y la traducción al modelo documental de Firestore. La regla que sostiene esa traducción es que **el puerto de repositorio expone operaciones de dominio y nunca `PK`/`SK`**.
+**Resumen ejecutivo.** Define las entidades del dominio —`Tenant`, `FlowSpec`, `Session`, `Step`, `Artifact`, `Evidence`, `IdentityClaimSet`, `BiometricTemplate`, `Decision`, `AuditEvent`— con sus invariantes, el diagrama de clases y la máquina de estados de la sesión. Después baja al diseño físico: la tabla única de DynamoDB con sus patrones de acceso AP-01..AP-25, sus índices y sus directivas de cifrado, la resolución del conflicto entre beacons y `LeadingKeys`, y la traducción al modelo documental de Firestore. La regla que sostiene esa traducción es que **el puerto de repositorio expone operaciones de dominio y nunca `PK`/`SK`**.
 
 ---
 
@@ -431,12 +431,12 @@ Notas sobre esta forma concreta:
 | AP-17 | Consultar el catálogo de capacidades por país y documento | `Query(CAPABILITY#<id>, begins_with(SK,'COUNTRY#MX#DOCTYPE#…'))` | Tabla `capability-registry` |
 | AP-18 | Adquirir el mutex de purga | `PutItem` condicional sobre `LOCK#<tenant>#<recurso>` | Tabla `locks` |
 | AP-19 | Consolidar o leer el conjunto de claims de una sesión | `GetItem` / `UpdateItem` condicional sobre `SESSION#<sid>#CLAIMS` con `version` | Base |
-| AP-20 | Listar las sesiones de un titular | `Query(GSI4, TENANT#t#SUBJECT#ref)` paginada; cada una se relee con lectura consistente | GSI4 |
 | AP-20 | Localizar los templates biométricos persistidos de una sesión para purgarlos | `Query(TENANT#t, begins_with(SK,'SESSION#s#BIOTPL#'))` | Base |
 | AP-21 | Enumerar inquilinos (solo plano de control) | `Query(PLATFORM#TENANTS)` y `Query(PLATFORM#CONFIG, begins_with(SK,'KEY#cognito/clients/'))`, paginadas y con lectura consistente | Base |
 | AP-22 | Leer la foto de un inquilino (configuración, concesiones, vínculos) | `GetItem(TENANT#t, META)` y `Query(TENANT#t, begins_with(SK,'GRANT#'/'CAP#'))` | Base |
 | AP-23 | Leer el catálogo completo de una capacidad | `Query(CAPABILITY#<id>)` | Tabla `capability-registry` |
 | AP-24 | Aplicar un cambio de plataforma | `TransactWriteItems` condicionado a `PLATFORM#PROVISIONING/REVISION`, con hasta 100 operaciones | Base y `capability-registry` |
+| AP-25 | Listar las sesiones de un titular | `Query(GSI4, TENANT#t#SUBJECT#ref)` paginada; cada una se relee con lectura consistente | GSI4 |
 
 > **Cómo se añade un patrón nuevo.** Un patrón de acceso que no esté en esta tabla no se implementa con una consulta improvisada: se añade aquí primero, se comprueba que su clave empieza por `TENANT#` (o que su índice cumple §4.1, punto 2) y se le da un identificador `AP-xx` estable. La tabla es el contrato entre el dominio y el esquema físico, y `Scan` **está denegado por política IAM** ([05 §4](05-multitenancy-y-aislamiento.md)): un patrón no previsto no degrada el rendimiento, sencillamente no se puede ejecutar.
 
