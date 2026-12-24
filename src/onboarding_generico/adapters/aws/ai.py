@@ -127,6 +127,10 @@ class BedrockLlm(LlmPort):
     Este es el componente que elimina la brecha de cobertura documental fuera
     de EE. UU.: tiene paridad total con Vertex AI en GCP, de modo que el
     diferenciador del producto es portable.
+
+    El modelo sale de `Settings.bedrock_model_id` (`OG_BEDROCK_MODEL_ID`) y se comprueba en la
+    primera extracción, no al construir: los trabajos de purga y vencimiento usan el mismo
+    contenedor y no dependen del modelo.
     """
 
     __slots__ = ("_model_id", "_settings", "_storage")
@@ -137,7 +141,7 @@ class BedrockLlm(LlmPort):
         self, settings: Settings, model_id: str = "", storage: ObjectStorage | None = None
     ) -> None:
         self._settings = settings
-        self._model_id = model_id or "anthropic.claude-sonnet-4-5-v1:0"
+        self._model_id = model_id or settings.bedrock_model_id
         self._storage = storage or S3ObjectStorage(settings)
 
     def extract_structured(
@@ -152,6 +156,11 @@ class BedrockLlm(LlmPort):
     ) -> ExtractionResult:
         import json
 
+        if not self._model_id:
+            raise ConfigurationError(
+                "no hay modelo de Claude en Amazon Bedrock configurado",
+                variable="OG_BEDROCK_MODEL_ID",
+            )
         require_scope(tenant_id, image_refs)
         content: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
         for ref in image_refs:

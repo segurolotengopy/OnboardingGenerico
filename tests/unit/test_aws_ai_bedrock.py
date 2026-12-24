@@ -14,9 +14,10 @@ from onboarding_generico.adapters import document_model
 from onboarding_generico.adapters.aws import ai
 from onboarding_generico.adapters.aws.ai import BedrockLlm
 from onboarding_generico.application.submit_document import IDENTITY_SCHEMA
-from onboarding_generico.config import Settings
+from onboarding_generico.config import Settings, load_settings
 from onboarding_generico.domain.value_objects import ObjectRef, TenantId
 from onboarding_generico.errors import (
+    ConfigurationError,
     MissingDependencyError,
     ProviderContractViolationError,
     ProviderUnavailableError,
@@ -26,6 +27,7 @@ from onboarding_generico.errors import (
 from onboarding_generico.ports.llm import ExtractionResult
 
 TENANT = TenantId("acme")
+SETTINGS = Settings(bedrock_model_id="modelo-de-prueba")
 KEY = "tenants/acme/sessions/s/DOC_FRONT"
 REF = ObjectRef(uri=f"s3://b/{KEY}", bucket="b", key=KEY, sha256="0" * 64)
 JPEG = b"\xff\xd8\xff" + b"imagen sintetica"
@@ -91,7 +93,7 @@ def _extract(
 ) -> tuple[ExtractionResult, _FakeBedrock]:
     fake = _FakeBedrock(claims)
     monkeypatch.setattr(ai, "client", lambda service, region: fake)
-    llm = BedrockLlm(Settings(), storage=_Storage())  # type: ignore[arg-type]
+    llm = BedrockLlm(SETTINGS, storage=_Storage())  # type: ignore[arg-type]
     result = llm.extract_structured(
         TENANT, f"Extraiga los campos.\n{text}", IDENTITY_SCHEMA, image_refs=(REF,)
     )
@@ -150,7 +152,7 @@ def test_date_separators_do_not_matter(monkeypatch: pytest.MonkeyPatch, line: st
 def test_the_instruction_line_is_not_ocr_text(monkeypatch: pytest.MonkeyPatch) -> None:
     fake = _FakeBedrock(_complete({"first_name": "Mariana"}))
     monkeypatch.setattr(ai, "client", lambda service, region: fake)
-    result = BedrockLlm(Settings()).extract_structured(
+    result = BedrockLlm(SETTINGS).extract_structured(
         TENANT, f"Extraiga los campos de Mariana.\n{OCR_TEXT}", IDENTITY_SCHEMA
     )
     assert result.field_confidence["first_name"] == 0.0
@@ -221,7 +223,7 @@ def test_without_ocr_text_nothing_is_confirmed(
 def test_an_unsupported_image_is_not_sent(monkeypatch: pytest.MonkeyPatch) -> None:
     fake = _FakeBedrock(CLAIMS)
     monkeypatch.setattr(ai, "client", lambda service, region: fake)
-    llm = BedrockLlm(Settings(), storage=_Storage(b"%PDF-"))  # type: ignore[arg-type]
+    llm = BedrockLlm(SETTINGS, storage=_Storage(b"%PDF-"))  # type: ignore[arg-type]
     with pytest.raises(ValidationError):
         llm.extract_structured(TENANT, "p", IDENTITY_SCHEMA, image_refs=(REF,))
     assert fake.calls == []
@@ -233,14 +235,14 @@ def test_a_service_error_is_reported_as_unavailable(monkeypatch: pytest.MonkeyPa
 
     monkeypatch.setattr(ai, "client", _fail)
     with pytest.raises(ProviderUnavailableError):
-        BedrockLlm(Settings()).extract_structured(TENANT, "p", IDENTITY_SCHEMA)
+        BedrockLlm(SETTINGS).extract_structured(TENANT, "p", IDENTITY_SCHEMA)
 
 
 def _run(
     monkeypatch: pytest.MonkeyPatch, fake: _FakeBedrock, data: bytes = JPEG
 ) -> ExtractionResult:
     monkeypatch.setattr(ai, "client", lambda service, region: fake)
-    llm = BedrockLlm(Settings(), storage=_Storage(data))  # type: ignore[arg-type]
+    llm = BedrockLlm(SETTINGS, storage=_Storage(data))  # type: ignore[arg-type]
     return llm.extract_structured(
         TENANT, f"Extraiga los campos.\n{OCR_TEXT}", IDENTITY_SCHEMA, image_refs=(REF,)
     )
@@ -300,7 +302,7 @@ def test_an_unreadable_answer_breaks_the_contract(
 def test_images_of_two_sessions_are_not_mixed(monkeypatch: pytest.MonkeyPatch) -> None:
     fake = _FakeBedrock(CLAIMS)
     monkeypatch.setattr(ai, "client", lambda service, region: fake)
-    llm = BedrockLlm(Settings(), storage=_Storage())  # type: ignore[arg-type]
+    llm = BedrockLlm(SETTINGS, storage=_Storage())  # type: ignore[arg-type]
     for key, error in (
         ("tenants/acme/sessions/t/DOC_BACK", ValidationError),
         ("tenants/otro/sessions/s/DOC_BACK", TenantIsolationError),
@@ -372,4 +374,21 @@ def test_without_opencv_a_large_image_is_not_sent(monkeypatch: pytest.MonkeyPatc
     fake = _FakeBedrock(CLAIMS)
     with pytest.raises(MissingDependencyError):
         _run(monkeypatch, fake, JPEG[:3] + bytes(3_750_001))
+    assert fake.calls == []
+
+
+def test_the_model_comes_from_the_configuration(monkeypatch: pytest.MonkeyPatch) -> None:
+    result, fake = _extract(monkeypatch, CLAIMS)
+    assert fake.calls[0]["modelId"] == result.model_id == "modelo-de-prueba"
+    assert load_settings({"OG_BEDROCK_MODEL_ID": " m "}).bedrock_model_id == "m"
+    assert load_settings({}).bedrock_model_id == ""
+
+
+def test_without_model_the_first_extraction_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = _FakeBedrock(CLAIMS)
+    monkeypatch.setattr(ai, "client", lambda service, region: fake)
+    llm = BedrockLlm(Settings(), storage=_Storage())  # type: ignore[arg-type]
+    with pytest.raises(ConfigurationError) as caught:
+        llm.extract_structured(TENANT, "p", IDENTITY_SCHEMA, image_refs=(REF,))
+    assert caught.value.details["variable"] == "OG_BEDROCK_MODEL_ID"
     assert fake.calls == []

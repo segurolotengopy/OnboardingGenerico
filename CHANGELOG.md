@@ -101,6 +101,7 @@ Este proyecto sigue [Versionado Semántico](https://semver.org/lang/es/).
 
 ### Cambiado
 
+- **Integradores (AWS), `OG_BEDROCK_MODEL_ID` es obligatoria para leer documentos.** Se retira el identificador de modelo fijo en el código y no hay valor por defecto: sin la variable, la primera extracción falla con `ConfigurationError`. La purga, los barridos, los pedidos de borrado y el vencimiento de sesiones no dependen de ella. `.env.example` sustituye `OG_LLM_MODEL_ID`, que el código no leía.
 - **Integradores (AWS), lectura de documentos con Bedrock** (`adapters/aws/ai.py`): la herramienta ya no se fuerza (`tool_choice: auto`) y la respuesta se exige estricta: una sola llamada a la herramienta, completa y conforme al esquema. Un modelo que responda solo texto, con la respuesta cortada o con campos de más, de menos o de otro tipo ahora da un error del proveedor en vez de decidir. Las imágenes de una misma llamada deben ser de la misma sesión. Una imagen de más de 3 750 000 bytes se envía como copia JPEG reducida (requiere OpenCV); el objeto guardado no cambia. La herramienta, la validación y la reducción son las mismas que en Google (`adapters/document_model.py`).
 - **Validación V4:** se rechaza un flujo cuya comparación facial no dependa de una prueba de vida.
 - `LivenessSessionTicket` figura en el contrato en `snake_case`, como ya respondía la API.
