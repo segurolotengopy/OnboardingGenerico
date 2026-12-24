@@ -256,14 +256,22 @@ def read_header(data: bytes) -> ImageHeader | None:
     Los coeficientes de un JPEG progresivo o de varias pasadas no se reducen con la escala: por
     eso se cuentan aparte y algunos se rechazan aunque no lleguen a `MAX_DECODED_PIXELS`.
 
-    Pasadas medidas el 24/12/2026 con OpenCV 5.1.0, `imdecode` en color y máquina cargada. La
-    codificación aritmética con datos al azar es el peor caso: en la revisión, 15 millones de
-    píxeles por 100 pasadas costó 6,6 s (5,2 s con intervalo de reinicio), y con Huffman hasta
-    1,6 s. Por eso `MAX_JPEG_SCAN_PIXELS` bajó de 1 500 a 1 200 millones (120 millones de
-    píxeles por 10 pasadas); a escala, aquel peor caso queda en unos 5,3 s. Con el tope actual,
-    otra serie aritmética (un canal; 12, 48 y 120 millones de píxeles) no pasó de 2,6 s. No se
-    midió en la nube. Un progresivo corriente de Pillow trae 10 pasadas (6 en grises, 18 en
-    CMYK, que así se admite hasta unos 66 millones de píxeles).
+    Con los topes de dimensiones y de bloques, los dos caminos del repositorio (medida de
+    calidad y copia para el modelo) medidos igual el 23/12/2026 entre 40 y 120 millones de
+    píxeles (PNG y JPEG secuencial o progresivo): el máximo admitido fue 546 MiB con
+    86 millones, y 556 MiB (583 MB) si además el archivo pesa 12 MB. Ningún caso medido pasó de
+    600 MB. La medida de calidad rechaza desde unos 86 millones (antes, si el JPEG es
+    progresivo sin submuestreo de color).
+
+    Pasadas medidas el 24/12/2026 con OpenCV 5.1.0, `imdecode` en color y máquina cargada. Con
+    1 500 millones de píxeles por pasadas, la codificación aritmética con datos al azar costó
+    6,6 s (15 millones de píxeles por 100 pasadas; 5,2 s con intervalo de reinicio), y Huffman
+    hasta 1,6 s. Por eso `MAX_JPEG_SCAN_PIXELS` bajó a 1 200 millones (120 millones de píxeles
+    por 10 pasadas). Con el tope actual, lo peor medido fue 6,5 s: aritmética secuencial, con
+    pasadas de un solo canal y datos al azar; el caso anterior, a 12 millones por 100 pasadas,
+    4,1 a 4,6 s. No es una cota: no se midió en la nube ni con todas las codificaciones. Un
+    progresivo corriente de Pillow trae 10 pasadas (6 en grises, 18 en CMYK, que así se admite
+    hasta unos 66 millones de píxeles).
     """
     if data.startswith(b"\xff\xd8\xff"):
         header = _jpeg_header(data)
