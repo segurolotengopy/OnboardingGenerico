@@ -167,6 +167,59 @@ def test_the_sweep_raises_after_walking_every_tenant(
     assert "secret" not in str(caught.value.to_dict())
 
 
+def _sweep_with_problems(monkeypatch: pytest.MonkeyPatch, **broken: str) -> None:
+    """Dos inquilinos; `broken` indica cuál deja sesiones (`failed`) o lanza (`raises`)."""
+
+    def purge(command: Any) -> dict[str, Any]:
+        problem = broken.get(command.tenant_id)
+        if problem == "raises":
+            raise RuntimeError("detalle-secreto")
+        failed = ["s-1"] if problem == "failed" else []
+        return {"tenant_id": command.tenant_id, "failed": failed}
+
+    monkeypatch.setattr(aws, "_purge", purge)
+    monkeypatch.setenv("OG_TENANT_IDS", "uno,dos")
+
+
+@pytest.mark.parametrize(
+    ("broken", "reported"),
+    [({"uno": "failed", "dos": "failed"}, ["uno", "dos"]), ({"uno": "raises"}, ["dos"])],
+)
+def test_a_dry_run_sweep_delivers_its_report(
+    monkeypatch: pytest.MonkeyPatch,
+    log: io.StringIO,
+    broken: dict[str, str],
+    reported: list[str],
+) -> None:
+    _sweep_with_problems(monkeypatch, **broken)
+
+    response = aws.gdpr_purge({"mode": "RETENTION_SWEEP", "dry_run": True}, None)
+
+    body = json.loads(response["body"])
+    assert response["statusCode"] == 200
+    assert [r["tenant_id"] for r in body["results"]] == reported
+    assert [f["tenant_id"] for f in body["failed"]] == list(broken)
+    levels = [json.loads(line)["level"] for line in log.getvalue().splitlines()]
+    assert levels and "ERROR" not in levels
+    assert "detalle-secreto" not in log.getvalue() + response["body"]
+
+    with pytest.raises(aws.PurgeIncompleteError):
+        aws.gdpr_purge({"mode": "RETENTION_SWEEP"}, None)
+
+
+def test_a_dry_run_sweep_without_any_report_fails(
+    monkeypatch: pytest.MonkeyPatch, log: io.StringIO
+) -> None:
+    _sweep_with_problems(monkeypatch, uno="raises", dos="raises")
+
+    with pytest.raises(aws.PurgeIncompleteError) as caught:
+        aws.gdpr_purge({"mode": "RETENTION_SWEEP", "dry_run": True}, None)
+
+    levels = [json.loads(line)["level"] for line in log.getvalue().splitlines()]
+    assert "ERROR" not in levels
+    assert "detalle-secreto" not in log.getvalue() + str(caught.value.to_dict())
+
+
 def test_a_sweep_without_tenants_fails(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("OG_TENANT_IDS", raising=False)
     with pytest.raises(ConfigurationError):
