@@ -543,7 +543,7 @@ class _ObjectBlob:
         generations = [g for n, g in self.bucket.objects if n == self.name]
         return self.bucket.objects[(self.name, max(generations))] if generations else None
 
-    def download_as_bytes(self) -> bytes:
+    def download_as_bytes(self, *, raw_download: bool = False) -> bytes:
         data = self._live()
         if data is None:
             raise NotFound(self.name)

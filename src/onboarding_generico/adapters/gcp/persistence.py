@@ -851,12 +851,24 @@ class GcsObjectStorage(ObjectStorage):
         from ...errors import IntegrityError, ObjectNotFoundError
 
         self._require_scope(tenant_id, ref.key)
+        limit = self._settings.max_artifact_bytes
         try:
-            data: bytes = self._blob(ref.key).download_as_bytes()
+            # El tamaño sale de los metadatos, y se descarga esa misma generación.
+            blob = self._bucket(self._bucket_for_key(ref.key)).get_blob(ref.key)
+            if blob is not None and blob.size <= limit:
+                # `raw_download`: sin descomprimir un `Content-Encoding: gzip`, que ocuparía
+                # más que el tamaño comprobado.
+                data: bytes = blob.download_as_bytes(raw_download=True)
         except Exception as exc:
             if not _has_class_name(exc, "NotFound"):
                 raise
             raise ObjectNotFoundError("el objeto no existe", key=ref.key) from exc
+        if blob is None:
+            raise ObjectNotFoundError("el objeto no existe", key=ref.key)
+        if blob.size > limit:
+            raise ValidationError(
+                "el objeto supera el tamaño máximo admitido", key=ref.key, max_bytes=limit
+            )
         if hashlib.sha256(data).hexdigest() != ref.sha256:
             raise IntegrityError(
                 "el sha256 del objeto no coincide con el declarado (invariante I6)", key=ref.key
