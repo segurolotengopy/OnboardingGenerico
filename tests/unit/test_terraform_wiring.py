@@ -425,7 +425,7 @@ def test_gcp_cloud_run_is_reachable_by_the_gateway_and_never_public() -> None:
 
 def test_gcp_runtime_and_purge_identities_have_separate_roles() -> None:
     identity = _gcp("identity")
-    for role in ("documentai.apiUser", "aiplatform.user", "iam.serviceAccountTokenCreator"):
+    for role in ("documentai.apiUser", "iam.serviceAccountTokenCreator"):
         assert f'"roles/{role}"' in identity
     assert 'resource "google_service_account" "purge"' in identity
     assert "cloudkms.admin" not in identity
@@ -439,6 +439,27 @@ def test_gcp_runtime_and_purge_identities_have_separate_roles() -> None:
         body = _env_module(env, "gcp_gdpr")
         purge = _attribute(body, "purge_service_account_email")
         assert purge == "module.gcp_identity[0].purge_service_account_email", env
+
+
+def test_gcp_the_api_account_can_only_invoke_the_model_on_vertex() -> None:
+    """Un rol predefinido de Vertex permite crear trabajos que leen todos los depósitos."""
+    for path in _terraform_files():
+        assert not re.search(r"roles/(aiplatform\.|ml\.|editor\b|owner\b)", _read(path)), path
+    identity = _gcp("identity")
+    role = _block(identity, 'resource "google_project_iam_custom_role" "vertex_predict"')
+    assert _expression(role, "permissions") == '["aiplatform.endpoints.predict"]'
+    grant = _block(identity, 'resource "google_project_iam_member" "runtime_vertex_predict"')
+    assert _attribute(grant, "role") == "google_project_iam_custom_role.vertex_predict.id"
+    assert _attribute(grant, "member") == (
+        '"serviceAccount:${google_service_account.runtime.email}"'
+    )
+    predefined = _block(identity, 'resource "google_project_iam_member" "runtime_ai"')
+    assert _expression(predefined, "for_each") == 'toset(["roles/documentai.apiUser"])'
+    # Ningún otro rol propio agrega permisos de Vertex.
+    everything = "".join(_read(path) for path in _terraform_files())
+    assert re.findall(r'"(aiplatform\.[A-Za-z]+\.[A-Za-z]+)"', everything) == [
+        "aiplatform.endpoints.predict"
+    ]
 
 
 def test_gcp_platform_key_is_granted_to_the_four_service_agents() -> None:

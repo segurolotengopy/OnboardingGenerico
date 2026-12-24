@@ -92,10 +92,29 @@ resource "google_service_account" "runtime" {
 # Permisos del runtime que no pertenecen a ningun recurso de otro modulo:
 # Document AI (OCR) y Vertex AI (modelo de lenguaje) solo se conceden por proyecto.
 resource "google_project_iam_member" "runtime_ai" {
-  for_each = toset(["roles/documentai.apiUser", "roles/aiplatform.user"])
+  for_each = toset(["roles/documentai.apiUser"])
 
   project = var.project_id
   role    = each.value
+  member  = "serviceAccount:${google_service_account.runtime.email}"
+}
+
+# Invocar el modelo y nada mas. Ningun rol predefinido de Vertex AI: incluyen crear trabajos
+# propios, que corren con un agente de Google con acceso a los objetos de todo el proyecto.
+# Permiso que exige `publishers.models.rawPredict` (el adaptador no usa streaming):
+# https://docs.cloud.google.com/vertex-ai/docs/reference/rest/v1/projects.locations.publishers.models/rawPredict
+# Sin verificar en un proyecto real que este permiso unico baste.
+resource "google_project_iam_custom_role" "vertex_predict" {
+  project     = var.project_id
+  role_id     = replace("${local.name}_vertex_predict", "-", "_")
+  title       = "Invocar el modelo de Vertex AI (${var.env})"
+  description = "Solo aiplatform.endpoints.predict, para la cuenta de ejecucion de la API."
+  permissions = ["aiplatform.endpoints.predict"]
+}
+
+resource "google_project_iam_member" "runtime_vertex_predict" {
+  project = var.project_id
+  role    = google_project_iam_custom_role.vertex_predict.id
   member  = "serviceAccount:${google_service_account.runtime.email}"
 }
 
