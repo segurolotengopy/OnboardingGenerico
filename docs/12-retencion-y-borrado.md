@@ -179,23 +179,26 @@ Requiere la acción `subjects:lifecycle`; un comercio dado de alta antes de que 
 
 Efectos:
 
-1. La fecha se copia como `relationship_ended_at` a cada expediente `DECIDED`, `RETAINED` o `BLOCKED` del titular, sin cambiar su estado. No hay una tabla de titulares: la fecha desaparece con la purga y no alcanza a una relación posterior.
+1. La fecha se copia como `relationship_ended_at` a cada expediente `DECIDED`, `RETAINED` o `BLOCKED` del titular **creado hasta `ended_at`**, sin cambiar su estado. No hay una tabla de titulares: la fecha desaparece con la purga y no alcanza a una relación posterior.
 2. Cada expediente anotado registra un evento de auditoría `RELATIONSHIP_ENDED` con la fecha nueva y la previa, sin `subject_ref`.
 3. No se borra nada en el acto: la purga calcula el vencimiento en cada pasada (§5.3).
 
-La respuesta lista las sesiones en `updated`, `unchanged` y `undecided`.
+La respuesta lista las sesiones en `updated`, `unchanged`, `undecided` y `later_relationship`.
+
+**Sesiones posteriores a la fecha** (decisión del titular del proyecto): las creadas después de `ended_at` son de una relación nueva. No se tocan, sea cual sea su estado, sus expedientes siguen sin vencer y aparecen en `unnotified` cuando corresponda. Un aviso viejo o repetido nunca acorta su plazo.
 
 | Caso | Resultado |
 |---|---|
 | Fecha futura o sin zona, campo ausente o inválido | `400` |
-| Fecha anterior al alta | Se acepta; el plazo cuenta desde el alta |
+| Sesiones creadas después de la fecha | No se tocan; figuran en `later_relationship` |
+| Todas las sesiones son posteriores | `200`, con `updated` vacío |
 | Misma fecha | `200`, sin escribir (`unchanged`) |
 | Fecha posterior a la registrada | Actualiza y audita la previa |
-| Fecha anterior a la registrada | `409`, sin cambiar ningún expediente: acortaría el plazo |
+| Fecha anterior a la registrada en un expediente alcanzado | `409`, sin cambiar ningún expediente: acortaría el plazo |
 | Titular sin expedientes | `404` |
 | Conflicto de escritura a mitad | `409` `OG_CONCURRENCY`; se repite el aviso completo |
 
-- Las sesiones sin decisión no se marcan (`undecided`): si se deciden después, hay que repetir el aviso.
+- Las sesiones sin decisión, creadas hasta la fecha, no se marcan (`undecided`): si se deciden después, hay que repetir el aviso.
 - Un expediente que la purga ya reservó no se modifica y figura en `unchanged`.
 - ⚠️ Un comercio no obligado y sin plazo propio **pierde el expediente en el primer barrido posterior al aviso**.
 
@@ -256,6 +259,8 @@ El plazo vence en `max(creación de la sesión, fin de la relación) + plazo` (u
 - Un expediente `BLOCKED` no admite otra decisión ni nuevos artefactos.
 - La baja no destruye la clave del inquilino mientras quede un expediente `DECIDED`, `RETAINED` o `BLOCKED`, y lo informa con `key_withheld`. Deja además una constancia sin datos personales (ámbito `offboarding` del almacén de idempotencia: motivo, fecha del pedido y fecha estimada, si la hay) que es **solo informativa**: nada actúa sobre ella.
 - **El barrido periódico nunca destruye claves.** Paso manual: quien opera **repite la baja** cuando vence el último plazo; esa repetición purga lo vencido y destruye la clave.
+
+**Purga a medias.** Antes de borrar, la purga reserva el expediente (`purge_claimed`). Si el borrado falla, el barrido siguiente lo retoma y lo completa sin volver a evaluar la retención, porque la reserva solo se gana cuando la purga estaba permitida. Si vuelve a fallar, queda en `failed` y los demás expedientes siguen. Un vencido por trabado cuya fecha de vencimiento no se entiende queda en `failed` con `code: OG_STALLED_AT_INVALID`.
 
 **Trámites trabados sin decisión** (decisión del titular del proyecto). Una sesión en `PROCESSING`, `PENDING_REVIEW`, `IN_REVIEW` o `FAILED` sin movimiento durante 30 días (`STALLED_AFTER`), contados desde su último evento de auditoría o desde la creación, pasa a `EXPIRED` en el barrido de vencimiento, que lo audita con `reason: stalled`. La purga la trata como los demás incompletos, pero espera 7 días desde ese vencimiento; un pedido sobre la sesión o la baja del comercio no esperan. No alcanza a los expedientes decididos. No se avisa al comercio; el caso de revisión se descarta al intentar asignarlo o al purgar. **Sin el barrido de vencimiento encendido (hoy, los tres entornos de Google) nada de esto ocurre.**
 

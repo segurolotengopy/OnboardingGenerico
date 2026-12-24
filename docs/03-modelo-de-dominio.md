@@ -393,13 +393,14 @@ El plano de datos son cuatro tablas, no una. La single-table cubre el **dominio 
 
 ### 4.3 Índices secundarios
 
-Los tres llevan el tenant en la partition key. Es la condición innegociable del punto 2 de §4.1.
+Los cuatro llevan el tenant en la partition key. Es la condición innegociable del punto 2 de §4.1.
 
 | Índice | PK | SK | Proyección | Patrón que resuelve |
 |---|---|---|---|---|
 | `GSI1` — trabajo por estado | `GSI1PK = TENANT#<tid>#STATE#<estado>` | `GSI1SK = <prioridad_o_fecha>#<id>` | INCLUDE mínimo | Sesiones por estado (atascadas, purga de incompletas) **y** cola de revisión, que es el mismo patrón con otro valor de estado |
 | `GSI2` — por referencia externa | `GSI2PK = TENANT#<tid>#EXTREF` | `GSI2SK = <external_ref>` | INCLUDE `estado`, `decision` | Consulta del requirente por su propio identificador |
 | `GSI3-beacon` — índice determinista | `aws_dbe_b_TenantScopedIdentityCompound` | — | KEYS_ONLY | Búsqueda por campo cifrado (ver §4.5) |
+| `GSI4` — por titular | `GSI4PK = TENANT#<tid>#SUBJECT#<subject_ref>` | `GSI4SK = <created_at>#<session_id>` | KEYS_ONLY | Sesiones de un titular, para el aviso de fin de relación. Las marcas de purga salen del índice |
 
 Notas sobre esta forma concreta:
 
@@ -430,6 +431,7 @@ Notas sobre esta forma concreta:
 | AP-17 | Consultar el catálogo de capacidades por país y documento | `Query(CAPABILITY#<id>, begins_with(SK,'COUNTRY#MX#DOCTYPE#…'))` | Tabla `capability-registry` |
 | AP-18 | Adquirir el mutex de purga | `PutItem` condicional sobre `LOCK#<tenant>#<recurso>` | Tabla `locks` |
 | AP-19 | Consolidar o leer el conjunto de claims de una sesión | `GetItem` / `UpdateItem` condicional sobre `SESSION#<sid>#CLAIMS` con `version` | Base |
+| AP-20 | Listar las sesiones de un titular | `Query(GSI4, TENANT#t#SUBJECT#ref)` paginada; cada una se relee con lectura consistente | GSI4 |
 | AP-20 | Localizar los templates biométricos persistidos de una sesión para purgarlos | `Query(TENANT#t, begins_with(SK,'SESSION#s#BIOTPL#'))` | Base |
 | AP-21 | Enumerar inquilinos (solo plano de control) | `Query(PLATFORM#TENANTS)` y `Query(PLATFORM#CONFIG, begins_with(SK,'KEY#cognito/clients/'))`, paginadas y con lectura consistente | Base |
 | AP-22 | Leer la foto de un inquilino (configuración, concesiones, vínculos) | `GetItem(TENANT#t, META)` y `Query(TENANT#t, begins_with(SK,'GRANT#'/'CAP#'))` | Base |
