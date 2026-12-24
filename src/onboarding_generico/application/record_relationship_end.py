@@ -5,6 +5,10 @@ expediente decidido del titular, así desaparece con la purga y no alcanza a una
 posterior. Una corrección solo puede mover la fecha hacia adelante: una anterior acortaría el
 plazo.
 
+El aviso solo alcanza a las sesiones creadas hasta `ended_at`. Las posteriores son de una
+relación nueva: no se tocan, sea cual sea su estado, y se informan aparte; así un aviso viejo
+o repetido no deja purgable el expediente de la relación vigente.
+
 Ni el registro ni la auditoría llevan el `subject_ref`.
 """
 
@@ -51,17 +55,20 @@ class RecordRelationshipEndResult:
     unchanged: tuple[str, ...]
     #: Sesiones sin decisión: no se marcan.
     undecided: tuple[str, ...]
+    #: Sesiones creadas después de `ended_at`: son de una relación nueva y no se tocan.
+    later_relationship: tuple[str, ...]
 
     def as_dict(self) -> dict[str, Any]:
         return {
             "updated": list(self.updated),
             "unchanged": list(self.unchanged),
             "undecided": list(self.undecided),
+            "later_relationship": list(self.later_relationship),
         }
 
 
 class RecordRelationshipEnd:
-    """Anota el fin de la relación en todos los expedientes decididos de un titular."""
+    """Anota el fin de la relación en los expedientes decididos que el aviso alcanza."""
 
     __slots__ = ("_c",)
 
@@ -86,7 +93,11 @@ class RecordRelationshipEnd:
             pending: list[tuple[OnboardingSession, datetime | None]] = []
             unchanged: list[str] = []
             undecided: list[str] = []
+            later: list[str] = []
             for session in sessions:
+                if session.created_at > ended_at:
+                    later.append(session.session_id.value)
+                    continue
                 if session.state not in _DECIDED_STATES:
                     undecided.append(session.session_id.value)
                     continue
@@ -115,9 +126,13 @@ class RecordRelationshipEnd:
                 updated=len(updated),
                 unchanged=len(unchanged),
                 undecided=len(undecided),
+                later_relationship=len(later),
             )
             return RecordRelationshipEndResult(
-                updated=tuple(updated), unchanged=tuple(unchanged), undecided=tuple(undecided)
+                updated=tuple(updated),
+                unchanged=tuple(unchanged),
+                undecided=tuple(undecided),
+                later_relationship=tuple(later),
             )
 
     def _record(

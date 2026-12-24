@@ -291,7 +291,9 @@ def test_relationship_end_matches_the_request_and_response(spec: dict[str, Any])
     assert all("subject" not in str(parameter) for parameter in operation["parameters"])
     request = _schema(spec, "RelationshipEndedRequest")
     assert set(request["required"]) == set(request["properties"]) == {"subject_ref", "ended_at"}
-    result = RecordRelationshipEndResult(updated=(), unchanged=(), undecided=())
+    result = RecordRelationshipEndResult(
+        updated=(), unchanged=(), undecided=(), later_relationship=()
+    )
     schema = _schema(spec, "RelationshipEndedResult")
     assert set(schema["required"]) == set(schema["properties"]) == set(result.as_dict())
 

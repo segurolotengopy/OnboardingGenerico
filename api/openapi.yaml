@@ -453,7 +453,7 @@ paths:
       summary: Registra el fin de la relación comercial con un titular
       description: |
         El plazo de retención del expediente corre desde esta fecha, que solo conoce el comercio.
-        Se anota en cada expediente decidido del titular. Requiere la acción
+        Se anota en los expedientes decididos del titular creados hasta `ended_at`. Requiere la acción
         `subjects:lifecycle`. El `subject_ref` va solo en el cuerpo, nunca en la ruta ni en la
         consulta.
 
@@ -463,7 +463,11 @@ paths:
 
         Es repetible: la misma fecha no escribe nada. Una fecha solo se corrige hacia adelante;
         una anterior a la registrada responde `409` (`OG_DOMAIN`) sin cambiar ningún expediente.
-        Una fecha anterior al alta se acepta y el plazo cuenta desde el alta.
+
+        Las sesiones creadas después de `ended_at` son de una relación nueva: no se tocan, sea
+        cual sea su estado, y figuran en `later_relationship`. Sus expedientes siguen sin fecha
+        de vencimiento. La regla del `409` se evalúa solo sobre las sesiones que el aviso alcanza.
+        Si todas son posteriores, la respuesta es `200` con `updated` vacío.
 
         Un expediente que la purga ya reservó no se modifica y figura en `unchanged`. Las
         sesiones sin decisión no se marcan y figuran en `undecided`; si se deciden después, hay
@@ -826,7 +830,7 @@ components:
 
     RelationshipEndedResult:
       type: object
-      required: [updated, unchanged, undecided]
+      required: [updated, unchanged, undecided, later_relationship]
       properties:
         updated:
           type: array
@@ -840,6 +844,10 @@ components:
           type: array
           items: { type: string }
           description: Sesiones sin decisión, que no se marcan.
+        later_relationship:
+          type: array
+          items: { type: string }
+          description: Sesiones creadas después de `ended_at`, que el aviso no toca.
 
   responses:
     BadRequest:

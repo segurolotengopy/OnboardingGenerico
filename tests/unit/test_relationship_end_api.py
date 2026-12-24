@@ -13,9 +13,12 @@ import pytest
 from test_handlers_identity import VERIFIER, _auth, _gcp
 from test_record_relationship_end import CREATED, ENDED, SUBJECT, _add, _snapshot
 
+from onboarding_generico.application import purge_tenant_data
+from onboarding_generico.application.purge_tenant_data import PurgeCommand, PurgeTenantData
 from onboarding_generico.container import Container
 from onboarding_generico.domain.enums import EventType, SessionState
 from onboarding_generico.domain.events import verify_chain
+from onboarding_generico.domain.retention import RetentionPolicy
 from onboarding_generico.domain.session import OnboardingSession
 from onboarding_generico.domain.value_objects import SessionId, TenantId
 from onboarding_generico.errors import ConcurrencyError
@@ -129,16 +132,42 @@ def test_aws_answers_400_to_a_body_that_is_not_json(
     assert SUBJECT not in json.dumps(payload)
 
 
-def test_a_date_before_the_creation_is_accepted(
-    call: Call, container: Container, tenant: TenantId
+@pytest.mark.parametrize("regulated", [True, False])
+def test_an_old_notice_never_shortens_the_current_relationship(
+    call: Call,
+    container: Container,
+    tenant: TenantId,
+    monkeypatch: pytest.MonkeyPatch,
+    regulated: bool,
 ) -> None:
+    container.config.register_tenant(  # type: ignore[attr-defined]
+        tenant, {"jurisdiction": "MX", "retention": {"regulated_entity": regulated}}
+    )
+    container.authorization.grant("svc-gdpr", tenant, {"tenant:purge"})  # type: ignore[attr-defined]
     session_id = _add(container, tenant, 1)
-    earlier = CREATED - timedelta(days=400)
+    before = _snapshot(container, tenant, session_id)
+    old = (CREATED - timedelta(days=730)).isoformat()
 
-    status, payload = call({**NOTICE, "ended_at": earlier.isoformat()}, tenant)
+    for _ in range(2):
+        status, payload = call({**NOTICE, "ended_at": old}, tenant)
+        assert status == 200, payload
+        assert payload == {
+            "updated": [],
+            "unchanged": [],
+            "undecided": [],
+            "later_relationship": _ids(session_id),
+        }
 
-    assert status == 200, payload
-    assert payload == {"updated": _ids(session_id), "unchanged": [], "undecided": []}
+    assert _snapshot(container, tenant, session_id) == before
+    session = container.sessions.get(tenant, session_id)
+    policy = RetentionPolicy.from_config(container.config.get_tenant_config(tenant))
+    assert policy.purgeable_from(session.created_at, session.relationship_ended_at) is None
+    later = CREATED + timedelta(days=400)
+    monkeypatch.setattr(purge_tenant_data, "utc_now", lambda: later)
+    swept = PurgeTenantData(container).execute(PurgeCommand(tenant_id=tenant.value))
+    assert swept.sessions_purged == () and swept.failed == ()
+    assert swept.unnotified == (session_id.value,)
+    assert _snapshot(container, tenant, session_id) == before
 
 
 def test_the_notice_marks_the_decided_files_and_lists_the_rest(
@@ -157,6 +186,7 @@ def test_the_notice_marks_the_decided_files_and_lists_the_rest(
         "updated": _ids(decided),
         "unchanged": _ids(claimed),
         "undecided": _ids(undecided),
+        "later_relationship": [],
     }
 
 
@@ -170,7 +200,12 @@ def test_the_same_date_is_a_200_that_writes_nothing(
     status, payload = call(NOTICE, tenant)
 
     assert status == 200, payload
-    assert payload == {"updated": [], "unchanged": _ids(session_id), "undecided": []}
+    assert payload == {
+        "updated": [],
+        "unchanged": _ids(session_id),
+        "undecided": [],
+        "later_relationship": [],
+    }
     assert _snapshot(container, tenant, session_id) == before
 
 

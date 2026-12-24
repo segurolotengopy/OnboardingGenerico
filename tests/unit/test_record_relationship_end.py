@@ -105,6 +105,7 @@ def test_every_decided_file_is_marked_and_audited(container: Container, tenant: 
         "updated": [i.value for i in decided],
         "unchanged": [],
         "undecided": [],
+        "later_relationship": [],
     }
     for session, trail in _snapshot(container, tenant, *decided):
         assert session.version == 2
@@ -152,18 +153,48 @@ def test_an_invalid_subject_is_rejected(
         _notify(container, tenant, subject_ref=subject_ref)
 
 
-def test_a_date_before_the_creation_is_accepted(container: Container, tenant: TenantId) -> None:
-    session_id = _add(container, tenant, 1)
-    earlier = CREATED - timedelta(days=400)
+def test_a_notice_older_than_every_session_touches_none(
+    container: Container, tenant: TenantId
+) -> None:
+    ids = [
+        _add(container, tenant, 1),
+        _add(container, tenant, 2, SessionState.CREATED),
+        _add(container, tenant, 3, SessionState.BLOCKED),
+    ]
+    before = _snapshot(container, tenant, *ids)
 
-    assert _notify(container, tenant, earlier.isoformat()).updated == (session_id.value,)
+    result = _notify(container, tenant, (CREATED - timedelta(days=400)).isoformat())
 
-    session = container.sessions.get(tenant, session_id)
-    policy = RetentionPolicy.from_config(container.config.get_tenant_config(tenant))
-    assert session.relationship_ended_at == earlier
-    assert policy.purgeable_from(session.created_at, earlier) == policy.purgeable_from(
-        session.created_at, session.created_at
-    )
+    assert result.later_relationship == tuple(i.value for i in ids)
+    assert result.updated == result.unchanged == result.undecided == ()
+    assert _snapshot(container, tenant, *ids) == before
+
+
+def test_the_creation_instant_belongs_to_the_ended_relationship(
+    container: Container, tenant: TenantId
+) -> None:
+    reached = _add(container, tenant, 1)
+    later = _add(container, tenant, 2)
+    ended = (CREATED + timedelta(minutes=1)).isoformat()
+
+    result = _notify(container, tenant, ended)
+
+    assert (result.updated, result.later_relationship) == ((reached.value,), (later.value,))
+
+
+def test_a_later_file_with_a_newer_date_does_not_block_an_old_notice(
+    container: Container, tenant: TenantId
+) -> None:
+    old = _add(container, tenant, 1)
+    new = _add(container, tenant, 2)
+    current = container.sessions.get(tenant, new)
+    container.sessions.save(current.with_relationship_end(ENDED))
+    before = _snapshot(container, tenant, new)
+
+    result = _notify(container, tenant, (CREATED + timedelta(minutes=1)).isoformat())
+
+    assert (result.updated, result.later_relationship) == ((old.value,), (new.value,))
+    assert _snapshot(container, tenant, new) == before
 
 
 def test_the_same_date_writes_and_audits_nothing(container: Container, tenant: TenantId) -> None:
@@ -312,7 +343,7 @@ def test_the_subject_never_reaches_the_log(
 
     _notify(container, tenant)
     with pytest.raises(DomainError):
-        _notify(container, tenant, CREATED.isoformat())
+        _notify(container, tenant, (ENDED - timedelta(days=1)).isoformat())
 
     assert "fin de relación registrado" in log.getvalue()
     assert SUBJECT not in log.getvalue()

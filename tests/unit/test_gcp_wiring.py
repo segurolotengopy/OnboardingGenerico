@@ -496,7 +496,12 @@ def test_a_document_only_onboarding_from_start_to_purge(
         REQUESTER,
     )
     assert status == 200, noticed
-    assert noticed == {"updated": [session_id], "unchanged": [], "undecided": []}
+    assert noticed == {
+        "updated": [session_id],
+        "unchanged": [],
+        "undecided": [],
+        "later_relationship": [],
+    }
     later = utc_now() + timedelta(days=4_000)
     monkeypatch.setattr(purge_tenant_data, "utc_now", lambda: later)
     assert gcp.purge_job({"tenant_id": "acme", "shred_tenant_key": True})["key_shredded"]
