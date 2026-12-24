@@ -101,6 +101,7 @@ Este proyecto sigue [Versionado Semántico](https://semver.org/lang/es/).
 
 ### Cambiado
 
+- **Comentarios del cifrado** (`crypto/`, `ports/crypto.py`): describen los cifradores propios de AWS y Google (ADR-0019 y ADR-0022) y ya no Tink.
 - **Contrato de `/reviews:next`** (`api/openapi.yaml`): la descripción dice que requiere `review:read` y `review:resolve`, que es lo que la API ya exigía; el código no cambia.
 - **Integradores (AWS), un objeto mayor que `OG_MAX_ARTIFACT_BYTES` se rechaza al leerlo** (`adapters/aws/persistence.py`): se lee como máximo un byte más que el tope y da `ValidationError`, también en la comparación facial.
 - **Integradores (AWS), `OG_BEDROCK_MODEL_ID` es obligatoria para leer documentos.** Se retira el identificador de modelo fijo en el código y no hay valor por defecto: sin la variable, la primera extracción falla con `ConfigurationError`. La purga, los barridos, los pedidos de borrado y el vencimiento de sesiones no dependen de ella. `.env.example` sustituye `OG_LLM_MODEL_ID`, que el código no leía.
