@@ -721,8 +721,11 @@ def test_gcp_the_sweeps_stay_off_in_every_environment(env: str, name: str) -> No
 def test_gcp_the_failure_metric_covers_both_batch_jobs() -> None:
     metric = _block(_gcp("gdpr"), 'resource "google_logging_metric" "purge_failures"')
     condition = _attribute(metric, "filter")
-    for job in ("purge", "expire"):
-        assert f"google_cloud_run_v2_job.{job}.name" in condition, job
+    either = (
+        r"\(resource\.labels\.job_name=\S+google_cloud_run_v2_job\.purge\.name\S+"
+        r" OR resource\.labels\.job_name=\S+google_cloud_run_v2_job\.expire\.name\S+\)"
+    )
+    assert re.search(either, condition), condition
 
 
 # ---------------------------------------------------------------------------
