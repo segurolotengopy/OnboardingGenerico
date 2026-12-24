@@ -257,12 +257,14 @@ El plazo vence en `max(creación de la sesión, fin de la relación) + plazo` (u
 - La baja no destruye la clave del inquilino mientras quede un expediente `DECIDED`, `RETAINED` o `BLOCKED`, y lo informa con `key_withheld`. Deja además una constancia sin datos personales (ámbito `offboarding` del almacén de idempotencia: motivo, fecha del pedido y fecha estimada, si la hay) que es **solo informativa**: nada actúa sobre ella.
 - **El barrido periódico nunca destruye claves.** Paso manual: quien opera **repite la baja** cuando vence el último plazo; esa repetición purga lo vencido y destruye la clave.
 
+**Trámites trabados sin decisión** (decisión del titular del proyecto). Una sesión en `PROCESSING`, `PENDING_REVIEW`, `IN_REVIEW` o `FAILED` sin movimiento durante 30 días (`STALLED_AFTER`), contados desde su último evento de auditoría o desde la creación, pasa a `EXPIRED` en el barrido de vencimiento, que lo audita con `reason: stalled`. La purga la trata como los demás incompletos, pero espera 7 días desde ese vencimiento; un pedido sobre la sesión o la baja del comercio no esperan. No alcanza a los expedientes decididos. No se avisa al comercio; el caso de revisión se descarta al intentar asignarlo o al purgar. **Sin el barrido de vencimiento encendido (hoy, los tres entornos de Google) nada de esto ocurre.**
+
 **Pendiente de decidir antes de que algún código use `block()`:** un expediente `BLOCKED` por limitación del tratamiento (sin pedido de borrado) no se toca ante un pedido de borrado, ni siquiera su biometría. Se informa en `skipped_blocked` y la auditoría registra `OG_PROCESSING_RESTRICTED`.
 
 Pendiente y límites conocidos:
 
 - Automatizar el cierre de la baja queda para un PR posterior, con estas condiciones: solo con el comercio inactivo, y un alta nueva del comercio debe anular la baja pendiente.
-- **Bloqueo antes de datos reales:** el ciclo de vida del almacén cuenta desde la carga, no desde el fin de la relación, así que puede borrar un documento antes de su plazo, aunque el valor de producción ya no sea menor que el mayor plazo de la tabla (3653 días). Un plazo propio más largo tampoco se refleja en el ciclo de vida.
+- **Producción no vence los documentos por edad.** El ciclo de vida del almacén cuenta desde la carga, no desde el fin de la relación, así que en `prd` los depósitos de documentos ya no tienen esa regla en ninguna de las dos nubes: el plazo lo aplica solo la purga. La biometría no cambia (1095 días), y siguen las reglas de versiones no actuales, cargas incompletas, marcas vacías y transiciones.
 - Los ciclos de vida de documentos de `dev` (30 días) y `stg` (180) solo valen **sin datos reales**.
 - El barrido y la baja leen todos los expedientes retenidos y bloqueados del inquilino: el puerto no tiene cursor.
 

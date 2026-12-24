@@ -271,6 +271,10 @@ stateDiagram-v2
     PROCESSING --> AWAITING_SUBJECT : requiere_accion_del_titular
     AWAITING_SUBJECT --> PROCESSING : accion_recibida
     AWAITING_SUBJECT --> EXPIRED : ventana_vencida
+    PROCESSING --> EXPIRED : sin_movimiento_30_dias
+    PENDING_REVIEW --> EXPIRED : sin_movimiento_30_dias
+    IN_REVIEW --> EXPIRED : sin_movimiento_30_dias
+    FAILED --> EXPIRED : sin_movimiento_30_dias
 
     PROCESSING --> PENDING_REVIEW : politica_deriva_a_humano
     PROCESSING --> DECIDED : veredicto_automatico
@@ -312,10 +316,11 @@ stateDiagram-v2
 | `PENDING_REVIEW` vs. `IN_REVIEW` | Sin la distinción no se puede medir tiempo de cola frente a tiempo de trabajo, ni detectar revisores que acaparan casos. |
 | `DECIDED` vs. `RETAINED` | `DECIDED` cierra el proceso; `RETAINED` es la fase de custodia legal, con controles distintos: solo lectura, acceso auditado, y sin uso analítico. |
 | `BLOCKED` | Corresponde a la limitación del tratamiento del art. 18 del GDPR y a la figura de bloqueo previa a la supresión. **No es un borrado**: los datos se conservan pero su tratamiento queda restringido a cumplir la obligación legal. Un pedido de borrado con la retención vigente lleva el expediente a este estado y elimina solo la biometría. No admite otra decisión. Ver [12](12-retencion-y-borrado.md) §5.3. |
+| `EXPIRED` | Cierre sin decisión por el paso del tiempo. La captura sin terminar vence en la fecha de la sesión. Un trámite en `PROCESSING`, `PENDING_REVIEW`, `IN_REVIEW` o `FAILED` vence a los 30 días sin movimiento, contados desde su último evento de auditoría (o desde la creación), y la purga espera 7 días desde ese vencimiento. Un expediente decidido no vence nunca. |
 | `CANCELLED` | Cierre sin decisión. Una solicitud de supresión sobre una sesión sin decidir (cualquier estado anterior a `DECIDED`) la cancela y la purga en el mismo acto: primero guarda `CANCELLED` y recién después borra, de modo que una decisión simultánea ya no puede guardar. La baja de un inquilino sigue el mismo camino. |
 | `PURGED` | Estado terminal con expediente eliminado o crypto-shredded. El registro de que la sesión existió y fue purgada **sobrevive** en el log de auditoría, sin PII. |
 
-> **El reloj de retención no arranca en `DECIDED`.** Los plazos AML se computan desde la **finalización de la relación comercial**, y solo el requirente sabe cuándo ocurre. Por eso `RETAINED → PURGED` depende de un evento externo (`POST /v1/subjects/{ref}/relationship-ended`) más el plazo de la jurisdicción, no de la fecha de la sesión. Ese evento todavía no está implementado: sin él, el plazo no vence. Los plazos configurados no están verificados con asesoría legal ([12](12-retencion-y-borrado.md) §5.3).
+> **El reloj de retención no arranca en `DECIDED`.** Los plazos AML se computan desde la **finalización de la relación comercial**, y solo el requirente sabe cuándo ocurre. Por eso `RETAINED → PURGED` depende de un evento externo (`POST /v1/subjects:relationship-ended`, con el titular en el cuerpo; [12](12-retencion-y-borrado.md) §5.1) más el plazo de la jurisdicción, no de la fecha de la sesión. Sin ese evento, el plazo no vence. Los plazos configurados no están verificados con asesoría legal ([12](12-retencion-y-borrado.md) §5.3).
 
 ### 3.2 Estados del paso
 
