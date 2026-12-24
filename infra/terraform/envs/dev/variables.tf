@@ -76,6 +76,18 @@ variable "aws_provisioning_operator_principals" {
   default     = []
 }
 
+variable "aws_provisioning_operator_trusted_accounts" {
+  description = "Cuentas ajenas cuyos usuarios o roles pueden operar el alta. Vacio: solo esta cuenta."
+  type        = list(string)
+  default     = []
+}
+
+variable "aws_provisioning_operator_require_mfa" {
+  description = "Exige segundo factor en la sesion para asumir el rol del operador. false solo con acceso federado."
+  type        = bool
+  default     = true
+}
+
 variable "aws_region" {
   description = "Region de AWS del entorno."
   type        = string

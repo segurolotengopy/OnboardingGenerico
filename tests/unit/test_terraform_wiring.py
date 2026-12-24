@@ -1036,8 +1036,20 @@ _EXPECTED_POLICIES: dict[tuple[str, str], list[Statement]] = {
             (
                 "ForAllValues:StringLike",
                 "dynamodb:LeadingKeys",
-                '["PLATFORM#TENANTS","PLATFORM#PROVISIONING","SPEC#*","TENANT#*"]',
+                '["PLATFORM#TENANTS","PLATFORM#PROVISIONING","SPEC#*"]',
             ),
+        ),
+        _allow(
+            "dynamodb:PutItem",
+            _CORE,
+            ("ForAllValues:StringLike", "dynamodb:LeadingKeys", '["TENANT#*"]'),
+            (
+                "ForAllValues:StringEquals",
+                "dynamodb:Attributes",
+                '["PK","SK","tenant_id","config","principal","actions",'
+                '"primary_provider","fallbacks"]',
+            ),
+            ("StringEqualsIfExists", "dynamodb:ReturnValues", '["NONE"]'),
         ),
         _allow(
             "dynamodb:Query dynamodb:PutItem dynamodb:UpdateItem", "[var.capabilities_table_arn]"
@@ -1122,6 +1134,53 @@ def test_aws_the_provisioning_operator_role_only_exists_with_principals() -> Non
             assert "aws_iam_role.provisioning_operator" not in _read(path), path
 
 
+def test_aws_the_operator_tenant_writes_are_limited_to_control_item_attributes() -> None:
+    """Sin la condición de atributos se podría escribir una sesión `APPROVED`."""
+    from onboarding_generico.adapters.aws.persistence import binding_item
+    from onboarding_generico.adapters.aws.tenant_config import grant_item, tenant_config_item
+    from onboarding_generico.domain.enums import Capability
+    from onboarding_generico.domain.value_objects import TenantId
+
+    tenant = TenantId("acme")
+    written = {
+        *tenant_config_item(tenant, {}),
+        *grant_item("principal", tenant, []),
+        *binding_item(tenant, next(iter(Capability)), "proveedor", []),
+    }
+    statements = _statements("identity", "provisioning_operator")
+    tenant_writes = [
+        {variable: values for _, variable, values in conditions}
+        for _, actions, _, conditions in statements
+        if "dynamodb:PutItem" in actions and any("TENANT#" in values for _, _, values in conditions)
+    ]
+    assert len(tenant_writes) == 1
+    assert set(re.findall(r'"([^"]+)"', tenant_writes[0]["dynamodb:Attributes"])) == written
+
+
+def test_aws_the_operator_role_checks_the_account_and_the_second_factor() -> None:
+    identity = _aws("identity")
+    role = _block(identity, 'resource "aws_iam_role" "provisioning_operator"')
+    condition = _expression(_block(role, "precondition"), "condition")
+    assert "concat([local.account_id],var.provisioning_operator_trusted_accounts)" in condition
+    trust = _block(identity, 'data "aws_iam_policy_document" "provisioning_operator_trust"')
+    factor = _block(trust, 'dynamic "condition"')
+    assert _attribute(factor, "for_each") == "var.provisioning_operator_require_mfa ? [1] : []"
+    content = _block(factor, "content")
+    assert _attribute(content, "variable") == '"aws:MultiFactorAuthPresent"'
+    assert _expression(content, "values") == '["true"]'
+    variables = _aws("identity", "variables.tf")
+    assert (
+        _attribute(_block(variables, 'variable "provisioning_operator_require_mfa"'), "default")
+        == "true"
+    )
+    assert (
+        _attribute(
+            _block(variables, 'variable "provisioning_operator_trusted_accounts"'), "default"
+        )
+        == "[]"
+    )
+
+
 def test_aws_the_provisioning_operator_cannot_delete_scan_or_use_wildcards() -> None:
     statements = _statements("identity", "provisioning_operator")
     actions = {action for _, joined, _, _ in statements for action in joined.split(",")}
@@ -1156,6 +1215,11 @@ def test_aws_the_provisioning_operator_cannot_delete_scan_or_use_wildcards() -> 
         ("arn:aws:iam::123456789012:role/og-dev-api-execution", False),
         ("arn:aws:iam::123456789012:role/x/og-prd-gdpr-purge-execution", False),
         ("arn:aws:iam::123456789012:role/OG-Dev-API-Execution", False),
+        ("arn:aws:iam::123456789012:role/og-prd-tenant-scoped", False),
+        ("arn:aws:iam::123456789012:role/og-prd-platform", False),
+        ("arn:aws:iam::123456789012:role/og-prd-sfn-parent", False),
+        ("arn:aws:iam::123456789012:role/x/og-prd-gdpr-scheduler", False),
+        ("arn:aws:iam::123456789012:user/og-operadora", True),
         ("arn:aws:sts::123456789012:assumed-role/alta/sesion", False),
         ("lambda.amazonaws.com", False),
         ("arn:aws:iam::123456789012:user/a\n", False),
@@ -1169,10 +1233,10 @@ def test_aws_the_operator_list_only_admits_named_users_and_roles(
     condition = _block(
         _block(variables, 'variable "provisioning_operator_principals"'), "validation"
     )
-    allowed, execution = re.findall(r'regex\("(.+?)",', condition)
+    allowed, application = re.findall(r'regex\("(.+?)",', condition)
     # En RE2 `$` es el final del texto (`\Z` en Python).
-    allowed, execution = (p.removesuffix("$") + r"\Z" for p in (allowed, execution))
-    valid = bool(re.search(allowed, principal)) and not re.search(execution, principal.lower())
+    allowed, application = (p.removesuffix("$") + r"\Z" for p in (allowed, application))
+    valid = bool(re.search(allowed, principal)) and not re.search(application, principal.lower())
     assert valid is accepted
 
 
@@ -1181,6 +1245,10 @@ def test_aws_the_provisioning_operator_is_wired_the_same_everywhere(env: str) ->
     body = _env_module(env, "aws_identity")
     expected = {
         "provisioning_operator_principals": "var.aws_provisioning_operator_principals",
+        "provisioning_operator_trusted_accounts": (
+            "var.aws_provisioning_operator_trusted_accounts"
+        ),
+        "provisioning_operator_require_mfa": "var.aws_provisioning_operator_require_mfa",
         "core_table_arn": "module.aws_data[0].core_table_arn",
         "capabilities_table_arn": "module.aws_data[0].capabilities_table_arn",
         "specs_bucket_arn": "module.aws_storage[0].specs_bucket_arn",

@@ -119,15 +119,34 @@ variable "provisioning_operator_principals" {
   default     = []
 
   # Solo usuarios y roles nombrados: sin comodines, sin la raiz ni la cuenta entera
-  # y sin los roles de ejecucion de las funciones (`og-{env}-{funcion}-execution`).
+  # y sin ningun rol de la aplicacion (prefijo `og-`).
   validation {
     condition = alltrue([
       for principal in var.provisioning_operator_principals :
       can(regex("^arn:aws[a-z-]*:iam::[0-9]{12}:(user|role)/[A-Za-z0-9+=,.@_/-]+$", principal)) &&
-      !can(regex(":role/(.*/)?og-[^/]*-execution$", lower(principal)))
+      !can(regex(":role/(.*/)?og-[^/]*$", lower(principal)))
     ])
-    error_message = "Cada principal debe ser el ARN de un usuario o rol de IAM de una persona: sin comodines, sin la raiz de la cuenta y sin los roles de ejecucion de las funciones."
+    error_message = "Cada principal debe ser el ARN de un usuario o rol de IAM de una persona: sin comodines, sin la raiz de la cuenta y sin roles de la aplicacion (og-)."
   }
+}
+
+variable "provisioning_operator_trusted_accounts" {
+  description = "Cuentas ajenas, ademas de la actual, cuyos usuarios o roles pueden figurar en provisioning_operator_principals."
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition = alltrue([
+      for account in var.provisioning_operator_trusted_accounts : can(regex("^[0-9]{12}$", account))
+    ])
+    error_message = "Cada cuenta son 12 digitos."
+  }
+}
+
+variable "provisioning_operator_require_mfa" {
+  description = "Exige aws:MultiFactorAuthPresent para asumir el rol del operador. Con acceso federado (IAM Identity Center) la clave no existe: ponga false y exija el segundo factor en el proveedor de identidad."
+  type        = bool
+  default     = true
 }
 
 variable "core_table_arn" {

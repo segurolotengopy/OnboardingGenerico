@@ -20,7 +20,9 @@
 - **Rol de plataforma** opcional para operaciones transversales sin tenant.
 - **Rol del operador del alta** (`og-{env}-provisioning-operator`), solo si
   `provisioning_operator_principals` tiene valores. Lo asumen personas para ejecutar
-  `scripts/provision.py`; sus permisos y su riesgo residual estan en
+  `scripts/provision.py`; exige segundo factor salvo `provisioning_operator_require_mfa = false`
+  y solo admite principales de otra cuenta declarada en `provisioning_operator_trusted_accounts`.
+  Pruebas: `terraform test` en este modulo. Sus permisos y su riesgo residual estan en
   [`docs/16`](../../../../../docs/16-guia-de-despliegue-aws.md) §5.
 
 ## Como se usa

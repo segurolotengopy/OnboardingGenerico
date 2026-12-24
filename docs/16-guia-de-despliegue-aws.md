@@ -550,19 +550,22 @@ El alta es una operación del paquete ([ADR-0020](adr/0020-alta-de-inquilinos-co
 | Configuración, concesiones, vínculos, catálogo, directorio y especificación | `scripts/provision.py onboard` |
 | Especificación `GLOBAL` | `scripts/provision.py publish-global` |
 
-**Rol del operador.** El alta la ejecutan **personas**, que asumen el rol `og-{env}-provisioning-operator`; no la ejecuta una cuenta de servicio. Terraform lo crea solo si `aws_provisioning_operator_principals` (vacía por defecto) nombra usuarios o roles de IAM de esas personas; rechaza `*`, la raíz o la cuenta entera y los roles de ejecución de las funciones. El ARN sale en `aws_provisioning_operator_role_arn`. Cada persona necesita además `sts:AssumeRole` sobre él en su propia identidad. Ejecute `scripts/provision.py` con un perfil que asuma el rol (`role_arn` y `source_profile` en la configuración de la CLI, y `AWS_PROFILE`).
+**Rol del operador.** El alta la ejecutan **personas**, que asumen el rol `og-{env}-provisioning-operator`; no la ejecuta una cuenta de servicio. Terraform lo crea solo si `aws_provisioning_operator_principals` (vacía por defecto) nombra usuarios o roles de IAM de esas personas; rechaza `*`, la raíz o la cuenta entera, cualquier rol de la aplicación (nombre que empiece con `og-`) y, al planificar, los principales de otra cuenta que no figure en `aws_provisioning_operator_trusted_accounts` (vacía por defecto). El ARN sale en `aws_provisioning_operator_role_arn`. Cada persona necesita además `sts:AssumeRole` sobre él en su propia identidad. Ejecute `scripts/provision.py` con un perfil que asuma el rol (`role_arn` y `source_profile` en la configuración de la CLI, y `AWS_PROFILE`).
 
 | Recurso | Acciones | Alcance |
 |---|---|---|
 | Tabla `core` | `GetItem`, `Query` | Toda la tabla |
-| Tabla `core` | `PutItem` | Solo particiones `PLATFORM#TENANTS`, `PLATFORM#PROVISIONING`, `SPEC#*` y `TENANT#*` |
+| Tabla `core` | `PutItem` | Particiones `PLATFORM#TENANTS`, `PLATFORM#PROVISIONING` y `SPEC#*` |
+| Tabla `core` | `PutItem` | Particiones `TENANT#*`, solo con los atributos `PK`, `SK`, `tenant_id`, `config`, `principal`, `actions`, `primary_provider` y `fallbacks`, y sin devolver el ítem anterior |
 | Registro de capacidades | `Query`, `PutItem`, `UpdateItem` | Toda la tabla |
 | Depósito de especificaciones | `ListBucket`, `GetObject`, `PutObject` | Solo ese depósito |
 | Clave KMS de plataforma | `Decrypt`, `GenerateDataKey`, `DescribeKey` | Solo a través de DynamoDB y S3 |
 
 No tiene `DeleteItem` ni `Scan`, y no escribe el mapa cliente→inquilino (`PLATFORM#CONFIG`), que escribe Terraform.
 
-> ⚠️ **Riesgo residual.** El prefijo `TENANT#*` incluye las sesiones y la auditoría de todos los inquilinos, y IAM no filtra por la clave de ordenación: con este rol se puede leer y **sobrescribir** cualquiera de esos ítems. Trátelo como acceso privilegiado: pocas personas, MFA en su identidad y CloudTrail con eventos de datos (§4.6). **Sin verificar en una cuenta real** que estos permisos basten.
+> ⚠️ **Riesgo residual.** El prefijo `TENANT#*` incluye las sesiones y la auditoría de todos los inquilinos, y IAM no filtra por la clave de ordenación. La condición de atributos ([`dynamodb:Attributes`](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/specifying-conditions.html), consultada el 23/12/2026) **impide falsificar una sesión** o un evento de auditoría, que necesitan otros atributos, pero **no impide sobrescribir** esos ítems o uno de configuración con uno que solo tenga los admitidos, lo que los destruye; y con este rol se pueden **leer** todos. Trátelo como acceso privilegiado: pocas personas, segundo factor y CloudTrail con eventos de datos (§4.6). **Sin verificar en una cuenta real** que estos permisos basten y que la condición se aplique a las escrituras transaccionales del alta.
+
+**Segundo factor.** Por defecto la confianza exige `aws:MultiFactorAuthPresent` = `true` (`aws_provisioning_operator_require_mfa`); con un usuario de IAM, declare `mfa_serial` en el perfil de la CLI. Con acceso federado (IAM Identity Center u otro proveedor) esa clave [no viene en la sesión](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_condition-keys.html#condition-keys-multifactorauthpresent) (consultada el 23/12/2026) y nadie podría asumir el rol: ponga la variable en `false` y exija el segundo factor en el proveedor de identidad.
 
 > **Decisión requerida: tier de aislamiento del tenant.** `standard` y `regulado` usan el pool compartido con clave propia; `premium`, `dedicated` o `dedicado` exigen además la CMK dedicada que declara Terraform. El tier no se cambia en caliente.
 

@@ -428,8 +428,10 @@ resource "aws_iam_role" "platform" {
 # escrituras transaccionales se autorizan por la accion de cada operacion (`Put`,
 # `Update`). El mapa de clientes (`PLATFORM#CONFIG`) se lee, pero no se escribe.
 #
-# Riesgo residual: `TENANT#*` incluye las sesiones y la auditoria del inquilino;
-# IAM no filtra por la clave de ordenacion.
+# En las particiones de inquilino solo se admiten los atributos de los items que el
+# alta escribe (configuracion, concesiones y vinculos): no alcanzan para una sesion.
+# Riesgo residual: `TENANT#*` incluye las sesiones y la auditoria del inquilino; IAM
+# no filtra por la clave de ordenacion, asi que se pueden sobrescribir o leer.
 # ---------------------------------------------------------------------------
 
 locals {
@@ -446,6 +448,16 @@ data "aws_iam_policy_document" "provisioning_operator_trust" {
     principals {
       type        = "AWS"
       identifiers = var.provisioning_operator_principals
+    }
+
+    # Con acceso federado la clave no viene en la sesion: ver docs/16 §5.
+    dynamic "condition" {
+      for_each = var.provisioning_operator_require_mfa ? [1] : []
+      content {
+        test     = "Bool"
+        variable = "aws:MultiFactorAuthPresent"
+        values   = ["true"]
+      }
     }
   }
 }
@@ -467,7 +479,38 @@ data "aws_iam_policy_document" "provisioning_operator" {
     condition {
       test     = "ForAllValues:StringLike"
       variable = "dynamodb:LeadingKeys"
-      values   = ["PLATFORM#TENANTS", "PLATFORM#PROVISIONING", "SPEC#*", "TENANT#*"]
+      values   = ["PLATFORM#TENANTS", "PLATFORM#PROVISIONING", "SPEC#*"]
+    }
+  }
+
+  # Atributos de los items `META`, `GRANT#` y `CAP#` de `adapters/aws/provisioning.py`,
+  # incluidos los de sus expresiones de condicion.
+  # https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/specifying-conditions.html
+  statement {
+    sid       = "WriteTenantControlItems"
+    effect    = "Allow"
+    actions   = ["dynamodb:PutItem"]
+    resources = [var.core_table_arn]
+
+    condition {
+      test     = "ForAllValues:StringLike"
+      variable = "dynamodb:LeadingKeys"
+      values   = ["TENANT#*"]
+    }
+
+    condition {
+      test     = "ForAllValues:StringEquals"
+      variable = "dynamodb:Attributes"
+      values = [
+        "PK", "SK", "tenant_id", "config", "principal", "actions", "primary_provider", "fallbacks",
+      ]
+    }
+
+    # Que una escritura no devuelva el item anterior.
+    condition {
+      test     = "StringEqualsIfExists"
+      variable = "dynamodb:ReturnValues"
+      values   = ["NONE"]
     }
   }
 
@@ -515,6 +558,19 @@ resource "aws_iam_role" "provisioning_operator" {
   assume_role_policy = data.aws_iam_policy_document.provisioning_operator_trust[0].json
 
   tags = var.tags
+
+  lifecycle {
+    precondition {
+      condition = alltrue([
+        for principal in var.provisioning_operator_principals :
+        contains(
+          concat([local.account_id], var.provisioning_operator_trusted_accounts),
+          split(":", principal)[4],
+        )
+      ])
+      error_message = "Cada principal del operador debe ser de esta cuenta o de una declarada en provisioning_operator_trusted_accounts."
+    }
+  }
 }
 
 resource "aws_iam_role_policy" "provisioning_operator" {
