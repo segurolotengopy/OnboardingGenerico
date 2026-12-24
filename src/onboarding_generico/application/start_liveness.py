@@ -19,6 +19,7 @@ from ..domain.session import liveness_attempt_ref
 from ..domain.value_objects import SessionId, TenantId
 from ..errors import DomainError
 from ..observability import correlation_scope, get_logger
+from .tenant_state import assert_tenant_operational
 
 if TYPE_CHECKING:  # pragma: no cover
     from ..container import Container
@@ -73,6 +74,7 @@ class StartLiveness:
             self._c.authorization.assert_authorized(
                 command.principal, tenant_id, "session:submit_artifact"
             )
+            assert_tenant_operational(self._c, tenant_id)
             session = self._c.sessions.get(tenant_id, session_id)
             if session.is_terminal:
                 # Se comprueba antes de llamar al proveedor para no crearle una sesión inútil.

@@ -27,6 +27,7 @@ from ..domain.session import OnboardingSession, Step
 from ..domain.value_objects import SessionId, SubjectRef, TenantId
 from ..errors import CapabilityNotProvisionedError, ValidationError
 from ..observability import correlation_scope, get_logger
+from .tenant_state import assert_tenant_operational
 
 if TYPE_CHECKING:  # pragma: no cover - solo para tipado
     from ..composer.compiler import ExecutionPlan
@@ -112,8 +113,7 @@ class StartSession:
         tenant_id = TenantId(command.tenant_id)
         with correlation_scope(correlation_id=command.correlation_id, tenant_id=tenant_id.value):
             self._c.authorization.assert_authorized(command.principal, tenant_id, "session:create")
-            if not self._c.config.is_tenant_active(tenant_id):
-                raise ValidationError("el tenant no está activo", field="tenant_id")
+            assert_tenant_operational(self._c, tenant_id)
 
             document_type = _coerce_document_type(command.document_type)
             resolved = self._c.spec_registry.resolve(

@@ -119,7 +119,7 @@ class InMemoryConfigProvider(ConfigProvider):
     def is_tenant_active(self, tenant_id: TenantId) -> bool:
         with self._lock:
             config = self._tenants.get(tenant_id.value)
-        return bool(config and config.get("active", True))
+        return config is not None and config.get("active", True) is True
 
     def register_tenant(self, tenant_id: TenantId, config: Mapping[str, Any] | None = None) -> None:
         """Utilidad de aprovisionamiento para pruebas y desarrollo local."""

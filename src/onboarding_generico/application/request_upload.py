@@ -31,6 +31,7 @@ from ..errors import DomainError, ValidationError
 from ..observability import correlation_scope, get_logger
 from .pending_audit import PendingAudit
 from .start_session import UploadTarget
+from .tenant_state import assert_tenant_operational
 
 if TYPE_CHECKING:
     from ..container import Container
@@ -111,6 +112,7 @@ class RequestUploadTarget:
             self._c.authorization.assert_authorized(
                 command.principal, tenant_id, "session:submit_artifact"
             )
+            assert_tenant_operational(self._c, tenant_id)
             session = self._c.sessions.get(tenant_id, session_id)
             session.assert_not_expired()
             if session.state not in EXPIRABLE_STATES:

@@ -307,7 +307,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorEnvelope' }
         '403':
-          description: El principal no está autorizado para el inquilino (`OG_UNAUTHORIZED`) o el recurso es de otro inquilino (`OG_TENANT_ISOLATION`).
+          description: El principal no está autorizado para el inquilino (`OG_UNAUTHORIZED`) o el recurso es de otro inquilino (`OG_TENANT_ISOLATION`). En las operaciones de trámite y de revisión, además, el comercio está suspendido o dado de baja (`OG_TENANT_SUSPENDED`).
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorEnvelope' }
@@ -864,7 +864,7 @@ components:
       description: Falta la identidad del inquilino o del principal (`OG_UNAUTHORIZED`).
       content: { application/json: { schema: { $ref: '#/components/schemas/ErrorEnvelope' } } }
     Forbidden:
-      description: El principal no está autorizado para el inquilino (`OG_UNAUTHORIZED`) o el recurso es de otro inquilino (`OG_TENANT_ISOLATION`).
+      description: El principal no está autorizado para el inquilino (`OG_UNAUTHORIZED`) o el recurso es de otro inquilino (`OG_TENANT_ISOLATION`). En las operaciones de trámite y de revisión, además, el comercio está suspendido o dado de baja (`OG_TENANT_SUSPENDED`).
       content: { application/json: { schema: { $ref: '#/components/schemas/ErrorEnvelope' } } }
     NotFound:
       description: La sesión, el caso o el objeto no existen (`OG_SESSION_NOT_FOUND`, `OG_OBJECT_NOT_FOUND`).
