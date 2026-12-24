@@ -38,7 +38,7 @@ infra(aws): add object lock to evidence bucket
 
 | Regla | Motivo |
 |---|---|
-| Identificadores y nombres de archivo en **inglés**; comentarios, docstrings y documentación en **español latinoamericano sin voceo** | Convención del proyecto |
+| Identificadores y nombres de archivo en **inglés**; comentarios, docstrings y documentación en **español latinoamericano sin voseo** | Convención del proyecto |
 | El núcleo (`domain`, `ports`, `composer`, `application`, `crypto`) **no importa ningún SDK de nube** | Es lo que hace posible el adaptador de la segunda nube. `ruff` lo bloquea con `banned-api` |
 | Los SDK de nube se importan **dentro de la función**, nunca a nivel de módulo | Permite importar el paquete sin instalar los extras |
 | Los puertos exponen **operaciones de dominio**, nunca `PK`, `SK` ni `begins_with` | Un puerto acoplado a DynamoDB hace inviable Firestore. Hay una prueba de arquitectura que lo verifica |
