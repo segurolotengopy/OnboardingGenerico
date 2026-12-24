@@ -361,7 +361,10 @@ _ERASED = {"erasure_requested_at": "2026-02-01T00:00:00+00:00"}
 class _BrokenStorage:
     """Almacén cuyo borrado por prefijo falla para las sesiones indicadas."""
 
-    def __init__(self, real: Any, *broken: SessionId) -> None:
+    def __init__(
+        self, real: Any, *broken: SessionId, error: type[Exception] = OnboardingError
+    ) -> None:
+        self.error = error
         self.real = real
         self.broken = tuple(session_id.value for session_id in broken)
 
@@ -370,7 +373,7 @@ class _BrokenStorage:
 
     def delete_prefix(self, tenant_id: TenantId, prefix: str) -> int:
         if any(value in prefix for value in self.broken):
-            raise OnboardingError("almacén caído")
+            raise self.error("almacén caído")
         return int(self.real.delete_prefix(tenant_id, prefix))
 
 
@@ -406,14 +409,20 @@ def test_the_sweep_finishes_a_purge_that_failed_on_storage(
     assert container.sessions.get(tenant, session_id).state is SessionState.PURGED
 
 
+# `RuntimeError` hace de error del SDK: el almacén no solo falla con errores del dominio.
+@pytest.mark.parametrize("error", [OnboardingError, RuntimeError])
 @pytest.mark.parametrize("state", [SessionState.RETAINED, SessionState.BLOCKED])
 def test_a_claimed_file_that_keeps_failing_does_not_stop_the_sweep(
-    container: Container, tenant: TenantId, monkeypatch: pytest.MonkeyPatch, state: SessionState
+    container: Container,
+    tenant: TenantId,
+    monkeypatch: pytest.MonkeyPatch,
+    state: SessionState,
+    error: type[Exception],
 ) -> None:
     broken = _claimed(container, tenant, state, 1)
     healthy = _claimed(container, tenant, state, 2)
     real = container.storage
-    object.__setattr__(container, "storage", _BrokenStorage(real, broken))
+    object.__setattr__(container, "storage", _BrokenStorage(real, broken, error=error))
 
     for expected in ((healthy.value,), ()):
         result = _purge(container, tenant, monkeypatch, CREATED + 40 * DAY)
