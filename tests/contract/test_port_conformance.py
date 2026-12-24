@@ -37,7 +37,7 @@ from gcp_firestore_fake import FakeFirestore  # noqa: E402
 from gcp_firestore_review_fake import install as install_firestore_review  # noqa: E402
 from test_aws_capability_registry import _Resource as _RegistryResource  # noqa: E402
 from test_aws_storage_delete_prefix import BIO, DOCS, KMS_ARN, _FakeS3  # noqa: E402
-from test_aws_tenant_state import _Resource  # noqa: E402
+from test_aws_tenant_state import _ClientError, _Resource, _Table  # noqa: E402
 from test_gcp_persistence import _Gcs  # noqa: E402
 
 import onboarding_generico  # noqa: E402
@@ -296,12 +296,50 @@ def lock(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> Mut
     return gcp_persistence.FirestoreMutexLock(Settings())
 
 
-@pytest.fixture(params=["memoria", "firestore"])
+class _IdempotencyTable(_Table):
+    """La tabla hecha a mano más `update_item`, con las dos condiciones literales del adaptador."""
+
+    def update_item(self, **kw: Any) -> None:
+        key = (kw["Key"]["PK"], kw["Key"]["SK"])
+        current = self.items.get(key)
+        values = kw["ExpressionAttributeValues"]
+        condition = kw.get("ConditionExpression")
+        assert kw["UpdateExpression"] == "SET #r = :r"
+        assert kw["ExpressionAttributeNames"] == {"#r": "result"}
+        # DynamoDB rechaza un valor declarado que ninguna expresión usa.
+        assert set(values) == ({":r", ":expected"} if condition == "#r = :expected" else {":r"})
+        if condition == "attribute_not_exists(#r)":
+            failed = current is not None and "result" in current
+        elif condition == "#r = :expected":
+            failed = current is None or current.get("result") != values[":expected"]
+        else:
+            assert condition is None
+            failed = False
+        if failed:
+            raise _ClientError("ConditionalCheckFailedException")
+        base = current or {"PK": key[0], "SK": key[1]}
+        self.items[key] = {**base, "result": dict(values[":r"])}
+
+
+def _dynamo_idempotency(
+    monkeypatch: pytest.MonkeyPatch, table: _IdempotencyTable
+) -> IdempotencyStore:
+    class _Single:
+        def Table(self, name: str) -> _IdempotencyTable:  # noqa: N802 - nombre de la API de boto3
+            return table
+
+    monkeypatch.setattr(dynamo_persistence, "resource", lambda service, region: _Single())
+    return dynamo_persistence.DynamoDbIdempotencyStore(Settings())
+
+
+@pytest.fixture(params=["memoria", "dynamodb", "firestore"])
 def idempotency(
     request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
 ) -> IdempotencyStore:
     if request.param == "memoria":
         return inmemory.InMemoryIdempotencyStore()
+    if request.param == "dynamodb":
+        return _dynamo_idempotency(monkeypatch, _IdempotencyTable())
     _firestore(monkeypatch)
     return gcp_persistence.FirestoreIdempotencyStore(Settings())
 
@@ -455,6 +493,121 @@ def test_idempotency_store_contract(idempotency: IdempotencyStore, tenant: Tenan
     assert store.result_for(tenant, "session", "k1") == {"session_id": "s1"}
     # El alcance incluye el tenant.
     assert store.reserve(TenantId("globex"), "session", "k1") is True
+
+
+def test_replace_result_contract(idempotency: IdempotencyStore, tenant: TenantId) -> None:
+    store = idempotency
+    first = {"status": "pending", "reason": None, "extra": "a"}
+    second = {"status": "closing"}
+
+    def replace(result: dict[str, Any], expected: dict[str, Any] | None) -> bool:
+        return store.replace_result(
+            tenant,
+            "scope",
+            "k",
+            result,
+            expected=expected,
+        )
+
+    assert replace(second, first) is False
+    assert store.result_for(tenant, "scope", "k") is None
+    assert replace(first, None) is True
+    assert store.result_for(tenant, "scope", "k") == first
+    assert replace(second, None) is False
+    assert store.result_for(tenant, "scope", "k") == first
+    # Los campos anteriores desaparecen.
+    assert replace(second, first) is True
+    assert store.result_for(tenant, "scope", "k") == second
+    # Un esperado viejo no escribe nada.
+    assert replace({"status": "pending"}, first) is False
+    assert store.result_for(tenant, "scope", "k") == second
+
+
+def test_replace_result_treats_a_reserved_key_as_empty_and_isolates_tenants(
+    idempotency: IdempotencyStore, tenant: TenantId
+) -> None:
+    store = idempotency
+    other = TenantId("globex")
+    assert store.reserve(tenant, "scope", "k") is True
+    assert store.replace_result(
+        tenant,
+        "scope",
+        "k",
+        {"n": "a"},
+        expected=None,
+    )
+    assert store.replace_result(
+        other,
+        "scope",
+        "k",
+        {"n": "b"},
+        expected=None,
+    )
+    assert store.result_for(tenant, "scope", "k") == {"n": "a"}
+    assert store.result_for(other, "scope", "k") == {"n": "b"}
+
+
+@pytest.mark.parametrize("cloud", ["dynamodb", "firestore"])
+def test_replace_result_propagates_any_other_error(
+    monkeypatch: pytest.MonkeyPatch, tenant: TenantId, cloud: str
+) -> None:
+    class _Throttled(_IdempotencyTable):
+        def update_item(self, **kw: Any) -> None:
+            raise _ClientError("ProvisionedThroughputExceededException")
+
+    if cloud == "dynamodb":
+        store = _dynamo_idempotency(monkeypatch, _Throttled())
+    else:
+        _firestore(monkeypatch).read_only = True
+        store = gcp_persistence.FirestoreIdempotencyStore(Settings())
+
+    with pytest.raises(Exception, match=r"Throughput|solo puede leer"):
+        store.replace_result(
+            tenant,
+            "scope",
+            "k",
+            {"n": "a"},
+            expected=None,
+        )
+
+
+def test_dynamodb_recognises_its_own_write_after_a_retry(
+    monkeypatch: pytest.MonkeyPatch, tenant: TenantId
+) -> None:
+    class _Retried(_IdempotencyTable):
+        """La primera escritura entra y el reintento del SDK ya no cumple la condición."""
+
+        def update_item(self, **kw: Any) -> None:
+            super().update_item(**kw)
+            raise _ClientError("ConditionalCheckFailedException")
+
+    store = _dynamo_idempotency(monkeypatch, _Retried())
+
+    assert store.replace_result(
+        tenant,
+        "scope",
+        "k",
+        {"n": "a"},
+        expected=None,
+    )
+
+
+def test_firestore_contention_replaces_nothing(
+    monkeypatch: pytest.MonkeyPatch, tenant: TenantId
+) -> None:
+    fake = _firestore(monkeypatch)
+    fake.always_abort = True
+    store = gcp_persistence.FirestoreIdempotencyStore(Settings())
+
+    replaced = store.replace_result(
+        tenant,
+        "scope",
+        "k",
+        {"n": "a"},
+        expected=None,
+    )
+
+    assert replaced is False and fake.docs == {}
 
 
 def test_capability_registry_contract(tenant: TenantId) -> None:

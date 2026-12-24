@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable, Iterator
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -12,6 +13,7 @@ from offboarding_support import reactivate, suspend
 from test_aws_tenant_state import _Table
 
 from onboarding_generico.adapters.aws.persistence import DynamoDbIdempotencyStore
+from onboarding_generico.adapters.inmemory import InMemoryMutexLock
 from onboarding_generico.application import purge_tenant_data
 from onboarding_generico.application.purge_tenant_data import PurgeCommand, PurgeTenantData
 from onboarding_generico.application.tenant_state import (
@@ -657,3 +659,171 @@ def test_a_purge_of_one_session_never_closes_a_due_offboarding(
     assert result.sessions_purged == (session_id.value,) and not result.key_shredded
     assert not _shredded(container, tenant)
     assert _record(container, tenant)["status"] == "pending"
+
+
+class _OnStatusWrite:
+    """Ejecuta `action` una vez antes de escribir la constancia en `status`, con cualquier método.
+
+    No depende de si la escritura es condicionada: la carrera se comprueba por sus efectos.
+    """
+
+    def __init__(self, real: Any, status: str, action: Callable[[], None]) -> None:
+        self.real, self.status, self.action, self.fired = real, status, action, False
+
+    def __getattr__(self, name: str) -> Any:
+        original = getattr(self.real, name)
+        if name not in {"record_result", "replace_result"}:
+            return original
+
+        def call(*args: Any, **kwargs: Any) -> Any:
+            if not self.fired and _writes(self.status)(*args):
+                self.fired = True
+                self.action()
+            return original(*args, **kwargs)
+
+        return call
+
+
+_LOCK_EXPIRED = 301.0
+_WAIT_SECONDS = 10
+
+
+def _expiring_locks(container: Container) -> list[float]:
+    """Cerrojos con reloj propio: avanzarlo imita una pasada detenida más que el cerrojo."""
+    clock = [0.0]
+    locks = InMemoryMutexLock(clock=lambda: clock[0])
+    object.__setattr__(container, "locks", locks)
+    return clock
+
+
+def _stale_pass_while_another_destroys(
+    container: Container,
+    tenant: TenantId,
+    stale_pass: Callable[[], Any],
+    before_other: Callable[[], None] = lambda: None,
+) -> None:
+    """Detiene `stale_pass` antes de escribir `pending` y deja a otra pasada a punto de destruir."""
+    clock = _expiring_locks(container)
+    about_to_destroy, destroy = threading.Event(), threading.Event()
+    failures: list[BaseException] = []
+
+    def pause() -> None:
+        about_to_destroy.set()
+        assert destroy.wait(_WAIT_SECONDS)
+
+    object.__setattr__(container, "keys", _Hook(container.keys, "shred_tenant_key", pause))
+
+    def sweep() -> None:
+        try:
+            PurgeTenantData(container).execute(
+                PurgeCommand(tenant_id=tenant.value, principal=PRINCIPAL)
+            )
+        except BaseException as exc:
+            failures.append(exc)
+
+    other = threading.Thread(target=sweep)
+
+    def overtake() -> None:
+        clock[0] += _LOCK_EXPIRED
+        before_other()
+        other.start()
+        assert about_to_destroy.wait(_WAIT_SECONDS)
+
+    hook = _OnStatusWrite(container.idempotency, "pending", overtake)
+    object.__setattr__(container, "idempotency", hook)
+    try:
+        stale_pass()
+        assert hook.fired and _record(container, tenant)["status"] == "closing"
+        reactivate(container, tenant)
+        with pytest.raises(TenantSuspendedError):
+            assert_tenant_operational(container, tenant)
+    finally:
+        destroy.set()
+        if other.ident is not None:
+            other.join(_WAIT_SECONDS)
+
+    assert not other.is_alive() and not failures
+    assert _shredded(container, tenant)
+    assert _record(container, tenant)["status"] == "completed"
+
+
+def test_a_stale_revert_never_reopens_the_closing_of_another_pass(
+    container: Container, tenant: TenantId, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    suspend(container, tenant)
+    _request(container, tenant, monkeypatch, T0)
+    # Una petición en vuelo hace que la primera pasada quiera volver a `pending`.
+    hook = _OnStatusWrite(container.idempotency, "closing", lambda: _add(container, tenant, 7))
+    object.__setattr__(container, "idempotency", hook)
+
+    _stale_pass_while_another_destroys(
+        container, tenant, lambda: _purge(container, tenant, monkeypatch, T0 + TWO_HOURS)
+    )
+
+
+def test_a_stale_withheld_note_never_reopens_the_closing_of_another_pass(
+    container: Container, tenant: TenantId, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    suspend(container, tenant)
+    _request(container, tenant, monkeypatch, T0)
+    session_id = _add(container, tenant)
+    decided = container.sessions.get(tenant, session_id)
+    container.sessions.save(
+        replace(decided, state=SessionState.DECIDED, version=2), expected_version=1
+    )
+
+    def file_disappears() -> None:
+        current = container.sessions.get(tenant, session_id)
+        assert current.state is not SessionState.PURGED
+        container.sessions.save(
+            replace(current, state=SessionState.PURGED, version=current.version + 1),
+            expected_version=current.version,
+        )
+
+    _stale_pass_while_another_destroys(
+        container,
+        tenant,
+        lambda: _request(container, tenant, monkeypatch, T0 + TWO_HOURS),
+        file_disappears,
+    )
+
+
+def test_of_two_simultaneous_requests_only_the_first_writes(
+    container: Container, tenant: TenantId, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    suspend(container, tenant)
+    clock = _expiring_locks(container)
+    added: list[SessionId] = []
+
+    def other_request() -> None:
+        clock[0] += _LOCK_EXPIRED
+        _request(container, tenant, monkeypatch, T0)
+        added.append(_add(container, tenant, 5))
+
+    hook = _OnStatusWrite(container.idempotency, "pending", other_request)
+    object.__setattr__(container, "idempotency", hook)
+
+    with pytest.raises(ConcurrencyError):
+        _request(container, tenant, monkeypatch, T0 + timedelta(hours=1))
+
+    assert _record(container, tenant)["requested_at"] == T0.isoformat()
+    # El pedido rechazado no llegó a purgar.
+    _assert_untouched(container, tenant, added[0])
+
+
+def test_two_passes_in_the_same_instant_write_different_closings(
+    container: Container, tenant: TenantId, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    suspend(container, tenant)
+    _request(container, tenant, monkeypatch, T0)
+    real = container.keys
+    closings: list[Any] = []
+
+    for _ in range(2):
+        object.__setattr__(container, "keys", _Hook(real, "shred_tenant_key", _fail))
+        with pytest.raises(_PowerCutError):
+            _purge(container, tenant, monkeypatch, T0 + TWO_HOURS)
+        closings.append(_record(container, tenant))
+
+    assert closings[0]["closing_at"] == closings[1]["closing_at"]
+    assert closings[0] != closings[1]
