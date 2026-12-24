@@ -81,6 +81,7 @@ Se adopta la opción B.
 
 - Que una petición que pasó la comprobación antes de la suspensión no escriba después: las 2 horas agotan las que están en vuelo, y la relectura descarta el cierre si aparece una sesión.
 - **Carrera tras vencer el cerrojo.** El puerto de idempotencia no tiene escritura condicionada. Si una pasada se detiene más que la duración del cerrojo (300 s) entre leer `pending` y devolver la constancia a `pending`, puede devolverla mientras otra pasada, que ya releyó, está por destruir la clave. Si además el comercio se reactivó en ese intervalo, la API lo atiende hasta que termine la destrucción y se guarde `completed`.
+  - **Nota del 2026-12-24.** Esta carrera queda cerrada con la escritura condicionada: `pending` y `closing` solo se escriben si la constancia sigue siendo la que se leyó, y cada `closing` lleva un `closing_id` aleatorio. `completed` sigue siendo incondicional. **Queda como residual** una pasada detenida más de 7 horas entre la relectura y la destrucción, porque otra puede limpiar su `closing`. Del lado cerrado: si ninguna de dos pasadas cruzadas puede volver a `pending`, queda `closing` y la API de un comercio reactivado sigue cerrada hasta pasadas 7 horas.
 - Que la destrucción en KMS haya terminado cuando se guarda `completed`: rige el plazo que fije Terraform en cada entorno.
 
 ## Criterios de revisión
