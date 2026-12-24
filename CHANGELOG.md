@@ -101,6 +101,7 @@ Este proyecto sigue [Versionado Semántico](https://semver.org/lang/es/).
 
 ### Cambiado
 
+- **Integradores (AWS), un objeto mayor que `OG_MAX_ARTIFACT_BYTES` se rechaza al leerlo** (`adapters/aws/persistence.py`): se lee como máximo un byte más que el tope y da `ValidationError`, también en la comparación facial.
 - **Integradores (AWS), `OG_BEDROCK_MODEL_ID` es obligatoria para leer documentos.** Se retira el identificador de modelo fijo en el código y no hay valor por defecto: sin la variable, la primera extracción falla con `ConfigurationError`. La purga, los barridos, los pedidos de borrado y el vencimiento de sesiones no dependen de ella. `.env.example` sustituye `OG_LLM_MODEL_ID`, que el código no leía.
 - **Integradores (AWS), lectura de documentos con Bedrock** (`adapters/aws/ai.py`): la herramienta ya no se fuerza (`tool_choice: auto`) y la respuesta se exige estricta: una sola llamada a la herramienta, completa y conforme al esquema. Un modelo que responda solo texto, con la respuesta cortada o con campos de más, de menos o de otro tipo ahora da un error del proveedor en vez de decidir. Las imágenes de una misma llamada deben ser de la misma sesión. Una imagen de más de 3 750 000 bytes se envía como copia JPEG reducida (requiere OpenCV); el objeto guardado no cambia. La herramienta, la validación y la reducción son las mismas que en Google (`adapters/document_model.py`).
 - **Validación V4:** se rechaza un flujo cuya comparación facial no dependa de una prueba de vida.
@@ -118,6 +119,7 @@ Anotado el 23/12/2026; responsable: sesión principal de OnboardingGenerico.
 ### Límites conocidos
 
 - **Google solo documento:** un flujo sin rostro puede terminar `APPROVED` con emisor `MIDDLEWARE` sin comparar ningún rostro. Un texto impreso en el documento respalda un campo ante el cruce con el OCR, igual que en AWS; sin MRZ no hay otro control automático.
+- En AWS, la URL de subida no limita el tamaño en la subida misma: el objeto excedido se rechaza al leerlo, pero queda almacenado hasta su vencimiento.
 - En AWS, la reducción de la imagen se decide por el tamaño del archivo: una imagen de hasta 3 750 000 bytes se envía como está, sin comprobar sus dimensiones en píxeles.
 - Las sesiones creadas antes del registro de ranuras no aceptan envíos y salen solo por vencimiento.
 - Nada de este cambio se ejecutó contra AWS ni Google: las pruebas usan dobles en memoria.

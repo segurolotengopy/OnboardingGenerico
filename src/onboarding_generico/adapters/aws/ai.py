@@ -484,15 +484,16 @@ class RekognitionFaceMatch(FaceMatchPort):
         s3 = client("s3", self._settings.region)
         try:
             version = str(s3.head_object(Bucket=bucket, Key=ref.key).get("VersionId") or "")
-            data = (
-                s3.get_object(Bucket=bucket, Key=ref.key, VersionId=version)["Body"].read()
+            body = (
+                s3.get_object(Bucket=bucket, Key=ref.key, VersionId=version)["Body"]
                 if version not in ("", "null")
                 else None
             )
         except Exception as exc:
             raise ObjectNotFoundError("el objeto no existe", key=ref.key) from exc
-        if data is None:
+        if body is None:
             raise IntegrityError("el objeto no tiene una versión que fijar", key=ref.key)
+        data = self._storage._read_bounded(body, ref.key)
         if hashlib.sha256(data).hexdigest() != ref.sha256:
             raise IntegrityError(
                 "el sha256 del objeto no coincide con el declarado (invariante I6)", key=ref.key
