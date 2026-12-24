@@ -36,13 +36,13 @@ No entregue código que no haya ejecutado.
 
 ## Idioma
 
-Identificadores, nombres de archivo, ramas y mensajes de commit en **inglés**. Comentarios, docstrings y documentación en **español latinoamericano sin voceo**.
+Identificadores, nombres de archivo, ramas y mensajes de commit en **inglés**. Comentarios, docstrings y documentación en **español latinoamericano sin voseo**.
 
 ## Delegación entre agentes y costo
 
-La sesión principal orquesta y no codifica tareas extensas por sí misma. El modelo de cada agente está fijado en el campo `model` de su archivo en `.claude/agents/` (esa es la fuente de verdad): **Opus** para planificar y revisar, donde el razonamiento decide el resultado; **Sonnet** para ejecutar lo ya planificado.
+La sesión principal orquesta y no codifica tareas extensas por sí misma. El modelo de cada agente está fijado en el campo `model` de su archivo en `~/.claude/agents/` (agentes genéricos globales; esa es la fuente de verdad): **Opus** para planificar y revisar, donde el razonamiento decide el resultado; **Sonnet** para ejecutar lo ya planificado.
 
-1. Cambio que toca más de un archivo, una regla de negocio, datos persistidos o una integración: `planificador` → `implementador` → `revisor-codigo` (agentes genéricos globales en `~/.claude/agents/`).
+1. Delegar cuesta: cada subagente vuelve a leer el contexto y su informe hay que releerlo. Use `planificador` cuando el cambio exija decisiones de diseño (una regla de negocio, datos persistidos, una integración externa o un límite entre módulos), e `implementador` para piezas grandes e independientes de un plan ya hecho. Los cambios mecánicos o cortos se hacen directamente. Todo cambio pasa, antes del PR, por `revisor-codigo` (un agente que no escribió el cambio), y por una revisión de seguridad independiente cuando toca workflows, scripts, autenticación, reglas de acceso, IAM, dependencias, infraestructura o políticas de seguridad.
 2. Búsquedas amplias en el código: delegar en el agente integrado `Explore` (modelo económico) en vez de leer muchos archivos en la sesión principal.
 3. Al delegar, pasar rutas, el plan y el criterio de terminado; no pegar contenido extenso. Cada subagente vuelve a cargar este archivo y lee lo demás por ruta.
 4. No usar el modo rápido (*fast mode*) salvo pedido explícito: cuesta el doble por token.
