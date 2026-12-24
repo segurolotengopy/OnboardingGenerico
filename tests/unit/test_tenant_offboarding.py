@@ -1170,3 +1170,69 @@ def test_the_purge_warns_only_when_it_reaches_a_limit(
     records = [json.loads(line) for line in log.getvalue().splitlines()]
     warnings = [r for r in records if r["message"] == _CAP_WARNING]
     assert [r["level"] for r in warnings] == (["WARNING"] if limit == 1 else [])
+
+
+class _StoreError(Exception):
+    """Error del almacén de cerrojos que no significa «ocupado»."""
+
+
+class _FailingLocks:
+    """Cerrojo en memoria en el que fallan las llamadas elegidas."""
+
+    def __init__(self, real: Any, method: str, *, from_call: int = 1) -> None:
+        self.real, self.method, self.from_call, self.calls = real, method, from_call, 0
+
+    def __getattr__(self, name: str) -> Any:
+        original = getattr(self.real, name)
+        if name != self.method:
+            return original
+
+        def call(*args: Any, **kwargs: Any) -> Any:
+            self.calls += 1
+            if self.calls >= self.from_call:
+                raise _StoreError("detalle del almacén")
+            return original(*args, **kwargs)
+
+        return call
+
+
+def test_a_failed_release_does_not_change_the_result(
+    container: Container, tenant: TenantId, monkeypatch: pytest.MonkeyPatch, log: io.StringIO
+) -> None:
+    session_id = _add(container, tenant)
+    suspend(container, tenant)
+    object.__setattr__(container, "locks", _FailingLocks(container.locks, "release"))
+
+    result = _request(container, tenant, monkeypatch, T0)
+
+    assert result.sessions_purged == (session_id.value,)
+    assert "no se pudo soltar el cerrojo de la purga" in log.getvalue()
+    assert "_StoreError" in log.getvalue() and "detalle del almacén" not in log.getvalue()
+
+
+def test_a_failed_release_keeps_the_original_error(
+    container: Container, tenant: TenantId, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("falló la purga")
+
+    object.__setattr__(container, "locks", _FailingLocks(container.locks, "release"))
+    monkeypatch.setattr(PurgeTenantData, "_run", fail)
+
+    with pytest.raises(RuntimeError, match="falló la purga"):
+        _purge(container, tenant, monkeypatch, T0)
+
+
+def test_a_lock_error_in_step_two_propagates_and_keeps_the_key(
+    container: Container, tenant: TenantId, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    suspend(container, tenant)
+    _request(container, tenant, monkeypatch, T0)
+    # La primera toma es la del barrido; la segunda, la del cierre de la baja.
+    object.__setattr__(container, "locks", _FailingLocks(container.locks, "acquire", from_call=2))
+
+    with pytest.raises(_StoreError):
+        _purge(container, tenant, monkeypatch, T0 + TWO_HOURS)
+
+    assert not _shredded(container, tenant)
+    assert _record(container, tenant)["status"] == "pending"

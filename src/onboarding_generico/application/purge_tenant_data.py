@@ -226,7 +226,7 @@ class PurgeTenantData:
                 if command.session_id is None and not command.dry_run:
                     result, closing = self._prepare_closing(tenant_id, command, result)
             finally:
-                self._c.locks.release(tenant_id, PURGE_LOCK_RESOURCE, token)
+                self._release(tenant_id, token)
 
             if closing is not None:
                 result = self._finish_closing(tenant_id, closing, result)
@@ -240,6 +240,19 @@ class PurgeTenantData:
         except LockAcquisitionError:
             _logger.warning("ya hay una purga en curso para el tenant")
             raise
+
+    def _release(self, tenant_id: TenantId, token: str) -> None:
+        """Suelta el cerrojo. Un fallo aquí no cambia el resultado: el cerrojo vence solo."""
+        try:
+            released = self._c.locks.release(tenant_id, PURGE_LOCK_RESOURCE, token)
+        except Exception as exc:
+            _logger.warning(
+                "no se pudo soltar el cerrojo de la purga: vence solo",
+                code=str(getattr(exc, "code", type(exc).__name__)),
+            )
+            return
+        if not released:
+            _logger.warning("el cerrojo de la purga ya no era propio al soltarlo")
 
     def _run(self, tenant_id: TenantId, command: PurgeCommand) -> PurgeResult:
         now = utc_now()
@@ -825,7 +838,7 @@ class PurgeTenantData:
             self._complete_offboarding(tenant_id, suspension_id)
             return shredded
         finally:
-            self._c.locks.release(tenant_id, PURGE_LOCK_RESOURCE, token)
+            self._release(tenant_id, token)
 
     def _still_closable(self, tenant_id: TenantId, suspension_id: str) -> bool:
         """Relectura tras guardar `closing`: misma suspensión y ninguna sesión sin purgar."""

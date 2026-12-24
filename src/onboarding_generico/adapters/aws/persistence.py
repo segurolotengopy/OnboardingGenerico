@@ -744,9 +744,10 @@ class DynamoDbCapabilityRegistry(CapabilityRegistryRepository):
 class DynamoDbMutexLock(MutexLock):
     """Mutex en `og-{env}-locks` (PA-18).
 
-    `PutItem` condicional sobre `LOCK#<tenant>#<recurso>` con TTL y token de
-    vallado monótono. El token es indispensable: sin él, un proceso que perdió
-    el lock por expiración seguiría escribiendo.
+    `PutItem` condicional sobre `LOCK#<tenant>#<recurso>` con TTL. El testigo es
+    opaco, distinto en cada adquisición, y solo sirve para que libere el cerrojo
+    quien lo recibió. `release` devuelve `False` solo si el testigo ya no era el
+    vigente; cualquier otro error del almacén se propaga.
     """
 
     __slots__ = ("_settings",)
@@ -761,11 +762,12 @@ class DynamoDbMutexLock(MutexLock):
 
     def acquire(self, tenant_id: TenantId, resource_name: str, *, ttl_seconds: int = 60) -> str:
         import time
+        from uuid import uuid4
 
         from ...errors import LockAcquisitionError
 
         now = int(time.time())
-        fence = f"{now}-{tenant_id.value}"
+        fence = uuid4().hex
         try:
             self._table().put_item(
                 Item={
@@ -773,10 +775,13 @@ class DynamoDbMutexLock(MutexLock):
                     "fence_token": fence,
                     "expires_at": now + ttl_seconds,
                 },
-                ConditionExpression="attribute_not_exists(PK) OR expires_at < :now",
+                ConditionExpression="attribute_not_exists(PK) OR expires_at <= :now",
                 ExpressionAttributeValues={":now": now},
             )
         except Exception as exc:
+            # Solo la condición fallida significa ocupado; cualquier otro fallo se propaga.
+            if _error_code(exc) != "ConditionalCheckFailedException":
+                raise
             raise LockAcquisitionError(
                 "el recurso está bloqueado por otro titular",
                 tenant_id=tenant_id.value,
@@ -791,7 +796,9 @@ class DynamoDbMutexLock(MutexLock):
                 ConditionExpression="fence_token = :t",
                 ExpressionAttributeValues={":t": token},
             )
-        except Exception:
+        except Exception as exc:
+            if _error_code(exc) != "ConditionalCheckFailedException":
+                raise
             return False
         return True
 

@@ -201,11 +201,12 @@ class CapabilityRegistryRepository(abc.ABC):
 
 
 class MutexLock(abc.ABC):
-    """Mutex distribuido con TTL y token de vallado (*fencing token*).
+    """Mutex distribuido con TTL y testigo de titularidad (*fencing token*).
 
-    El token de vallado es imprescindible: sin él, un proceso que perdió el
-    lock por expiración puede seguir escribiendo. El escritor debe incluir el
-    token y el almacén rechazar tokens inferiores al último visto.
+    El testigo es opaco, distinto en cada adquisición, y solo sirve para que
+    libere el lock quien lo recibió: no tiene orden y no permite rechazar las
+    escrituras de un titular cuyo lock venció. `release` devuelve `False` solo
+    si el testigo ya no era el vigente; cualquier otro error se propaga.
     """
 
     @abc.abstractmethod
