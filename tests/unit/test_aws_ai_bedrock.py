@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from image_headers import jpeg_bytes, png_bytes
 
 from onboarding_generico.adapters import document_model
 from onboarding_generico.adapters.aws import ai
@@ -318,13 +319,16 @@ class _FakeCv2:
 
     IMREAD_COLOR = 1
     INTER_AREA = 3
+    IMREAD_REDUCED_COLOR_2 = 17
     IMWRITE_JPEG_QUALITY = 1
     error = RuntimeError
 
     def __init__(self) -> None:
         self.sizes: list[tuple[int, int]] = []
+        self.flags: list[int] = []
 
     def imdecode(self, buffer: bytes, flags: int) -> Any:
+        self.flags.append(flags)
         return SimpleNamespace(shape=(6000, 9000, 3))
 
     def resize(self, image: Any, size: tuple[int, int], interpolation: int) -> tuple[int, int]:
@@ -334,20 +338,6 @@ class _FakeCv2:
     def imencode(self, extension: str, size: tuple[int, int], params: list[int]) -> Any:
         length = int(size[0] * size[1] * 0.5)
         return True, SimpleNamespace(tobytes=lambda: JPEG[:3] + bytes(length - 3))
-
-
-def _jpeg(width: int, height: int, size: int = 100) -> bytes:
-    """Cabecera JPEG sintética (APP0 y SOF0) rellenada hasta `size` bytes."""
-    app0 = b"\xff\xe0\x00\x04ab"
-    sof = b"\xff\xc0\x00\x0b\x08" + height.to_bytes(2, "big") + width.to_bytes(2, "big")
-    head = b"\xff\xd8" + app0 + sof + b"\x01\x01\x11\x00"
-    return head + bytes(size - len(head))
-
-
-def _png(width: int, height: int, size: int = 100) -> bytes:
-    head = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
-    head += width.to_bytes(4, "big") + height.to_bytes(4, "big")
-    return head + bytes(size - len(head))
 
 
 def _use_vision(monkeypatch: pytest.MonkeyPatch) -> _FakeCv2:
@@ -368,13 +358,13 @@ def test_an_image_at_the_limit_is_sent_as_it_is(monkeypatch: pytest.MonkeyPatch)
         raise AssertionError("no debe cargar OpenCV")
 
     monkeypatch.setattr(document_model.importlib, "import_module", _unused)
-    data = _jpeg(4000, 3000, 3_750_000)
+    data = jpeg_bytes(4000, 3000, 3_750_000)
     fake = _FakeBedrock(CLAIMS)
     _run(monkeypatch, fake, data)
     assert _sent_image(fake) == ("image/jpeg", data)
 
 
-@pytest.mark.parametrize("build", [_jpeg, _png])
+@pytest.mark.parametrize("build", [jpeg_bytes, png_bytes])
 def test_an_image_over_the_limit_is_reduced(monkeypatch: pytest.MonkeyPatch, build: Any) -> None:
     cv2 = _use_vision(monkeypatch)
     fake = _FakeBedrock(CLAIMS)
@@ -392,7 +382,7 @@ def test_without_opencv_a_large_image_is_not_sent(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(document_model.importlib, "import_module", _missing)
     fake = _FakeBedrock(CLAIMS)
     with pytest.raises(MissingDependencyError):
-        _run(monkeypatch, fake, _jpeg(4000, 3000, 3_750_001))
+        _run(monkeypatch, fake, jpeg_bytes(4000, 3000, 3_750_001))
     assert fake.calls == []
 
 
@@ -413,7 +403,7 @@ def test_without_model_the_first_extraction_fails(monkeypatch: pytest.MonkeyPatc
     assert fake.calls == []
 
 
-@pytest.mark.parametrize("build", [_jpeg, _png])
+@pytest.mark.parametrize("build", [jpeg_bytes, png_bytes])
 @pytest.mark.parametrize(("width", "height"), [(8000, 100), (100, 8000)])
 def test_a_side_at_the_limit_is_sent_as_it_is(
     monkeypatch: pytest.MonkeyPatch, build: Any, width: int, height: int
@@ -425,7 +415,7 @@ def test_a_side_at_the_limit_is_sent_as_it_is(
     assert _sent_image(fake)[1] == data and cv2.sizes == []
 
 
-@pytest.mark.parametrize("build", [_jpeg, _png])
+@pytest.mark.parametrize("build", [jpeg_bytes, png_bytes])
 @pytest.mark.parametrize(("width", "height"), [(8001, 100), (100, 8001)])
 def test_one_pixel_over_the_side_is_reduced_even_if_the_bytes_fit(
     monkeypatch: pytest.MonkeyPatch, build: Any, width: int, height: int
@@ -442,10 +432,10 @@ def test_one_pixel_over_the_side_is_reduced_even_if_the_bytes_fit(
 @pytest.mark.parametrize(
     "data",
     [
-        _jpeg(65535, 65535),
-        _png(2**31, 2**31),
-        _png(100_000, 2000),
-        _jpeg(0, 100),
+        jpeg_bytes(65535, 65535),
+        png_bytes(2**31, 2**31),
+        png_bytes(100_000, 2000),
+        jpeg_bytes(0, 100),
         # Grande en bytes y sin dimensiones legibles: tampoco se decodifica.
         JPEG[:3] + bytes(3_750_001),
     ],
@@ -462,3 +452,51 @@ def test_absurd_dimensions_are_rejected_without_decoding(
     with pytest.raises(ValidationError):
         _run(monkeypatch, fake, data)
     assert fake.calls == []
+
+
+@pytest.mark.parametrize(
+    ("data", "factor"),
+    [
+        (jpeg_bytes(12000, 8000, 3_750_001), 1),  # 96 MP: entra a tamaño completo
+        (jpeg_bytes(12000, 10000, 3_750_001), 2),
+        (jpeg_bytes(12000, 10000, 3_750_001, progressive=True), 2),
+        (jpeg_bytes(12000, 10000, 3_750_001, scanned=1), 2),  # secuencial de varias pasadas
+        (png_bytes(12000, 10000, 3_750_001), 2),
+        (jpeg_bytes(10000, 8000, 3_750_001, progressive=True, sampling=(0x11,) * 3), 2),
+        (jpeg_bytes(8160, 6120, 3_750_001), 1),
+    ],
+    ids=["96mp", "120mp", "progressive", "multiscan", "png", "progressive-444", "phone"],
+)
+def test_a_large_image_is_decoded_already_reduced(
+    monkeypatch: pytest.MonkeyPatch, data: bytes, factor: int
+) -> None:
+    cv2 = _use_vision(monkeypatch)
+    _run(monkeypatch, _FakeBedrock(CLAIMS), data)
+    assert cv2.flags == [cv2.IMREAD_COLOR if factor == 1 else cv2.IMREAD_REDUCED_COLOR_2]
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        jpeg_bytes(12000, 10000, progressive=True, sampling=(0x11,) * 3),
+        jpeg_bytes(12000, 10000, 3_750_001, progressive=True, sampling=(0x11,) * 4),
+        png_bytes(9000, 100, animated=True),
+    ],
+    ids=["progressive-444", "progressive-cmyk", "animated"],
+)
+def test_an_image_that_needs_too_much_memory_is_rejected(
+    monkeypatch: pytest.MonkeyPatch, data: bytes
+) -> None:
+    cv2 = _use_vision(monkeypatch)
+    fake = _FakeBedrock(CLAIMS)
+    with pytest.raises(ValidationError):
+        _run(monkeypatch, fake, data)
+    assert cv2.flags == [] and fake.calls == []
+
+
+def test_the_header_is_read_like_libjpeg_does() -> None:
+    data = jpeg_bytes(9000, 10)
+    # Bytes ajenos y relleno entre segmentos, que libjpeg salta.
+    noisy = data[:8] + b"basura\xff\x00\xff\xff" + data[8:]
+    header = document_model.read_header(noisy)
+    assert header is not None and (header.width, header.height) == (9000, 10)

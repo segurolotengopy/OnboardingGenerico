@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from image_headers import jpeg_bytes, png_bytes
 
 from onboarding_generico.adapters import document_model
 from onboarding_generico.adapters.gcp import ai
@@ -553,13 +554,13 @@ def _use_vision(monkeypatch: pytest.MonkeyPatch, cv2: Any) -> None:
 
 
 @pytest.mark.parametrize("size", [6_000_000, 12_000_000])
-@pytest.mark.parametrize("magic", [JPEG, PNG])
+@pytest.mark.parametrize("build", [jpeg_bytes, png_bytes])
 def test_a_large_image_is_reduced_before_sending(
-    monkeypatch: pytest.MonkeyPatch, size: int, magic: bytes
+    monkeypatch: pytest.MonkeyPatch, size: int, build: Any
 ) -> None:
     cv2 = _FakeCv2(bytes_per_pixel=0.7)
     _use_vision(monkeypatch, cv2)
-    data = magic + bytes(size - len(magic))
+    data = build(8000, 6000, size)
     fake = _FakeAnthropic(_tool(CLAIMS))
     _extract(_llm(monkeypatch, fake, data), _ref(FRONT.key, data))
     source = fake.calls[0]["messages"][0]["content"][1]["source"]
@@ -571,7 +572,10 @@ def test_a_large_image_is_reduced_before_sending(
 
 @pytest.mark.parametrize(
     ("data", "bytes_per_pixel"),
-    [(JPEG + b"corrupta" + bytes(6_000_000), 0.7), (JPEG + bytes(6_000_000), 100.0)],
+    [
+        (jpeg_bytes(8000, 6000) + b"corrupta" + bytes(6_000_000), 0.7),
+        (jpeg_bytes(8000, 6000, 6_000_000), 100.0),
+    ],
     ids=["corrupt", "still-too-large"],
 )
 def test_an_image_that_cannot_be_reduced_is_not_sent(
@@ -589,7 +593,7 @@ def test_without_opencv_a_large_image_is_not_sent(monkeypatch: pytest.MonkeyPatc
         raise ImportError(name)
 
     monkeypatch.setattr(document_model.importlib, "import_module", _missing)
-    data = JPEG + bytes(6_000_000)
+    data = jpeg_bytes(8000, 6000, 6_000_000)
     fake = _FakeAnthropic(_tool(CLAIMS))
     with pytest.raises(MissingDependencyError):
         _extract(_llm(monkeypatch, fake, data), _ref(FRONT.key, data))

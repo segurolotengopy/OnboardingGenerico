@@ -329,3 +329,18 @@ def test_an_object_over_the_limit_is_not_read_whole(monkeypatch: pytest.MonkeyPa
     with pytest.raises(ValidationError):
         RekognitionFaceMatch(settings).compare(TENANT, REFERENCE, FRONT, threshold=0.82)
     assert fake.calls == []
+
+
+@pytest.mark.parametrize("error", [OSError("conexión cortada"), TimeoutError()])
+def test_a_network_error_while_reading_is_retryable(
+    monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    class _Cut:
+        def read(self, amt: int) -> bytes:
+            raise error
+
+    fake = _install(monkeypatch, _response(97.0))
+    monkeypatch.setattr(fake, "get_object", lambda **kwargs: {"Body": _Cut()})
+    with pytest.raises(ProviderUnavailableError) as caught:
+        _compare()
+    assert caught.value.retryable and fake.calls == []

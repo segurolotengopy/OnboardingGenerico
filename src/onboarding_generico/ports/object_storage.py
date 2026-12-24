@@ -51,7 +51,9 @@ class ObjectStorage(abc.ABC):
         """Descarga el objeto y verifica el sha256 declarado (invariante I6).
 
         Lanza `IntegrityError` si el contenido no coincide, y
-        `ObjectNotFoundError` si no existe.
+        `ObjectNotFoundError` si no existe. Un objeto mayor que el tope configurado
+        (`Settings.max_artifact_bytes`) se rechaza con `ValidationError`, sin traerlo entero a
+        memoria ni calcular su hash: la subida no en todos los almacenes limita el tamaño.
         """
 
     @abc.abstractmethod

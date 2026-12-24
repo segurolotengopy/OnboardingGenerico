@@ -499,7 +499,15 @@ class RekognitionFaceMatch(FaceMatchPort):
             raise ObjectNotFoundError("el objeto no existe", key=ref.key) from exc
         if body is None:
             raise IntegrityError("el objeto no tiene una versión que fijar", key=ref.key)
-        data = self._storage._read_bounded(body, ref.key)
+        try:
+            data = self._storage._read_bounded(body, ref.key)
+        except ValidationError:
+            raise
+        except Exception as exc:
+            # El objeto existe: un corte al leer su cuerpo es un fallo pasajero.
+            raise ProviderUnavailableError(
+                "S3 no respondió al leer el objeto", provider_id=self.PROVIDER_ID
+            ) from exc
         if hashlib.sha256(data).hexdigest() != ref.sha256:
             raise IntegrityError(
                 "el sha256 del objeto no coincide con el declarado (invariante I6)", key=ref.key

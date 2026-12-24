@@ -42,6 +42,7 @@ from ...ports.imaging import (
     ForgeryResult,
 )
 from ...ports.ocr import OcrPort, OcrResult, TextBlock
+from ..document_model import full_size_channels, read_header
 
 EXTRA_CV: str = "cv"
 
@@ -65,6 +66,12 @@ class OpenCvAlignment(DocumentAlignmentPort):
     mide por la resolución de la foto completa: no se sabe qué parte de ella
     ocupa el documento.
 
+    Solo lee PNG y JPEG, y mira la cabecera antes de decodificar (`document_model.read_header`):
+    una imagen demasiado grande se rechaza con `ValidationError`. Las tres medidas se toman
+    siempre a tamaño completo y no dependen de la orientación EXIF, que no se aplica. Cuando el
+    color no entra en la memoria admitida se decodifica directamente en grises, cuya luminancia
+    difiere muy poco de la convertida desde color.
+
     Necesita el almacén para leer la imagen, porque el puerto entrega una
     referencia y no los bytes.
     """
@@ -83,20 +90,30 @@ class OpenCvAlignment(DocumentAlignmentPort):
         if self._storage is None:
             raise MissingDependencyError("object_storage", "core")
         raw = self._storage.get(tenant_id, ref)
-        buffer = numpy.frombuffer(raw, dtype=numpy.uint8)
-        image = cv2.imdecode(buffer, cv2.IMREAD_COLOR)
+        header = read_header(raw)
+        image = None
+        if header is not None:
+            colour = full_size_channels(header) == 3
+            flags = cv2.IMREAD_COLOR if colour else cv2.IMREAD_GRAYSCALE
+            buffer = numpy.frombuffer(raw, dtype=numpy.uint8)
+            image = cv2.imdecode(buffer, flags | cv2.IMREAD_IGNORE_ORIENTATION)
         if image is None:
             return AlignmentResult(aligned=ref, detected=False, provider_id=self.PROVIDER_ID)
 
-        grey = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-        sharpness = float(cv2.Laplacian(grey, cv2.CV_64F).var())
+        shortest = int(min(image.shape[:2]))
+        grey = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if colour else image
+        del image  # La copia en color ya no hace falta y ocupa lo que más.
+        # `CV_16S` contiene el laplaciano exacto de 8 bits en la cuarta parte que `CV_64F`, y
+        # `meanStdDev` no crea copias intermedias: el valor es la misma varianza.
+        deviation = cv2.meanStdDev(cv2.Laplacian(grey, cv2.CV_16S))[1]
+        sharpness = float(deviation[0][0]) ** 2
         glare = float((grey > 245).sum()) / float(grey.size)
         return AlignmentResult(
             aligned=ref,
             detected=True,
             sharpness=_normalize_sharpness(sharpness),
             glare=glare,
-            resolution_px=int(min(image.shape[:2])),
+            resolution_px=shortest,
             provider_id=self.PROVIDER_ID,
         )
 
