@@ -230,6 +230,10 @@ class ExpireStaleSessions:
         Por estado lee la cabeza del listado, donde suele estar lo vencido, y, si se llena, otra
         ventana que continúa donde quedó la anterior. La primera corrida con un cursor nuevo vuelve
         a leer la cabeza. Los estados que llenan también esa ventana se agregan a `crowded`.
+
+        Un registro ilegible en la cabeza hace fallar el barrido del comercio. Uno que solo alcanza
+        la rotación la detiene en esa página hasta que se corrija o se elimine: se avisa, el estado
+        se agrega a `crowded` y se sigue con las cabezas y los demás estados.
         """
         window = max(limit, SCAN_WINDOW)
         scan = SessionScan(self._c, tenant_id, "overdue")
@@ -240,12 +244,22 @@ class ExpireStaleSessions:
             if len(head) < window:
                 continue
             scan.reads_capped = False
-            for session in scan.walk(
-                state, read_limit=window, keep=lambda s: s.is_overdue(now=now)
-            ):
-                found[session.session_id.value] = session
-            if scan.reads_capped:
+            try:
+                for session in scan.walk(
+                    state, read_limit=window, keep=lambda s: s.is_overdue(now=now)
+                ):
+                    found[session.session_id.value] = session
+            except ValidationError as exc:
+                # Sin identificador ni contenido: solo el comercio y el código.
+                _logger.warning(
+                    "registro ilegible en la rotación de altas por vencer",
+                    tenant=tenant_id.value,
+                    code=exc.code,
+                )
                 crowded.append(state)
+            else:
+                if scan.reads_capped:
+                    crowded.append(state)
         return sorted(
             ((s.expires_at or now, s) for s in found.values()), key=lambda entry: entry[0]
         )

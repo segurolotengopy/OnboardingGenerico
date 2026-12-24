@@ -39,6 +39,7 @@ from onboarding_generico.errors import (
     AuthorizationError,
     ConcurrencyError,
     DomainError,
+    TenantIsolationError,
     ValidationError,
 )
 from onboarding_generico.observability import configure_logging
@@ -694,3 +695,104 @@ def test_a_stalled_session_changed_meanwhile_is_not_retried_in_the_second_round(
     assert attempts == failed
     assert result.skipped_changed == (failed[0],)
     assert result.sessions_expired == tuple(failed[1:])
+
+
+class _Unreadable:
+    """Repositorio que no puede decodificar una página que incluya la sesión `bad`."""
+
+    def __init__(self, real: Any, bad: str, error: Exception) -> None:
+        self.real, self.bad, self.error = real, bad, error
+
+    def list_by_state(self, tenant_id: Any, state: SessionState, **kwargs: Any) -> Any:
+        page = self.real.list_by_state(tenant_id, state, **kwargs)
+        if any(s.session_id.value == self.bad for s in page):
+            raise self.error
+        return page
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.real, name)
+
+
+def _collecting(container: Container, tenant: TenantId, count: int) -> list[str]:
+    ids = _live(container, count)
+    for session_id in ids:
+        _age(container, tenant, session_id, state=SessionState.COLLECTING, overdue=-timedelta(1))
+    return ids
+
+
+def test_an_unreadable_record_behind_the_head_does_not_stop_the_sweep(
+    container: Container,
+    tenant: TenantId,
+    monkeypatch: pytest.MonkeyPatch,
+    log: io.StringIO,
+) -> None:
+    monkeypatch.setattr(expire_stale_sessions, "SCAN_WINDOW", 2)
+    *_, bad = _collecting(container, tenant, 3)
+    real = container.sessions
+    object.__setattr__(
+        container, "sessions", _Unreadable(real, bad, ValidationError("contenido-ilegible"))
+    )
+    try:
+        for _ in range(3):
+            (overdue,) = _overdue(container, tenant, 1)
+            result = _sweep(container, max_sessions=2)
+            assert result.sessions_expired == (overdue,) and result.scan_limit_reached
+    finally:
+        object.__setattr__(container, "sessions", real)
+
+    warnings = _records(log, "registro ilegible en la rotación de altas por vencer")
+    assert len(warnings) == 2 and warnings[0]["level"] == "WARNING"
+    assert warnings[0]["fields"] == {"tenant": "acme", "code": "OG_VALIDATION"}
+    assert bad not in log.getvalue() and "contenido-ilegible" not in log.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("position", "error"),
+    [(0, ValidationError("ilegible")), (2, TenantIsolationError("de otro comercio"))],
+)
+def test_the_head_and_isolation_errors_still_fail_the_sweep(
+    container: Container,
+    tenant: TenantId,
+    monkeypatch: pytest.MonkeyPatch,
+    position: int,
+    error: Exception,
+) -> None:
+    monkeypatch.setattr(expire_stale_sessions, "SCAN_WINDOW", 2)
+    bad = _collecting(container, tenant, 3)[position]
+    real = container.sessions
+    object.__setattr__(container, "sessions", _Unreadable(real, bad, error))
+    try:
+        with pytest.raises(type(error)):
+            for _ in range(3):
+                _sweep(container, max_sessions=2)
+    finally:
+        object.__setattr__(container, "sessions", real)
+
+
+def test_a_cap_below_the_number_of_states_still_expires_stalled_sessions(
+    container: Container, tenant: TenantId
+) -> None:
+    states = sorted(expire_stale_sessions.STALLED_STATES)
+    ids = [_stall_many(container, tenant, 2, state) for state in states]
+
+    result = _sweep(container, max_sessions=2)
+
+    assert result.sessions_expired == (ids[0][0], ids[1][0])
+
+
+def test_a_state_that_used_up_its_reads_does_not_enter_the_second_round(
+    container: Container,
+    tenant: TenantId,
+    monkeypatch: pytest.MonkeyPatch,
+    log: io.StringIO,
+) -> None:
+    monkeypatch.setattr(expire_stale_sessions, "STALLED_SCAN_LIMIT", 8)
+    for days in (60, 59):
+        _stall(container, tenant, timedelta(days=days), moved=True, state=SessionState.FAILED)
+    _stall(container, tenant, timedelta(days=40), state=SessionState.FAILED)
+
+    result = _sweep(container)
+
+    assert result.sessions_expired == () and result.scan_limit_reached
+    (warning,) = _records(log, "tope de lectura de trámites trabados alcanzado")
+    assert warning["fields"]["full_states"] == 1
