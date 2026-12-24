@@ -579,8 +579,7 @@ def test_gcp_only_the_operator_can_write_the_platform_database() -> None:
     members = _block(variables, 'variable "provisioning_operator_members"')
     assert _attribute(members, "default") == "[]"
     # Solo personas o grupos: ni la cuenta de la API ni la de la purga caben en la lista.
-    assert '"^(user|group):[^@:]+@[^@:]+$"' in members
-    assert '!endswith(member, ".gserviceaccount.com")' in members
+    assert '!endswith(lower(member), ".gserviceaccount.com")' in members
     for env in _ENVS:
         body = _env_module(env, "gcp_data")
         assert _attribute(body, "provisioning_operator_members") == (
@@ -589,6 +588,48 @@ def test_gcp_only_the_operator_can_write_the_platform_database() -> None:
         declared = _read(_TERRAFORM / "envs" / env / "variables.tf")
         variable = _block(declared, 'variable "gcp_provisioning_operator_members"')
         assert _attribute(variable, "default") == "[]", env
+
+
+@pytest.mark.parametrize(
+    ("member", "accepted"),
+    [
+        ("user:operadora@example.com", True),
+        ("group:alta-onboarding@example.com", True),
+        ("user:Operadora.O'Neil+alta@Sub.Example.COM", True),
+        ("serviceAccount:x@p.iam.gserviceaccount.com", False),
+        ("user:og-dev-runtime@p.iam.gserviceaccount.com", False),
+        ("user:og-dev-purge@p.iam.GServiceAccount.com", False),
+        ("user:og-dev-runtime@p.iam.gserviceaccount.com.", False),
+        ("user:a@example.com.", False),
+        ("user:a@example.com ", False),
+        (" user:a@example.com", False),
+        ("user:a@example.com\n", False),
+        ("user:a b@example.com", False),
+        ("user:a@example", False),
+        ("user:a@@example.com", False),
+        ("user:.a@example.com", False),
+        ("user:@example.com", False),
+        ("domain:example.com", False),
+        ("User:a@example.com", False),
+        ("allUsers", False),
+    ],
+)
+def test_gcp_the_operator_list_only_admits_people_and_groups(member: str, accepted: bool) -> None:
+    """Aplica en Python las dos comprobaciones de la validación de Terraform."""
+    variable = _block(_gcp("data", "variables.tf"), 'variable "provisioning_operator_members"')
+    condition = _block(variable, "validation")
+    found = re.search(r'regex\("(.+)", lower\(member\)\)', condition)
+    assert found
+    # En HCL la barra va doblada; `$` en RE2 es el final del texto (`\Z` en Python).
+    pattern = found[1].replace("\\\\", "\\").removesuffix("$") + r"\Z"
+    assert '!endswith(lower(member), ".gserviceaccount.com")' in condition
+    valid = bool(re.search(pattern, member.lower())) and not member.lower().endswith(
+        ".gserviceaccount.com"
+    )
+    # El prefijo va en minúsculas tal cual: IAM lo distingue.
+    assert 'can(regex("^(user|group):", member))' in condition
+    valid = valid and bool(re.match(r"(user|group):", member))
+    assert valid is accepted
 
 
 def test_gcp_the_platform_database_is_as_protected_as_the_shared_one() -> None:
