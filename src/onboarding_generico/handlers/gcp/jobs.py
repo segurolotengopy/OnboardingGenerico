@@ -67,7 +67,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             # Ausente no es vacío: un `--session-id ""` se rechaza, no amplía la purga.
             if args.session_id is not None:
                 payload["session_id"] = args.session_id
-            if purge_job(payload)["failed"]:
+            outcome = purge_job(payload)
+            if outcome["failed"] or outcome.get("offboarding_error"):
                 _logger.error("trabajo sin completar", job=args.job, code="OG_PURGE_INCOMPLETE")
                 return 1
     except Exception as exc:

@@ -60,7 +60,7 @@ Se adopta la opción B.
 - **Un `closing` huérfano** se retoma si el comercio sigue suspendido con el mismo `suspension_id`. Si el comercio está activo y la clave existe, pasadas 7 horas la constancia vuelve a `pending` (que queda anulada). El margen supera la duración máxima del trabajo de purga.
 - Una constancia `completed` no se reemplaza nunca.
 - **Con la clave ya destruida**, una constancia `pending` o `closing` nunca se reemplaza ni vuelve a `pending`: se repite la destrucción (completa la que haya quedado a medias) y pasa a `completed`, sea cual sea el `suspension_id` y aunque el comercio figure activo. La API queda cerrada.
-- Un error de dominio o de configuración al completar la baja no tumba el barrido: la baja queda sin cerrar y el resultado lo informa en `offboarding_error`.
+- Un error de dominio o de configuración al completar la baja no tumba el barrido: la baja queda sin cerrar y el resultado lo informa en `offboarding_error`. Los trabajos de ambas nubes lo tratan como purga incompleta: lo ya purgado se conserva, pero la función de AWS falla y el trabajo de Google termina con código distinto de 0.
 
 ## Consecuencias
 
@@ -80,7 +80,7 @@ Se adopta la opción B.
 ### Qué no garantiza
 
 - Que una petición que pasó la comprobación antes de la suspensión no escriba después: las 2 horas agotan las que están en vuelo, y la relectura descarta el cierre si aparece una sesión.
-- **Carrera tras vencer el cerrojo.** El puerto de idempotencia no tiene escritura condicionada. Si una pasada se detiene más que la duración del cerrojo (300 s) entre leer `pending` y guardar `closing`, puede devolver a `pending` la constancia mientras otra pasada, que ya releyó, está por destruir la clave. Si además el comercio se reactivó en ese intervalo, la API lo atiende hasta que termine la destrucción y se guarde `completed`.
+- **Carrera tras vencer el cerrojo.** El puerto de idempotencia no tiene escritura condicionada. Si una pasada se detiene más que la duración del cerrojo (300 s) entre leer `pending` y devolver la constancia a `pending`, puede devolverla mientras otra pasada, que ya releyó, está por destruir la clave. Si además el comercio se reactivó en ese intervalo, la API lo atiende hasta que termine la destrucción y se guarde `completed`.
 - Que la destrucción en KMS haya terminado cuando se guarda `completed`: rige el plazo que fije Terraform en cada entorno.
 
 ## Criterios de revisión

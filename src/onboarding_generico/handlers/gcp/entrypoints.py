@@ -465,7 +465,7 @@ def retention_sweep_job() -> dict[str, Any]:
                 code = str(getattr(exc, "code", type(exc).__name__))
             else:
                 results.append(outcome)
-                if not outcome["failed"]:
+                if not outcome["failed"] and not outcome.get("offboarding_error"):
                     continue
                 code = "OG_PURGE_INCOMPLETE"
             _logger.error("barrido de purga sin completar", code=code, tenant=tenant)

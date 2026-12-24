@@ -287,17 +287,19 @@ def gdpr_purge(event: Mapping[str, Any], context: Any) -> dict[str, Any]:
         # Un identificador vacío no debe convertirse en un barrido de todo el inquilino.
         if "session_id" in event and (not isinstance(session_id, str) or not session_id):
             raise ValidationError("session_id debe ser un texto no vacío", field="session_id")
-        return _ok(
-            _purge(
-                PurgeCommand(
-                    tenant_id=str(event["tenant_id"]),
-                    principal=str(event.get("principal", "svc-gdpr")),
-                    session_id=session_id,
-                    shred_tenant_key=_flag(event, "shred_tenant_key"),
-                    dry_run=_flag(event, "dry_run"),
-                )
+        outcome = _purge(
+            PurgeCommand(
+                tenant_id=str(event["tenant_id"]),
+                principal=str(event.get("principal", "svc-gdpr")),
+                session_id=session_id,
+                shred_tenant_key=_flag(event, "shred_tenant_key"),
+                dry_run=_flag(event, "dry_run"),
             )
         )
+        # Lo purgado ya quedó hecho; la baja sin completar debe contar como error.
+        if outcome.get("offboarding_error"):
+            raise PurgeIncompleteError("la baja del comercio quedó sin completar")
+        return _ok(outcome)
 
 
 class PurgeIncompleteError(OnboardingError):
@@ -382,7 +384,7 @@ def _purge_sweep(*, dry_run: bool = False) -> dict[str, Any]:
             code = str(getattr(exc, "code", type(exc).__name__))
         else:
             results.append(outcome)
-            if not outcome["failed"]:
+            if not outcome["failed"] and not outcome.get("offboarding_error"):
                 continue
             sessions_failed += len(outcome["failed"])
             code = "OG_PURGE_INCOMPLETE"

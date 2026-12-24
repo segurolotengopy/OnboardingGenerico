@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -23,7 +23,12 @@ from onboarding_generico.container import Container
 from onboarding_generico.domain.enums import DocumentType, SessionState
 from onboarding_generico.domain.session import FlowSpecRef, OnboardingSession
 from onboarding_generico.domain.value_objects import SessionId, SubjectRef, TenantId, utc_now
-from onboarding_generico.errors import DomainError, TenantSuspendedError, ValidationError
+from onboarding_generico.errors import (
+    ConcurrencyError,
+    DomainError,
+    TenantSuspendedError,
+    ValidationError,
+)
 from onboarding_generico.handlers.aws import lambda_handlers as aws
 from onboarding_generico.handlers.gcp import entrypoints as gcp
 from onboarding_generico.handlers.gcp import jobs
@@ -542,3 +547,113 @@ def test_a_failure_in_the_sweep_stops_the_closing_before_purging_more(
 
     assert result.failed == (broken.value,)
     _assert_untouched(container, tenant, session_id)
+
+
+#: Formas de invocar la purga: `(nube, barrido)`.
+_JOBS = [("aws", False), ("aws", True), ("gcp", False), ("gcp", True)]
+
+
+def _job_fails(
+    cloud: str, sweep: bool, tenant: TenantId, monkeypatch: pytest.MonkeyPatch, *, shred: bool
+) -> None:
+    """Invoca el trabajo real y exige que termine en error."""
+    monkeypatch.setenv("OG_TENANT_IDS", tenant.value)
+    if cloud == "aws":
+        event: dict[str, Any] = (
+            {"mode": "RETENTION_SWEEP"}
+            if sweep
+            else {"tenant_id": tenant.value, "shred_tenant_key": shred}
+        )
+        # Lambda cuenta como error la excepción que sale del manejador.
+        with pytest.raises(aws.PurgeIncompleteError):
+            aws.gdpr_purge(event, None)
+        return
+    argv = ["retention-sweep"] if sweep else ["purge", "--tenant-id", tenant.value]
+    if shred and not sweep:
+        argv.append("--shred-tenant-key")
+    assert jobs.main(argv) == 1
+
+
+@pytest.fixture()
+def _handlers(container: Container) -> Iterator[None]:
+    aws.reset_container(container)
+    gcp.reset_container(container)
+    yield
+    aws.reset_container(None)
+    gcp.reset_container(None)
+
+
+@pytest.mark.usefixtures("_handlers")
+@pytest.mark.parametrize(("cloud", "sweep"), _JOBS)
+def test_a_failed_destruction_fails_the_job_and_is_resumed(
+    container: Container,
+    tenant: TenantId,
+    monkeypatch: pytest.MonkeyPatch,
+    cloud: str,
+    sweep: bool,
+) -> None:
+    suspend(container, tenant)
+    _request(container, tenant, monkeypatch, T0)
+    monkeypatch.setattr(purge_tenant_data, "utc_now", lambda: T0 + TWO_HOURS)
+    real = container.keys
+
+    def pending_versions() -> None:
+        raise ConcurrencyError("quedan versiones sin destruir")
+
+    hook = _Hook(real, "shred_tenant_key", pending_versions)
+    object.__setattr__(container, "keys", hook)
+
+    _job_fails(cloud, sweep, tenant, monkeypatch, shred=True)
+
+    object.__setattr__(container, "keys", real)
+    assert hook.fired and not _shredded(container, tenant)
+    assert _record(container, tenant)["status"] == "closing"
+    reactivate(container, tenant)
+    with pytest.raises(TenantSuspendedError):
+        assert_tenant_operational(container, tenant)
+    suspend(container, tenant)
+
+    _purge(container, tenant, monkeypatch, T0 + TWO_HOURS + TICK)
+
+    assert _shredded(container, tenant)
+    assert _record(container, tenant)["status"] == "completed"
+
+
+@pytest.mark.usefixtures("_handlers")
+@pytest.mark.parametrize(("cloud", "sweep"), _JOBS)
+def test_an_invalid_configuration_keeps_the_purge_and_fails_the_job(
+    container: Container,
+    tenant: TenantId,
+    monkeypatch: pytest.MonkeyPatch,
+    cloud: str,
+    sweep: bool,
+) -> None:
+    suspend(container, tenant)
+    _request(container, tenant, monkeypatch, T0)
+    session_id = _add(container, tenant)
+    expired = container.sessions.get(tenant, session_id).transition_to(SessionState.EXPIRED)
+    container.sessions.save(expired, expected_version=1)
+    container.config.register_tenant(  # type: ignore[attr-defined]
+        tenant, {"active": False, "suspension_id": "r1", "jurisdiction": "no válida"}
+    )
+    monkeypatch.setattr(purge_tenant_data, "utc_now", lambda: T0 + timedelta(days=30))
+
+    _job_fails(cloud, sweep, tenant, monkeypatch, shred=False)
+
+    assert container.sessions.get(tenant, session_id).state is SessionState.PURGED
+    assert not _shredded(container, tenant)
+    assert _record(container, tenant)["status"] == "pending"
+
+
+def test_a_purge_of_one_session_never_closes_a_due_offboarding(
+    container: Container, tenant: TenantId, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    suspend(container, tenant)
+    _request(container, tenant, monkeypatch, T0)
+    session_id = _add(container, tenant)
+
+    result = _purge(container, tenant, monkeypatch, T0 + TWO_HOURS, session_id=session_id.value)
+
+    assert result.sessions_purged == (session_id.value,) and not result.key_shredded
+    assert not _shredded(container, tenant)
+    assert _record(container, tenant)["status"] == "pending"
