@@ -34,6 +34,7 @@ from ..domain.value_objects import TenantId, utc_now
 from ..errors import ConcurrencyError, ConfigurationError, OnboardingError, ValidationError
 from ..observability import correlation_scope, get_logger
 from .pending_audit import PendingAudit
+from .session_scan import SessionScan
 
 if TYPE_CHECKING:  # pragma: no cover
     from ..container import Container
@@ -53,8 +54,8 @@ SCAN_WINDOW: Final[int] = 500
 
 #: Tope de trabadas que se leen por comercio, sumando sus estados. Cada una cuesta lecturas y los
 #: comercios se barren uno tras otro: sin tope, uno con muchas sesiones antiguas agota el tiempo del
-#: trabajo y deja sin vencer las suyas y las de los demás. Es amplio para que las antiguas con
-#: movimiento reciente no oculten fácilmente a una trabada.
+#: trabajo y deja sin vencer las suyas y las de los demás. La corrida siguiente continúa donde
+#: quedó esta: las antiguas con movimiento reciente no ocultan a una trabada para siempre.
 STALLED_SCAN_LIMIT: Final[int] = 5000
 
 
@@ -76,7 +77,7 @@ class ExpireStaleSessionsResult:
     sessions_expired: tuple[str, ...]
     #: Sesiones que otra petición cambió durante el barrido; la siguiente corrida las revisa.
     skipped_changed: tuple[str, ...] = ()
-    #: Algún estado llenó su cupo de lectura: pueden quedar trabadas sin revisar.
+    #: Algún estado llenó su cupo de lectura: la corrida siguiente continúa donde quedó.
     scan_limit_reached: bool = False
     #: La corrida venció tantas como su tope (contando las cambiadas): pueden quedar más.
     max_sessions_reached: bool = False
@@ -215,9 +216,10 @@ class ExpireStaleSessions:
         """Vencidas y trabadas con su motivo, hasta `limit` entre los dos grupos.
 
         Primero las vencidas por fecha, de la que venció antes a la que venció después, sin usar
-        el cupo reservado. Con el cupo restante, las trabadas, por estado y fecha de creación; se
-        entregan a medida que se encuentran, así un corte por tiempo conserva lo avanzado. Lo que
-        las trabadas no usen vuelve a las vencidas.
+        el cupo reservado. Con el cupo restante, las trabadas, por estado y fecha de creación, desde
+        donde quedó la corrida anterior (`SessionScan`); se entregan a medida que se encuentran,
+        así un corte por tiempo conserva lo avanzado. Lo que las trabadas no usen vuelve a las
+        vencidas.
 
         Las lecturas de trabadas no pasan de `STALLED_SCAN_LIMIT`: cada estado recibe una parte
         igual de lo que queda, y lo que no usa pasa a los siguientes. Los estados que llenan su
@@ -238,24 +240,28 @@ class ExpireStaleSessions:
         remaining = limit - len(first)
         budget = STALLED_SCAN_LIMIT
         states = sorted(STALLED_STATES)
+        scan = SessionScan(self._c, tenant_id, "stalled")
+
+        def stalled(session: OnboardingSession) -> bool:
+            return session.is_stalled(self._last_movement(tenant_id, session), now=now)
+
         for position, state in enumerate(states):
             if remaining <= 0:
                 break
-            share = budget // (len(states) - position)
-            # Quien se creó hace menos del plazo no puede llevar tanto sin movimiento.
-            found = self._c.sessions.list_by_state(
-                tenant_id, state, limit=share, older_than=now - STALLED_AFTER
-            )
-            budget -= len(found)
-            if len(found) >= share:
-                full.append(state)
-            for session in found:
-                if not session.is_stalled(self._last_movement(tenant_id, session), now=now):
-                    continue
+            scan.reads_capped = False  # la marca se acumula: aquí interesa la de este estado
+            for session in scan.walk(
+                state,
+                read_limit=budget // (len(states) - position),
+                take_limit=remaining,
+                # Quien se creó hace menos del plazo no puede llevar tanto sin movimiento.
+                older_than=now - STALLED_AFTER,
+                keep=stalled,
+            ):
                 yield session, "stalled"
                 remaining -= 1
-                if remaining <= 0:
-                    break
+            budget -= scan.read
+            if scan.reads_capped:
+                full.append(state)
 
         for _, session in due[len(first) : len(first) + remaining]:
             yield session, "ttl_expired"

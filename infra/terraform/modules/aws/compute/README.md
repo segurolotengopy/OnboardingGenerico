@@ -24,7 +24,7 @@
   | `pre-token-generation` | `GetItem` en `core`, limitado a `PLATFORM#CONFIG` |
   | `authorizer` | `GetItem` en `core` |
   | `api` | `core`, registro de capacidades (lectura), claves por inquilino sin borrado, KMS, depositos de documentos y biometria bajo `tenants/*`, especificaciones (lectura), eventos, Textract, Bedrock (solo `bedrock_model_id`, ver `docs/16` §4.5) y Rekognition |
-  | `expire-sessions` | `GetItem`, `Query` y `PutItem` en `core` |
+  | `expire-sessions` | `GetItem`, `Query`, `PutItem` y `UpdateItem` (cursor del recorrido de trabadas) en `core` |
   | `gdpr-purge` | cerrojo y cola de fallos; el borrado lo adjunta `aws/gdpr` |
 
   Todas tienen negada la escritura sobre las particiones `PLATFORM#*` y `SPEC#*`.

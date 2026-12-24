@@ -349,7 +349,8 @@ data "aws_iam_policy_document" "gdpr_purge" {
 }
 
 # `expire_sessions`: comprueba la concesion, lee las sesiones por estado y su auditoria, y
-# escribe la sesion vencida y su evento en una transaccion. No toca objetos ni claves.
+# escribe la sesion vencida y su evento en una transaccion. Ademas guarda el cursor del recorrido
+# de tramites trabados. No toca objetos ni claves.
 data "aws_iam_policy_document" "expire_sessions" {
   source_policy_documents = [data.aws_iam_policy_document.base.json]
 
@@ -360,6 +361,8 @@ data "aws_iam_policy_document" "expire_sessions" {
       "dynamodb:GetItem",
       "dynamodb:Query",
       "dynamodb:PutItem",
+      # Guardar el cursor del recorrido de tramites trabados.
+      "dynamodb:UpdateItem",
     ]
     resources = [
       var.core_table_arn,

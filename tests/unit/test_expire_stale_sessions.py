@@ -351,3 +351,18 @@ def test_a_cap_of_one_still_works(container: Container, tenant: TenantId) -> Non
 
     assert _sweep(container, max_sessions=1).sessions_expired == (overdue,)
     assert _sweep(container, max_sessions=1).sessions_expired == (stalled,)
+
+
+def test_a_stalled_session_behind_the_scan_limit_expires_in_the_next_run(
+    container: Container, tenant: TenantId, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(expire_stale_sessions, "STALLED_SCAN_LIMIT", 4)
+    for days in (60, 59, 58, 57, 56):
+        _stall(container, tenant, timedelta(days=days), moved=True)
+    stalled = _stall(container, tenant, timedelta(days=40))
+
+    first = _sweep(container)
+    second = _sweep(container)
+
+    assert first.sessions_expired == () and first.scan_limit_reached
+    assert second.sessions_expired == (stalled,)
