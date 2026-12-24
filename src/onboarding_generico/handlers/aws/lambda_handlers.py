@@ -272,7 +272,8 @@ def gdpr_purge(event: Mapping[str, Any], context: Any) -> dict[str, Any]:
       para que Lambda reintente lo que no se purgó y, agotados los intentos, lo
       derive a la cola de fallos.
     - ``{"mode": "RETENTION_SWEEP"}``: barrido programado de los inquilinos de
-      `OG_TENANT_IDS`. Si algo queda sin purgar, lanza al terminar.
+      `OG_TENANT_IDS`. Si algo queda sin purgar, lanza al terminar. Con ``dry_run`` devuelve
+      el informe y solo lanza si ningún inquilino produjo uno.
     - ``{"tenant_id": ...}``: invocación directa sobre un inquilino.
     """
     with correlation_scope(correlation_id=_correlation_id(event)):
@@ -401,7 +402,13 @@ def _purge_records(records: Any) -> dict[str, Any]:
 
 
 def _purge_sweep(*, dry_run: bool = False) -> dict[str, Any]:
-    """Barrido de retención sobre los inquilinos configurados."""
+    """Barrido de retención sobre los inquilinos configurados.
+
+    Si algo queda sin purgar, lanza después de recorrerlos a todos. En un simulacro, lo que
+    no se pudo procesar va en `failed` junto a los informes; lanza solo si ninguno produjo
+    informe, para que un simulacro vacío no pase por exitoso.
+    """
+    log = _logger.warning if dry_run else _logger.error
     tenants = load_settings().tenant_ids
     if not tenants:
         # Un barrido que no recorre a nadie no debe pasar por exitoso.
@@ -420,9 +427,9 @@ def _purge_sweep(*, dry_run: bool = False) -> dict[str, Any]:
                 continue
             sessions_failed += len(outcome["failed"])
             code = "OG_PURGE_INCOMPLETE"
-        _logger.error("barrido de purga sin completar", code=code, tenant=tenant)
+        log("barrido de purga sin completar", code=code, tenant=tenant)
         failed.append({"tenant_id": tenant, "code": code})
-    if failed:
+    if failed and (not dry_run or not results):
         # Se lanza después de recorrer a todos, para que actúen reintento y alarma.
         raise PurgeIncompleteError(
             f"barrido de purga incompleto: {len(failed)} de {len(tenants)} inquilinos, "

@@ -32,6 +32,7 @@
 {
   "ts": "2026-08-21T14:02:11.482Z",
   "level": "INFO",
+  "severity": "INFO",
   "service": "og-prd-step-worker",
   "capability": "extraction.semantic.v1",
   "tenant_id": "acme",

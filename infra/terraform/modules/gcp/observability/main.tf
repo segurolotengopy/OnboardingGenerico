@@ -271,7 +271,7 @@ resource "google_monitoring_alert_policy" "decryption_failures" {
     display_name = "Fallos de descifrado por encima del umbral"
 
     condition_threshold {
-      filter          = "metric.type=\"logging.googleapis.com/user/${google_logging_metric.decryption_failures.name}\""
+      filter          = "metric.type=\"logging.googleapis.com/user/${google_logging_metric.decryption_failures.name}\" AND resource.type=\"cloud_run_revision\""
       comparison      = "COMPARISON_GT"
       threshold_value = var.decryption_failure_threshold
       duration        = "300s"

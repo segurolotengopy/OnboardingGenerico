@@ -336,6 +336,30 @@ def test_exception_logging_includes_type_without_traceback_pii() -> None:
     assert record["fields"]["step_id"] == "ocr"
 
 
+@pytest.mark.parametrize(
+    ("method", "severity"),
+    [
+        ("debug", "DEBUG"),
+        ("info", "INFO"),
+        ("warning", "WARNING"),
+        ("error", "ERROR"),
+        ("exception", "ERROR"),
+    ],
+)
+def test_every_record_carries_the_severity_that_cloud_logging_reads(
+    method: str, severity: str
+) -> None:
+    stream = io.StringIO()
+    configure_logging(level="DEBUG", stream=stream)
+
+    getattr(get_logger("prueba"), method)("mensaje", severity="DEBUG-del-llamador")
+
+    record = json.loads(stream.getvalue().splitlines()[0])
+    assert record["severity"] == severity
+    assert record["level"] == severity
+    assert record["fields"]["severity"] == "DEBUG-del-llamador"
+
+
 def test_new_correlation_id_is_unique() -> None:
     assert new_correlation_id() != new_correlation_id()
 

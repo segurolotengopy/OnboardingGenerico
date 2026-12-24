@@ -31,7 +31,7 @@ TENANT = TenantId("acme")
 SETTINGS = Settings(bedrock_model_id="modelo-de-prueba")
 KEY = "tenants/acme/sessions/s/DOC_FRONT"
 REF = ObjectRef(uri=f"s3://b/{KEY}", bucket="b", key=KEY, sha256="0" * 64)
-JPEG = b"\xff\xd8\xff" + b"imagen sintetica"
+JPEG = jpeg_bytes(1200, 800)
 
 # Datos inventados para la prueba: no corresponden a ninguna persona.
 OCR_TEXT = """NOMBRES: MARÍA   JOSÉ
@@ -502,3 +502,30 @@ def test_the_header_is_read_like_libjpeg_does() -> None:
     noisy = data[:8] + b"basura\xff\x00\xff\xff" + data[8:]
     header = document_model.read_header(noisy)
     assert header is not None and (header.width, header.height) == (9000, 10)
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        jpeg_bytes(1200, 800, frame_marker=0xC3),
+        jpeg_bytes(1200, 800).partition(b"\xff\xda")[0],
+    ],
+    ids=["sof3", "cut-before-the-first-scan"],
+)
+def test_a_jpeg_without_a_readable_header_never_reaches_the_model(
+    monkeypatch: pytest.MonkeyPatch, data: bytes
+) -> None:
+    fake = _FakeBedrock(CLAIMS)
+    with pytest.raises(ValidationError):
+        _run(monkeypatch, fake, data)
+    assert fake.calls == []
+
+
+@pytest.mark.parametrize("progressive", [False, True])
+def test_a_common_jpeg_is_sent_untouched(
+    monkeypatch: pytest.MonkeyPatch, progressive: bool
+) -> None:
+    data = jpeg_bytes(1200, 800, progressive=progressive)
+    fake = _FakeBedrock(CLAIMS)
+    _run(monkeypatch, fake, data)
+    assert _sent_image(fake) == ("image/jpeg", data)

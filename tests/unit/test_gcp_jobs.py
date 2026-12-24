@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import io
+import json
 from collections.abc import Iterator
 from dataclasses import replace
 from datetime import timedelta
@@ -19,6 +21,7 @@ from onboarding_generico.domain.value_objects import SessionId, TenantId, utc_no
 from onboarding_generico.errors import OnboardingError, ValidationError
 from onboarding_generico.handlers.gcp import entrypoints as gcp
 from onboarding_generico.handlers.gcp import jobs
+from onboarding_generico.observability import configure_logging
 
 
 @pytest.fixture(autouse=True)
@@ -209,3 +212,84 @@ def test_the_offboarding_is_asked_from_the_command_line_only_when_suspended(
     record = container.idempotency.result_for(tenant, OFFBOARDING_SCOPE, tenant.value)
     assert record is not None and record["status"] == "pending"
     assert not container.keys.is_shredded(tenant)
+
+
+@pytest.fixture
+def log() -> Iterator[io.StringIO]:
+    stream = io.StringIO()
+    configure_logging(level="DEBUG", stream=stream)
+    yield stream
+    configure_logging(level="CRITICAL")
+
+
+def _fields(log: io.StringIO, message: str) -> list[dict[str, Any]]:
+    records = [json.loads(line) for line in log.getvalue().splitlines()]
+    return [record["fields"] for record in records if record["message"] == message]
+
+
+def test_a_dry_run_with_sessions_it_cannot_evaluate_reports_them_and_succeeds(
+    monkeypatch: pytest.MonkeyPatch, tenant: TenantId, log: io.StringIO
+) -> None:
+    failed = [f"{number:032x}" for number in range(45)]
+    outcome = {
+        "sessions_purged": ["a", "b"],
+        "retained": [{"session_id": "c"}],
+        "skipped_blocked": ["d"],
+        "failed": failed,
+        "unnotified": ["e", "f", "g"],
+        "key_withheld": False,
+    }
+    monkeypatch.setattr(jobs, "purge_job", lambda payload: outcome)
+    command = ["purge", "--tenant-id", tenant.value]
+
+    assert jobs.main([*command, "--dry-run"]) == 0
+
+    assert _fields(log, "informe del simulacro") == [
+        {
+            "sessions_purged": 2,
+            "retained": 1,
+            "skipped_blocked": 1,
+            "failed": 45,
+            "unnotified": 3,
+            "key_withheld": False,
+            "scan_limit_reached": False,
+        }
+    ]
+    batches = _fields(log, "sesiones que el simulacro no pudo evaluar")
+    assert [item for batch in batches for item in batch["session_ids"]] == failed
+
+    assert jobs.main(command) == 1
+
+
+def test_a_dry_run_report_never_names_the_subject(
+    container: Container, tenant: TenantId, log: io.StringIO
+) -> None:
+    broken = _session(container, tenant, SessionState.RETAINED)
+    current = container.sessions.get(tenant, broken)
+    container.sessions.save(
+        replace(
+            current,
+            attributes={"relationship_ended_at": "x"},
+            external_ref="ref-secreta",
+            version=current.version + 1,
+        ),
+        expected_version=current.version,
+    )
+
+    assert jobs.main(["purge", "--tenant-id", tenant.value, "--dry-run"]) == 0
+
+    batches = _fields(log, "sesiones que el simulacro no pudo evaluar")
+    assert [batch["session_ids"] for batch in batches] == [[broken.value]]
+    assert "subj-secreto" not in log.getvalue() and "ref-secreta" not in log.getvalue()
+
+
+def test_a_dry_run_that_raises_still_fails(
+    monkeypatch: pytest.MonkeyPatch, tenant: TenantId, log: io.StringIO
+) -> None:
+    def _broken(payload: Any) -> dict[str, Any]:
+        raise RuntimeError("detalle-secreto")
+
+    monkeypatch.setattr(jobs, "purge_job", _broken)
+
+    assert jobs.main(["purge", "--tenant-id", tenant.value, "--dry-run"]) == 1
+    assert "detalle-secreto" not in log.getvalue()
