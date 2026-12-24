@@ -57,6 +57,8 @@ class RecordRelationshipEndResult:
     undecided: tuple[str, ...]
     #: Sesiones creadas después de `ended_at`: son de una relación nueva y no se tocan.
     later_relationship: tuple[str, ...]
+    #: La fecha registrada no se puede leer: no se sobrescribe y requiere corrección.
+    unreadable: tuple[str, ...] = ()
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -64,6 +66,7 @@ class RecordRelationshipEndResult:
             "unchanged": list(self.unchanged),
             "undecided": list(self.undecided),
             "later_relationship": list(self.later_relationship),
+            "unreadable": list(self.unreadable),
         }
 
 
@@ -94,6 +97,7 @@ class RecordRelationshipEnd:
             unchanged: list[str] = []
             undecided: list[str] = []
             later: list[str] = []
+            unreadable: list[str] = []
             for session in sessions:
                 if session.created_at > ended_at:
                     later.append(session.session_id.value)
@@ -105,7 +109,13 @@ class RecordRelationshipEnd:
                     # Cambiar la fecha no detiene el borrado y dejaría el plazo vigente.
                     unchanged.append(session.session_id.value)
                     continue
-                previous = session.relationship_ended_at
+                try:
+                    previous = session.relationship_ended_at
+                except ValidationError:
+                    # Sobrescribirla podría acortar un plazo legal.
+                    _logger.warning("fecha de fin de relación ilegible: no se modifica")
+                    unreadable.append(session.session_id.value)
+                    continue
                 if previous is not None and ended_at < previous:
                     raise DomainError(
                         "la fecha es anterior a la registrada: solo se corrige hacia adelante",
@@ -127,12 +137,14 @@ class RecordRelationshipEnd:
                 unchanged=len(unchanged),
                 undecided=len(undecided),
                 later_relationship=len(later),
+                unreadable=len(unreadable),
             )
             return RecordRelationshipEndResult(
                 updated=tuple(updated),
                 unchanged=tuple(unchanged),
                 undecided=tuple(undecided),
                 later_relationship=tuple(later),
+                unreadable=tuple(unreadable),
             )
 
     def _record(

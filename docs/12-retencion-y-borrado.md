@@ -183,7 +183,7 @@ Efectos:
 2. Cada expediente anotado registra un evento de auditoría `RELATIONSHIP_ENDED` con la fecha nueva y la previa, sin `subject_ref`.
 3. No se borra nada en el acto: la purga calcula el vencimiento en cada pasada (§5.3).
 
-La respuesta lista las sesiones en `updated`, `unchanged`, `undecided` y `later_relationship`.
+La respuesta lista las sesiones en `updated`, `unchanged`, `undecided`, `later_relationship` y `unreadable`.
 
 **Sesiones posteriores a la fecha** (decisión del titular del proyecto): las creadas después de `ended_at` son de una relación nueva. No se tocan, sea cual sea su estado, sus expedientes siguen sin vencer y aparecen en `unnotified` cuando corresponda. Un aviso viejo o repetido nunca acorta su plazo.
 
@@ -200,6 +200,7 @@ La respuesta lista las sesiones en `updated`, `unchanged`, `undecided` y `later_
 | Fecha posterior a la registrada | Actualiza y audita la previa |
 | Fecha anterior a la registrada en un expediente alcanzado | `409`, sin cambiar ningún expediente: acortaría el plazo |
 | Titular sin expedientes | `404` |
+| Fecha registrada ilegible en un expediente alcanzado | `200`; no se sobrescribe (figura en `unreadable` y requiere corrección) y el aviso sigue con los demás |
 | Conflicto de escritura a mitad | `409` `OG_CONCURRENCY`; se repite el aviso completo |
 
 - Las sesiones sin decisión, creadas hasta la fecha, no se marcan (`undecided`): si se deciden después, hay que repetir el aviso.
