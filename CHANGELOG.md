@@ -7,6 +7,7 @@ Este proyecto sigue [Versionado Semántico](https://semver.org/lang/es/).
 
 ### Añadido
 
+- **Suspensión de un comercio y cierre automático de su baja** ([ADR-0024](docs/adr/0024-destruccion-automatica-de-la-clave-del-comercio.md)): `scripts/provision.py suspend --tenant-id` y, en Google, `purge --shred-tenant-key`. **Integradores:** un comercio suspendido recibe 403 `OG_TENANT_SUSPENDED` al iniciar, subir, enviar documento, prueba de vida o selfie, decidir y revisar (antes, iniciar respondía 400 y el resto seguía abierto); el aviso de fin de relación, la purga y el vencimiento siguen permitidos. **Cambio incompatible para quien opera:** la baja exige suspender antes y ya no destruye la clave en el acto, sino en un barrido o pedido posterior, pasadas 2 horas. Sin verificar en una cuenta real de AWS ni de Google.
 - **Google, permiso de Vertex AI mínimo:** la cuenta de la API deja de tener `roles/aiplatform.user` (permitía crear trabajos en Vertex) y recibe un rol propio de proyecto con el único permiso `aiplatform.endpoints.predict`. Quien despliega necesita `iam.roles.create`. Sin verificar en un proyecto real que el permiso único baste.
 - **Guías, estado de Terraform:** en Google, depósito en otro proyecto sin acceso de las cuentas de ejecución; en AWS, depósito sin acceso de los roles de ejecución. Solo documentación; no hay estado real.
 - **AWS, rol del operador del alta:** Terraform crea `og-{env}-provisioning-operator` para las personas nombradas en `aws_provisioning_operator_principals` (vacía por defecto: no se crea), con solo las acciones que usa `scripts/provision.py`. Exige segundo factor (`aws_provisioning_operator_require_mfa`), rechaza los roles `og-*` y las cuentas ajenas no declaradas, y en las particiones de inquilino solo admite los atributos del alta. **Riesgo residual:** puede leer y sobrescribir (no falsificar) sesiones y auditoría. Sin verificar en una cuenta real.
@@ -130,6 +131,7 @@ Este proyecto sigue [Versionado Semántico](https://semver.org/lang/es/).
 
 Anotado el 23/12/2026; responsable: sesión principal de OnboardingGenerico.
 
+- **Baja en Google:** con los barridos apagados en los entornos, el cierre automático no corre ahí; la baja se completa repitiendo el pedido.
 - **Límite conocido:** un `chain_break` falsificado sin hueco de numeración sigue mostrando una alteración solo como «reconocida».
 - **Retención en Google:** los barridos de vencimiento y de retención están apagados en los tres entornos (`infra/terraform/envs/*/main.tf`), así que ni el vencimiento, la purga programada ni el informe corren ahí hasta encenderlos.
 - **Trámites trabados:** el barrido mira hasta 500 sesiones antiguas por comercio y estado; más que eso con movimiento reciente puede demorar el vencimiento de una trabada.
