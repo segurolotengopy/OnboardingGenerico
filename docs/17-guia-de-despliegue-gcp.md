@@ -366,15 +366,11 @@ Este es el apartado que no tiene equivalente en la guía de AWS, y el motivo por
 | **C3** | Base de datos o proyecto dedicado para tenants de alto valor | Solo para tier `DEDICADO`; tope de **100 bases de datos por proyecto** |
 | **C4** | Auditoría del plano de datos con alerta de desalineación | §9 |
 
+⚠️ **No disponible:** no existe un comando que verifique C2 contra un proyecto desplegado. Lo que hay son pruebas locales con dobles, que no sustituyen esa verificación:
+
 ```bash
-# Verificación de C2 — el control que de verdad cambia el resultado
-python -m onboarding_generico.tools.verify_isolation \
-  --backend gcp --project "$OG_PROJECT" \
-  --tenant-a acme --tenant-b globex
-# Esperado:
-#   [OK] cifrado tenant A -> descifrado tenant A: correcto
-#   [OK] cifrado tenant A -> descifrado tenant B: FALLO CRIPTOGRAFICO (esperado)
-#   [OK] repositorio con contexto cruzado: SessionNotFound
+# Verificación de C2 en local: una clave copiada a otro tenant no abre
+python -m pytest tests/unit/test_gcp_field_crypto.py
 ```
 
 ### 5.3 Identidad federada con atributo de tenant
@@ -562,8 +558,8 @@ gcloud projects get-iam-policy "$OG_PROJECT" --format=json \
   && echo "OK: auditoria de Firestore activa" \
   || echo "FALLO: sin traza de acceso a datos"
 
-# GCP-3: aislamiento criptográfico (el control determinante)
-python -m onboarding_generico.tools.verify_isolation --backend gcp --project "$OG_PROJECT"
+# GCP-3: aislamiento criptográfico (el control determinante): NO DISPONIBLE contra un proyecto
+# desplegado. Solo hay pruebas locales con dobles (§5.2).
 ```
 
 ## 12. Checklist adicional de "listo para producción" en GCP
@@ -687,7 +683,7 @@ Con lo que hay hoy, un despliegue en Google **no atiende altas reales**.
 - **Retención legal:** el job de purga termina con código distinto de cero solo si quedó algo en `failed`; un expediente conservado por ley (`retained`) no es un error. El ciclo de vida de los depósitos cuenta desde la carga, no desde el fin de la relación: hay que resolverlo antes de datos reales.
 - **Publicación de imágenes:** ningún flujo publica en Artifact Registry (`imagenes.yml` publica en GHCR); hay que construir y subir la imagen de la API a mano. Los jobs usan la misma imagen que el servicio.
 - **Orquestador:** apagado. Si se enciende, la cuenta de ejecución necesitará `roles/run.invoker` sobre los servicios que llame (`invoker_members`), también sobre la API, que ya no lo recibe por ser la de la pasarela.
-- **Comandos de esta guía que no existen todavía:** `onboarding_generico.tools.*` (§5.2, §6 y §11) y `deploy/gcp/Dockerfile.worker` (§10).
+- **Comandos de esta guía que no existen todavía:** no hay verificación de aislamiento contra un proyecto desplegado (§5.2 y §11), ni existe `deploy/gcp/Dockerfile.worker` (§10).
 - **Solo se confirma con un proyecto real:** que Document AI y Claude respondan (modelo habilitado, región y cuota), que la pasarela acepte los tokens y las rutas con `:`, la salud desde fuera, la firma de URL por IAM, los permisos efectivos de cada identidad, los índices y la contención de Firestore, y la destrucción programada en KMS.
 
 ---
