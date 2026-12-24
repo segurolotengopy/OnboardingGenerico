@@ -50,9 +50,9 @@ from ...errors import (
     IntegrityError,
     OnboardingError,
     SessionNotFoundError,
-    TenantIsolationError,
     ValidationError,
 )
+from ...observability import EVENT_TENANT_SCOPE_MISMATCH, report_security_event, tenant_scope_error
 from ...ports.object_storage import ObjectStorage, PresignedUpload
 from ...ports.provisioning import PublishedSpec
 from ...ports.repository import (
@@ -330,7 +330,10 @@ class DynamoDbSessionRepository(SessionRepository):
         """
         for event in events:
             if event.tenant_id != session.tenant_id.value:
-                raise TenantIsolationError("el evento no pertenece al inquilino de la sesión")
+                raise tenant_scope_error(
+                    "el evento no pertenece al inquilino de la sesión",
+                    tenant_id=session.tenant_id.value,
+                )
             if event.session_id != session.session_id.value:
                 raise ValidationError("el evento pertenece a otra sesión", field="events")
         if not events and session_data is None:
@@ -1108,9 +1111,18 @@ class S3ObjectStorage(ObjectStorage):
             return False
         return not any(part in {"..", "."} for part in key.replace("\\", "/").split("/"))
 
+    @staticmethod
+    def _report_foreign_ref(tenant_id: TenantId) -> None:
+        """Señal para las operaciones que descartan la referencia sin lanzar error."""
+        report_security_event(
+            EVENT_TENANT_SCOPE_MISMATCH,
+            tenant_id=tenant_id.value,
+            detail="referencia fuera del alcance del comercio",
+        )
+
     def _require_scope(self, tenant_id: TenantId, key: str) -> None:
         if not self._in_scope(tenant_id, key):
-            raise TenantIsolationError(
+            raise tenant_scope_error(
                 "la referencia apunta fuera del alcance del tenant", tenant_id=tenant_id.value
             )
 
@@ -1184,6 +1196,7 @@ class S3ObjectStorage(ObjectStorage):
 
     def exists(self, tenant_id: TenantId, ref: ObjectRef) -> bool:
         if not self._in_scope(tenant_id, ref.key):
+            self._report_foreign_ref(tenant_id)
             return False
         try:
             head = client("s3", self._settings.region).head_object(
@@ -1245,7 +1258,11 @@ class S3ObjectStorage(ObjectStorage):
         """
         s3 = client("s3", self._settings.region)
         done = 0
-        for key in dict.fromkeys(r.key for r in refs if self._in_scope(tenant_id, r.key)):
+        keys = dict.fromkeys(r.key for r in refs)
+        owned = [key for key in keys if self._in_scope(tenant_id, key)]
+        if len(owned) < len(keys):
+            self._report_foreign_ref(tenant_id)
+        for key in owned:
             _, failed = self._purge_versions(
                 s3, self._bucket_for_key(key), key, partial(operator.eq, key)
             )
@@ -1353,7 +1370,7 @@ class S3ObjectStorage(ObjectStorage):
         versiones y marcadores se eliminaron.
         """
         if any(part in {"..", "."} for part in prefix.replace("\\", "/").split("/")):
-            raise TenantIsolationError(
+            raise tenant_scope_error(
                 "el prefijo no puede salir del alcance del tenant", tenant_id=tenant_id.value
             )
         scoped = self._scoped(tenant_id, prefix)
@@ -1362,7 +1379,7 @@ class S3ObjectStorage(ObjectStorage):
             scoped += "/"
         tenant_root = f"tenants/{tenant_id.value}/"
         if not scoped.startswith(tenant_root):  # defensa en profundidad
-            raise TenantIsolationError(
+            raise tenant_scope_error(
                 "el prefijo no puede salir del alcance del tenant", tenant_id=tenant_id.value
             )
         s3 = client("s3", self._settings.region)

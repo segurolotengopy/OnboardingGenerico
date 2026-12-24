@@ -24,6 +24,7 @@ from ...config import Settings
 from ...domain.enums import DecisionOutcome
 from ...domain.value_objects import ObjectRef, SessionId, TenantId, utc_now
 from ...errors import ConcurrencyError, DomainError, TenantIsolationError, ValidationError
+from ...observability import tenant_scope_error
 from ...ports.human_review import HumanReviewPort, ReviewCase, ReviewResolution
 from ._client import firestore_client, firestore_transactional
 from .persistence import _has_class_name, _tenant_root
@@ -243,7 +244,7 @@ def _decode(tenant_id: TenantId, snapshot: Any) -> ReviewCase:
     data = snapshot.to_dict() or {}
     document = json.loads(str(data["case"]))
     if data.get("tenant_id") != tenant_id.value or document["tenant_id"] != tenant_id.value:
-        raise TenantIsolationError(
+        raise tenant_scope_error(
             "el caso leído pertenece a otro inquilino", tenant_id=tenant_id.value
         )
     document["reasons"] = tuple(document["reasons"])

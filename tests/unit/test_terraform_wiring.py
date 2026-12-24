@@ -1803,3 +1803,22 @@ def test_gcp_every_metric_filter_names_its_resource_type() -> None:
         'resource "google_monitoring_alert_policy" "purge_failures"',
     )
     assert r"resource.type=\"cloud_run_job\"" in policy
+
+
+def test_gcp_the_scope_alert_watches_the_service_and_the_jobs() -> None:
+    text = _gcp("observability")
+    metric = _block(text, 'resource "google_logging_metric" "tenant_scope_mismatch"')
+    decrypt = _block(text, 'resource "google_logging_metric" "decryption_failures"')
+    for kind in ("cloud_run_revision", "cloud_run_job"):
+        assert kind in _attribute(metric, "filter") and kind in _attribute(decrypt, "filter")
+    scope = _block(text, 'resource "google_monitoring_alert_policy" "tenant_scope_mismatch"')
+    assert _attribute(scope, "for_each") == 'toset(["cloud_run_job", "cloud_run_revision"])'
+    assert 'resource.type=\\"${conditions.value}\\"' in scope
+    failures = _block(text, 'resource "google_monitoring_alert_policy" "decryption_failures"')
+    assert "cloud_run_revision" in failures and "cloud_run_job" not in failures
+
+
+@pytest.mark.parametrize("env", _ENVS)
+def test_gcp_the_log_level_keeps_the_security_warnings(env: str) -> None:
+    level = _attribute(_env_module(env, "gcp_compute"), "log_level").strip('"')
+    assert level in {"DEBUG", "INFO", "WARNING"}

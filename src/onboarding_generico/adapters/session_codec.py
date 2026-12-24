@@ -45,7 +45,8 @@ from ..domain.value_objects import (
     SubjectRef,
     TenantId,
 )
-from ..errors import TenantIsolationError, ValidationError
+from ..errors import ValidationError
+from ..observability import tenant_scope_error
 
 #: Versión del formato del documento. Cambiarla exige migración explícita.
 SCHEMA_VERSION: int = 1
@@ -257,7 +258,9 @@ def session_from_document(doc: Mapping[str, Any], *, tenant_id: TenantId) -> Onb
     """
     _check_schema(doc)
     if doc.get("tenant_id") != tenant_id.value:
-        raise TenantIsolationError("el documento no pertenece al inquilino solicitado")
+        raise tenant_scope_error(
+            "el documento no pertenece al inquilino solicitado", tenant_id=tenant_id.value
+        )
     try:
         return _session_from_fields(doc, tenant_id)
     except KeyError as exc:

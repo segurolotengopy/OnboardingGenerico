@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import base64
 import copy
+import io
+import json
+import logging
+from collections.abc import Iterator
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -13,6 +17,7 @@ import pytest
 from onboarding_generico.adapters.aead import AesGcmFieldCipher, TenantKey, require_aesgcm
 from onboarding_generico.domain.value_objects import TenantId
 from onboarding_generico.errors import DecryptionError, ValidationError
+from onboarding_generico.observability import configure_logging
 
 TENANT = TenantId("acme")
 OTHER = TenantId("otro")
@@ -249,3 +254,50 @@ def test_hostile_metadata_is_a_decryption_error(
         stored[where] = value
     with pytest.raises(DecryptionError):
         cipher.decrypt_item(TENANT, stored, record_id="s-1")
+
+
+@pytest.fixture
+def log() -> Iterator[io.StringIO]:
+    stream = io.StringIO()
+    configure_logging(level="DEBUG", stream=stream)
+    yield stream
+    configure_logging(level="CRITICAL")
+    logging.getLogger("onboarding_generico").setLevel("CRITICAL")
+
+
+class _BrokenKeys(_Keys):
+    """La clave del inquilino no puede abrirse."""
+
+    def key_for_version(self, tenant_id: TenantId, version: int) -> TenantKey:
+        raise DecryptionError("no se pudo desenvolver la clave para este tenant")
+
+    def derive_key(self, tenant_id: TenantId, *, purpose: str, length: int = 32) -> bytes:
+        raise DecryptionError("no se pudo desenvolver la clave para este tenant")
+
+
+@pytest.mark.parametrize(
+    "case", ["alteracion", "otro_inquilino", "clave_al_descifrar", "clave_al_cifrar", "beacon"]
+)
+def test_a_decryption_failure_leaves_the_signal_and_propagates(
+    cipher: AesGcmFieldCipher, log: io.StringIO, case: str
+) -> None:
+    stored = cipher.encrypt_item(TENANT, ITEM, record_id="s-1")
+    broken = AesGcmFieldCipher(_BrokenKeys())
+    requested = OTHER if case == "otro_inquilino" else TENANT
+
+    with pytest.raises(DecryptionError):
+        if case == "alteracion":
+            cipher.decrypt_item(TENANT, {**stored, "state": "PURGED"}, record_id="s-1")
+        elif case == "otro_inquilino":
+            cipher.decrypt_item(OTHER, stored, record_id="s-1")
+        elif case == "clave_al_descifrar":
+            broken.decrypt_item(TENANT, stored, record_id="s-1")
+        elif case == "clave_al_cifrar":
+            broken.encrypt_item(TENANT, ITEM, record_id="s-1")
+        else:
+            broken.beacon(TENANT, "id_number", "D23145890")
+
+    (record,) = [json.loads(line) for line in log.getvalue().splitlines()]
+    assert record["severity"] == "WARNING" and record["tenant_id"] == requested.value
+    assert record["fields"]["event"] == "decryption_failed"
+    assert "D23145890" not in log.getvalue()

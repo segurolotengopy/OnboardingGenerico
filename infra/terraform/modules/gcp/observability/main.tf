@@ -111,15 +111,17 @@ resource "google_project_iam_audit_config" "data_access" {
 # Metricas basadas en logs
 # ---------------------------------------------------------------------------
 
-# Deteccion de desalineacion entre el tenant del path y el del token. Esta es la
-# metrica que compensa, por deteccion, la ausencia de aislamiento en el plano de
-# datos. El codigo debe emitir esa entrada de log cuando detecte la anomalia.
+# Deteccion del rechazo por alcance: un adaptador se nego a entregar o tocar un
+# recurso fuera del comercio pedido. La ruta HTTP no lleva comercio (la identidad
+# sale solo del token). Esta es la metrica que compensa, por deteccion, la
+# ausencia de aislamiento en el plano de datos. La entrada la emite
+# `observability.report_security_event`, desde el servicio o desde un trabajo.
 resource "google_logging_metric" "tenant_scope_mismatch" {
   project     = var.project_id
   name        = "${local.name}-tenant-scope-mismatch"
   description = "Accesos en los que el tenant del recurso no coincide con el del token. Es la senal de un fallo de aislamiento."
 
-  filter = "jsonPayload.event=\"tenant_scope_mismatch\" AND severity>=WARNING"
+  filter = "jsonPayload.fields.event=\"tenant_scope_mismatch\" AND severity>=WARNING AND (resource.type=\"cloud_run_revision\" OR resource.type=\"cloud_run_job\")"
 
   metric_descriptor {
     metric_kind = "DELTA"
@@ -143,7 +145,7 @@ resource "google_logging_metric" "decryption_failures" {
   name        = "${local.name}-decryption-failures"
   description = "Fallos de descifrado. Un pico indica un error de alcance de tenant que el Associated Data esta atajando: es la red de seguridad funcionando, y hay que investigarlo."
 
-  filter = "jsonPayload.event=\"decryption_failed\""
+  filter = "jsonPayload.fields.event=\"decryption_failed\" AND severity>=WARNING AND (resource.type=\"cloud_run_revision\" OR resource.type=\"cloud_run_job\")"
 
   metric_descriptor {
     metric_kind = "DELTA"
@@ -178,18 +180,24 @@ resource "google_monitoring_alert_policy" "tenant_scope_mismatch" {
     mime_type = "text/markdown"
   }
 
-  conditions {
-    display_name = "Cualquier desalineacion"
+  # Una condicion por tipo de recurso: el rechazo ocurre en el servicio y en los
+  # trabajos, y el filtro de una condicion de umbral nombra un solo tipo.
+  dynamic "conditions" {
+    for_each = toset(["cloud_run_job", "cloud_run_revision"])
 
-    condition_threshold {
-      filter          = "metric.type=\"logging.googleapis.com/user/${google_logging_metric.tenant_scope_mismatch.name}\" AND resource.type=\"cloud_run_revision\""
-      comparison      = "COMPARISON_GT"
-      threshold_value = 0
-      duration        = "0s"
+    content {
+      display_name = "Cualquier desalineacion (${conditions.value})"
 
-      aggregations {
-        alignment_period   = "300s"
-        per_series_aligner = "ALIGN_SUM"
+      condition_threshold {
+        filter          = "metric.type=\"logging.googleapis.com/user/${google_logging_metric.tenant_scope_mismatch.name}\" AND resource.type=\"${conditions.value}\""
+        comparison      = "COMPARISON_GT"
+        threshold_value = 0
+        duration        = "0s"
+
+        aggregations {
+          alignment_period   = "300s"
+          per_series_aligner = "ALIGN_SUM"
+        }
       }
     }
   }
@@ -257,6 +265,8 @@ resource "google_monitoring_alert_policy" "cloud_run_errors" {
   notification_channels = [for c in google_monitoring_notification_channel.email : c.id]
 }
 
+# Solo mira el servicio: el unico caso de uso que cifra es la recepcion del
+# documento. Los trabajos no descifran; si eso cambia, falla una prueba.
 resource "google_monitoring_alert_policy" "decryption_failures" {
   project      = var.project_id
   display_name = "${local.name}: fallos de descifrado"

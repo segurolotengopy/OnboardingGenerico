@@ -15,7 +15,8 @@ import hashlib
 import hmac
 import json
 import secrets
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any, Final, Protocol
@@ -24,6 +25,7 @@ from ..crypto.envelope import _from_bytes, _to_bytes, build_aad, escape_componen
 from ..crypto.field_policy import CryptoAction, FieldPolicy, default_policy
 from ..domain.value_objects import TenantId
 from ..errors import DecryptionError, MissingDependencyError, ValidationError
+from ..observability import EVENT_DECRYPTION_FAILED, report_security_event
 from ..ports.crypto import FieldCipher
 
 FORMAT: Final[str] = "og-aead-v1"
@@ -127,6 +129,19 @@ def _require_stable(value: Any, *, top: bool = True) -> None:
     raise ValidationError("tipo no admitido en un atributo cifrado", type=type(value).__name__)
 
 
+@contextmanager
+def _reporting_failures(tenant_id: TenantId) -> Iterator[None]:
+    """Deja la señal de todo fallo de descifrado; `KeyDestroyedError` no lo es."""
+    try:
+        yield
+    except DecryptionError as exc:
+        # `exc.message` es siempre un texto fijo de este paquete.
+        report_security_event(
+            EVENT_DECRYPTION_FAILED, tenant_id=tenant_id.value, detail=exc.message
+        )
+        raise
+
+
 class AesGcmFieldCipher(FieldCipher):
     """Cifra por atributo según la política y firma el registro completo."""
 
@@ -137,6 +152,23 @@ class AesGcmFieldCipher(FieldCipher):
         self._policy = policy or default_policy()
 
     def encrypt_item(
+        self, tenant_id: TenantId, item: Mapping[str, Any], *, record_id: str | None = None
+    ) -> dict[str, Any]:
+        with _reporting_failures(tenant_id):
+            return self._encrypt_item(tenant_id, item, record_id=record_id)
+
+    def decrypt_item(
+        self, tenant_id: TenantId, item: Mapping[str, Any], *, record_id: str | None = None
+    ) -> dict[str, Any]:
+        with _reporting_failures(tenant_id):
+            return self._decrypt_item(tenant_id, item, record_id=record_id)
+
+    def beacon(self, tenant_id: TenantId, field_name: str, value: str) -> str:
+        """Mismo algoritmo que `EnvelopeFieldCipher.beacon`."""
+        with _reporting_failures(tenant_id):
+            return self._beacon(tenant_id, field_name, value)
+
+    def _encrypt_item(
         self, tenant_id: TenantId, item: Mapping[str, Any], *, record_id: str | None = None
     ) -> dict[str, Any]:
         record = _require_record(record_id)
@@ -162,7 +194,7 @@ class AesGcmFieldCipher(FieldCipher):
         body[SIGNATURE_FIELD] = self._sign(tenant_id, key, salt, record, body)
         return body
 
-    def decrypt_item(
+    def _decrypt_item(
         self, tenant_id: TenantId, item: Mapping[str, Any], *, record_id: str | None = None
     ) -> dict[str, Any]:
         record = _require_record(record_id)
@@ -214,8 +246,7 @@ class AesGcmFieldCipher(FieldCipher):
                 result[name] = _plain(value)
         return result
 
-    def beacon(self, tenant_id: TenantId, field_name: str, value: str) -> str:
-        """Mismo algoritmo que `EnvelopeFieldCipher.beacon`."""
+    def _beacon(self, tenant_id: TenantId, field_name: str, value: str) -> str:
         key = self._keys.derive_key(tenant_id, purpose="beacon")
         message = f"{escape_component(field_name)}={value}"
         digest = hmac.new(key, message.encode(), hashlib.sha256).hexdigest()
