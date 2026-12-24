@@ -435,6 +435,46 @@ def test_a_claimed_file_that_keeps_failing_does_not_stop_the_sweep(
     assert container.sessions.get(tenant, broken).state is state
 
 
+# Sin reserva previa: la primera pasada la anota y lanza; desde la segunda, la informa.
+@pytest.mark.parametrize("error", [OnboardingError, RuntimeError])
+@pytest.mark.parametrize(
+    "state", [SessionState.EXPIRED, SessionState.CANCELLED, SessionState.ABANDONED]
+)
+def test_a_session_that_always_fails_stops_only_the_first_pass(
+    container: Container,
+    tenant: TenantId,
+    monkeypatch: pytest.MonkeyPatch,
+    state: SessionState,
+    error: type[Exception],
+) -> None:
+    broken = _add(container, tenant, state, 1)
+    healthy = _add(container, tenant, state, 2)
+    real = container.storage
+    object.__setattr__(container, "storage", _BrokenStorage(real, broken, error=error))
+    with pytest.raises(error):
+        _purge(container, tenant, monkeypatch, CREATED + 40 * DAY)
+
+    result = _purge(container, tenant, monkeypatch, CREATED + 40 * DAY)
+
+    assert result.failed == (broken.value,) and result.sessions_purged == (healthy.value,)
+    object.__setattr__(container, "storage", real)
+    repaired = _purge(container, tenant, monkeypatch, CREATED + 40 * DAY)
+    assert repaired.sessions_purged == (broken.value,) and repaired.failed == ()
+    marker = container.sessions.get(tenant, broken)
+    assert marker.state is SessionState.PURGED and "purge_claimed" not in marker.attributes
+
+
+def test_the_purge_claim_cancels_and_marks_an_undecided_session(
+    container: Container, tenant: TenantId
+) -> None:
+    session_id = _add(container, tenant, SessionState.PROCESSING)
+
+    claimed = container.sessions.get(tenant, session_id).claim_for_purge()
+
+    assert claimed.state is SessionState.CANCELLED and claimed.is_claimed_for_purge
+    assert claimed.version == 2
+
+
 def test_a_dry_run_does_not_write_a_claimed_file(
     container: Container, tenant: TenantId, monkeypatch: pytest.MonkeyPatch
 ) -> None:

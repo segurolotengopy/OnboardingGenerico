@@ -569,8 +569,8 @@ module "gcp_gdpr" {
   dead_letter_topic_id     = module.gcp_orchestration[0].domain_events_dlq_topic_id
   notification_channel_ids = values(module.gcp_observability[0].notification_channel_ids)
 
-  # Apagado hasta que existan las concesiones de `svc-gdpr` en Firestore.
-  enable_retention_sweep = false
-  enable_expiry_sweep    = false
+  # La concesion de `svc-gdpr` la escribe el alta de cada inquilino.
+  enable_retention_sweep = var.gcp_enable_retention_sweep
+  enable_expiry_sweep    = var.gcp_enable_expiry_sweep
   labels                 = local.common_labels
 }

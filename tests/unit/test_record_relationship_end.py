@@ -106,6 +106,7 @@ def test_every_decided_file_is_marked_and_audited(container: Container, tenant: 
         "unchanged": [],
         "undecided": [],
         "later_relationship": [],
+        "unreadable": [],
     }
     for session, trail in _snapshot(container, tenant, *decided):
         assert session.version == 2
@@ -300,6 +301,55 @@ def test_a_partial_conflict_is_completed_by_repeating(
     for session, trail in _snapshot(container, tenant, first, second):
         assert session.relationship_ended_at == ENDED
         assert len(trail) == 1
+
+
+def _damage(container: Container, tenant_id: TenantId, session_id: SessionId) -> None:
+    session = container.sessions.get(tenant_id, session_id)
+    container.sessions.save(replace(session, attributes={"relationship_ended_at": "fecha-rota"}))
+
+
+def test_an_unreadable_date_does_not_block_the_notice(
+    container: Container, tenant: TenantId, log: io.StringIO
+) -> None:
+    damaged = _add(container, tenant, 1)
+    healthy = _add(container, tenant, 2)
+    _damage(container, tenant, damaged)
+    before = _snapshot(container, tenant, damaged)
+
+    result = _notify(container, tenant)
+
+    assert (result.updated, result.unreadable) == ((healthy.value,), (damaged.value,))
+    assert _snapshot(container, tenant, damaged) == before
+    assert container.sessions.get(tenant, healthy).relationship_ended_at == ENDED
+    assert "ilegible" in log.getvalue() and "fecha-rota" not in log.getvalue()
+
+
+def test_only_unreadable_dates_update_nothing(container: Container, tenant: TenantId) -> None:
+    damaged = _add(container, tenant, 1)
+    _damage(container, tenant, damaged)
+    before = _snapshot(container, tenant, damaged)
+
+    result = _notify(container, tenant)
+
+    assert result.updated == () and result.unreadable == (damaged.value,)
+    assert _snapshot(container, tenant, damaged) == before
+
+
+def test_a_conflict_still_writes_nothing_beside_an_unreadable_date(
+    container: Container, tenant: TenantId
+) -> None:
+    damaged = _add(container, tenant, 1)
+    pending = _add(container, tenant, 2)
+    later = _add(container, tenant, 3)
+    _damage(container, tenant, damaged)
+    session = container.sessions.get(tenant, later)
+    container.sessions.save(session.with_relationship_end(ENDED + timedelta(days=1)))
+    before = _snapshot(container, tenant, damaged, pending, later)
+
+    with pytest.raises(DomainError):
+        _notify(container, tenant)
+
+    assert _snapshot(container, tenant, damaged, pending, later) == before
 
 
 def test_a_principal_without_the_action_is_denied(container: Container, tenant: TenantId) -> None:

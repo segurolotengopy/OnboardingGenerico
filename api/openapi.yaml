@@ -837,7 +837,7 @@ components:
 
     RelationshipEndedResult:
       type: object
-      required: [updated, unchanged, undecided, later_relationship]
+      required: [updated, unchanged, undecided, later_relationship, unreadable]
       properties:
         updated:
           type: array
@@ -855,6 +855,12 @@ components:
           type: array
           items: { type: string }
           description: Sesiones creadas después de `ended_at`, que el aviso no toca.
+        unreadable:
+          type: array
+          items: { type: string }
+          description: >-
+            Expedientes cuya fecha registrada no se puede leer: no se modifican y requieren
+            corrección
 
   responses:
     BadRequest:
