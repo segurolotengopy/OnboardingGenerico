@@ -375,6 +375,29 @@ class InMemoryIdempotencyStore(IdempotencyStore):
             expires = current[0] if current else self._clock() + 86_400
             self._entries[identity] = (expires, dict(result))
 
+    def replace_result(
+        self,
+        tenant_id: TenantId,
+        scope: str,
+        key: str,
+        result: Mapping[str, Any],
+        *,
+        expected: Mapping[str, Any] | None,
+    ) -> bool:
+        identity = (tenant_id.value, scope, key)
+        with self._lock:
+            now = self._clock()
+            current = self._entries.get(identity)
+            # Una entrada vencida no cuenta: si conservara su caducidad, lo escrito no se leería.
+            if current is not None and current[0] <= now:
+                current = None
+            stored = current[1] if current is not None else None
+            if stored != (None if expected is None else dict(expected)):
+                return False
+            expires = current[0] if current is not None else now + 86_400
+            self._entries[identity] = (expires, copy.deepcopy(dict(result)))
+            return True
+
 
 class InMemoryFlowSpecRepository(FlowSpecRepository):
     """Almacén de specs publicadas, inmutables por versión."""
