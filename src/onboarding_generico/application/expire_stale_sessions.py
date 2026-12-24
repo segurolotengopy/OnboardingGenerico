@@ -18,6 +18,7 @@ No toca los expedientes decididos ni las sesiones terminales.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Final
@@ -45,6 +46,9 @@ DEFAULT_MAX_SESSIONS: Final[int] = 500
 #: Mínimo de sesiones que se leen por estado. El puerto ordena por fecha de creación y no filtra
 #: por vencimiento: una ventana igual al tope podría llenarse de sesiones todavía vigentes.
 SCAN_WINDOW: Final[int] = 500
+
+#: Las trabadas se leen sin tope: las antiguas con movimiento reciente no deben llenar la ventana.
+_UNBOUNDED: Final[int] = 2**31 - 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -175,25 +179,38 @@ class ExpireStaleSessions:
 
     def _candidates(
         self, tenant_id: TenantId, limit: int, now: datetime
-    ) -> list[tuple[OnboardingSession, str]]:
-        """Vencidas y trabadas con su motivo, de la que venció antes a la que venció después."""
+    ) -> Iterator[tuple[OnboardingSession, str]]:
+        """Vencidas y trabadas con su motivo, hasta `limit` entre los dos grupos.
+
+        Primero las vencidas por fecha, de la que venció antes a la que venció después. Con el
+        cupo restante, las trabadas, por estado y fecha de creación; se entregan a medida que
+        se encuentran, así un corte por tiempo conserva lo avanzado.
+        """
         window = max(limit, SCAN_WINDOW)
-        due: list[tuple[datetime, OnboardingSession, str]] = [
-            (session.expires_at or now, session, "ttl_expired")
+        due: list[tuple[datetime, OnboardingSession]] = [
+            (session.expires_at or now, session)
             for state in sorted(EXPIRABLE_STATES)
             for session in self._c.sessions.list_by_state(tenant_id, state, limit=window)
             if session.is_overdue(now=now)
         ]
+        due.sort(key=lambda entry: entry[0])
+        for _, session in due[:limit]:
+            yield session, "ttl_expired"
+
+        remaining = limit - len(due[:limit])
         for state in sorted(STALLED_STATES):
+            if remaining <= 0:
+                return
             # Quien se creó hace menos del plazo no puede llevar tanto sin movimiento.
             for session in self._c.sessions.list_by_state(
-                tenant_id, state, limit=window, older_than=now - STALLED_AFTER
+                tenant_id, state, limit=_UNBOUNDED, older_than=now - STALLED_AFTER
             ):
-                moved = self._last_movement(tenant_id, session)
-                if session.is_stalled(moved, now=now):
-                    due.append((moved + STALLED_AFTER, session, "stalled"))
-        due.sort(key=lambda entry: entry[0])
-        return [(session, reason) for _, session, reason in due[:limit]]
+                if not session.is_stalled(self._last_movement(tenant_id, session), now=now):
+                    continue
+                yield session, "stalled"
+                remaining -= 1
+                if remaining <= 0:
+                    return
 
     def _last_movement(self, tenant_id: TenantId, session: OnboardingSession) -> datetime:
         trail = self._c.sessions.audit_trail(tenant_id, session.session_id)

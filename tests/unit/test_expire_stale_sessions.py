@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 from datetime import timedelta
 from typing import Any
+from uuid import uuid4
 
 import pytest
 
@@ -23,10 +24,11 @@ from onboarding_generico.application import (
     SubmitDocumentCommand,
     SubmitSelfie,
     SubmitSelfieCommand,
+    expire_stale_sessions,
 )
 from onboarding_generico.container import Container
-from onboarding_generico.domain.enums import SessionState
-from onboarding_generico.domain.events import verify_chain
+from onboarding_generico.domain.enums import EventType, SessionState
+from onboarding_generico.domain.events import AuditChain, verify_chain
 from onboarding_generico.domain.value_objects import SessionId, TenantId, utc_now
 from onboarding_generico.errors import (
     AuthorizationError,
@@ -137,6 +139,60 @@ def test_the_sweep_ignores_live_sessions_and_honours_the_cap(
     assert _sweep(container, max_sessions=1).sessions_expired == (older,)
     assert _sweep(container, max_sessions=1).sessions_expired == (newer,)
     assert _get(container, tenant, live).state is SessionState.CREATED
+
+
+def _stall(
+    container: Container, tenant: TenantId, age: timedelta, *, moved: bool = False
+) -> str:
+    """Sesión en proceso creada hace `age`; con `moved`, con un evento de auditoría reciente."""
+    template = _get(container, tenant, _start(container))
+    # Identificador propio: sin los eventos del alta, el movimiento cuenta desde la creación.
+    session_id = uuid4().hex
+    container.sessions.save(
+        dataclasses.replace(
+            template,
+            session_id=SessionId(session_id),
+            state=SessionState.PROCESSING,
+            created_at=utc_now() - age,
+        )
+    )
+    if moved:
+        identifier = SessionId(session_id)
+        chain = AuditChain(
+            tenant.value, session_id, container.sessions.audit_trail(tenant, identifier)
+        )
+        container.sessions.append_audit_event(
+            chain.append(
+                EventType.SESSION_STATE_CHANGED,
+                actor="revisor",
+                attributes={},
+                occurred_at=utc_now(),
+            )
+        )
+    return session_id
+
+
+def test_a_stalled_session_behind_a_full_window_still_expires(
+    container: Container, tenant: TenantId, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(expire_stale_sessions, "SCAN_WINDOW", 2)
+    for days in (60, 59, 58):
+        _stall(container, tenant, timedelta(days=days), moved=True)
+    stalled = _stall(container, tenant, timedelta(days=40))
+
+    assert _sweep(container, max_sessions=2).sessions_expired == (stalled,)
+
+
+def test_the_cap_covers_overdue_and_stalled_sessions_together(
+    container: Container, tenant: TenantId
+) -> None:
+    older = _stall(container, tenant, timedelta(days=60))
+    newer = _stall(container, tenant, timedelta(days=50))
+    overdue = _start(container)
+    _age(container, tenant, overdue)
+
+    assert _sweep(container, max_sessions=2).sessions_expired == (overdue, older)
+    assert _sweep(container, max_sessions=2).sessions_expired == (newer,)
 
 
 def test_a_session_changed_during_the_sweep_is_skipped_and_the_rest_continue(
