@@ -285,7 +285,8 @@ class OnboardingSession:
     def relationship_ended_at(self) -> datetime | None:
         """Fin de la relación comercial (ISO 8601 con zona); `None` si no está registrado.
 
-        Hoy ningún caso de uso lo registra: sin él, el plazo de retención no vence.
+        Lo registra el aviso del comercio (`with_relationship_end`): sin él, el plazo de
+        retención no vence.
         """
         raw = self.attributes.get("relationship_ended_at")
         if raw is None:
@@ -774,6 +775,27 @@ class OnboardingSession:
             self,
             artifacts=tuple(a for a in self.artifacts if a.data_class is not DataClass.BIOMETRIC),
             attributes=attributes,
+            version=self.version + 1,
+        )
+
+    def with_relationship_end(self, ended_at: datetime) -> OnboardingSession:
+        """Anota en un expediente decidido el fin de la relación que informó el comercio.
+
+        Qué fecha puede reemplazar a cuál lo decide el caso de uso.
+        """
+        if self.state not in {SessionState.DECIDED, SessionState.RETAINED, SessionState.BLOCKED}:
+            raise DomainError(
+                "solo un expediente decidido registra el fin de la relación",
+                state=str(self.state),
+            )
+        if ended_at.tzinfo is None:
+            raise ValidationError(
+                "fecha de fin de relación inválida", field="relationship_ended_at"
+            )
+        moment = ended_at.astimezone(UTC).isoformat()
+        return replace(
+            self,
+            attributes={**self.attributes, "relationship_ended_at": moment},
             version=self.version + 1,
         )
 

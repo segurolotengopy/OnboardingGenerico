@@ -152,6 +152,14 @@ class SessionNotFoundError(OnboardingError):
     http_status = 404
 
 
+class SubjectNotFoundError(OnboardingError):
+    """El titular no tiene expedientes dentro del alcance del tenant solicitado."""
+
+    code = "OG_SUBJECT_NOT_FOUND"
+    retryable = False
+    http_status = 404
+
+
 class ConcurrencyError(OnboardingError):
     """Falló el bloqueo optimista: otro escritor avanzó la versión."""
 
@@ -335,6 +343,7 @@ __all__ = [
     "ProviderUnavailableError",
     "SessionNotFoundError",
     "SpecValidationError",
+    "SubjectNotFoundError",
     "TenantIsolationError",
     "ValidationError",
 ]
