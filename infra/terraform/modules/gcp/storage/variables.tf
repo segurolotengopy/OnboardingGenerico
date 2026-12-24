@@ -26,9 +26,9 @@ variable "cmek_key_name" {
 }
 
 variable "document_retention_days" {
-  description = "Dias de retencion de las imagenes de documentos de identidad. Nulo desactiva la expiracion."
+  description = "Dias de retencion de las imagenes de documentos de identidad. Nulo desactiva la expiracion. El plazo legal corre desde el fin de la relacion y lo aplica la purga, no la edad del objeto."
   type        = number
-  default     = 3653 # 10 anios: el plazo mas largo de la tabla
+  default     = null
 }
 
 variable "biometric_retention_days" {

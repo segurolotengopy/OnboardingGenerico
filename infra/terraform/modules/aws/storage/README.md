@@ -29,7 +29,7 @@ module "storage" {
 
   evidence_object_lock_mode = "COMPLIANCE" # solo en prd
   evidence_retention_years  = 7
-  document_retention_days   = 3653
+  document_retention_days   = null # sin vencimiento por edad: el plazo legal lo aplica la purga
 }
 ```
 
