@@ -101,6 +101,7 @@ Este proyecto sigue [Versionado Semántico](https://semver.org/lang/es/).
 
 ### Cambiado
 
+- **Imagen de inferencia marcada como no operativa** (`deploy/docker/Dockerfile.inference`): su comando apuntaba a una opción y a una ruta de salud que no existen. Se retira del CI de imágenes (construcción y escaneo), de `make docker-build` y del compose (perfil `cv`); el archivo se conserva y el contenedor termina con un mensaje de error.
 - **Comentarios del cifrado** (`crypto/`, `ports/crypto.py`): describen los cifradores propios de AWS y Google (ADR-0019 y ADR-0022) y ya no Tink.
 - **Contrato de `/reviews:next`** (`api/openapi.yaml`): la descripción dice que requiere `review:read` y `review:resolve`, que es lo que la API ya exigía; el código no cambia.
 - **Integradores (AWS), un objeto mayor que `OG_MAX_ARTIFACT_BYTES` se rechaza al leerlo** (`adapters/aws/persistence.py`): se lee como máximo un byte más que el tope y da `ValidationError`, también en la comparación facial.
