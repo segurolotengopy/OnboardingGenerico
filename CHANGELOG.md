@@ -104,6 +104,7 @@ Este proyecto sigue [Versionado Semántico](https://semver.org/lang/es/).
 
 ### Cambiado
 
+- **Memoria al leer imágenes grandes** (`adapters/document_model.py`, `adapters/providers/cv_providers.py`, AWS y Google): antes de decodificar se leen las dimensiones de la cabecera. La medida de calidad llegaba a 2,3 GB con una imagen de 120 millones de píxeles (la función de AWS tiene 1 GB); ahora mide a tamaño completo con menos memoria, y las imágenes muy grandes (desde unos 100 millones de píxeles) en grises. La copia para el modelo se decodifica ya reducida cuando no entra completa. **Integradores:** se rechazan con `ValidationError` las imágenes de más de 120 millones de píxeles, los PNG animados y los JPEG progresivos cuyos coeficientes no caben (por ejemplo, 120 millones sin submuestreo de color); la medida de calidad solo lee PNG y JPEG y da otro formato por no detectado.
 - **Se retira `scripts/bootstrap_tenant.py`**, ya obsoleto: lo reemplaza `scripts/provision.py`.
 - **Imagen de inferencia marcada como no operativa** (`deploy/docker/Dockerfile.inference`): su comando apuntaba a una opción y a una ruta de salud que no existen. Se retira del CI de imágenes (construcción y escaneo), de `make docker-build` y del compose (perfil `cv`); el archivo se conserva y el contenedor termina con un mensaje de error.
 - **Comentarios del cifrado** (`crypto/`, `ports/crypto.py`): describen los cifradores propios de AWS y Google (ADR-0019 y ADR-0022) y ya no Tink.
@@ -127,6 +128,7 @@ Anotado el 23/12/2026; responsable: sesión principal de OnboardingGenerico.
 - **Google solo documento:** un flujo sin rostro puede terminar `APPROVED` con emisor `MIDDLEWARE` sin comparar ningún rostro. Un texto impreso en el documento respalda un campo ante el cruce con el OCR, igual que en AWS; sin MRZ no hay otro control automático.
 - En AWS, la URL de subida no limita el tamaño en la subida misma. Decisión del titular (23/12/2026): rechazar al leer. Límite: el objeto excedido queda almacenado hasta su vencimiento.
 - En Google, la copia se reduce solo por el tamaño del archivo: su adaptador no comprueba las dimensiones en píxeles.
+- En las imágenes que se miden en grises (desde unos 100 millones de píxeles) la nitidez y el reflejo difieren muy poco de los medidos desde color (alrededor del 0,1 % de nitidez en una prueba sintética), así que un caso en el borde del umbral podría cambiar.
 - Las sesiones creadas antes del registro de ranuras no aceptan envíos y salen solo por vencimiento.
 - Nada de este cambio se ejecutó contra AWS ni Google: las pruebas usan dobles en memoria.
 - **Retención legal incompleta** (responsable: sesión principal de OnboardingGenerico): la purga ya respeta el plazo ([`docs/12`](docs/12-retencion-y-borrado.md) §5.3), pero falta registrar el fin de la relación y definir el techo sin aviso, los plazos no están verificados con asesoría legal y el ciclo de vida del almacén cuenta desde la carga. No debe usarse con expedientes reales.
