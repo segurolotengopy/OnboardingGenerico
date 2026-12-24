@@ -237,6 +237,8 @@ module "aws_compute" {
   count  = local.deploy_aws ? 1 : 0
   source = "../../modules/aws/compute"
 
+  bedrock_model_id = var.aws_bedrock_model_id
+
   env = var.env
   # Valor de partida sujeto al perfilado descrito en el README de aws/compute.
   # El rango real de Lambda es 128 a 10240 MB y la vCPU es proporcional a la

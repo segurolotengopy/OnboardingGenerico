@@ -52,6 +52,12 @@ variable "alarm_email_subscriptions" {
 # AWS
 # ---------------------------------------------------------------------------
 
+variable "aws_bedrock_model_id" {
+  description = "Modelo de Claude en Amazon Bedrock o perfil de inferencia geografico. Obligatorio si se despliega la funcion api."
+  type        = string
+  default     = ""
+}
+
 variable "aws_enable_saga" {
   description = "Crea el orquestador de AWS (Step Functions). Apagado: el primer despliegue va sin el."
   type        = bool

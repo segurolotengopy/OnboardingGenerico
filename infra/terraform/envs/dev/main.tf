@@ -215,6 +215,8 @@ module "aws_compute" {
   count  = local.deploy_aws ? 1 : 0
   source = "../../modules/aws/compute"
 
+  bedrock_model_id = var.aws_bedrock_model_id
+
   env                 = var.env
   inference_memory_mb = 2048 # en dev basta para pruebas funcionales
   log_retention_days  = 7

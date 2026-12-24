@@ -389,6 +389,14 @@ El primer despliegue lleva cinco funciones zip (`pre-token-generation`, `authori
 
 > ⚠️ **Riesgo pendiente de medir: arranque en frío de `api`.** En los ejemplos de los tres entornos, `api` tiene 1.024 MB de memoria, el tiempo de espera por defecto de 30 s y ninguna concurrencia aprovisionada. El arranque en frío cargando OpenCV y numpy no está medido: mídalo en el primer despliegue, antes de que la función reciba tráfico, y ajuste memoria, tiempo de espera o concurrencia según el resultado.
 
+> **Decisión requerida: modelo de lectura de documentos (`aws_bedrock_model_id`).** Terraform lo entrega a `api` como `OG_BEDROCK_MODEL_ID` y permite `bedrock:InvokeModel` solo sobre él; sin valor, `plan` falla si se declara `api`. Los trabajos de purga y vencimiento no lo usan. Antes del primer despliegue, compruebe **en la consola de Amazon Bedrock** de la cuenta y la región: que el modelo de Claude elegido esté disponible, si se invoca directo o solo mediante un perfil de inferencia, que la cuenta tenga acceso a él y su cuota. La disponibilidad cambia: esta guía no nombra ningún modelo.
+>
+> - **Modelo** (`anthropic.claude-…`): el permiso nombra ese modelo en la región del despliegue.
+> - **Perfil geográfico** (`us.`, `eu.`, `apac.`, etc.): el permiso nombra el perfil y, solo a través de él (`bedrock:InferenceProfileArn`), el modelo en cada región de destino, según la [documentación oficial](https://docs.aws.amazon.com/bedrock/latest/userguide/geographic-cross-region-inference.html) (consultada el 23/12/2026). Las regiones se leen de Bedrock al planificar, así que quien despliega necesita `bedrock:GetInferenceProfile`. La imagen del documento puede procesarse fuera de la región de origen, dentro de la geografía; si una política de la organización restringe regiones, debe permitir las de destino.
+> - **Perfil `global.`:** no se admite.
+>
+> **Sin verificar en una cuenta real** que estos permisos basten.
+
 > **Decisión requerida: dimensionado de memoria de las funciones.**
 >
 > El rango real es de **128 MB a 10.240 MB** en incrementos de 1 MB, y la vCPU se asigna proporcionalmente a la memoria.

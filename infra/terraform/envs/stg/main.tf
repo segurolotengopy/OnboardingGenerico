@@ -217,6 +217,8 @@ module "aws_compute" {
   count  = local.deploy_aws ? 1 : 0
   source = "../../modules/aws/compute"
 
+  bedrock_model_id = var.aws_bedrock_model_id
+
   env = var.env
   # Punto de partida para el perfilado. El valor definitivo sale de medir la
   # funcion real con su modelo real, no de esta cifra.

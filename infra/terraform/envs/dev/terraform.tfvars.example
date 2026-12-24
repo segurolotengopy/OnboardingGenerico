@@ -56,6 +56,10 @@ aws_artifacts_bucket_name = "REEMPLAZAR-og-artifacts-dev"
 # (`build_lambda_zip.py --variant vision`), firmado con el mismo perfil.
 aws_vision_zip_s3_key = "lambdas/api-vision-v1.zip"
 
+# Claude en Amazon Bedrock (docs/16 §4.5): modelo o perfil de inferencia geografico.
+# Obligatorio para la funcion api. El marcador se rechaza en `plan` hasta reemplazarlo.
+aws_bedrock_model_id = "REEMPLAZAR-id-de-modelo-o-perfil-de-inferencia"
+
 aws_zip_functions = {
   "pre-token-generation" = {
     description     = "Agrega tenant_id al token de acceso. Falla cerrado si no hay inquilino."

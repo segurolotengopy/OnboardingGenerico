@@ -742,6 +742,7 @@ _AWS_FUNCTION_VARIABLES = {
         "OG_EVENT_BUS_NAME",
         "OG_DEDICATED_KEY_TENANTS",
         "OG_STATE_MACHINE_ARN",
+        "OG_BEDROCK_MODEL_ID",
     },
     "gdpr-purge": {"OG_TENANT_IDS", "OG_DEDICATED_KEY_TENANTS"},
     "expire-sessions": {"OG_TENANT_IDS"},
@@ -1019,10 +1020,12 @@ _EXPECTED_POLICIES: dict[tuple[str, str], list[Statement]] = {
             "rekognition:CreateFaceLivenessSession rekognition:GetFaceLivenessSessionResults",
             '["*"]',
         ),
+        _allow("bedrock:InvokeModel", "[local.bedrock_source_model_arn]"),
+        _allow("bedrock:InvokeModel", "[local.bedrock_profile_arn]"),
         _allow(
             "bedrock:InvokeModel",
-            '["arn:${local.partition}:bedrock:${data.aws_region.current.region}'
-            '::foundation-model/${local.bedrock_model_id}"]',
+            "local.bedrock_profile_model_arns",
+            ("StringEquals", "bedrock:InferenceProfileArn", "[local.bedrock_profile_arn]"),
         ),
     ],
     ("identity", "provisioning_operator"): [
@@ -1258,8 +1261,68 @@ def test_aws_dedicated_key_use_is_bound_to_its_tenant() -> None:
 
 
 def test_aws_model_permission_names_the_model_the_code_calls() -> None:
-    model = _attribute(_aws("compute"), "bedrock_model_id").strip('"')
-    assert f'model_id or "{model}"' in _read(_SRC / "adapters" / "aws" / "ai.py")
+    """El permiso y `OG_BEDROCK_MODEL_ID` salen de la misma variable, sin modelo fijo."""
+    compute = _aws("compute")
+    environment = _block(compute, "function_environment =")
+    assert _attribute(environment, "OG_BEDROCK_MODEL_ID") == "var.bedrock_model_id"
+    assert "settings.bedrock_model_id" in _read(_SRC / "adapters" / "aws" / "ai.py")
+    assert _attribute(compute, "bedrock_source_model_arn").endswith(
+        '::foundation-model/${local.bedrock_base_model_id}"'
+    )
+    assert not re.search(r"anthropic[.]claude-[a-z]+-[0-9]", compute)
+    profile = _block(compute, 'data "aws_bedrock_inference_profile" "extraction"')
+    assert _attribute(profile, "inference_profile_id") == "var.bedrock_model_id"
+    function = _block(compute, 'resource "aws_lambda_function" "zip"')
+    assert 'each.key != "api" || var.bedrock_model_id != ""' in function
+
+
+def test_aws_model_permission_has_no_wildcard() -> None:
+    compute = _aws("compute")
+    grants = [s for s in _statements("compute", "api") if "bedrock:" in s[1]]
+    assert len(grants) == 3
+    assert all(actions == "bedrock:InvokeModel" for _, actions, _, _ in grants)
+    assert all("*" not in resources for _, _, resources, _ in grants)
+    for name in ("bedrock_source_model_arn", "bedrock_profile_model_arns"):
+        assert not re.search(rf'{name}[^\n]*[*]"', compute), name
+    assert compute.count("bedrock:InvokeModel") == 3
+
+
+@pytest.mark.parametrize(
+    ("model", "accepted"),
+    [
+        ("", True),
+        ("anthropic.claude-ejemplo-1-v1:0", True),
+        ("us.anthropic.claude-ejemplo-1-v1:0", True),
+        ("eu.anthropic.claude-ejemplo-1", True),
+        ("*", False),
+        ("anthropic.claude-*", False),
+        ("global.anthropic.claude-ejemplo-1", False),
+        ("anthropic.claude-ejemplo-1 ", False),
+        ("anthropic.claude-ejemplo-1\n", False),
+        ("arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-ejemplo-1", False),
+        ("REEMPLAZAR-id-de-modelo-o-perfil-de-inferencia", False),
+    ],
+)
+def test_aws_the_model_variable_only_admits_claude_models_and_geographic_profiles(
+    model: str, accepted: bool
+) -> None:
+    """Aplica en Python la validación de Terraform."""
+    variable = _block(_aws("compute", "variables.tf"), 'variable "bedrock_model_id"')
+    found = re.search(r'regex\("(.+?)", var', variable)
+    assert found
+    # En RE2 `$` es el final del texto (`\Z` en Python).
+    pattern = found[1].removesuffix("$") + r"\Z"
+    assert (model == "" or bool(re.search(pattern, model))) is accepted
+
+
+@pytest.mark.parametrize("env", _ENVS)
+def test_aws_the_model_variable_is_wired_the_same_everywhere(env: str) -> None:
+    body = _env_module(env, "aws_compute")
+    assert _attribute(body, "bedrock_model_id") == "var.aws_bedrock_model_id"
+    declared = _read(_TERRAFORM / "envs" / env / "variables.tf")
+    assert _attribute(_block(declared, 'variable "aws_bedrock_model_id"'), "default") == '""'
+    example = _read(_TERRAFORM / "envs" / env / "terraform.tfvars.example")
+    assert _attribute(example, "aws_bedrock_model_id").startswith('"REEMPLAZAR-')
 
 
 def test_aws_saga_is_off_and_creates_nothing() -> None:
@@ -1411,6 +1474,7 @@ def test_aws_artifact_keys_are_guarded_by_preconditions() -> None:
     distinct = "each.value.s3_key!=var.vision_zip_s3_key"
     expected = {
         "zip": [
+            'each.key!="api"||var.bedrock_model_id!=""',
             "(contains(local.vision_functions,each.key)"
             "?var.vision_zip_s3_key!=null&&each.value.s3_key==null"
             ":each.value.s3_key!=null)",
