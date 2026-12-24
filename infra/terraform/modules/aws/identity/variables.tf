@@ -112,3 +112,40 @@ variable "core_table_name" {
   description = "Nombre de la tabla core, donde se escribe el mapa cliente -> inquilino."
   type        = string
 }
+
+variable "provisioning_operator_principals" {
+  description = "ARNs de los usuarios o roles de IAM de las personas que pueden asumir el rol del operador del alta. Lista vacia significa que el rol no se crea."
+  type        = list(string)
+  default     = []
+
+  # Solo usuarios y roles nombrados: sin comodines, sin la raiz ni la cuenta entera
+  # y sin los roles de ejecucion de las funciones (`og-{env}-{funcion}-execution`).
+  validation {
+    condition = alltrue([
+      for principal in var.provisioning_operator_principals :
+      can(regex("^arn:aws[a-z-]*:iam::[0-9]{12}:(user|role)/[A-Za-z0-9+=,.@_/-]+$", principal)) &&
+      !can(regex(":role/(.*/)?og-[^/]*-execution$", lower(principal)))
+    ])
+    error_message = "Cada principal debe ser el ARN de un usuario o rol de IAM de una persona: sin comodines, sin la raiz de la cuenta y sin los roles de ejecucion de las funciones."
+  }
+}
+
+variable "core_table_arn" {
+  description = "ARN de la tabla core, que escribe el operador del alta."
+  type        = string
+}
+
+variable "capabilities_table_arn" {
+  description = "ARN de la tabla del registro de capacidades."
+  type        = string
+}
+
+variable "specs_bucket_arn" {
+  description = "ARN del deposito de especificaciones publicadas."
+  type        = string
+}
+
+variable "platform_kms_key_arn" {
+  description = "ARN de la llave KMS de plataforma, con la que se cifran esas tablas y ese deposito."
+  type        = string
+}

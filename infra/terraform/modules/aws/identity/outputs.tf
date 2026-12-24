@@ -57,3 +57,8 @@ output "all_client_ids" {
   description = "Identificadores de todos los clientes de inquilino, para la lista que admite el autorizador."
   value       = [for client in aws_cognito_user_pool_client.tenant : client.id]
 }
+
+output "provisioning_operator_role_arn" {
+  description = "ARN del rol del operador del alta, o nulo si no se creo."
+  value       = try(aws_iam_role.provisioning_operator[0].arn, null)
+}

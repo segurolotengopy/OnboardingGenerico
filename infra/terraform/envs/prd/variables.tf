@@ -63,6 +63,12 @@ variable "aws_expiry_schedule_expression" {
   default     = "rate(15 minutes)"
 }
 
+variable "aws_provisioning_operator_principals" {
+  description = "ARNs de usuarios o roles de IAM de las personas que operan el alta de inquilinos. Vacio: el rol del operador no se crea."
+  type        = list(string)
+  default     = []
+}
+
 variable "aws_region" {
   description = "Region de AWS del entorno."
   type        = string

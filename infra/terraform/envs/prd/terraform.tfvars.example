@@ -69,6 +69,13 @@ inference_memory_mb = 4096
 # Salida a Internet: solo si algun adaptador llama a un proveedor SaaS externo.
 enable_internet_egress = false
 
+# Personas que operan el alta de inquilinos (docs/16 §5): asumen el rol
+# og-{env}-provisioning-operator. ARN de usuarios o roles de IAM, nunca de una funcion.
+# Vacio: el rol no se crea.
+aws_provisioning_operator_principals = [
+  # "arn:aws:iam::123456789012:role/REEMPLAZAR-alta-onboarding",
+]
+
 aws_artifacts_bucket_name = "REEMPLAZAR-og-artifacts-prd"
 
 # Firma de codigo (ADR-0018, docs/16): cada `s3_key` debe apuntar al objeto FIRMADO por

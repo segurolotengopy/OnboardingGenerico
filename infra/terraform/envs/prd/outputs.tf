@@ -38,6 +38,11 @@ output "aws_tenant_scoped_role_arn" {
   value       = try(module.aws_identity[0].tenant_scoped_role_arn, null)
 }
 
+output "aws_provisioning_operator_role_arn" {
+  description = "ARN del rol que asumen las personas que operan el alta de inquilinos, o nulo si no se creo."
+  value       = try(module.aws_identity[0].provisioning_operator_role_arn, null)
+}
+
 output "aws_core_table_name" {
   description = "Nombre de la tabla single-table del dominio."
   value       = try(module.aws_data[0].core_table_name, null)

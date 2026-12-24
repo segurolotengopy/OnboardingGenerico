@@ -18,6 +18,10 @@
   prefijo `tenants/${aws:PrincipalTag/TenantID}/`, mas uso de KMS condicionado por
   `kms:EncryptionContext:tenant`.
 - **Rol de plataforma** opcional para operaciones transversales sin tenant.
+- **Rol del operador del alta** (`og-{env}-provisioning-operator`), solo si
+  `provisioning_operator_principals` tiene valores. Lo asumen personas para ejecutar
+  `scripts/provision.py`; sus permisos y su riesgo residual estan en
+  [`docs/16`](../../../../../docs/16-guia-de-despliegue-aws.md) §5.
 
 ## Como se usa
 
@@ -34,6 +38,12 @@ module "identity" {
   tenant_table_arns   = [module.data.core_table_arn]
   tenant_bucket_arns  = [module.storage.documents_bucket_arn, module.storage.biometrics_bucket_arn]
   tenant_kms_key_arns = values(module.kms.tenant_key_arns)
+
+  provisioning_operator_principals = var.provisioning_operator_principals
+  core_table_arn                   = module.data.core_table_arn
+  capabilities_table_arn           = module.data.capabilities_table_arn
+  specs_bucket_arn                 = module.storage.specs_bucket_arn
+  platform_kms_key_arn             = module.kms.platform_key_arn
 
   mfa_configuration          = "ON"
   enable_deletion_protection = true

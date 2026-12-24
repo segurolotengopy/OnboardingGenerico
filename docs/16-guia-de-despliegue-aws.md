@@ -493,7 +493,6 @@ terraform apply   # ya sin -target: el resto en un solo plan
 **Límites y pendientes conocidos.**
 
 - Con un token propio y la clave de API de otro inquilino se consume la cuota ajena y se elude el límite propio, sin acceso a datos. Se corregiría atando la clave al inquilino en el autorizador.
-- El rol del operador que ejecutará el alta de inquilinos todavía no tiene política: se define en el PR del alta, cuando exista el adaptador y se sepa qué llama.
 - El barrido de vencimiento necesita la concesión `tenant:purge` del principal `svc-gdpr` en cada inquilino; la escribe el alta.
 - `OG_COGNITO_ALLOWED_CLIENT_IDS` viaja en las variables de entorno del autorizador, que tienen un tope de 4 KB en total. Estimación: unos 69 inquilinos. Cálculo: 4096 bytes, menos unos 370 de nombres y valores de las demás variables de esa función (entorno `prd`, región `us-east-1`), dividido por 54 bytes por inquilino (dos identificadores de 26 caracteres, cada uno con su coma). Antes de acercarse a esa cifra, la lista debe pasar a leerse del mapa cliente→inquilino que ya existe en la tabla `core`.
 
@@ -543,7 +542,19 @@ El alta es una operación del paquete ([ADR-0020](adr/0020-alta-de-inquilinos-co
 | Configuración, concesiones, vínculos, catálogo, directorio y especificación | `scripts/provision.py onboard` |
 | Especificación `GLOBAL` | `scripts/provision.py publish-global` |
 
-> **Pendiente de infraestructura.** Terraform ya crea los clientes solicitante y revisor con su mapa, y falla en `plan` si `tenants` y `aws_tenant_usage_plans` no nombran los mismos inquilinos. Falta el rol del operador: antes de ejecutar el alta contra una cuenta real debe existir con permisos de lectura, de `PutItem` y `UpdateItem` sobre `core` y el catálogo, y de escritura en el depósito de especificaciones.
+**Rol del operador.** El alta la ejecutan **personas**, que asumen el rol `og-{env}-provisioning-operator`; no la ejecuta una cuenta de servicio. Terraform lo crea solo si `aws_provisioning_operator_principals` (vacía por defecto) nombra usuarios o roles de IAM de esas personas; rechaza `*`, la raíz o la cuenta entera y los roles de ejecución de las funciones. El ARN sale en `aws_provisioning_operator_role_arn`. Cada persona necesita además `sts:AssumeRole` sobre él en su propia identidad. Ejecute `scripts/provision.py` con un perfil que asuma el rol (`role_arn` y `source_profile` en la configuración de la CLI, y `AWS_PROFILE`).
+
+| Recurso | Acciones | Alcance |
+|---|---|---|
+| Tabla `core` | `GetItem`, `Query` | Toda la tabla |
+| Tabla `core` | `PutItem` | Solo particiones `PLATFORM#TENANTS`, `PLATFORM#PROVISIONING`, `SPEC#*` y `TENANT#*` |
+| Registro de capacidades | `Query`, `PutItem`, `UpdateItem` | Toda la tabla |
+| Depósito de especificaciones | `ListBucket`, `GetObject`, `PutObject` | Solo ese depósito |
+| Clave KMS de plataforma | `Decrypt`, `GenerateDataKey`, `DescribeKey` | Solo a través de DynamoDB y S3 |
+
+No tiene `DeleteItem` ni `Scan`, y no escribe el mapa cliente→inquilino (`PLATFORM#CONFIG`), que escribe Terraform.
+
+> ⚠️ **Riesgo residual.** El prefijo `TENANT#*` incluye las sesiones y la auditoría de todos los inquilinos, y IAM no filtra por la clave de ordenación: con este rol se puede leer y **sobrescribir** cualquiera de esos ítems. Trátelo como acceso privilegiado: pocas personas, MFA en su identidad y CloudTrail con eventos de datos (§4.6). **Sin verificar en una cuenta real** que estos permisos basten.
 
 > **Decisión requerida: tier de aislamiento del tenant.** `standard` y `regulado` usan el pool compartido con clave propia; `premium`, `dedicated` o `dedicado` exigen además la CMK dedicada que declara Terraform. El tier no se cambia en caliente.
 

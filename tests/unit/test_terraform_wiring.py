@@ -1025,6 +1025,33 @@ _EXPECTED_POLICIES: dict[tuple[str, str], list[Statement]] = {
             '::foundation-model/${local.bedrock_model_id}"]',
         ),
     ],
+    ("identity", "provisioning_operator"): [
+        _allow("dynamodb:GetItem dynamodb:Query", _CORE),
+        _allow(
+            "dynamodb:PutItem",
+            _CORE,
+            (
+                "ForAllValues:StringLike",
+                "dynamodb:LeadingKeys",
+                '["PLATFORM#TENANTS","PLATFORM#PROVISIONING","SPEC#*","TENANT#*"]',
+            ),
+        ),
+        _allow(
+            "dynamodb:Query dynamodb:PutItem dynamodb:UpdateItem", "[var.capabilities_table_arn]"
+        ),
+        _allow("s3:ListBucket", "[var.specs_bucket_arn]"),
+        _allow("s3:GetObject s3:PutObject", '["${var.specs_bucket_arn}/*"]'),
+        _allow(
+            "kms:Decrypt kms:GenerateDataKey kms:DescribeKey",
+            _PLATFORM_KEY,
+            (
+                "StringEquals",
+                "kms:ViaService",
+                '["dynamodb.${var.aws_region}.amazonaws.com",'
+                '"s3.${var.aws_region}.amazonaws.com"]',
+            ),
+        ),
+    ],
     ("gdpr", "purge"): [
         _allow(
             "dynamodb:DescribeStream dynamodb:GetRecords dynamodb:GetShardIterator "
@@ -1062,6 +1089,104 @@ def test_aws_no_policy_escapes_the_comparison() -> None:
     assert _expression(_aws("compute"), "tenant_object_arns") == (
         '["${var.documents_bucket_arn}/tenants/*","${var.biometrics_bucket_arn}/tenants/*"]'
     )
+
+
+def test_aws_the_provisioning_operator_role_only_exists_with_principals() -> None:
+    identity = _aws("identity")
+    assert _attribute(identity, "provisioning_operator_enabled") == (
+        "length(var.provisioning_operator_principals) > 0"
+    )
+    for kind, name in (
+        ('resource "aws_iam_role"', "provisioning_operator"),
+        ('resource "aws_iam_role_policy"', "provisioning_operator"),
+        ('data "aws_iam_policy_document"', "provisioning_operator_trust"),
+    ):
+        body = _block(identity, f'{kind} "{name}"')
+        assert _attribute(body, "count") == "local.provisioning_operator_enabled ? 1 : 0", name
+    role = _block(identity, 'resource "aws_iam_role" "provisioning_operator"')
+    assert _attribute(role, "name") == '"${local.name}-provisioning-operator"'
+    trust = _block(identity, 'data "aws_iam_policy_document" "provisioning_operator_trust"')
+    assert _expression(trust, "actions") == '["sts:AssumeRole"]'
+    principals = _block(trust, "principals")
+    assert _attribute(principals, "type") == '"AWS"'
+    assert _attribute(principals, "identifiers") == "var.provisioning_operator_principals"
+    variable = _block(_aws("identity", "variables.tf"), 'variable "provisioning_operator_principals"')
+    assert _attribute(variable, "default") == "[]"
+    # Ninguna función ni otro módulo recibe este rol.
+    for path in _terraform_files():
+        if "modules/aws/identity" not in path.as_posix():
+            assert "aws_iam_role.provisioning_operator" not in _read(path), path
+
+
+def test_aws_the_provisioning_operator_cannot_delete_scan_or_use_wildcards() -> None:
+    statements = _statements("identity", "provisioning_operator")
+    actions = {action for _, joined, _, _ in statements for action in joined.split(",")}
+    assert all("*" not in action for action in actions)
+    assert not actions & {
+        "dynamodb:DeleteItem",
+        "dynamodb:Scan",
+        "dynamodb:BatchWriteItem",
+        "s3:DeleteObject",
+        "s3:DeleteObjectVersion",
+    }
+    # El mapa cliente -> inquilino lo escribe Terraform, no el operador.
+    writes = [c for _, joined, _, c in statements if "dynamodb:PutItem" in joined and c]
+    assert writes and all("PLATFORM#CONFIG" not in values for c in writes for _, _, values in c)
+
+
+@pytest.mark.parametrize(
+    ("principal", "accepted"),
+    [
+        ("arn:aws:iam::123456789012:user/operadora", True),
+        ("arn:aws:iam::123456789012:role/alta-onboarding", True),
+        (
+            "arn:aws:iam::123456789012:role/aws-reserved/sso.amazonaws.com/"
+            "AWSReservedSSO_Alta_0123456789abcdef",
+            True,
+        ),
+        ("*", False),
+        ("123456789012", False),
+        ("arn:aws:iam::123456789012:root", False),
+        ("arn:aws:iam::*:role/alta", False),
+        ("arn:aws:iam::123456789012:role/*", False),
+        ("arn:aws:iam::123456789012:role/og-dev-api-execution", False),
+        ("arn:aws:iam::123456789012:role/x/og-prd-gdpr-purge-execution", False),
+        ("arn:aws:iam::123456789012:role/OG-Dev-API-Execution", False),
+        ("arn:aws:sts::123456789012:assumed-role/alta/sesion", False),
+        ("lambda.amazonaws.com", False),
+        ("arn:aws:iam::123456789012:user/a\n", False),
+    ],
+)
+def test_aws_the_operator_list_only_admits_named_users_and_roles(
+    principal: str, accepted: bool
+) -> None:
+    """Aplica en Python las dos comprobaciones de la validación de Terraform."""
+    variables = _aws("identity", "variables.tf")
+    condition = _block(
+        _block(variables, 'variable "provisioning_operator_principals"'), "validation"
+    )
+    allowed, execution = re.findall(r'regex\("(.+?)",', condition)
+    # En RE2 `$` es el final del texto (`\Z` en Python).
+    allowed, execution = (p.removesuffix("$") + r"\Z" for p in (allowed, execution))
+    valid = bool(re.search(allowed, principal)) and not re.search(execution, principal.lower())
+    assert valid is accepted
+
+
+@pytest.mark.parametrize("env", _ENVS)
+def test_aws_the_provisioning_operator_is_wired_the_same_everywhere(env: str) -> None:
+    body = _env_module(env, "aws_identity")
+    expected = {
+        "provisioning_operator_principals": "var.aws_provisioning_operator_principals",
+        "core_table_arn": "module.aws_data[0].core_table_arn",
+        "capabilities_table_arn": "module.aws_data[0].capabilities_table_arn",
+        "specs_bucket_arn": "module.aws_storage[0].specs_bucket_arn",
+        "platform_kms_key_arn": "module.aws_kms[0].platform_key_arn",
+    }
+    for name, value in expected.items():
+        assert _attribute(body, name) == value, name
+    declared = _read(_TERRAFORM / "envs" / env / "variables.tf")
+    variable = _block(declared, 'variable "aws_provisioning_operator_principals"')
+    assert _attribute(variable, "default") == "[]"
 
 
 def test_aws_no_function_can_write_platform_partitions() -> None:

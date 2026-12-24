@@ -419,3 +419,108 @@ resource "aws_iam_role" "platform" {
 
   tags = var.tags
 }
+
+# ---------------------------------------------------------------------------
+# Rol del operador del alta de inquilinos (ADR-0020)
+#
+# Lo asumen PERSONAS para ejecutar `scripts/provision.py`; ninguna funcion lo usa.
+# Cada permiso corresponde a una llamada de `adapters/aws/provisioning.py`. Las
+# escrituras transaccionales se autorizan por la accion de cada operacion (`Put`,
+# `Update`). El mapa de clientes (`PLATFORM#CONFIG`) se lee, pero no se escribe.
+#
+# Riesgo residual: `TENANT#*` incluye las sesiones y la auditoria del inquilino;
+# IAM no filtra por la clave de ordenacion.
+# ---------------------------------------------------------------------------
+
+locals {
+  provisioning_operator_enabled = length(var.provisioning_operator_principals) > 0
+}
+
+data "aws_iam_policy_document" "provisioning_operator_trust" {
+  count = local.provisioning_operator_enabled ? 1 : 0
+
+  statement {
+    effect  = "Allow"
+    actions = ["sts:AssumeRole"]
+
+    principals {
+      type        = "AWS"
+      identifiers = var.provisioning_operator_principals
+    }
+  }
+}
+
+data "aws_iam_policy_document" "provisioning_operator" {
+  statement {
+    sid       = "ReadControlPlane"
+    effect    = "Allow"
+    actions   = ["dynamodb:GetItem", "dynamodb:Query"]
+    resources = [var.core_table_arn]
+  }
+
+  statement {
+    sid       = "WriteControlPlanePartitions"
+    effect    = "Allow"
+    actions   = ["dynamodb:PutItem"]
+    resources = [var.core_table_arn]
+
+    condition {
+      test     = "ForAllValues:StringLike"
+      variable = "dynamodb:LeadingKeys"
+      values   = ["PLATFORM#TENANTS", "PLATFORM#PROVISIONING", "SPEC#*", "TENANT#*"]
+    }
+  }
+
+  statement {
+    sid       = "CapabilityCatalog"
+    effect    = "Allow"
+    actions   = ["dynamodb:Query", "dynamodb:PutItem", "dynamodb:UpdateItem"]
+    resources = [var.capabilities_table_arn]
+  }
+
+  statement {
+    sid       = "ListSpecs"
+    effect    = "Allow"
+    actions   = ["s3:ListBucket"]
+    resources = [var.specs_bucket_arn]
+  }
+
+  statement {
+    sid       = "ReadAndUploadSpecs"
+    effect    = "Allow"
+    actions   = ["s3:GetObject", "s3:PutObject"]
+    resources = ["${var.specs_bucket_arn}/*"]
+  }
+
+  # La llave de plataforma cifra las dos tablas y el deposito: solo a traves de ellos.
+  statement {
+    sid       = "PlatformKeyThroughTablesAndBucket"
+    effect    = "Allow"
+    actions   = ["kms:Decrypt", "kms:GenerateDataKey", "kms:DescribeKey"]
+    resources = [var.platform_kms_key_arn]
+
+    condition {
+      test     = "StringEquals"
+      variable = "kms:ViaService"
+      values   = ["dynamodb.${var.aws_region}.amazonaws.com", "s3.${var.aws_region}.amazonaws.com"]
+    }
+  }
+}
+
+resource "aws_iam_role" "provisioning_operator" {
+  count = local.provisioning_operator_enabled ? 1 : 0
+
+  name               = "${local.name}-provisioning-operator"
+  description        = "Rol que asumen las personas que operan el alta de inquilinos."
+  assume_role_policy = data.aws_iam_policy_document.provisioning_operator_trust[0].json
+
+  tags = var.tags
+}
+
+resource "aws_iam_role_policy" "provisioning_operator" {
+  count = local.provisioning_operator_enabled ? 1 : 0
+
+  name   = "${local.name}-provisioning-operator"
+  role   = aws_iam_role.provisioning_operator[0].id
+  policy = data.aws_iam_policy_document.provisioning_operator.json
+}

@@ -225,6 +225,12 @@ module "aws_identity" {
   enable_deletion_protection = true
 
   platform_role_trusted_principals = var.platform_role_trusted_principals
+
+  provisioning_operator_principals = var.aws_provisioning_operator_principals
+  core_table_arn                   = module.aws_data[0].core_table_arn
+  capabilities_table_arn           = module.aws_data[0].capabilities_table_arn
+  specs_bucket_arn                 = module.aws_storage[0].specs_bucket_arn
+  platform_kms_key_arn             = module.aws_kms[0].platform_key_arn
 }
 
 module "aws_compute" {
