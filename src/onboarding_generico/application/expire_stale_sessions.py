@@ -61,6 +61,18 @@ SCAN_WINDOW: Final[int] = 500
 #: quedó esta: las antiguas con movimiento reciente no ocultan a una trabada para siempre.
 STALLED_SCAN_LIMIT: Final[int] = 5000
 
+#: Lo que puede lanzar la decodificación de un registro corrupto (códec y adaptadores). No es
+#: `Exception`: los errores del almacén y `TenantIsolationError` tienen que propagarse.
+_UNREADABLE_RECORD_ERRORS: Final[tuple[type[Exception], ...]] = (
+    ValidationError,  # esquema desconocido, campo ausente o fecha sin zona horaria
+    ValueError,  # estado desconocido, fecha mal escrita o JSON inválido
+    TypeError,  # campo nulo o de otro tipo
+    AttributeError,  # el agregado o una de sus partes no es un objeto
+    KeyError,  # el ítem de DynamoDB no tiene agregado
+    OverflowError,  # número infinito o desmedido
+    RecursionError,  # JSON anidado en exceso
+)
+
 
 @dataclass(frozen=True, slots=True)
 class ExpireStaleSessionsCommand:
@@ -174,11 +186,9 @@ class _RotationSessions:
             return self._sessions.list_by_state(
                 tenant_id, state, limit=limit, older_than=older_than, after=after
             )
-        except ValidationError as exc:
-            raise _UnreadableRecordError(exc.code) from None
-        except ValueError as exc:
-            # Estado desconocido, fecha mal escrita o JSON inválido.
-            raise _UnreadableRecordError(type(exc).__name__) from None
+        except _UNREADABLE_RECORD_ERRORS as exc:
+            code = exc.code if isinstance(exc, OnboardingError) else type(exc).__name__
+            raise _UnreadableRecordError(code) from None
 
 
 class ExpireStaleSessions:

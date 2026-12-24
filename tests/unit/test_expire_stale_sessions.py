@@ -8,11 +8,14 @@ import json
 import logging
 from collections.abc import Iterator
 from datetime import timedelta
+from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
 
 import pytest
 
+from onboarding_generico.adapters.aws import persistence
+from onboarding_generico.adapters.session_codec import session_to_document
 from onboarding_generico.application import (
     ExpireStaleSessions,
     ExpireStaleSessionsCommand,
@@ -31,6 +34,7 @@ from onboarding_generico.application import (
     expire_stale_sessions,
 )
 from onboarding_generico.application.expire_stale_sessions import expire_tenants
+from onboarding_generico.config import Settings
 from onboarding_generico.container import Container
 from onboarding_generico.domain.enums import EventType, SessionState
 from onboarding_generico.domain.events import AuditChain, verify_chain
@@ -832,3 +836,72 @@ def test_a_value_error_from_the_cursor_store_still_fails_the_sweep(
             _sweep(container, max_sessions=2)
     finally:
         object.__setattr__(container, "idempotency", real)
+
+
+def _aggregate(**changes: Any) -> Any:
+    """Ítem de DynamoDB cuyo agregado es el de la sesión con `changes` aplicados."""
+    return lambda doc: {"aggregate": json.dumps({**doc, **changes})}
+
+
+@pytest.mark.parametrize(
+    ("item", "code"),
+    [
+        (_aggregate(schema=99), "OG_VALIDATION"),
+        (_aggregate(state="DESCONOCIDO"), "ValueError"),
+        (_aggregate(created_at="ayer"), "ValueError"),
+        (lambda doc: {"aggregate": "{"}, "JSONDecodeError"),
+        (_aggregate(steps=None), "TypeError"),
+        (_aggregate(spec_ref=None), "TypeError"),
+        (_aggregate(version=None), "TypeError"),
+        (_aggregate(subject=None), "TypeError"),
+        (lambda doc: {"aggregate": "[]"}, "AttributeError"),
+        (lambda doc: {}, "KeyError"),
+        (_aggregate(version=float("inf")), "OverflowError"),
+        (lambda doc: {"aggregate": "[" * 100_000}, "RecursionError"),
+    ],
+)
+def test_a_corrupt_document_behind_the_head_does_not_stop_the_sweep(
+    container: Container,
+    tenant: TenantId,
+    monkeypatch: pytest.MonkeyPatch,
+    log: io.StringIO,
+    item: Any,
+    code: str,
+) -> None:
+    monkeypatch.setattr(expire_stale_sessions, "SCAN_WINDOW", 2)
+    *_, bad = _collecting(container, tenant, 3)
+    stored = item(session_to_document(_get(container, tenant, bad)))
+
+    class _Table:
+        def get_item(self, **kwargs: Any) -> dict[str, Any]:
+            # Un ítem sin `aggregate` sigue siendo un ítem.
+            return {"Item": {"SK": f"SESSION#{bad}", **stored}}
+
+    dynamodb = SimpleNamespace(Table=lambda name: _Table())
+    monkeypatch.setattr(persistence, "resource", lambda service, region: dynamodb)
+    dynamo = persistence.DynamoDbSessionRepository(Settings())
+    real = container.sessions
+
+    class _Corrupt:
+        """Lee la sesión `bad` con el adaptador de DynamoDB y el códec reales."""
+
+        def list_by_state(self, tenant_id: Any, state: SessionState, **kwargs: Any) -> Any:
+            page = real.list_by_state(tenant_id, state, **kwargs)
+            if any(s.session_id.value == bad for s in page):
+                dynamo.find(tenant_id, SessionId(bad))
+            return page
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(real, name)
+
+    object.__setattr__(container, "sessions", _Corrupt())
+    try:
+        for _ in range(3):
+            (overdue,) = _overdue(container, tenant, 1)
+            result = _sweep(container, max_sessions=2)
+            assert result.sessions_expired == (overdue,) and result.scan_limit_reached
+    finally:
+        object.__setattr__(container, "sessions", real)
+
+    warnings = _records(log, "registro ilegible en la rotación de altas por vencer")
+    assert [r["fields"] for r in warnings] == [{"tenant": "acme", "code": code}] * 2
