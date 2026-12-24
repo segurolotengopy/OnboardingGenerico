@@ -18,6 +18,7 @@ from onboarding_generico.config import (
 from onboarding_generico.errors import (
     FALLBACK_TRIGGERS,
     ConcurrencyError,
+    ConfigurationError,
     MissingDependencyError,
     OnboardingError,
     ProviderThrottledError,
@@ -101,12 +102,31 @@ def test_resource_naming_convention() -> None:
             },
             "OG_FIRESTORE_PLATFORM_DATABASE",
         ),
-        # La base de operación por defecto es `(default)`: tampoco puede repetirse.
+        # La base de operación por defecto es `(default)`: tampoco puede repetirse, y una
+        # variable vacía equivale a ella.
         (
             {
                 "OG_CLOUD_PROVIDER": "gcp",
                 "OG_GCP_PROJECT": "p",
                 "OG_FIRESTORE_PLATFORM_DATABASE": "(default)",
+            },
+            "OG_FIRESTORE_PLATFORM_DATABASE",
+        ),
+        (
+            {
+                "OG_CLOUD_PROVIDER": "gcp",
+                "OG_GCP_PROJECT": "p",
+                "OG_FIRESTORE_DATABASE": "",
+                "OG_FIRESTORE_PLATFORM_DATABASE": "(default)",
+            },
+            "OG_FIRESTORE_PLATFORM_DATABASE",
+        ),
+        (
+            {
+                "OG_CLOUD_PROVIDER": "gcp",
+                "OG_GCP_PROJECT": "p",
+                "OG_FIRESTORE_DATABASE": "OG-DB",
+                "OG_FIRESTORE_PLATFORM_DATABASE": " og-db ",
             },
             "OG_FIRESTORE_PLATFORM_DATABASE",
         ),
@@ -118,6 +138,22 @@ def test_invalid_configuration_fails_at_startup(env: dict[str, str], detail: str
     assert excinfo.value.code == "OG_CONFIGURATION"
     details = excinfo.value.details
     assert details.get("variable") == detail or detail in details
+
+
+@pytest.mark.parametrize(
+    ("operation", "platform"),
+    [("og-db", " og-db "), (" og-db", "OG-DB"), ("", "(default)"), ("(default)", "  ")],
+)
+def test_gcp_compares_the_database_names_normalised(operation: str, platform: str) -> None:
+    """Sin pasar por `load_settings`, que ya recorta los espacios."""
+    with pytest.raises(ConfigurationError) as excinfo:
+        Settings(
+            cloud_provider="gcp",
+            gcp_project="p",
+            firestore_database=operation,
+            firestore_platform_database=platform,
+        )
+    assert excinfo.value.details["variable"] == "OG_FIRESTORE_PLATFORM_DATABASE"
 
 
 def test_gcp_requires_project() -> None:

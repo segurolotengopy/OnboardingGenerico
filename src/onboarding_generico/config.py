@@ -41,6 +41,11 @@ SUPPORTED_DECISION_ISSUERS: Final[frozenset[str]] = frozenset(
 _DESTINATION_RE = re.compile(r"[a-z][a-z0-9-]{1,62}")
 
 
+def _database_key(name: str) -> str:
+    """Nombre de base de Firestore para comparar: sin nombre es la base `(default)`."""
+    return name.strip().lower() or "(default)"
+
+
 def _get(env: Mapping[str, str], name: str, default: str) -> str:
     return env.get(ENV_PREFIX + name, default).strip()
 
@@ -239,10 +244,11 @@ class Settings:
                 "OG_GCP_PROJECT es obligatorio con OG_CLOUD_PROVIDER=gcp",
                 variable=ENV_PREFIX + "GCP_PROJECT",
             )
-        if self.cloud_provider == "gcp" and self.firestore_platform_database in {
-            "",
-            self.firestore_database,
-        }:
+        if self.cloud_provider == "gcp" and (
+            not self.firestore_platform_database.strip()
+            or _database_key(self.firestore_platform_database)
+            == _database_key(self.firestore_database)
+        ):
             raise ConfigurationError(
                 "OG_FIRESTORE_PLATFORM_DATABASE es obligatoria con OG_CLOUD_PROVIDER=gcp y debe "
                 "ser distinta de OG_FIRESTORE_DATABASE",
