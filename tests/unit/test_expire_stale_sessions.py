@@ -311,3 +311,43 @@ def test_an_expired_session_rejects_every_step_with_409(
         assert caught.value.http_status == 409
     stored = _get(container, tenant, session_id)
     assert stored.version == version and stored.artifacts == ()
+
+
+def _overdue(container: Container, tenant: TenantId, count: int) -> list[str]:
+    """Vencidas, de la que venció antes a la que venció después."""
+    ids = []
+    for n in range(count):
+        session_id = _start(container)
+        _age(container, tenant, session_id, overdue=timedelta(hours=count - n))
+        ids.append(session_id)
+    return ids
+
+
+def test_overdue_sessions_over_the_cap_leave_room_for_a_stalled_one(
+    container: Container, tenant: TenantId
+) -> None:
+    overdue = _overdue(container, tenant, 6)
+    stalled = _stall(container, tenant, timedelta(days=40))
+
+    result = _sweep(container, max_sessions=5)
+
+    assert result.sessions_expired == (*overdue[:4], stalled)
+    assert result.as_dict()["max_sessions_reached"] is True
+
+
+def test_without_stalled_sessions_the_overdue_ones_use_the_whole_cap(
+    container: Container, tenant: TenantId
+) -> None:
+    overdue = _overdue(container, tenant, 6)
+
+    assert _sweep(container, max_sessions=5).sessions_expired == tuple(overdue[:5])
+    last = _sweep(container, max_sessions=5)
+    assert last.sessions_expired == (overdue[5],) and last.max_sessions_reached is False
+
+
+def test_a_cap_of_one_still_works(container: Container, tenant: TenantId) -> None:
+    (overdue,) = _overdue(container, tenant, 1)
+    stalled = _stall(container, tenant, timedelta(days=40))
+
+    assert _sweep(container, max_sessions=1).sessions_expired == (overdue,)
+    assert _sweep(container, max_sessions=1).sessions_expired == (stalled,)
