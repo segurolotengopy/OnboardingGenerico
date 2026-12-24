@@ -141,9 +141,7 @@ def test_the_sweep_ignores_live_sessions_and_honours_the_cap(
     assert _get(container, tenant, live).state is SessionState.CREATED
 
 
-def _stall(
-    container: Container, tenant: TenantId, age: timedelta, *, moved: bool = False
-) -> str:
+def _stall(container: Container, tenant: TenantId, age: timedelta, *, moved: bool = False) -> str:
     """Sesión en proceso creada hace `age`; con `moved`, con un evento de auditoría reciente."""
     template = _get(container, tenant, _start(container))
     # Identificador propio: sin los eventos del alta, el movimiento cuenta desde la creación.

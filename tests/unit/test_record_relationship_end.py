@@ -305,9 +305,7 @@ def test_a_partial_conflict_is_completed_by_repeating(
 
 def _damage(container: Container, tenant_id: TenantId, session_id: SessionId) -> None:
     session = container.sessions.get(tenant_id, session_id)
-    container.sessions.save(
-        replace(session, attributes={"relationship_ended_at": "fecha-rota"})
-    )
+    container.sessions.save(replace(session, attributes={"relationship_ended_at": "fecha-rota"}))
 
 
 def test_an_unreadable_date_does_not_block_the_notice(
