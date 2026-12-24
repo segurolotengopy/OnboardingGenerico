@@ -43,7 +43,8 @@ from ...domain.tenancy import (
     require_valid_jurisdiction,
 )
 from ...domain.value_objects import TenantId
-from ...errors import AuthorizationError, ConfigurationError, TenantIsolationError
+from ...errors import AuthorizationError, ConfigurationError
+from ...observability import tenant_scope_error
 from ...ports.config_port import AuthorizationProvider, ConfigProvider
 from ._client import firestore_client
 
@@ -110,7 +111,7 @@ class _FirestoreDocuments:
             return None
         data: Mapping[str, Any] = snapshot.to_dict() or {}
         if data.get("tenant_id") != tenant_id.value:
-            raise TenantIsolationError(
+            raise tenant_scope_error(
                 "el documento leído pertenece a otro inquilino", tenant_id=tenant_id.value
             )
         return data

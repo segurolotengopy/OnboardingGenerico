@@ -22,9 +22,9 @@ from ...domain.value_objects import TenantId
 from ...errors import (
     ConcurrencyError,
     IntegrityError,
-    TenantIsolationError,
     ValidationError,
 )
+from ...observability import tenant_scope_error
 from ...ports.provisioning import (
     CoverageChange,
     CoverageRow,
@@ -493,7 +493,7 @@ def _actions(item: Mapping[str, Any]) -> tuple[str, ...]:
 
 def _require_owner(item: Mapping[str, Any], tenant_id: TenantId) -> None:
     if item.get("tenant_id") != tenant_id.value:
-        raise TenantIsolationError(
+        raise tenant_scope_error(
             "el ítem leído pertenece a otro inquilino", tenant_id=tenant_id.value
         )
 

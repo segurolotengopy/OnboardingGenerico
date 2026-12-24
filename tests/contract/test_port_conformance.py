@@ -36,6 +36,7 @@ if str(_UNIT) not in sys.path:
 from gcp_firestore_fake import FakeFirestore  # noqa: E402
 from gcp_firestore_review_fake import install as install_firestore_review  # noqa: E402
 from test_aws_capability_registry import _Resource as _RegistryResource  # noqa: E402
+from test_aws_session_repository import _LockTable  # noqa: E402
 from test_aws_storage_delete_prefix import BIO, DOCS, KMS_ARN, _FakeS3  # noqa: E402
 from test_aws_tenant_state import _ClientError, _Resource, _Table  # noqa: E402
 from test_gcp_persistence import _Gcs  # noqa: E402
@@ -354,10 +355,14 @@ def _firestore(monkeypatch: pytest.MonkeyPatch) -> FakeFirestore:
     return fake
 
 
-@pytest.fixture(params=["memoria", "firestore"])
+@pytest.fixture(params=["memoria", "firestore", "dynamodb"])
 def lock(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> MutexLock:
     if request.param == "memoria":
         return inmemory.InMemoryMutexLock()
+    if request.param == "dynamodb":
+        table = _LockTable()
+        monkeypatch.setattr(dynamo_persistence, "resource", lambda service, region: table)
+        return dynamo_persistence.DynamoDbMutexLock(Settings())
     _firestore(monkeypatch)
     return gcp_persistence.FirestoreMutexLock(Settings())
 
@@ -539,6 +544,19 @@ def test_mutex_lock_contract(lock: MutexLock, tenant: TenantId) -> None:
     assert lock.release(tenant, "purge", "fence-falso") is False
     assert lock.release(tenant, "purge", token) is True
     assert lock.is_held(tenant, "purge") is False
+
+
+def test_two_acquisitions_never_share_a_token(
+    lock: MutexLock, tenant: TenantId, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("time.time", lambda: 1_000.0)
+    first = lock.acquire(tenant, "purge", ttl_seconds=60)
+    assert lock.release(tenant, "purge", first) is True
+    second = lock.acquire(tenant, "purge", ttl_seconds=60)
+
+    assert second != first
+    assert lock.release(tenant, "purge", first) is False
+    assert lock.release(tenant, "purge", second) is True
 
 
 def test_mutex_lock_expires(tenant: TenantId) -> None:

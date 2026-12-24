@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import io
 import json
 from dataclasses import replace
 from datetime import timedelta
@@ -43,6 +44,7 @@ from onboarding_generico.errors import (
     OnboardingError,
     TenantIsolationError,
 )
+from onboarding_generico.observability import configure_logging
 
 ACME = TenantId("acme")
 OTRO = TenantId("otro")
@@ -907,3 +909,24 @@ def test_the_access_token_is_refreshed_only_when_needed(
     monkeypatch.setattr(_client, "require", lambda *a: SimpleNamespace(Request=object))
     assert _client.signing_access_token() == "vigente"
     assert len(calls) == refreshes
+
+
+@pytest.mark.parametrize("operation", ["exists", "delete_many"])
+def test_a_foreign_reference_is_discarded_and_signalled_once(gcs: _Gcs, operation: str) -> None:
+    stream = io.StringIO()
+    configure_logging(level="DEBUG", stream=stream)
+    refs = [
+        ObjectRef.build(scheme="gs", bucket="docs", key=key, sha256="c" * 64, size_bytes=1)
+        for key in ("tenants/otro/s1/uno", "tenants/otro/s1/dos")
+    ]
+    try:
+        if operation == "exists":
+            assert _store().exists(ACME, refs[0]) is False
+        else:
+            assert _store().delete_many(ACME, refs) == 0
+    finally:
+        configure_logging(level="CRITICAL")
+
+    (record,) = [json.loads(line) for line in stream.getvalue().splitlines()]
+    assert record["fields"]["event"] == "tenant_scope_mismatch"
+    assert record["tenant_id"] == ACME.value and "otro" not in stream.getvalue()

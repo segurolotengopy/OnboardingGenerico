@@ -21,9 +21,11 @@
   por la propiedad del recurso en cada `apply`.
 - **Los Data Access audit logs cuestan.** Sobre Firestore en alto volumen no es despreciable. Use
   filtros de exclusion para el ruido, pero **nunca excluya accesos a datos de tenant**.
-- **La metrica de desalineacion de tenant depende del codigo.** Terraform crea la metrica y la alerta;
-  si el middleware no emite la entrada `jsonPayload.event = "tenant_scope_mismatch"`, la alerta jamas
-  se disparara y dara una falsa sensacion de cobertura.
+- **Las dos metricas dependen del codigo.** El middleware emite `jsonPayload.fields.event` con el
+  valor `tenant_scope_mismatch` (rechazo por alcance, en el servicio y en los trabajos) o
+  `decryption_failed` (solo el servicio descifra o cifra), con nivel `WARNING`. Un nivel de registro
+  superior a `WARNING` apagaria las dos alertas. Una clave destruida no produce ninguna. No se ha
+  verificado en una nube real que las alertas disparen.
 - **Los fallos de descifrado son una senal buena y mala a la vez.** Buena porque significa que el
   Associated Data esta atajando un acceso con el tenant equivocado; mala porque alguien llego a
   intentarlo. Trate cada pico como incidente.

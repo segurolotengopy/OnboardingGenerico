@@ -56,9 +56,9 @@ from ...errors import (
     ConfigurationError,
     LockAcquisitionError,
     OnboardingError,
-    TenantIsolationError,
     ValidationError,
 )
+from ...observability import EVENT_TENANT_SCOPE_MISMATCH, report_security_event, tenant_scope_error
 from ...ports.object_storage import ObjectStorage, PresignedUpload
 from ...ports.provisioning import PublishedSpec
 from ...ports.repository import (
@@ -212,7 +212,10 @@ class FirestoreSessionRepository(SessionRepository):
         ]
         for event, _ in references:
             if event.tenant_id != session.tenant_id.value:
-                raise TenantIsolationError("el evento no pertenece al inquilino de la sesión")
+                raise tenant_scope_error(
+                    "el evento no pertenece al inquilino de la sesión",
+                    tenant_id=session.tenant_id.value,
+                )
             if event.session_id != session.session_id.value:
                 raise ValidationError("el evento pertenece a otra sesión", field="events")
         # Campos de consulta en la raíz (con índice); el agregado completo va
@@ -369,7 +372,9 @@ class FirestoreSessionRepository(SessionRepository):
         for document in documents:
             data = document.to_dict() or {}
             if data.get("tenant_id") != tenant_id.value:
-                raise TenantIsolationError("el evento no pertenece al inquilino solicitado")
+                raise tenant_scope_error(
+                    "el evento no pertenece al inquilino solicitado", tenant_id=tenant_id.value
+                )
             events.append(audit_event_from_document(data))
         events.sort(key=lambda e: e.sequence)
         return tuple(events)
@@ -846,7 +851,7 @@ class GcsObjectStorage(ObjectStorage):
     def _scoped(tenant_id: TenantId, key: str) -> str:
         """Prefija con el tenant; una clave con segmentos `..` o `.` se rechaza."""
         if _has_dot_segment(key):
-            raise TenantIsolationError(
+            raise tenant_scope_error(
                 "la clave no puede salir del alcance del tenant", tenant_id=tenant_id.value
             )
         prefix = f"tenants/{tenant_id.value}/"
@@ -858,9 +863,18 @@ class GcsObjectStorage(ObjectStorage):
         """La clave está bajo `tenants/<t>/` y no tiene segmentos `..` ni `.`."""
         return key.startswith(f"tenants/{tenant_id.value}/") and not _has_dot_segment(key)
 
+    @staticmethod
+    def _report_foreign_ref(tenant_id: TenantId) -> None:
+        """Señal para las operaciones que descartan la referencia sin lanzar error."""
+        report_security_event(
+            EVENT_TENANT_SCOPE_MISMATCH,
+            tenant_id=tenant_id.value,
+            detail="referencia fuera del alcance del comercio",
+        )
+
     def _require_scope(self, tenant_id: TenantId, key: str) -> None:
         if not self._in_scope(tenant_id, key):
-            raise TenantIsolationError(
+            raise tenant_scope_error(
                 "la referencia apunta fuera del alcance del tenant", tenant_id=tenant_id.value
             )
 
@@ -955,6 +969,7 @@ class GcsObjectStorage(ObjectStorage):
 
     def exists(self, tenant_id: TenantId, ref: ObjectRef) -> bool:
         if not self._in_scope(tenant_id, ref.key):
+            self._report_foreign_ref(tenant_id)
             return False
         blob = self._bucket(self._bucket_for_key(ref.key)).get_blob(ref.key)
         # Una marca de sellado (vacía) no es un artefacto.
@@ -1006,7 +1021,11 @@ class GcsObjectStorage(ObjectStorage):
         fuera del alcance del tenant se omiten.
         """
         done = 0
-        for key in dict.fromkeys(r.key for r in refs if self._in_scope(tenant_id, r.key)):
+        keys = dict.fromkeys(r.key for r in refs)
+        owned = [key for key in keys if self._in_scope(tenant_id, key)]
+        if len(owned) < len(keys):
+            self._report_foreign_ref(tenant_id)
+        for key in owned:
             _, failed = self._purge_generations(
                 self._bucket(self._bucket_for_key(key)), key, partial(operator.eq, key)
             )
