@@ -329,9 +329,17 @@ class OnboardingSession:
 
     @property
     def stalled_at(self) -> datetime | None:
-        """Cuándo venció por trabado; `None` si no venció así."""
+        """Cuándo venció por trabado (ISO 8601 con zona); `None` si no venció así."""
         raw = self.attributes.get("stalled_at")
-        return datetime.fromisoformat(raw) if isinstance(raw, str) else None
+        if raw is None:
+            return None
+        try:
+            moment = datetime.fromisoformat(raw)
+        except (TypeError, ValueError):
+            moment = None
+        if moment is None or moment.tzinfo is None:
+            raise ValidationError("fecha de vencimiento por trabado inválida", field="stalled_at")
+        return moment
 
     @property
     def is_claimed_for_purge(self) -> bool:

@@ -24,13 +24,20 @@ from onboarding_generico.domain.enums import DocumentType, EventType, SessionSta
 from onboarding_generico.domain.events import AuditChain, verify_chain
 from onboarding_generico.domain.session import STALLED_STATES, OnboardingSession
 from onboarding_generico.domain.value_objects import FlowSpecRef, SessionId, SubjectRef, TenantId
-from onboarding_generico.errors import ConcurrencyError, DomainError
+from onboarding_generico.errors import ConcurrencyError, DomainError, OnboardingError
 
 PRINCIPAL = "svc-gdpr"
 CREATED = datetime(2026, 1, 10, 12, 0, tzinfo=UTC)
 DAY = timedelta(days=1)
 
-stalled_states = pytest.mark.parametrize("state", sorted(STALLED_STATES))
+#: Escritos uno por uno: parametrizar con `STALLED_STATES` no notaría que falta alguno.
+_STALLED = (
+    SessionState.PROCESSING,
+    SessionState.PENDING_REVIEW,
+    SessionState.IN_REVIEW,
+    SessionState.FAILED,
+)
+stalled_states = pytest.mark.parametrize("state", _STALLED)
 
 
 @pytest.fixture(autouse=True)
@@ -94,6 +101,10 @@ def _purge(
     return PurgeTenantData(container).execute(
         PurgeCommand(tenant_id=tenant.value, principal=PRINCIPAL, **options)
     )
+
+
+def test_the_stalled_states_are_these_four() -> None:
+    assert frozenset(_STALLED) == STALLED_STATES
 
 
 @stalled_states
@@ -331,3 +342,111 @@ def test_a_sweep_that_saves_first_beats_the_reviewer(
     trail = real.audit_trail(tenant, session_id)
     assert all(event.event_type is not EventType.REVIEW_RESOLVED for event in trail)
     verify_chain(trail)
+
+
+@pytest.mark.parametrize("state", [SessionState.RETAINED, SessionState.BLOCKED])
+def test_the_purge_claim_marks_retained_and_blocked_files(
+    container: Container, tenant: TenantId, state: SessionState
+) -> None:
+    session_id = _add(container, tenant, state)
+
+    claimed = container.sessions.get(tenant, session_id).claim_for_purge()
+
+    assert claimed.is_claimed_for_purge and claimed.state is state
+
+
+_ERASED = {"erasure_requested_at": "2026-02-01T00:00:00+00:00"}
+
+
+class _BrokenStorage:
+    """Almacén cuyo borrado por prefijo falla para las sesiones indicadas."""
+
+    def __init__(self, real: Any, *broken: SessionId) -> None:
+        self.real = real
+        self.broken = tuple(session_id.value for session_id in broken)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.real, name)
+
+    def delete_prefix(self, tenant_id: TenantId, prefix: str) -> int:
+        if any(value in prefix for value in self.broken):
+            raise OnboardingError("almacén caído")
+        return int(self.real.delete_prefix(tenant_id, prefix))
+
+
+def _claimed(
+    container: Container, tenant: TenantId, state: SessionState, number: int = 1
+) -> SessionId:
+    """Expediente reservado por una purga que no terminó. Sin fin de relación registrado."""
+    attributes = _ERASED if state is SessionState.BLOCKED else {}
+    return _add(container, tenant, state, number, purge_claimed=True, **attributes)
+
+
+@pytest.mark.parametrize("state", [SessionState.RETAINED, SessionState.BLOCKED])
+def test_the_sweep_finishes_a_purge_that_failed_on_storage(
+    container: Container, tenant: TenantId, monkeypatch: pytest.MonkeyPatch, state: SessionState
+) -> None:
+    attributes = _ERASED if state is SessionState.BLOCKED else {}
+    session_id = _add(container, tenant, state, **attributes)
+    now = CREATED + 40 * DAY
+    real = container.storage
+    object.__setattr__(container, "storage", _BrokenStorage(real, session_id))
+    # Pedido sobre un comercio no obligado y sin plazo propio: la purga está permitida.
+    container.config.register_tenant(  # type: ignore[attr-defined]
+        tenant, {"jurisdiction": "MX", "retention": {"regulated_entity": False}}
+    )
+    with pytest.raises(OnboardingError):
+        _purge(container, tenant, monkeypatch, now, session_id=session_id.value)
+    assert container.sessions.get(tenant, session_id).is_claimed_for_purge
+    object.__setattr__(container, "storage", real)
+
+    result = _purge(container, tenant, monkeypatch, now)
+
+    assert result.sessions_purged == (session_id.value,) and result.failed == ()
+    assert container.sessions.get(tenant, session_id).state is SessionState.PURGED
+
+
+@pytest.mark.parametrize("state", [SessionState.RETAINED, SessionState.BLOCKED])
+def test_a_claimed_file_that_keeps_failing_does_not_stop_the_sweep(
+    container: Container, tenant: TenantId, monkeypatch: pytest.MonkeyPatch, state: SessionState
+) -> None:
+    broken = _claimed(container, tenant, state, 1)
+    healthy = _claimed(container, tenant, state, 2)
+    real = container.storage
+    object.__setattr__(container, "storage", _BrokenStorage(real, broken))
+
+    for expected in ((healthy.value,), ()):
+        result = _purge(container, tenant, monkeypatch, CREATED + 40 * DAY)
+        assert result.failed == (broken.value,) and result.sessions_purged == expected
+
+    object.__setattr__(container, "storage", real)
+    assert container.sessions.get(tenant, broken).state is state
+
+
+def test_a_dry_run_does_not_write_a_claimed_file(
+    container: Container, tenant: TenantId, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session_id = _claimed(container, tenant, SessionState.RETAINED)
+    before = container.sessions.get(tenant, session_id)
+
+    result = _purge(container, tenant, monkeypatch, CREATED + 40 * DAY, dry_run=True)
+
+    assert result.sessions_purged == (session_id.value,)
+    assert container.sessions.get(tenant, session_id) == before
+    assert container.sessions.audit_trail(tenant, session_id) == ()
+
+
+@pytest.mark.parametrize("corrupt", ["ayer", "2026-01-01T00:00:00", 7])
+def test_a_corrupt_stalled_date_fails_alone(
+    container: Container, tenant: TenantId, monkeypatch: pytest.MonkeyPatch, corrupt: Any
+) -> None:
+    bad = _add(container, tenant, SessionState.EXPIRED, 1, stalled_at=corrupt)
+    good = _add(container, tenant, SessionState.EXPIRED, 2)
+
+    result = _purge(container, tenant, monkeypatch, CREATED + 40 * DAY)
+
+    assert result.failed == (bad.value,) and result.sessions_purged == (good.value,)
+    assert result.failure_reasons == ({"session_id": bad.value, "code": "OG_STALLED_AT_INVALID"},)
+    assert container.sessions.get(tenant, bad).state is SessionState.EXPIRED
+    requested = _purge(container, tenant, monkeypatch, CREATED + 40 * DAY, session_id=bad.value)
+    assert requested.sessions_purged == (bad.value,)

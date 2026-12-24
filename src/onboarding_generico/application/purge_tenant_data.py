@@ -94,6 +94,9 @@ _DECIDED_STATES: tuple[SessionState, ...] = (
 #: Motivo, sin datos personales, de un expediente cuyo plazo no se pudo evaluar.
 RETENTION_UNEVALUATED_CODE: str = "OG_RETENTION_UNEVALUATED"
 
+#: Motivo, sin datos personales, de un vencido por trabado cuya fecha de vencimiento no se entiende.
+STALLED_AT_INVALID_CODE: str = "OG_STALLED_AT_INVALID"
+
 #: Motivo, sin datos personales, de un pedido omitido por la limitación del tratamiento.
 RESTRICTED_CODE: str = "OG_PROCESSING_RESTRICTED"
 
@@ -143,7 +146,7 @@ class PurgeResult:
     retained: tuple[Mapping[str, str | None], ...] = ()
     #: `True` si la baja no destruye la clave porque quedan expedientes decididos.
     key_withheld: bool = False
-    #: Motivo (`session_id`, `code`) de los expedientes de `failed` cuyo plazo no se entendió.
+    #: Motivo (`session_id`, `code`) de las sesiones de `failed` cuyo plazo no se entendió.
     failure_reasons: tuple[Mapping[str, str], ...] = ()
     #: Expedientes retenidos o bloqueados, sin fecha de fin de relación y con más de
     #: `UNNOTIFIED_ALERT_DAYS` días. Es un informe: no son fallos ni se borran por esto.
@@ -215,6 +218,20 @@ class PurgeTenantData:
             # El pedido sobre una sola sesión no es un informe del comercio.
             if command.session_id is None and _is_unnotified(session, now):
                 unnotified.append(session.session_id.value)
+            if not requested:
+                try:
+                    # Sin esta fecha no se sabe si ya esperó: queda sin purgar y se informa.
+                    _ = session.stalled_at
+                except ValidationError:
+                    _logger.warning("fecha de vencimiento por trabado inválida")
+                    failed.append(session.session_id.value)
+                    failure_reasons.append(
+                        {
+                            "session_id": session.session_id.value,
+                            "code": STALLED_AT_INVALID_CODE,
+                        }
+                    )
+                    continue
             if (
                 session.state is SessionState.BLOCKED
                 and "erasure_requested_at" not in session.attributes
@@ -247,7 +264,12 @@ class PurgeTenantData:
                     _logger.warning("conflicto de escritura al sellar el expediente")
                     failed.append(session.session_id.value)
                     continue
-            if session.state in {SessionState.RETAINED, SessionState.BLOCKED}:
+            # Un expediente ya reservado no se vuelve a evaluar: la reserva solo se gana cuando
+            # la purga estaba permitida y sus objetos pueden estar borrados en parte.
+            if (
+                session.state in {SessionState.RETAINED, SessionState.BLOCKED}
+                and not session.is_claimed_for_purge
+            ):
                 # Se evalúa antes de reservar la purga. Ante cualquier duda sobre el plazo se
                 # conserva el expediente, pero la biometría se borra igual.
                 policy, deadline, unevaluated = None, None, False
@@ -379,6 +401,17 @@ class PurgeTenantData:
                     # Se sigue con las demás y se informa: no se pierde el resultado parcial.
                     _logger.warning("conflicto de escritura durante la purga: queda sin purgar")
                     failed.append(session.session_id.value)
+                continue
+            except Exception as exc:
+                # El primer fallo se propaga. Un expediente que ya estaba reservado y vuelve a
+                # fallar se informa, para que no detenga el barrido de los demás en cada pasada.
+                if not session.is_claimed_for_purge:
+                    raise
+                _logger.warning(
+                    "no se pudo completar la purga de un expediente reservado",
+                    code=str(getattr(exc, "code", type(exc).__name__)),
+                )
+                failed.append(session.session_id.value)
                 continue
             records_deleted += 1
             purged.append(session.session_id.value)
@@ -618,7 +651,7 @@ class PurgeTenantData:
                     tenant_id, state, limit=500, older_than=cutoff
                 )
                 # Un vencido por trabado espera desde que venció, no desde que se creó.
-                if cutoff is None or session.stalled_at is None or session.stalled_at <= cutoff
+                if cutoff is None or not _still_waiting(session, cutoff)
             )
         # Sin tope: los que no se purgan (limitados o bajo retención) no deben ocupar el cupo de
         # los vencidos ni quedar fuera del informe.
@@ -630,6 +663,15 @@ class PurgeTenantData:
                 self._c.sessions.list_by_state(tenant_id, SessionState.DECIDED, limit=_UNBOUNDED)
             )
         return candidates
+
+
+def _still_waiting(session: OnboardingSession, cutoff: datetime) -> bool:
+    """`True` si venció por trabado hace menos de lo que se espera para purgar."""
+    try:
+        stalled_at = session.stalled_at
+    except ValidationError:
+        return False  # pasa como candidata: la purga la informa en `failed`.
+    return stalled_at is not None and stalled_at > cutoff
 
 
 def _is_unnotified(session: OnboardingSession, now: datetime) -> bool:
@@ -660,6 +702,7 @@ __all__ = [
     "RESTRICTED_CODE",
     "RETENTION_ACTIVE_CODE",
     "RETENTION_UNEVALUATED_CODE",
+    "STALLED_AT_INVALID_CODE",
     "PurgeCommand",
     "PurgeResult",
     "PurgeTenantData",
