@@ -261,10 +261,10 @@ class ExpireStaleSessions:
         """Vencidas y trabadas con su motivo, hasta `limit` entre los dos grupos.
 
         Primero las vencidas por fecha (`_overdue`), de la que venció antes a la que venció
-        después, sin usar el cupo reservado. Con el cupo restante, las trabadas, por estado y fecha de creación, desde
-        donde quedó la corrida anterior (`SessionScan`); se entregan a medida que se encuentran,
-        así un corte por tiempo conserva lo avanzado. Lo que las trabadas no usen vuelve a las
-        vencidas.
+        después, sin usar el cupo reservado. Con el cupo restante, las trabadas, por estado y fecha
+        de creación, desde donde quedó la corrida anterior (`SessionScan`); se entregan a medida
+        que se encuentran, así un corte por tiempo conserva lo avanzado. Lo que las trabadas no
+        usen vuelve a las vencidas.
 
         Las lecturas de trabadas no pasan de `STALLED_SCAN_LIMIT`: cada estado recibe una parte
         igual de lo que queda, y lo que no usa pasa a los siguientes. Los estados que llenan su
