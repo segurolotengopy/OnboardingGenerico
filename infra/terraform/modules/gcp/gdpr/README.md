@@ -17,8 +17,11 @@ El trigger y los dos barridos estan **apagados por defecto** (`enable_eventarc_t
 `enable_retention_sweep`, `enable_expiry_sweep`). Los jobs ejecutan
 `python -m onboarding_generico.handlers.gcp.jobs` (`retention-sweep` y `expire`) con la imagen de la API,
 reciben las mismas variables `OG_*` que Cloud Run (`environment`) y usan la cuenta `og-{env}-purge`. Los
-barridos exigen en Firestore la concesion `tenant:purge` de `svc-gdpr` en cada inquilino.
-- **Metrica y dos politicas de alerta** de cumplimiento.
+barridos exigen en Firestore la concesion `tenant:purge` de `svc-gdpr` en cada inquilino: la escribe el
+alta. Un inquilino de `tenants` sin alta hace fallar el barrido. Cada entorno los enciende con
+`gcp_enable_retention_sweep` y `gcp_enable_expiry_sweep`.
+- **Metrica y dos politicas de alerta** de cumplimiento. La metrica de fallos cubre los jobs de purga y de
+  vencimiento.
 
 ## Advertencias
 

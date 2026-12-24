@@ -187,3 +187,8 @@ gcp_services = {
 }
 
 gcp_jobs = {}
+
+# Barridos de Google (retencion y vencimiento), apagados por defecto. Encender solo cuando
+# todos los inquilinos de `tenants` tengan su alta aplicada en este entorno.
+# gcp_enable_retention_sweep = true
+# gcp_enable_expiry_sweep    = true

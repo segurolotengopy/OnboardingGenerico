@@ -511,6 +511,7 @@ def test_a_document_only_onboarding_from_start_to_purge(
         "unchanged": [],
         "undecided": [],
         "later_relationship": [],
+        "unreadable": [],
     }
     later = utc_now() + timedelta(days=4_000)
     monkeypatch.setattr(purge_tenant_data, "utc_now", lambda: later)

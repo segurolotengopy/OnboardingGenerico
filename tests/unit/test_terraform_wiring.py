@@ -395,7 +395,7 @@ def test_gcp_orchestrator_and_triggers_are_off_by_default() -> None:
     for env in _ENVS:
         assert _attribute(_env_module(env, "gcp_orchestration"), "enable_saga") == "false"
         gdpr = _env_module(env, "gcp_gdpr")
-        assert _attribute(gdpr, "enable_retention_sweep") == "false", env
+        assert _attribute(gdpr, "enable_retention_sweep") == "var.gcp_enable_retention_sweep", env
         assert "enable_eventarc_trigger" not in gdpr
 
 
@@ -705,9 +705,27 @@ def test_gcp_batch_jobs_run_the_job_entry_point_with_the_api_image() -> None:
     variable = _block(_gcp("gdpr", "variables.tf"), 'variable "enable_expiry_sweep"')
     assert _attribute(variable, "default") == "false"
     for env in _ENVS:
-        assert _attribute(_env_module(env, "gcp_gdpr"), "enable_expiry_sweep") == "false", env
+        passed = _attribute(_env_module(env, "gcp_gdpr"), "enable_expiry_sweep")
+        assert passed == "var.gcp_enable_expiry_sweep", env
         image = _attribute(_env_module(env, "gcp_gdpr"), "purge_image")
         assert image == "module.gcp_compute[0].gateway_service_image", env
+
+
+@pytest.mark.parametrize("env", _ENVS)
+@pytest.mark.parametrize("name", ["gcp_enable_retention_sweep", "gcp_enable_expiry_sweep"])
+def test_gcp_the_sweeps_stay_off_in_every_environment(env: str, name: str) -> None:
+    variables = _read(_TERRAFORM / "envs" / env / "variables.tf")
+    assert _attribute(_block(variables, f'variable "{name}"'), "default") == "false"
+
+
+def test_gcp_the_failure_metric_covers_both_batch_jobs() -> None:
+    metric = _block(_gcp("gdpr"), 'resource "google_logging_metric" "purge_failures"')
+    condition = _attribute(metric, "filter")
+    either = (
+        r"\(resource\.labels\.job_name=\S+google_cloud_run_v2_job\.purge\.name\S+"
+        r" OR resource\.labels\.job_name=\S+google_cloud_run_v2_job\.expire\.name\S+\)"
+    )
+    assert re.search(either, condition), condition
 
 
 # ---------------------------------------------------------------------------

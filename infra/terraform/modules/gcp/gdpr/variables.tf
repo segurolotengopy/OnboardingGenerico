@@ -131,13 +131,13 @@ variable "enable_eventarc_trigger" {
 }
 
 variable "enable_retention_sweep" {
-  description = "Crea el barrido programado de retencion. Apagado por defecto; debe activarse cuando cada inquilino tenga la concesion de `svc-gdpr`."
+  description = "Crea el barrido programado de retencion. Apagado por defecto; activelo solo cuando todos los inquilinos de `tenants` tengan su alta aplicada en el entorno: el alta escribe la concesion de `svc-gdpr`."
   type        = bool
   default     = false
 }
 
 variable "enable_expiry_sweep" {
-  description = "Crea el disparador que vence las sesiones sin decidir. Apagado por defecto; activelo cuando cada inquilino tenga la concesion de `svc-gdpr`."
+  description = "Crea el disparador que vence las sesiones sin decidir. Apagado por defecto; activelo solo cuando todos los inquilinos de `tenants` tengan su alta aplicada en el entorno: el alta escribe la concesion de `svc-gdpr`."
   type        = bool
   default     = false
 }
