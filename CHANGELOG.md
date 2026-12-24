@@ -106,6 +106,13 @@ Este proyecto sigue [Versionado Semántico](https://semver.org/lang/es/).
 - **`LivenessPort.get_result`** exige `session_id` (palabra clave).
 - **Integradores:** hay que crear la prueba de vida con `POST /v1/sessions/{id}/liveness` antes de enviar la selfie.
 
+### Pendiente
+
+Anotado el 23/12/2026; responsable: sesión principal de OnboardingGenerico.
+
+- **Bloqueo antes de datos reales en Google:** `modules/gcp/identity` da a la cuenta de la API `roles/aiplatform.user`, que incluye crear trabajos propios en Vertex. Esos trabajos corren con un agente de servicio de Google con acceso a los objetos de Storage de todo el proyecto: elude la separación por depósito y alcanzaría el estado de Terraform si vive en el mismo proyecto. Corrección prevista en un PR aparte: rol propio mínimo solo para invocar el modelo (permiso exacto por confirmar en la documentación oficial) y estado de Terraform en otro proyecto.
+- **Límite conocido:** un `chain_break` falsificado sin hueco de numeración sigue mostrando una alteración solo como «reconocida».
+
 ### Límites conocidos
 
 - **Google solo documento:** un flujo sin rostro puede terminar `APPROVED` con emisor `MIDDLEWARE` sin comparar ningún rostro. Un texto impreso en el documento respalda un campo ante el cruce con el OCR, igual que en AWS; sin MRZ no hay otro control automático.
