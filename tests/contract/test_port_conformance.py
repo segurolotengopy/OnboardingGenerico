@@ -610,6 +610,79 @@ def test_firestore_contention_replaces_nothing(
     assert replaced is False and fake.docs == {}
 
 
+def test_firestore_detects_a_write_that_lands_during_the_transaction(
+    monkeypatch: pytest.MonkeyPatch, tenant: TenantId
+) -> None:
+    fake = _firestore(monkeypatch)
+    store = gcp_persistence.FirestoreIdempotencyStore(Settings())
+    store.record_result(tenant, "scope", "k", {"n": "a"})
+
+    def another_writer() -> None:
+        store.record_result(tenant, "scope", "k", {"n": "b"})
+
+    # Entra entre la lectura y la confirmación: solo lo ve una lectura hecha en la transacción.
+    fake.before_commit = another_writer
+
+    replaced = store.replace_result(
+        tenant,
+        "scope",
+        "k",
+        {"n": "c"},
+        expected={"n": "a"},
+    )
+
+    assert replaced is False
+    assert store.result_for(tenant, "scope", "k") == {"n": "b"}
+
+
+def test_firestore_keeps_the_expiry_of_a_reserved_key(
+    monkeypatch: pytest.MonkeyPatch, tenant: TenantId
+) -> None:
+    fake = _firestore(monkeypatch)
+    store = gcp_persistence.FirestoreIdempotencyStore(Settings())
+    assert store.reserve(tenant, "scope", "k") is True
+    ((path, reserved),) = fake.docs.items()
+    expires_at = reserved["expires_at"]
+
+    assert store.replace_result(
+        tenant,
+        "scope",
+        "k",
+        {"n": "a"},
+        expected=None,
+    )
+
+    assert fake.docs[path] == {"expires_at": expires_at, "result": {"n": "a"}}
+
+
+def test_in_memory_replace_keeps_a_live_expiry_and_renews_an_expired_one(
+    tenant: TenantId,
+) -> None:
+    clock = [0.0]
+    store = inmemory.InMemoryIdempotencyStore(clock=lambda: clock[0])
+
+    def replace(result: dict[str, Any], expected: dict[str, Any] | None) -> bool:
+        return store.replace_result(
+            tenant,
+            "scope",
+            "k",
+            result,
+            expected=expected,
+        )
+
+    assert store.reserve(tenant, "scope", "k", ttl_seconds=10) is True
+    assert replace({"n": "a"}, None)
+    clock[0] = 9.0
+    assert replace({"n": "b"}, {"n": "a"})
+    clock[0] = 11.0
+    # La caducidad de la reserva se conservó.
+    assert store.result_for(tenant, "scope", "k") is None
+    # Vencida equivale a `None`, y lo escrito vuelve a leerse.
+    assert replace({"n": "c"}, {"n": "b"}) is False
+    assert replace({"n": "d"}, None)
+    assert store.result_for(tenant, "scope", "k") == {"n": "d"}
+
+
 def test_capability_registry_contract(tenant: TenantId) -> None:
     from onboarding_generico.domain.enums import Capability
     from onboarding_generico.domain.value_objects import ProviderRef
