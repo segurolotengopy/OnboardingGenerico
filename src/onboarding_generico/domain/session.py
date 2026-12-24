@@ -869,14 +869,13 @@ class OnboardingSession:
         """Reserva la sesión antes de borrar nada: se guarda con la versión leída.
 
         Sin decisión, la cancela; si ya estaba cerrada, solo avanza la versión. Quien tenga
-        una copia anterior ya no puede guardarla. El expediente decidido, que no cambia de
-        estado, queda además anotado: quien lo lea después sabe que se está purgando.
+        una copia anterior ya no puede guardarla. En todos los estados la sesión queda además
+        anotada: quien la lea después sabe que se está purgando y, si el borrado vuelve a
+        fallar, el barrido la informa sin detenerse.
         """
+        attributes = {**self.attributes, "purge_claimed": True}
         if self.state in UNDECIDED_STATES:
-            return self.transition_to(SessionState.CANCELLED)
-        attributes = self.attributes
-        if self.state in {SessionState.RETAINED, SessionState.BLOCKED}:
-            attributes = {**attributes, "purge_claimed": True}
+            return replace(self.transition_to(SessionState.CANCELLED), attributes=attributes)
         return replace(self, attributes=attributes, version=self.version + 1)
 
     def purge(self, *, now: datetime | None = None) -> OnboardingSession:

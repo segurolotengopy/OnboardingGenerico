@@ -334,9 +334,9 @@ resource "google_cloud_scheduler_job" "expiry_sweep" {
 resource "google_logging_metric" "purge_failures" {
   project     = var.project_id
   name        = "${local.name}-gdpr-purge-failures"
-  description = "Fallos de la purga de datos personales."
+  description = "Fallos de la purga de datos personales y del vencimiento de sesiones."
 
-  filter = "resource.type=\"cloud_run_job\" AND resource.labels.job_name=\"${google_cloud_run_v2_job.purge.name}\" AND severity>=ERROR"
+  filter = "resource.type=\"cloud_run_job\" AND (resource.labels.job_name=\"${google_cloud_run_v2_job.purge.name}\" OR resource.labels.job_name=\"${google_cloud_run_v2_job.expire.name}\") AND severity>=ERROR"
 
   metric_descriptor {
     metric_kind = "DELTA"
@@ -347,16 +347,16 @@ resource "google_logging_metric" "purge_failures" {
 
 resource "google_monitoring_alert_policy" "purge_failures" {
   project      = var.project_id
-  display_name = "${local.name}: fallo de purga de datos personales"
+  display_name = "${local.name}: fallo de purga o de vencimiento"
   combiner     = "OR"
 
   documentation {
-    content   = "La purga de datos personales fallo. Cada solicitud sin atender es un plazo legal corriendo. Revise si el fallo afecta a objetos de Cloud Storage, a documentos de Firestore o al crypto-shredding, y recuerde que el borrado suave debe estar desactivado para que un borrado sea un borrado."
+    content   = "La purga de datos personales o el vencimiento de sesiones fallo; el nombre del job esta en el registro. Sin vencimiento, las sesiones abandonadas no llegan a purgarse. Cada solicitud sin atender es un plazo legal corriendo. Revise si el fallo afecta a objetos de Cloud Storage, a documentos de Firestore o al crypto-shredding, y recuerde que el borrado suave debe estar desactivado para que un borrado sea un borrado."
     mime_type = "text/markdown"
   }
 
   conditions {
-    display_name = "Cualquier fallo de purga"
+    display_name = "Cualquier fallo de purga o de vencimiento"
 
     condition_threshold {
       filter          = "metric.type=\"logging.googleapis.com/user/${google_logging_metric.purge_failures.name}\""

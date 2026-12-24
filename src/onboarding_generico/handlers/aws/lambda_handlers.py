@@ -287,18 +287,20 @@ def gdpr_purge(event: Mapping[str, Any], context: Any) -> dict[str, Any]:
         # Un identificador vacío no debe convertirse en un barrido de todo el inquilino.
         if "session_id" in event and (not isinstance(session_id, str) or not session_id):
             raise ValidationError("session_id debe ser un texto no vacío", field="session_id")
+        dry_run = _flag(event, "dry_run")
         outcome = _purge(
             PurgeCommand(
                 tenant_id=str(event["tenant_id"]),
                 principal=str(event.get("principal", "svc-gdpr")),
                 session_id=session_id,
                 shred_tenant_key=_flag(event, "shred_tenant_key"),
-                dry_run=_flag(event, "dry_run"),
+                dry_run=dry_run,
             )
         )
-        # Lo purgado ya quedó hecho; la baja sin completar debe contar como error.
-        if outcome.get("offboarding_error"):
-            raise PurgeIncompleteError("la baja del comercio quedó sin completar")
+        # Lo purgado ya quedó hecho; lo pendiente o la baja sin completar deben contar como
+        # error. Un simulacro no purga nada: devuelve su informe completo.
+        if not dry_run and (outcome["failed"] or outcome.get("offboarding_error")):
+            _raise_incomplete(outcome)
         return _ok(outcome)
 
 
@@ -306,6 +308,36 @@ class PurgeIncompleteError(OnboardingError):
     """Quedó algo sin purgar. Lambda debe contarlo como error."""
 
     code = "OG_PURGE_INCOMPLETE"
+
+
+#: El registro recorta las listas más largas: los identificadores van en tandas.
+_LOG_BATCH = 20
+
+
+def _raise_incomplete(outcome: Mapping[str, Any]) -> None:
+    """Registra cantidades e identificadores de sesión y lanza, sin datos del titular."""
+    code = str(outcome.get("offboarding_error") or PurgeIncompleteError.code)
+    failed = list(outcome["failed"])
+    purged = len(outcome["sessions_purged"])
+    _logger.error(
+        "purga directa sin completar",
+        code=code,
+        sessions_purged=purged,
+        objects_deleted=outcome["objects_deleted"],
+        retained=len(outcome["retained"]),
+        failed=len(failed),
+        key_shredded=outcome["key_shredded"],
+    )
+    for start in range(0, len(failed), _LOG_BATCH):
+        _logger.error(
+            "purga directa sin completar",
+            code=code,
+            session_ids=failed[start : start + _LOG_BATCH],
+        )
+    raise PurgeIncompleteError(
+        f"la purga quedó sin completar ({code}): {purged} sesiones purgadas, "
+        f"{outcome['objects_deleted']} objetos borrados, {len(failed)} sin purgar"
+    )
 
 
 def _flag(event: Mapping[str, Any], name: str) -> bool:

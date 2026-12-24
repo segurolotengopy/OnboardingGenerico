@@ -183,7 +183,7 @@ Efectos:
 2. Cada expediente anotado registra un evento de auditoría `RELATIONSHIP_ENDED` con la fecha nueva y la previa, sin `subject_ref`.
 3. No se borra nada en el acto: la purga calcula el vencimiento en cada pasada (§5.3).
 
-La respuesta lista las sesiones en `updated`, `unchanged`, `undecided` y `later_relationship`.
+La respuesta lista las sesiones en `updated`, `unchanged`, `undecided`, `later_relationship` y `unreadable`.
 
 **Sesiones posteriores a la fecha** (decisión del titular del proyecto): las creadas después de `ended_at` son de una relación nueva. No se tocan, sea cual sea su estado, sus expedientes siguen sin vencer y aparecen en `unnotified` cuando corresponda. Un aviso viejo o repetido nunca acorta su plazo.
 
@@ -200,6 +200,7 @@ La respuesta lista las sesiones en `updated`, `unchanged`, `undecided` y `later_
 | Fecha posterior a la registrada | Actualiza y audita la previa |
 | Fecha anterior a la registrada en un expediente alcanzado | `409`, sin cambiar ningún expediente: acortaría el plazo |
 | Titular sin expedientes | `404` |
+| Fecha registrada ilegible en un expediente alcanzado | `200`; no se sobrescribe (figura en `unreadable` y requiere corrección) y el aviso sigue con los demás |
 | Conflicto de escritura a mitad | `409` `OG_CONCURRENCY`; se repite el aviso completo |
 
 - Las sesiones sin decisión, creadas hasta la fecha, no se marcan (`undecided`): si se deciden después, hay que repetir el aviso.
@@ -265,9 +266,9 @@ El plazo vence en `max(creación de la sesión, fin de la relación) + plazo` (u
 - La clave no se destruye mientras quede un expediente `DECIDED`, `RETAINED` o `BLOCKED`, y el pedido lo informa con `key_withheld`. El pedido deja una constancia `pending` sin datos personales (ámbito `offboarding` del almacén de idempotencia).
 - **El cierre es automático**: el barrido, o el pedido repetido, destruye la clave solo si la constancia es de la suspensión vigente, el comercio sigue suspendido, el pedido tiene al menos 2 horas y no queda nada sin purgar ni expedientes decididos, retenidos o bloqueados. El primer pedido nunca la destruye en el acto. Reactivar el comercio anula el pedido. **No hay ventana de arrepentimiento.**
 
-**Purga a medias.** Antes de borrar, la purga reserva el expediente (`purge_claimed`). Si el borrado falla, el barrido siguiente lo retoma y lo completa sin volver a evaluar la retención, porque la reserva solo se gana cuando la purga estaba permitida. Si vuelve a fallar, queda en `failed` y los demás expedientes siguen. Un vencido por trabado cuya fecha de vencimiento no se entiende queda en `failed` con `code: OG_STALLED_AT_INVALID`.
+**Purga a medias.** Antes de borrar, la purga reserva la sesión (`purge_claimed`), en cualquier estado. Si el borrado falla, ese primer fallo corta la pasada; el barrido siguiente la retoma y la completa sin volver a evaluar la retención, porque la reserva solo se gana cuando la purga estaba permitida. Si vuelve a fallar, queda en `failed` y las demás siguen. Un vencido por trabado cuya fecha de vencimiento no se entiende queda en `failed` con `code: OG_STALLED_AT_INVALID`.
 
-**Trámites trabados sin decisión** (decisión del titular del proyecto). Una sesión en `PROCESSING`, `PENDING_REVIEW`, `IN_REVIEW` o `FAILED` sin movimiento durante 30 días (`STALLED_AFTER`), contados desde su último evento de auditoría o desde la creación, pasa a `EXPIRED` en el barrido de vencimiento, que lo audita con `reason: stalled`. La purga la trata como los demás incompletos, pero espera 7 días desde ese vencimiento; un pedido sobre la sesión o la baja del comercio no esperan. No alcanza a los expedientes decididos. No se avisa al comercio; el caso de revisión se descarta al intentar asignarlo o al purgar. **Sin el barrido de vencimiento encendido (hoy, los tres entornos de Google) nada de esto ocurre.**
+**Trámites trabados sin decisión** (decisión del titular del proyecto). Una sesión en `PROCESSING`, `PENDING_REVIEW`, `IN_REVIEW` o `FAILED` sin movimiento durante 30 días (`STALLED_AFTER`), contados desde su último evento de auditoría o desde la creación, pasa a `EXPIRED` en el barrido de vencimiento, que lo audita con `reason: stalled`. La purga la trata como los demás incompletos, pero espera 7 días desde ese vencimiento; un pedido sobre la sesión o la baja del comercio no esperan. No alcanza a los expedientes decididos. Cada corrida lee como máximo 5000 trámites trabados por comercio (`STALLED_SCAN_LIMIT`), repartidos entre los cuatro estados; si un estado llena su parte, el resultado lleva `scan_limit_reached` y el registro un aviso, y una trabada posterior a ese corte puede no vencer. No se avisa al comercio; el caso de revisión se descarta al intentar asignarlo o al purgar. **Sin el barrido de vencimiento encendido (hoy, los tres entornos de Google) nada de esto ocurre.**
 
 **Pendiente de decidir antes de que algún código use `block()`:** un expediente `BLOCKED` por limitación del tratamiento (sin pedido de borrado) no se toca ante un pedido de borrado, ni siquiera su biometría. Se informa en `skipped_blocked` y la auditoría registra `OG_PROCESSING_RESTRICTED`.
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import io
 import json
 import logging
@@ -156,6 +157,7 @@ def test_an_old_notice_never_shortens_the_current_relationship(
             "unchanged": [],
             "undecided": [],
             "later_relationship": _ids(session_id),
+            "unreadable": [],
         }
 
     assert _snapshot(container, tenant, session_id) == before
@@ -187,6 +189,7 @@ def test_the_notice_marks_the_decided_files_and_lists_the_rest(
         "unchanged": _ids(claimed),
         "undecided": _ids(undecided),
         "later_relationship": [],
+        "unreadable": [],
     }
 
 
@@ -205,7 +208,25 @@ def test_the_same_date_is_a_200_that_writes_nothing(
         "unchanged": _ids(session_id),
         "undecided": [],
         "later_relationship": [],
+        "unreadable": [],
     }
+    assert _snapshot(container, tenant, session_id) == before
+
+
+def test_an_unreadable_date_is_a_200_that_leaves_it_alone(
+    call: Call, container: Container, tenant: TenantId
+) -> None:
+    session_id = _add(container, tenant, 1)
+    session = container.sessions.get(tenant, session_id)
+    container.sessions.save(
+        dataclasses.replace(session, attributes={"relationship_ended_at": "fecha-rota"})
+    )
+    before = _snapshot(container, tenant, session_id)
+
+    status, payload = call(NOTICE, tenant)
+
+    assert status == 200, payload
+    assert payload["updated"] == [] and payload["unreadable"] == _ids(session_id)
     assert _snapshot(container, tenant, session_id) == before
 
 
