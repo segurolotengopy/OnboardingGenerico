@@ -42,7 +42,14 @@ from ...config import Settings
 from ...domain.enums import ArtifactSlot, Capability, SessionState
 from ...domain.events import AuditEvent
 from ...domain.session import OnboardingSession
-from ...domain.value_objects import ObjectRef, ProviderRef, SessionId, TenantId, utc_now
+from ...domain.value_objects import (
+    ObjectRef,
+    ProviderRef,
+    SessionId,
+    SubjectRef,
+    TenantId,
+    utc_now,
+)
 from ...errors import (
     AuditSequenceConflictError,
     ConcurrencyError,
@@ -215,6 +222,8 @@ class FirestoreSessionRepository(SessionRepository):
             "created_at": session.created_at,
             "external_ref": session.external_ref,
             "version": session.version,
+            # Nulo en la marca de purga. `set` sin `merge` reemplaza el documento entero.
+            "subject_ref": None if session.state is SessionState.PURGED else session.subject.value,
             "aggregate": session_to_document(session),
         }
 
@@ -274,6 +283,26 @@ class FirestoreSessionRepository(SessionRepository):
             query = query.where("created_at", "<", older_than)
         query = query.order_by("created_at").limit(limit)
         return tuple(self._decode(tenant_id, document) for document in query.stream())
+
+    def list_by_subject(
+        self, tenant_id: TenantId, subject: SubjectRef
+    ) -> tuple[OnboardingSession, ...]:
+        """Sesiones del titular dentro de la colección del inquilino, sin límite.
+
+        Solo filtra por igualdad y ordena en memoria: basta el índice automático de un campo.
+        El campo de consulta está fuera del agregado, así que el titular se vuelve a comprobar.
+        """
+        query = (
+            _tenant_root(self._db(), tenant_id)
+            .collection("sessions")
+            .where("subject_ref", "==", subject.value)
+        )
+        sessions = (self._decode(tenant_id, document) for document in query.stream())
+        matches = [
+            s for s in sessions if s.subject == subject and s.state is not SessionState.PURGED
+        ]
+        matches.sort(key=lambda s: (s.created_at, s.session_id.value))
+        return tuple(matches)
 
     def find_by_external_ref(
         self, tenant_id: TenantId, external_ref: str

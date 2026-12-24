@@ -15,6 +15,11 @@ from .handle_manual_review import (
     ReviewCaseView,
 )
 from .purge_tenant_data import PurgeCommand, PurgeResult, PurgeTenantData
+from .record_relationship_end import (
+    RecordRelationshipEnd,
+    RecordRelationshipEndCommand,
+    RecordRelationshipEndResult,
+)
 from .request_upload import RequestUploadCommand, RequestUploadResult, RequestUploadTarget
 from .resolve_decision import ResolveDecision, ResolveDecisionCommand, ResolveDecisionResult
 from .start_liveness import StartLiveness, StartLivenessCommand, StartLivenessResult
@@ -31,6 +36,9 @@ __all__ = [
     "PurgeCommand",
     "PurgeResult",
     "PurgeTenantData",
+    "RecordRelationshipEnd",
+    "RecordRelationshipEndCommand",
+    "RecordRelationshipEndResult",
     "RequestUploadCommand",
     "RequestUploadResult",
     "RequestUploadTarget",

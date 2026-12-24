@@ -22,7 +22,7 @@
 locals {
   name = "og-${var.env}"
 
-  # Indices globales de la tabla core. GSI1PK y GSI2PK siempre empiezan por
+  # Indices globales de la tabla core. GSI1PK, GSI2PK y GSI4PK siempre empiezan por
   # TENANT#<tenantId> para permanecer dentro del perimetro ABAC.
   core_gsis = [
     {
@@ -56,6 +56,14 @@ locals {
       projection_type    = "KEYS_ONLY"
       non_key_attributes = null
     },
+    {
+      # Sesiones de un titular: GSI4PK = TENANT#<t>#SUBJECT#<subject_ref>
+      name               = "GSI4"
+      hash_key           = "GSI4PK"
+      range_key          = "GSI4SK"
+      projection_type    = "KEYS_ONLY"
+      non_key_attributes = null
+    },
   ]
 
   core_attributes = [
@@ -66,6 +74,8 @@ locals {
     { name = "GSI2PK", type = "S" },
     { name = "GSI2SK", type = "S" },
     { name = "aws_dbe_b_TenantScopedIdentityCompound", type = "S" },
+    { name = "GSI4PK", type = "S" },
+    { name = "GSI4SK", type = "S" },
   ]
 }
 

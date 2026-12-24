@@ -9,7 +9,7 @@
 | **Audiencia** | Arquitectura, desarrollo |
 | **Documentos relacionados** | [00 — Índice](00-indice.md) · [02 — Arquitectura](02-arquitectura.md) · [04 — Motor de composición](04-motor-de-composicion.md) · [05 — Multitenancy](05-multitenancy-y-aislamiento.md) · [12 — Retención y borrado](12-retencion-y-borrado.md) |
 
-**Resumen ejecutivo.** Define las entidades del dominio —`Tenant`, `FlowSpec`, `Session`, `Step`, `Artifact`, `Evidence`, `IdentityClaimSet`, `BiometricTemplate`, `Decision`, `AuditEvent`— con sus invariantes, el diagrama de clases y la máquina de estados de la sesión. Después baja al diseño físico: la tabla única de DynamoDB con sus patrones de acceso AP-01..AP-20, sus índices y sus directivas de cifrado, la resolución del conflicto entre beacons y `LeadingKeys`, y la traducción al modelo documental de Firestore. La regla que sostiene esa traducción es que **el puerto de repositorio expone operaciones de dominio y nunca `PK`/`SK`**.
+**Resumen ejecutivo.** Define las entidades del dominio —`Tenant`, `FlowSpec`, `Session`, `Step`, `Artifact`, `Evidence`, `IdentityClaimSet`, `BiometricTemplate`, `Decision`, `AuditEvent`— con sus invariantes, el diagrama de clases y la máquina de estados de la sesión. Después baja al diseño físico: la tabla única de DynamoDB con sus patrones de acceso AP-01..AP-25, sus índices y sus directivas de cifrado, la resolución del conflicto entre beacons y `LeadingKeys`, y la traducción al modelo documental de Firestore. La regla que sostiene esa traducción es que **el puerto de repositorio expone operaciones de dominio y nunca `PK`/`SK`**.
 
 ---
 
@@ -271,6 +271,10 @@ stateDiagram-v2
     PROCESSING --> AWAITING_SUBJECT : requiere_accion_del_titular
     AWAITING_SUBJECT --> PROCESSING : accion_recibida
     AWAITING_SUBJECT --> EXPIRED : ventana_vencida
+    PROCESSING --> EXPIRED : sin_movimiento_30_dias
+    PENDING_REVIEW --> EXPIRED : sin_movimiento_30_dias
+    IN_REVIEW --> EXPIRED : sin_movimiento_30_dias
+    FAILED --> EXPIRED : sin_movimiento_30_dias
 
     PROCESSING --> PENDING_REVIEW : politica_deriva_a_humano
     PROCESSING --> DECIDED : veredicto_automatico
@@ -312,10 +316,11 @@ stateDiagram-v2
 | `PENDING_REVIEW` vs. `IN_REVIEW` | Sin la distinción no se puede medir tiempo de cola frente a tiempo de trabajo, ni detectar revisores que acaparan casos. |
 | `DECIDED` vs. `RETAINED` | `DECIDED` cierra el proceso; `RETAINED` es la fase de custodia legal, con controles distintos: solo lectura, acceso auditado, y sin uso analítico. |
 | `BLOCKED` | Corresponde a la limitación del tratamiento del art. 18 del GDPR y a la figura de bloqueo previa a la supresión. **No es un borrado**: los datos se conservan pero su tratamiento queda restringido a cumplir la obligación legal. Un pedido de borrado con la retención vigente lleva el expediente a este estado y elimina solo la biometría. No admite otra decisión. Ver [12](12-retencion-y-borrado.md) §5.3. |
+| `EXPIRED` | Cierre sin decisión por el paso del tiempo. La captura sin terminar vence en la fecha de la sesión. Un trámite en `PROCESSING`, `PENDING_REVIEW`, `IN_REVIEW` o `FAILED` vence a los 30 días sin movimiento, contados desde su último evento de auditoría (o desde la creación), y la purga espera 7 días desde ese vencimiento. Un expediente decidido no vence nunca. |
 | `CANCELLED` | Cierre sin decisión. Una solicitud de supresión sobre una sesión sin decidir (cualquier estado anterior a `DECIDED`) la cancela y la purga en el mismo acto: primero guarda `CANCELLED` y recién después borra, de modo que una decisión simultánea ya no puede guardar. La baja de un inquilino sigue el mismo camino. |
 | `PURGED` | Estado terminal con expediente eliminado o crypto-shredded. El registro de que la sesión existió y fue purgada **sobrevive** en el log de auditoría, sin PII. |
 
-> **El reloj de retención no arranca en `DECIDED`.** Los plazos AML se computan desde la **finalización de la relación comercial**, y solo el requirente sabe cuándo ocurre. Por eso `RETAINED → PURGED` depende de un evento externo (`POST /v1/subjects/{ref}/relationship-ended`) más el plazo de la jurisdicción, no de la fecha de la sesión. Ese evento todavía no está implementado: sin él, el plazo no vence. Los plazos configurados no están verificados con asesoría legal ([12](12-retencion-y-borrado.md) §5.3).
+> **El reloj de retención no arranca en `DECIDED`.** Los plazos AML se computan desde la **finalización de la relación comercial**, y solo el requirente sabe cuándo ocurre. Por eso `RETAINED → PURGED` depende de un evento externo (`POST /v1/subjects:relationship-ended`, con el titular en el cuerpo; [12](12-retencion-y-borrado.md) §5.1) más el plazo de la jurisdicción, no de la fecha de la sesión. Sin ese evento, el plazo no vence. Los plazos configurados no están verificados con asesoría legal ([12](12-retencion-y-borrado.md) §5.3).
 
 ### 3.2 Estados del paso
 
@@ -388,13 +393,14 @@ El plano de datos son cuatro tablas, no una. La single-table cubre el **dominio 
 
 ### 4.3 Índices secundarios
 
-Los tres llevan el tenant en la partition key. Es la condición innegociable del punto 2 de §4.1.
+Los cuatro llevan el tenant en la partition key. Es la condición innegociable del punto 2 de §4.1.
 
 | Índice | PK | SK | Proyección | Patrón que resuelve |
 |---|---|---|---|---|
 | `GSI1` — trabajo por estado | `GSI1PK = TENANT#<tid>#STATE#<estado>` | `GSI1SK = <prioridad_o_fecha>#<id>` | INCLUDE mínimo | Sesiones por estado (atascadas, purga de incompletas) **y** cola de revisión, que es el mismo patrón con otro valor de estado |
 | `GSI2` — por referencia externa | `GSI2PK = TENANT#<tid>#EXTREF` | `GSI2SK = <external_ref>` | INCLUDE `estado`, `decision` | Consulta del requirente por su propio identificador |
 | `GSI3-beacon` — índice determinista | `aws_dbe_b_TenantScopedIdentityCompound` | — | KEYS_ONLY | Búsqueda por campo cifrado (ver §4.5) |
+| `GSI4` — por titular | `GSI4PK = TENANT#<tid>#SUBJECT#<subject_ref>` | `GSI4SK = <created_at>#<session_id>` | KEYS_ONLY | Sesiones de un titular, para el aviso de fin de relación. Las marcas de purga salen del índice |
 
 Notas sobre esta forma concreta:
 
@@ -430,6 +436,7 @@ Notas sobre esta forma concreta:
 | AP-22 | Leer la foto de un inquilino (configuración, concesiones, vínculos) | `GetItem(TENANT#t, META)` y `Query(TENANT#t, begins_with(SK,'GRANT#'/'CAP#'))` | Base |
 | AP-23 | Leer el catálogo completo de una capacidad | `Query(CAPABILITY#<id>)` | Tabla `capability-registry` |
 | AP-24 | Aplicar un cambio de plataforma | `TransactWriteItems` condicionado a `PLATFORM#PROVISIONING/REVISION`, con hasta 100 operaciones | Base y `capability-registry` |
+| AP-25 | Listar las sesiones de un titular | `Query(GSI4, TENANT#t#SUBJECT#ref)` paginada; cada una se relee con lectura consistente | GSI4 |
 
 > **Cómo se añade un patrón nuevo.** Un patrón de acceso que no esté en esta tabla no se implementa con una consulta improvisada: se añade aquí primero, se comprueba que su clave empieza por `TENANT#` (o que su índice cumple §4.1, punto 2) y se le da un identificador `AP-xx` estable. La tabla es el contrato entre el dominio y el esquema físico, y `Scan` **está denegado por política IAM** ([05 §4](05-multitenancy-y-aislamiento.md)): un patrón no previsto no degrada el rendimiento, sencillamente no se puede ejecutar.
 

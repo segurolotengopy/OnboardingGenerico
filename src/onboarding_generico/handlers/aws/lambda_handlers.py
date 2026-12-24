@@ -45,6 +45,10 @@ from ...application.handle_manual_review import (
     ResolveCaseCommand,
 )
 from ...application.purge_tenant_data import PurgeCommand, PurgeTenantData
+from ...application.record_relationship_end import (
+    RecordRelationshipEnd,
+    RecordRelationshipEndCommand,
+)
 from ...application.request_upload import RequestUploadCommand, RequestUploadTarget
 from ...application.resolve_decision import ResolveDecision, ResolveDecisionCommand
 from ...application.start_liveness import StartLiveness, StartLivenessCommand
@@ -58,6 +62,15 @@ from ...errors import ConfigurationError, OnboardingError, ValidationError
 from ...observability import correlation_scope, get_logger, new_correlation_id
 
 _logger = get_logger("handlers.aws")
+
+#: Rutas del aviso de fin de relación; se comparan por igualdad. API Gateway entrega la ruta
+#: sin la etapa `v1`; la forma con `v1` es la pública del contrato.
+_RELATIONSHIP_ENDED_PATHS: frozenset[str] = frozenset(
+    {"/subjects:relationship-ended", "/v1/subjects:relationship-ended"}
+)
+
+#: Tope del cuerpo del aviso, que solo tiene dos campos cortos.
+_MAX_NOTICE_BYTES = 4_096
 
 #: Contenedor reutilizado entre invocaciones del mismo entorno de ejecución.
 _container: Container | None = None
@@ -168,6 +181,9 @@ def _policy(
 
 
 def _action_for(method: str, path: str) -> str:
+    # Por igualdad y antes de las reglas por fragmento: ninguna otra ruta obtiene esta acción.
+    if method == "POST" and path in _RELATIONSHIP_ENDED_PATHS:
+        return "subjects:lifecycle"
     if path.endswith("/sessions") and method == "POST":
         return "session:create"
     if any(part in path for part in ("/artifacts", "/selfie", "/liveness", "/uploads")):
@@ -263,7 +279,8 @@ def gdpr_purge(event: Mapping[str, Any], context: Any) -> dict[str, Any]:
         if "Records" in event:
             return _purge_records(event["Records"])
         if event.get("mode") == "RETENTION_SWEEP":
-            return _ok(_purge_sweep())
+            # Sin esto, un simulacro pedido sobre el barrido borraría de verdad.
+            return _ok(_purge_sweep(dry_run=_flag(event, "dry_run")))
         if not event.get("tenant_id"):
             raise ValidationError("evento de purga no reconocido", field="tenant_id")
         session_id = event.get("session_id")
@@ -349,7 +366,7 @@ def _purge_records(records: Any) -> dict[str, Any]:
     return {"batchItemFailures": batch_failures, "results": results, "failed": failed}
 
 
-def _purge_sweep() -> dict[str, Any]:
+def _purge_sweep(*, dry_run: bool = False) -> dict[str, Any]:
     """Barrido de retención sobre los inquilinos configurados."""
     tenants = load_settings().tenant_ids
     if not tenants:
@@ -360,7 +377,7 @@ def _purge_sweep() -> dict[str, Any]:
     sessions_failed = 0
     for tenant in tenants:
         try:
-            outcome = _purge(PurgeCommand(tenant_id=tenant))
+            outcome = _purge(PurgeCommand(tenant_id=tenant, dry_run=dry_run))
         except Exception as exc:
             code = str(getattr(exc, "code", type(exc).__name__))
         else:
@@ -475,7 +492,9 @@ def api_sessions(event: Mapping[str, Any], context: Any) -> dict[str, Any]:
     container = get_container()
     method = str(event.get("httpMethod", "GET")).upper()
     path = str(event.get("path", "/"))
-    body = _body(event)
+    relationship_ended = method == "POST" and path in _RELATIONSHIP_ENDED_PATHS
+    # El cuerpo del aviso se lee aparte, con su tope y sin repetir su contenido en los errores.
+    body = {} if relationship_ended else _body(event)
     authorizer = dict((event.get("requestContext") or {}).get("authorizer") or {})
     # La identidad sale solo del contexto del autorizador. Nunca del cuerpo: un
     # cliente podría declarar el inquilino o el principal que quisiera.
@@ -487,6 +506,22 @@ def api_sessions(event: Mapping[str, Any], context: Any) -> dict[str, Any]:
 
     try:
         with correlation_scope(correlation_id=correlation_id, tenant_id=tenant_id or None):
+            if relationship_ended:
+                raw = event.get("body")
+                notice = _notice_body(
+                    raw.encode("utf-8", "surrogatepass") if isinstance(raw, str) else None
+                )
+                outcome = RecordRelationshipEnd(container).execute(
+                    RecordRelationshipEndCommand(
+                        tenant_id=tenant_id,
+                        subject_ref=notice["subject_ref"],
+                        ended_at=notice["ended_at"],
+                        principal=principal,
+                        correlation_id=correlation_id,
+                    )
+                )
+                return _ok(outcome.as_dict())
+
             if method == "POST" and path.endswith("/sessions"):
                 result = StartSession(container).execute(
                     StartSessionCommand(
@@ -626,6 +661,25 @@ def _body(event: Mapping[str, Any]) -> dict[str, Any]:
         return dict(raw)
     parsed = json.loads(raw)
     return dict(parsed) if isinstance(parsed, dict) else {}
+
+
+def _notice_body(raw: bytes | None) -> dict[str, Any]:
+    """Cuerpo del aviso de fin de relación: un objeto JSON acotado con sus dos campos.
+
+    Los errores nombran el campo, nunca su contenido.
+    """
+    if raw is None or len(raw) > _MAX_NOTICE_BYTES:
+        raise ValidationError("cuerpo ausente o demasiado grande", field="body")
+    try:
+        parsed = json.loads(raw)
+    except (ValueError, RecursionError):
+        raise ValidationError("el cuerpo debe ser un objeto JSON", field="body") from None
+    if not isinstance(parsed, dict):
+        raise ValidationError("el cuerpo debe ser un objeto JSON", field="body")
+    for name in ("subject_ref", "ended_at"):
+        if name not in parsed:
+            raise ValidationError(f"falta el campo '{name}'", field=name)
+    return parsed
 
 
 def _correlation_id(event: Mapping[str, Any]) -> str:
