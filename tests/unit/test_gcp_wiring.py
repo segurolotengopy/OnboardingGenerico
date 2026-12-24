@@ -26,7 +26,7 @@ pytest.importorskip("fastapi")
 
 from cryptography.hazmat.primitives.asymmetric import rsa  # noqa: E402
 from gcp_field_crypto_fake import RING, FakeKms, State  # noqa: E402
-from gcp_firestore_fake import FakeFirestore, PermissionDenied  # noqa: E402
+from gcp_firestore_fake import FakeFirestore, InvalidArgument, PermissionDenied  # noqa: E402
 from gcp_firestore_review_fake import ReviewFirestore  # noqa: E402
 from test_gcp_ai import _document, _FakeAnthropic, _FakeDocumentAi, _tool  # noqa: E402
 from test_gcp_persistence import _Gcs  # noqa: E402
@@ -150,7 +150,11 @@ def cloud(monkeypatch: pytest.MonkeyPatch) -> Iterator[_Cloud]:
     for module in (persistence, tenant_config, field_crypto):
         monkeypatch.setattr(module, "firestore_client", client)
     for module in (persistence, field_crypto):
-        monkeypatch.setattr(module, "firestore_transactional", lambda fn: lambda tx: db.run(fn, tx))
+        # Cada base confirma sus propias transacciones: sobre la de plataforma, en solo lectura,
+        # fallan.
+        monkeypatch.setattr(
+            module, "firestore_transactional", lambda fn: lambda tx: tx.database.run(fn, tx)
+        )
     monkeypatch.setattr(human_review, "firestore_client", lambda *a: fake.reviews)
     monkeypatch.setattr(human_review, "firestore_transactional", fake.reviews.transactional)
     monkeypatch.setattr(persistence, "storage_client", lambda project: fake.gcs)
@@ -347,6 +351,35 @@ def test_the_runtime_reads_the_platform_database_and_cannot_write_it(
     other["version"] = "9.9.9"
     with pytest.raises(PermissionDenied):
         persistence.FirestoreFlowSpecRepository(container.settings).publish(other)
+    assert cloud.platform.docs == before
+
+
+def test_no_write_path_of_the_double_reaches_the_read_only_platform(
+    cloud: _Cloud, flow_spec_document: dict[str, Any]
+) -> None:
+    _seed(cloud, flow_spec_document)
+    platform = persistence.firestore_client("p", "plataforma")
+    reference = platform.collection("platform_config").document("x")
+    before = copy.deepcopy(cloud.platform.docs)
+
+    def _write(tx: Any) -> None:
+        tx.set(reference, {"value": "globex"})
+
+    with pytest.raises(PermissionDenied):
+        persistence.firestore_transactional(_write)(platform.transaction())
+    # Tampoco a través de una transacción de la base de operación.
+    with pytest.raises(InvalidArgument):
+        persistence.firestore_transactional(_write)(cloud.db.transaction())
+    batch = platform.batch()
+    for attempt in (
+        lambda: reference.update({"value": "globex"}),
+        lambda: batch.set(reference, {"value": "globex"}),
+        lambda: batch.update(reference, {"value": "globex"}),
+        lambda: batch.delete(reference),
+        batch.commit,
+    ):
+        with pytest.raises(PermissionDenied):
+            attempt()
     assert cloud.platform.docs == before
 
 

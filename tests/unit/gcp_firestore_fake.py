@@ -189,6 +189,8 @@ class Collection(Query):
 class FakeTransaction:
     def __init__(self, db: FakeFirestore) -> None:
         self._db = db
+        #: La base que abrió la transacción y que la confirma.
+        self.database = db
         self.writes: list[tuple[Ref, dict[str, Any]]] = []
         self.created: set[str] = set()
         self.deletes: set[str] = set()
@@ -209,13 +211,16 @@ class FakeTransaction:
 
     def set(self, ref: Ref, data: dict[str, Any], **kwargs: Any) -> None:
         assert not kwargs, "no se admite merge"
+        self._db.require_own(ref)
         self.writes.append((ref, data))
 
     def create(self, ref: Ref, data: dict[str, Any]) -> None:
+        self._db.require_own(ref)
         self.created.add(ref.path)
         self.writes.append((ref, data))
 
     def delete(self, ref: Ref) -> None:
+        self._db.require_own(ref)
         self.deletes.add(ref.path)
         self.writes.append((ref, {}))
 
