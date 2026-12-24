@@ -302,6 +302,11 @@ class OnboardingSession:
         return moment
 
     @property
+    def is_claimed_for_purge(self) -> bool:
+        """`True` si una purga reservó el expediente: sus objetos pueden estar borrándose."""
+        return self.attributes.get("purge_claimed") is True
+
+    @property
     def back_steps(self) -> frozenset[str]:
         """Pasos de lectura que se hacen sobre el dorso, según el flujo."""
         return frozenset(self.attributes.get("back_steps", ()))
@@ -812,11 +817,15 @@ class OnboardingSession:
         """Reserva la sesión antes de borrar nada: se guarda con la versión leída.
 
         Sin decisión, la cancela; si ya estaba cerrada, solo avanza la versión. Quien tenga
-        una copia anterior ya no puede guardarla.
+        una copia anterior ya no puede guardarla. El expediente decidido, que no cambia de
+        estado, queda además anotado: quien lo lea después sabe que se está purgando.
         """
         if self.state in UNDECIDED_STATES:
             return self.transition_to(SessionState.CANCELLED)
-        return replace(self, version=self.version + 1)
+        attributes = self.attributes
+        if self.state in {SessionState.RETAINED, SessionState.BLOCKED}:
+            attributes = {**attributes, "purge_claimed": True}
+        return replace(self, attributes=attributes, version=self.version + 1)
 
     def purge(self, *, now: datetime | None = None) -> OnboardingSession:
         """Marca de purga: el registro mínimo del alta, sin datos personales.

@@ -47,6 +47,7 @@ class RecordRelationshipEndResult:
     """Identificadores de sesión según lo que pasó con cada una."""
 
     updated: tuple[str, ...]
+    #: Ya tenían esa fecha, o una purga los reservó y no se tocan.
     unchanged: tuple[str, ...]
     #: Sesiones sin decisión: no se marcan.
     undecided: tuple[str, ...]
@@ -88,6 +89,10 @@ class RecordRelationshipEnd:
             for session in sessions:
                 if session.state not in _DECIDED_STATES:
                     undecided.append(session.session_id.value)
+                    continue
+                if session.is_claimed_for_purge:
+                    # Cambiar la fecha no detiene el borrado y dejaría el plazo vigente.
+                    unchanged.append(session.session_id.value)
                     continue
                 previous = session.relationship_ended_at
                 if previous is not None and ended_at < previous:
