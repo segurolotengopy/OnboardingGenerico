@@ -287,18 +287,19 @@ def gdpr_purge(event: Mapping[str, Any], context: Any) -> dict[str, Any]:
         # Un identificador vacío no debe convertirse en un barrido de todo el inquilino.
         if "session_id" in event and (not isinstance(session_id, str) or not session_id):
             raise ValidationError("session_id debe ser un texto no vacío", field="session_id")
+        dry_run = _flag(event, "dry_run")
         outcome = _purge(
             PurgeCommand(
                 tenant_id=str(event["tenant_id"]),
                 principal=str(event.get("principal", "svc-gdpr")),
                 session_id=session_id,
                 shred_tenant_key=_flag(event, "shred_tenant_key"),
-                dry_run=_flag(event, "dry_run"),
+                dry_run=dry_run,
             )
         )
         # Lo purgado ya quedó hecho; lo pendiente o la baja sin completar deben contar como
-        # error.
-        if outcome["failed"] or outcome.get("offboarding_error"):
+        # error. Un simulacro no purga nada: devuelve su informe completo.
+        if not dry_run and (outcome["failed"] or outcome.get("offboarding_error")):
             _raise_incomplete(outcome)
         return _ok(outcome)
 
