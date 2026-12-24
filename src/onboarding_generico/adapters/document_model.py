@@ -30,7 +30,37 @@ REDUCTIONS = ((4096, 92), (3072, 90), (2560, 85), (2048, 80), (1600, 75))
 #: más, o un lado nulo, se rechaza antes de decodificar.
 MAX_DECODED_PIXELS = 120_000_000
 #: Memoria que se admite para decodificar una imagen, estimada por `_decode_bytes`.
-MAX_DECODE_BYTES = 600_000_000
+MAX_DECODE_BYTES = 520_000_000
+#: Bloques PNG admitidos además de `IHDR`, `IDAT` e `IEND`: paleta y auxiliares de cámaras,
+#: escáneres y editores corrientes. Cualquier otro se rechaza.
+_PNG_ALLOWED = frozenset(
+    {
+        b"PLTE",
+        b"gAMA",
+        b"cHRM",
+        b"sRGB",
+        b"cICP",
+        b"pHYs",
+        b"tIME",
+        b"bKGD",
+        b"tRNS",
+        b"sBIT",
+        b"oFFs",
+        b"vpAg",
+        b"iDOT",
+        b"eXIf",
+        b"tEXt",
+        b"iTXt",
+        b"zTXt",
+        b"iCCP",
+    }
+)
+#: Total admitido de los bloques PNG que libpng descomprime y conserva (`zTXt`, `iCCP` e `iTXt`
+#: comprimido). Deflate no expande más de 1 032 veces: acota lo descomprimido a 68 MB.
+MAX_PNG_COMPRESSED_BYTES = 64 * 1024
+#: Total admitido del resto de los bloques permitidos (todo menos `IHDR`, `IDAT` e `IEND`).
+MAX_PNG_PLAIN_BYTES = 1024 * 1024
+_DEFLATE_MAX_RATIO = 1032
 #: Inicios de trama JPEG admitidos: secuencial y progresivo, con Huffman o aritmética.
 _JPEG_FRAMES = (0xC0, 0xC1, 0xC2, 0xC9, 0xCA)
 _JPEG_PROGRESSIVE = (0xC2, 0xCA)
@@ -57,9 +87,11 @@ class ImageHeader:
 
     width: int
     height: int
-    #: Memoria de los coeficientes que un JPEG progresivo o de varias pasadas guarda enteros,
-    #: aunque se decodifique reducido.
+    #: Coeficientes que un JPEG progresivo o de varias pasadas guarda enteros, sea cual sea la
+    #: escala. libjpeg los libera antes de que OpenCV haga la segunda copia.
     coefficient_bytes: int = 0
+    #: Bloques comprimidos de un PNG una vez descomprimidos, que libpng conserva.
+    metadata_bytes: int = 0
 
 
 def tool_definition(schema: Mapping[str, Any]) -> dict[str, Any]:
@@ -190,7 +222,8 @@ def read_header(data: bytes) -> ImageHeader | None:
     """Cabecera de una imagen PNG o JPEG; `None` si no es una de las dos o no se puede leer.
 
     Es el paso previo a decodificar con OpenCV. Rechaza con `ValidationError` las dimensiones
-    nulas o mayores que `MAX_DECODED_PIXELS` y los PNG animados.
+    nulas o mayores que `MAX_DECODED_PIXELS`, los PNG mal formados o animados y los bloques PNG
+    fuera de la lista permitida o por encima de sus topes.
 
     Memoria medida el 23/12/2026 con OpenCV 5.1.0 (las versiones del zip de Lambda), un proceso
     por caso, pico de `ru_maxrss` con unos 45 MiB de intérprete y bibliotecas, imágenes de
@@ -200,15 +233,20 @@ def read_header(data: bytes) -> ImageHeader | None:
     - en grises, PNG y JPEG secuencial: unos 275 MiB;
     - reducido a la mitad en color: 215 MiB (JPEG secuencial), 475 MiB (PNG y progresivo 4:2:0),
       815 MiB (progresivo 4:4:4) y 1 045 MiB (progresivo CMYK);
-    - PNG animado: hasta 1 760 MiB, también en grises.
+    - PNG animado: hasta 1 760 MiB, también en grises;
+    - PNG de 1200x800 con 150 bloques `zTXt` (1,2 MB): 1 187 MiB; con 400, 3 073 MiB;
+    - con 64 KiB de bloques `zTXt`, el tope: 113 MiB;
+    - JPEG de 12 MB de metadatos (`APP1`, `APP2`, `APP13`, `COM`) o EXIF con miles de entradas:
+      hasta 67 MiB, así que sus segmentos no se limitan. WebP no se decodifica.
 
     Los coeficientes de un JPEG progresivo o de varias pasadas no se reducen con la escala: por
     eso se cuentan aparte y algunos se rechazan aunque no lleguen a `MAX_DECODED_PIXELS`.
 
-    Con `MAX_DECODE_BYTES`, los dos caminos del repositorio (medida de calidad y copia para el
-    modelo) medidos igual: fotos de 12, 48 y 50 millones de píxeles, secuenciales o
-    progresivas, de 60 a 351 MiB; con 120 millones, ningún caso admitido pasa de 511 MiB
-    (536 MB).
+    Con los topes actuales, los dos caminos del repositorio (medida de calidad y copia para el
+    modelo) medidos igual entre 40 y 120 millones de píxeles (PNG y JPEG secuencial o
+    progresivo): el máximo admitido es 546 MiB con 86 millones, y 556 MiB (583 MB) si además
+    el archivo pesa 12 MB. Ningún caso medido pasa de 600 MB. La medida de calidad rechaza
+    desde unos 86 millones (antes, si el JPEG es progresivo sin submuestreo de color).
     """
     if data.startswith(b"\xff\xd8\xff"):
         header = _jpeg_header(data)
@@ -223,39 +261,77 @@ def read_header(data: bytes) -> ImageHeader | None:
     return header
 
 
-def full_size_channels(header: ImageHeader) -> int:
-    """Canales con los que se puede decodificar a tamaño completo: 3 (color) o 1 (grises).
+def require_full_size(header: ImageHeader) -> None:
+    """Rechaza lo que no se puede decodificar en color a tamaño completo.
 
-    Para medir calidad: reducir la escala cambiaría la nitidez.
+    Para medir calidad no sirve otra cosa: reducir la escala, o decodificar en grises, da otra
+    nitidez y podría aprobar lo que antes no se aprobaba.
     """
-    for channels in (3, 1):
-        if _decode_bytes(header, channels=channels):
-            return channels
-    raise ValidationError("la imagen del documento es demasiado grande", field="image")
+    if not _decode_bytes(header, channels=3):
+        raise ValidationError("la imagen del documento es demasiado grande", field="image")
 
 
-def _decode_bytes(header: ImageHeader, *, channels: int, factor: int = 1) -> int:
+def _decode_bytes(header: ImageHeader, *, channels: int = 3, factor: int = 1) -> int:
     """Memoria estimada para decodificar; 0 si supera `MAX_DECODE_BYTES`.
 
-    OpenCV mantiene dos copias del resultado mientras decodifica.
+    OpenCV mantiene dos copias del resultado; la primera coincide con los coeficientes.
     """
     width, height = -(-header.width // factor), -(-header.height // factor)
-    needed = header.coefficient_bytes + 2 * channels * width * height
+    copy = channels * width * height
+    needed = header.metadata_bytes + copy + max(copy, header.coefficient_bytes)
     return needed if needed <= MAX_DECODE_BYTES else 0
 
 
-def _png_header(data: bytes) -> ImageHeader | None:
-    if data[12:16] != b"IHDR" or len(data) < 24:
-        return None
-    position = 8
-    while position + 8 <= len(data):
+def _png_header(data: bytes) -> ImageHeader:
+    """Recorre todos los bloques leyendo longitud y tipo, sin descomprimir nada.
+
+    Lo que sigue a `IEND` no se mira: libpng tampoco lo lee.
+    """
+    malformed = ValidationError("la imagen del documento es un PNG mal formado", field="image")
+    if data[8:16] != b"\x00\x00\x00\x0dIHDR":
+        raise malformed
+    position, plain, compressed = 8, 0, 0
+    while True:
+        length = int.from_bytes(data[position : position + 4], "big")
         kind = data[position + 4 : position + 8]
-        if kind == b"acTL":
-            raise ValidationError("la imagen del documento no puede ser animada", field="image")
+        end = position + 12 + length
+        if end > len(data):  # Incluye el archivo sin `IEND`.
+            raise malformed
         if kind == b"IEND":
             break
-        position += 12 + int.from_bytes(data[position : position + 4], "big")
-    return ImageHeader(int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big"))
+        if kind == b"acTL":
+            raise ValidationError("la imagen del documento no puede ser animada", field="image")
+        if kind == b"IHDR":
+            if position != 8:
+                raise malformed
+        elif kind != b"IDAT":
+            if kind not in _PNG_ALLOWED:
+                raise ValidationError(
+                    "la imagen del documento tiene un bloque PNG no admitido", field="image"
+                )
+            if _inflates(data, kind, position + 8, end - 4):
+                compressed += length + 12
+            else:
+                plain += length + 12
+            if compressed > MAX_PNG_COMPRESSED_BYTES or plain > MAX_PNG_PLAIN_BYTES:
+                raise ValidationError(
+                    "la imagen del documento tiene demasiados metadatos", field="image"
+                )
+        position = end
+    return ImageHeader(
+        int.from_bytes(data[16:20], "big"),
+        int.from_bytes(data[20:24], "big"),
+        metadata_bytes=compressed * _DEFLATE_MAX_RATIO,
+    )
+
+
+def _inflates(data: bytes, kind: bytes, start: int, end: int) -> bool:
+    """El bloque lleva datos que libpng descomprime."""
+    if kind != b"iTXt":
+        return kind in (b"zTXt", b"iCCP")
+    keyword_end = data.find(b"\x00", start, end)
+    # La marca de compresión sigue a la palabra clave; sin ella se supone comprimido.
+    return keyword_end < 0 or data[keyword_end + 1 : keyword_end + 2] != b"\x00"
 
 
 def _jpeg_header(data: bytes) -> ImageHeader | None:

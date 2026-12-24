@@ -554,6 +554,23 @@ class _ObjectBlob:
         return "https://example.invalid/u"
 
 
+def test_an_object_is_downloaded_without_decompressing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Un `Content-Encoding: gzip` no puede expandirse más allá del tamaño comprobado."""
+    gcs, asked = _Gcs(), []
+    monkeypatch.setattr(persistence, "storage_client", lambda project: gcs)
+    download = _ObjectBlob.download_as_bytes
+
+    def _spy(self: _ObjectBlob, **kwargs: Any) -> bytes:
+        asked.append(kwargs)
+        return download(self, **kwargs)
+
+    monkeypatch.setattr(_ObjectBlob, "download_as_bytes", _spy)
+    storage = persistence.GcsObjectStorage(Settings(artifact_bucket="a"))
+    ref = storage.put(persistence.TenantId("acme"), "sessions/s/DOC_FRONT", b"datos")
+    assert storage.get(persistence.TenantId("acme"), ref) == b"datos"
+    assert asked == [{"raw_download": True}]
+
+
 class _ObjectBucket:
     def __init__(self, gcs: _Gcs, name: str) -> None:
         self.gcs = gcs

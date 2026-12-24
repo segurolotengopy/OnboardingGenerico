@@ -108,9 +108,10 @@ def test_without_storage_the_image_cannot_be_read(monkeypatch: pytest.MonkeyPatc
         jpeg_bytes(8000, 6000),  # 48 MP
         jpeg_bytes(8160, 6120),  # 50 MP
         jpeg_bytes(8160, 6120, progressive=True),
+        jpeg_bytes(8160, 6120, progressive=True, sampling=(0x11,) * 3),
         png_bytes(8160, 6120),
     ],
-    ids=["12mp", "48mp", "50mp", "50mp-progressive", "50mp-png"],
+    ids=["12mp", "48mp", "50mp", "50mp-progressive", "50mp-progressive-444", "50mp-png"],
 )
 def test_a_phone_photo_is_measured_in_colour_at_full_size(
     monkeypatch: pytest.MonkeyPatch, data: bytes
@@ -123,32 +124,24 @@ def test_a_phone_photo_is_measured_in_colour_at_full_size(
 
 @pytest.mark.parametrize(
     "data",
-    [jpeg_bytes(12000, 10000), png_bytes(12000, 10000)],
-    ids=["jpeg", "png"],
-)
-def test_a_huge_image_is_decoded_in_grey_at_full_size(
-    monkeypatch: pytest.MonkeyPatch, data: bytes
-) -> None:
-    class _Plane(_Grey):
-        shape = (10000, 12000)
-
-    cv2 = _install(monkeypatch, _Plane())
-    result = OpenCvAlignment(_Storage(data)).align(TENANT, REF)
-    assert cv2.flags == [cv2.IMREAD_GRAYSCALE | cv2.IMREAD_IGNORE_ORIENTATION]
-    assert cv2.converted == 0 and result.resolution_px == 10000
-    assert (result.sharpness, result.glare) == (0.8, 0.1)
-
-
-@pytest.mark.parametrize(
-    "data",
     [
         jpeg_bytes(12001, 10000),
+        jpeg_bytes(12000, 8000),  # 96 MP: no entra en color a tamaño completo
+        png_bytes(12000, 10000),
         png_bytes(65535, 65535),
         jpeg_bytes(12000, 10000, progressive=True, sampling=(0x11, 0x11, 0x11)),
         jpeg_bytes(12000, 10000, progressive=True, sampling=(0x11,) * 4),
         png_bytes(100, 100, animated=True),
     ],
-    ids=["over-120mp", "absurd", "progressive-444", "progressive-cmyk", "animated"],
+    ids=[
+        "over-120mp",
+        "96mp",
+        "120mp-png",
+        "absurd",
+        "progressive-444",
+        "progressive-cmyk",
+        "animated",
+    ],
 )
 def test_an_image_that_needs_too_much_memory_is_not_decoded(
     monkeypatch: pytest.MonkeyPatch, data: bytes
@@ -166,3 +159,13 @@ def test_without_a_readable_header_nothing_is_decoded(
     cv2 = _install(monkeypatch, _Image())
     assert not OpenCvAlignment(_Storage(data)).align(TENANT, REF).detected
     assert cv2.flags == []
+
+
+@pytest.mark.parametrize(("variance", "meets"), [(275.0, True), (274.9, False)])
+def test_the_sharpness_threshold_is_the_exact_variance(
+    monkeypatch: pytest.MonkeyPatch, variance: float, meets: bool
+) -> None:
+    cv2 = _install(monkeypatch, _Image())
+    monkeypatch.setattr(cv2, "meanStdDev", lambda image: (None, [[variance**0.5]]))
+    result = OpenCvAlignment(_Storage()).align(TENANT, REF)
+    assert result.meets(min_sharpness=0.55, max_glare=0.30, min_resolution_px=1000) is meets

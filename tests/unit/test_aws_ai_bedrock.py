@@ -320,6 +320,7 @@ class _FakeCv2:
     IMREAD_COLOR = 1
     INTER_AREA = 3
     IMREAD_REDUCED_COLOR_2 = 17
+    IMREAD_REDUCED_COLOR_4 = 33
     IMWRITE_JPEG_QUALITY = 1
     error = RuntimeError
 
@@ -457,22 +458,23 @@ def test_absurd_dimensions_are_rejected_without_decoding(
 @pytest.mark.parametrize(
     ("data", "factor"),
     [
-        (jpeg_bytes(12000, 8000, 3_750_001), 1),  # 96 MP: entra a tamaño completo
+        (jpeg_bytes(10500, 8000, 3_750_001), 1),  # 84 MP: entra a tamaño completo
         (jpeg_bytes(12000, 10000, 3_750_001), 2),
         (jpeg_bytes(12000, 10000, 3_750_001, progressive=True), 2),
         (jpeg_bytes(12000, 10000, 3_750_001, scanned=1), 2),  # secuencial de varias pasadas
         (png_bytes(12000, 10000, 3_750_001), 2),
-        (jpeg_bytes(10000, 8000, 3_750_001, progressive=True, sampling=(0x11,) * 3), 2),
+        (jpeg_bytes(9000, 7000, 3_750_001, progressive=True, sampling=(0x11,) * 3), 2),
         (jpeg_bytes(8160, 6120, 3_750_001), 1),
     ],
-    ids=["96mp", "120mp", "progressive", "multiscan", "png", "progressive-444", "phone"],
+    ids=["84mp", "120mp", "progressive", "multiscan", "png", "progressive-444", "phone"],
 )
 def test_a_large_image_is_decoded_already_reduced(
     monkeypatch: pytest.MonkeyPatch, data: bytes, factor: int
 ) -> None:
     cv2 = _use_vision(monkeypatch)
     _run(monkeypatch, _FakeBedrock(CLAIMS), data)
-    assert cv2.flags == [cv2.IMREAD_COLOR if factor == 1 else cv2.IMREAD_REDUCED_COLOR_2]
+    flags = {1: cv2.IMREAD_COLOR, 2: cv2.IMREAD_REDUCED_COLOR_2, 4: cv2.IMREAD_REDUCED_COLOR_4}
+    assert cv2.flags == [flags[factor]]
 
 
 @pytest.mark.parametrize(
