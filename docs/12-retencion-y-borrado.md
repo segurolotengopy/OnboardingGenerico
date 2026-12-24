@@ -160,42 +160,61 @@ Ver §5.
 
 Esto tiene una consecuencia arquitectónica fuerte: **el middleware no puede gestionar la retención de forma autónoma**, porque solo el requirente sabe cuándo termina la relación con su cliente final.
 
-> ⚠️ **No debe usarse con expedientes reales todavía.** La purga ya respeta la retención (§5.3), pero falta registrar el fin de la relación comercial (§5.1) y definir el techo sin aviso (§5.2), y **los plazos no están verificados con asesoría legal**. Responsable: sesión principal de OnboardingGenerico.
+> ⚠️ **No debe usarse con expedientes reales todavía.** La purga respeta la retención (§5.3), el comercio ya puede registrar el fin de la relación (§5.1) y el sistema informa los expedientes sin aviso (§5.2), pero **los plazos no están verificados con asesoría legal**. Responsable: sesión principal de OnboardingGenerico.
 
 ### 5.1 El contrato de API
 
 ```http
-POST /v1/subjects/{subject_ref}/relationship-ended
-Authorization: Bearer <token con scope subjects:lifecycle>
+POST /v1/subjects:relationship-ended
+Authorization: Bearer <token del comercio>
 x-api-key: <clave de API del inquilino, solo AWS>
-Idempotency-Key: <uuid>
 
 {
-  "ended_at": "2026-08-21T00:00:00Z",
-  "reason": "CLIENT_CLOSED_ACCOUNT",
-  "external_ref": "cta-99213"
+  "subject_ref": "cliente-9f3c2a",
+  "ended_at": "2026-08-21T00:00:00Z"
 }
 ```
 
+Requiere la acción `subjects:lifecycle`; un comercio dado de alta antes de que existiera necesita repetir el alta con `--overwrite`. El `subject_ref` va solo en el cuerpo: en la ruta llegaría a los registros de peticiones. El contrato completo está en [`api/openapi.yaml`](../api/openapi.yaml).
+
 Efectos:
 
-1. Se registra `relationship_ended_at` en el vínculo del titular.
-2. Se calcula `purgable_desde = relationship_ended_at + plazo(jurisdicción, clase)` para cada clase de dato.
-3. Todas las sesiones del titular en ese tenant pasan de `RETAINED` a `RETAINED` con fecha de purga fijada.
-4. Se emite evento de auditoría.
+1. La fecha se copia como `relationship_ended_at` a cada expediente `DECIDED`, `RETAINED` o `BLOCKED` del titular, sin cambiar su estado. No hay una tabla de titulares: la fecha desaparece con la purga y no alcanza a una relación posterior.
+2. Cada expediente anotado registra un evento de auditoría `RELATIONSHIP_ENDED` con la fecha nueva y la previa, sin `subject_ref`.
+3. No se borra nada en el acto: la purga calcula el vencimiento en cada pasada (§5.3).
+
+La respuesta lista las sesiones en `updated`, `unchanged` y `undecided`.
+
+| Caso | Resultado |
+|---|---|
+| Fecha futura o sin zona, campo ausente o inválido | `400` |
+| Fecha anterior al alta | Se acepta; el plazo cuenta desde el alta |
+| Misma fecha | `200`, sin escribir (`unchanged`) |
+| Fecha posterior a la registrada | Actualiza y audita la previa |
+| Fecha anterior a la registrada | `409`, sin cambiar ningún expediente: acortaría el plazo |
+| Titular sin expedientes | `404` |
+| Conflicto de escritura a mitad | `409` `OG_CONCURRENCY`; se repite el aviso completo |
+
+- Las sesiones sin decisión no se marcan (`undecided`): si se deciden después, hay que repetir el aviso.
+- Un expediente que la purga ya reservó no se modifica y figura en `unchanged`.
+- ⚠️ Un comercio no obligado y sin plazo propio **pierde el expediente en el primer barrido posterior al aviso**.
 
 ### 5.2 El caso incómodo: el requirente que nunca notifica
 
 Un requirente puede no llamar nunca a ese endpoint, por olvido o por rotación de sistemas. Sin ese evento, el reloj nunca arranca y los datos se conservan indefinidamente — lo que es un **incumplimiento del principio de limitación del plazo de conservación**, no una postura conservadora segura.
 
-Controles adoptados:
+**El sistema solo informa; no borra** (decisión del titular del proyecto). No hay techo que purgue por falta de aviso, de modo que ese riesgo sigue abierto hasta que el responsable notifique.
 
-| Control | Descripción |
+**Informe de expedientes sin aviso.** Cada pasada de la purga sobre un comercio completo (barrido, baja o simulacro) lista en `unnotified` los expedientes `RETAINED` o `BLOCKED` sin fecha de fin de relación y con más de 365 días desde su creación (`UNNOTIFIED_ALERT_DAYS`). Además, deja en el registro un aviso de nivel advertencia con la cantidad y los identificadores de sesión, sin datos del titular. No son fallos, no cambian el resultado del trabajo y nada se borra por figurar ahí.
+
+- A pedido, sin borrar nada: en Google, `jobs purge --tenant-id T --dry-run`; en AWS, invocar el trabajo de purga con `{"tenant_id": "T", "dry_run": true}`.
+- Sin el barrido periódico encendido (hoy, los tres entornos de Google y `dev` en AWS) el informe solo se obtiene a pedido.
+
+| Control | Estado |
 |---|---|
-| **Techo absoluto configurable** | Cada tenant fija un `max_retention_sin_notificacion` (por defecto: plazo de la jurisdicción + 2 años desde la última actividad). Alcanzado, se purga y se notifica |
-| **Informe periódico de expedientes sin notificación** | Trimestral, al responsable, listando titulares con actividad antigua y sin evento de fin de relación |
-| **Cláusula en el DPA** | La obligación de notificar el fin de la relación es del responsable y consta por escrito |
-| **Alarma operativa** | Un tenant activo que nunca ha llamado al endpoint tras seis meses genera alerta comercial |
+| **Informe de expedientes sin notificación** | Implementado, en el resultado de la purga y en el registro; no se envía al responsable |
+| **Cláusula en el DPA** | Contractual: la obligación de notificar el fin de la relación es del responsable y consta por escrito |
+| **Alarma operativa** por un comercio que nunca llamó al endpoint | No implementada |
 
 ### 5.3 Qué hace hoy la purga con un expediente decidido
 
@@ -220,7 +239,7 @@ El campo `kyc_file_retention_days` de una **especificación de flujo** no lo usa
 
 El plazo tiene un solo nombre: `kyc_file_years`, o `min_years` distinto de su valor por defecto (5), invalidan la configuración. El alta rechaza una jurisdicción sin plazo de país ni propio.
 
-El plazo vence en `max(creación de la sesión, fin de la relación) + plazo` (un 29 de febrero sin equivalente pasa al 1 de marzo). **Sin fin de relación registrado no vence nunca**, y hoy ningún caso de uso lo registra.
+El plazo vence en `max(creación de la sesión, fin de la relación) + plazo` (un 29 de febrero sin equivalente pasa al 1 de marzo). **Sin fin de relación registrado no vence nunca**: lo registra el comercio (§5.1) y, si no avisa, la purga solo lo informa (§5.2).
 
 | Situación de un expediente decidido | Pedido sobre la sesión | Baja del inquilino | Barrido |
 |---|---|---|---|
@@ -242,7 +261,7 @@ El plazo vence en `max(creación de la sesión, fin de la relación) + plazo` (u
 
 Pendiente y límites conocidos:
 
-- Registro del fin de la relación (§5.1) y techo sin aviso (§5.2): PR posterior. Automatizar el cierre de la baja queda para ese segundo PR, con estas condiciones: solo con el comercio inactivo, y un alta nueva del comercio debe anular la baja pendiente.
+- Automatizar el cierre de la baja queda para un PR posterior, con estas condiciones: solo con el comercio inactivo, y un alta nueva del comercio debe anular la baja pendiente.
 - **Bloqueo antes de datos reales:** el ciclo de vida del almacén cuenta desde la carga, no desde el fin de la relación, así que puede borrar un documento antes de su plazo, aunque el valor de producción ya no sea menor que el mayor plazo de la tabla (3653 días). Un plazo propio más largo tampoco se refleja en el ciclo de vida.
 - Los ciclos de vida de documentos de `dev` (30 días) y `stg` (180) solo valen **sin datos reales**.
 - El barrido y la baja leen todos los expedientes retenidos y bloqueados del inquilino: el puerto no tiene cursor.
@@ -403,7 +422,7 @@ En AWS ([ADR-0019](adr/0019-cifrado-de-campos-propio-en-aws.md)) la clave del in
 | Qué se considera expediente KYC frente a biométrico | **Middleware** (es clasificación técnica, y la propone el diseño) |
 | Cómo se implementa el borrado | **Middleware** |
 | El plazo técnico mínimo alcanzable | **Middleware** (viene impuesto por el KMS) |
-| El techo absoluto ante ausencia de notificación | **Responsable**, sobre un valor por defecto propuesto |
+| Qué hacer con un expediente sin aviso de fin de relación | **Responsable**; el middleware solo lo informa (§5.2) |
 
 ### 7.2 Validación de la política del responsable
 
@@ -415,8 +434,9 @@ El middleware **no acepta cualquier política**. El validador rechaza:
 | Plazo de expediente **superior** al máximo legal, cuando exista | Incumplimiento del principio de limitación del plazo |
 | Retención biométrica indefinida | Incompatible con el art. 5.1(e) del GDPR y con el art. 9 |
 | Retención biométrica en jurisdicción sin base habilitante clara | Requiere instrucción expresa y motivada del responsable, registrada |
-| Ausencia de techo absoluto | Ver §5.2 |
 | Retención de auditoría **inferior** a la del expediente | Impediría demostrar que la purga fue conforme |
+
+La política no exige un techo ante la falta de aviso: el sistema no borra por ese motivo (§5.2).
 
 Un rechazo de política es un error de aprovisionamiento del tenant, visible en el momento de configurar y no meses después.
 
