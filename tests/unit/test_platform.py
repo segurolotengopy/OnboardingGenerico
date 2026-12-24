@@ -74,36 +74,50 @@ def test_resource_naming_convention() -> None:
 
 
 @pytest.mark.parametrize(
-    "env",
+    ("env", "detail"),
     [
-        {"OG_CLOUD_PROVIDER": "azure"},
-        {"OG_LOG_LEVEL": "VERBOSE"},
-        {"OG_DEFAULT_DECISION_ISSUER": "ROBOT"},
-        {"OG_PRESIGN_TTL_SECONDS": "1"},
-        {"OG_PRESIGN_TTL_SECONDS": "no-numerico"},
-        {"OG_LIVENESS_MIN_SCORE": "1.5"},
-        {"OG_REDACT_PII": "quizas"},
-        {"OG_FACE_MATCH_MIN_SIMILARITY": "0.60", "OG_FACE_MATCH_GREY_BAND_LOW": "0.80"},
-        {"OG_CLOUD_PROVIDER": "gcp"},
-        {"OG_CLOUD_PROVIDER": "gcp", "OG_GCP_PROJECT": "p"},
-        {
-            "OG_CLOUD_PROVIDER": "gcp",
-            "OG_GCP_PROJECT": "p",
-            "OG_FIRESTORE_DATABASE": "og-db",
-            "OG_FIRESTORE_PLATFORM_DATABASE": "og-db",
-        },
+        ({"OG_CLOUD_PROVIDER": "azure"}, "OG_CLOUD_PROVIDER"),
+        ({"OG_LOG_LEVEL": "VERBOSE"}, "OG_LOG_LEVEL"),
+        ({"OG_DEFAULT_DECISION_ISSUER": "ROBOT"}, "OG_DEFAULT_DECISION_ISSUER"),
+        ({"OG_PRESIGN_TTL_SECONDS": "1"}, "OG_PRESIGN_TTL_SECONDS"),
+        ({"OG_PRESIGN_TTL_SECONDS": "no-numerico"}, "OG_PRESIGN_TTL_SECONDS"),
+        ({"OG_LIVENESS_MIN_SCORE": "1.5"}, "OG_LIVENESS_MIN_SCORE"),
+        ({"OG_REDACT_PII": "quizas"}, "OG_REDACT_PII"),
+        (
+            {"OG_FACE_MATCH_MIN_SIMILARITY": "0.60", "OG_FACE_MATCH_GREY_BAND_LOW": "0.80"},
+            "grey_band_low",
+        ),
+        (
+            {"OG_CLOUD_PROVIDER": "gcp", "OG_FIRESTORE_PLATFORM_DATABASE": "plataforma"},
+            "OG_GCP_PROJECT",
+        ),
+        ({"OG_CLOUD_PROVIDER": "gcp", "OG_GCP_PROJECT": "p"}, "OG_FIRESTORE_PLATFORM_DATABASE"),
+        (
+            {
+                "OG_CLOUD_PROVIDER": "gcp",
+                "OG_GCP_PROJECT": "p",
+                "OG_FIRESTORE_DATABASE": "og-db",
+                "OG_FIRESTORE_PLATFORM_DATABASE": "og-db",
+            },
+            "OG_FIRESTORE_PLATFORM_DATABASE",
+        ),
         # La base de operación por defecto es `(default)`: tampoco puede repetirse.
-        {
-            "OG_CLOUD_PROVIDER": "gcp",
-            "OG_GCP_PROJECT": "p",
-            "OG_FIRESTORE_PLATFORM_DATABASE": "(default)",
-        },
+        (
+            {
+                "OG_CLOUD_PROVIDER": "gcp",
+                "OG_GCP_PROJECT": "p",
+                "OG_FIRESTORE_PLATFORM_DATABASE": "(default)",
+            },
+            "OG_FIRESTORE_PLATFORM_DATABASE",
+        ),
     ],
 )
-def test_invalid_configuration_fails_at_startup(env: dict[str, str]) -> None:
+def test_invalid_configuration_fails_at_startup(env: dict[str, str], detail: str) -> None:
     with pytest.raises(OnboardingError) as excinfo:
         load_settings(env)
     assert excinfo.value.code == "OG_CONFIGURATION"
+    details = excinfo.value.details
+    assert details.get("variable") == detail or detail in details
 
 
 def test_gcp_requires_project() -> None:

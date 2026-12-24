@@ -478,8 +478,9 @@ def test_gcp_does_not_start_without_identity_configuration(
         **values,
     )
     gcp.reset_container(replace(container, settings=settings))
-    with pytest.raises(ConfigurationError):
+    with pytest.raises(ConfigurationError) as excinfo:
         gcp.create_app()
+    assert excinfo.value.details["variable"] == f"OG_{missing.upper()}"
 
 
 def test_gcp_in_memory_development_starts_without_identity_configuration() -> None:

@@ -525,6 +525,7 @@ def test_without_a_model_an_onboarding_fails_and_approves_nothing(
 
     session_id, status, body = _post_front(container, app)
     assert status == 500 and body["error"]["code"] == "OG_CONFIGURATION", (status, body)
+    assert "modelo de Claude" in body["error"]["message"], body
     assert cloud.vertex.calls == []
     status, decided = _post(app, f"/v1/sessions/{session_id}/decision", {}, REQUESTER)
     assert status == 409 and "outcome" not in decided, (status, decided)
