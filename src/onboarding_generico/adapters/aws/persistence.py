@@ -36,7 +36,13 @@ from ...config import Settings
 from ...domain.enums import ArtifactSlot, Capability, SessionState
 from ...domain.events import AuditEvent
 from ...domain.session import OnboardingSession
-from ...domain.value_objects import ObjectRef, ProviderRef, SessionId, TenantId
+from ...domain.value_objects import (
+    ObjectRef,
+    ProviderRef,
+    SessionId,
+    SubjectRef,
+    TenantId,
+)
 from ...errors import (
     AuditSequenceConflictError,
     ConcurrencyError,
@@ -139,6 +145,16 @@ def _sortable(moment: datetime) -> str:
     return moment.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
+def _subject_partition(tenant_id: TenantId, subject: SubjectRef) -> str:
+    """Clave de partición de GSI4: las sesiones de un titular dentro de su inquilino.
+
+    El `subject_ref` es el seudónimo opaco del requirente y ya se guarda en claro. Va al
+    final y la consulta es por igualdad exacta: como `tenant_id` no admite `#`, ningún
+    valor del seudónimo puede producir la clave de otro inquilino ni de otro titular.
+    """
+    return f"TENANT#{tenant_id.value}#SUBJECT#{subject.value}"
+
+
 def _error_code(exc: Exception) -> str:
     """Código de error de AWS (`ClientError.response["Error"]["Code"]`), o vacío."""
     response = getattr(exc, "response", None)
@@ -191,8 +207,8 @@ class DynamoDbSessionRepository(SessionRepository):
     `begins_with(SK,'SESSION#s')` para el agregado completo), PA-04 (`GetItem`
     de la cabecera), PA-05 (`UpdateItem` con
     `ConditionExpression: version = :v` para el bloqueo optimista), PA-08
-    (`PutItem` con `attribute_not_exists(SK)` para el log append-only) y PA-09
-    (`Query` sobre GSI1 por estado).
+    (`PutItem` con `attribute_not_exists(SK)` para el log append-only), PA-09
+    (`Query` sobre GSI1 por estado) y el listado por titular (`Query` sobre GSI4).
 
     Nota de contrato: **estas primitivas viven aquí y no en el puerto**. El
     puerto habla de sesiones y estados; si expusiera `begins_with`, el
@@ -277,6 +293,11 @@ class DynamoDbSessionRepository(SessionRepository):
             "GSI1SK": f"{_sortable(session.created_at)}#{session.session_id.value}",
             "aggregate": aggregate,
         }
+        # GSI4: sesiones por titular. Cada guardado reemplaza el ítem completo, así que la
+        # marca de purga, al no llevar estos atributos, sale del índice.
+        if session.state is not SessionState.PURGED:
+            item["GSI4PK"] = _subject_partition(session.tenant_id, session.subject)
+            item["GSI4SK"] = item["GSI1SK"]
         if session.external_ref:
             item["GSI2PK"] = f"TENANT#{tenant}#EXTREF"
             item["GSI2SK"] = session.external_ref
@@ -421,6 +442,40 @@ class DynamoDbSessionRepository(SessionRepository):
             if not start_key:
                 break
         return tuple(found[:limit])
+
+    def list_by_subject(
+        self, tenant_id: TenantId, subject: SubjectRef
+    ) -> tuple[OnboardingSession, ...]:
+        """`Query` paginada completa sobre GSI4 (`KEYS_ONLY`), sin límite.
+
+        El índice solo da identificadores: cada sesión se relee con `find` (lectura
+        consistente, en la partición del inquilino) y solo se devuelve si es de ese
+        inquilino y de ese titular y no está purgada. Un GSI es eventualmente
+        consistente: una sesión recién creada puede no aparecer todavía.
+        """
+        kwargs: dict[str, Any] = {
+            "IndexName": "GSI4",
+            "KeyConditionExpression": "GSI4PK = :pk",
+            "ExpressionAttributeValues": {":pk": _subject_partition(tenant_id, subject)},
+        }
+        found: list[OnboardingSession] = []
+        while True:
+            response = self._table().query(**kwargs)
+            for item in response.get("Items", []):
+                session = self.find(tenant_id, SessionId(str(item["SK"]).split("#", 1)[1]))
+                if (
+                    session is not None
+                    and session.tenant_id == tenant_id
+                    and session.subject == subject
+                    and session.state is not SessionState.PURGED
+                ):
+                    found.append(session)
+            start_key = response.get("LastEvaluatedKey")
+            if not start_key:
+                break
+            kwargs["ExclusiveStartKey"] = start_key
+        found.sort(key=lambda s: (s.created_at, s.session_id.value))
+        return tuple(found)
 
     def find_by_external_ref(
         self, tenant_id: TenantId, external_ref: str

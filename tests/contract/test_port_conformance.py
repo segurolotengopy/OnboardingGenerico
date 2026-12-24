@@ -185,9 +185,17 @@ def test_session_repository_contract(tenant: TenantId) -> None:
 
 
 # R1.2 y R1.3 agregan aquí "dynamodb" y "firestore" cuando sus adaptadores listen por titular.
-@pytest.fixture(params=["memoria"])
-def subject_sessions(request: pytest.FixtureRequest) -> SessionRepository:
-    return inmemory.InMemorySessionRepository()
+@pytest.fixture(params=["memoria", "dynamodb"])
+def subject_sessions(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> SessionRepository:
+    if request.param == "memoria":
+        return inmemory.InMemorySessionRepository()
+    from test_aws_session_repository import _FakeResource, _FakeTable
+
+    table = _FakeTable()
+    monkeypatch.setattr(dynamo_persistence, "resource", lambda *a: _FakeResource(table))
+    return dynamo_persistence.DynamoDbSessionRepository(Settings())
 
 
 def test_list_by_subject_contract(subject_sessions: SessionRepository) -> None:

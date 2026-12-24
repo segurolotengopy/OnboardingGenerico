@@ -117,7 +117,11 @@ class _FakeTable:
             )
         size = min(self.page_size, kw.get("Limit", self.page_size))
         page = rows[start : start + size]
-        out: dict[str, Any] = {"Items": [dict(r) for r in page]}
+        # GSI4 es `KEYS_ONLY`: el índice no entrega el resto del ítem.
+        keys = ("PK", "SK", "GSI4PK", "GSI4SK")
+        out: dict[str, Any] = {
+            "Items": [{k: r[k] for k in keys} if index == "GSI4" else dict(r) for r in page]
+        }
         if start + size < len(rows) and len(page) == size:
             out["LastEvaluatedKey"] = {"PK": page[-1]["PK"], "SK": page[-1]["SK"]}
         return out
@@ -584,3 +588,99 @@ def test_a_stale_save_cannot_revive_a_purge_marker(
             stale, _chain(session.session_id.value, n=1), expected_version=session.version
         )
     assert table.items == before
+
+
+# ----------------------------------------------------------------------------
+# Listado por titular (GSI4)
+# ----------------------------------------------------------------------------
+
+
+def _header(table: _FakeTable, session: OnboardingSession) -> dict[str, Any]:
+    pk = f"TENANT#{session.tenant_id.value}"
+    return table.items[(pk, f"SESSION#{session.session_id.value}")]
+
+
+def test_subject_index_attributes_are_written_with_the_session(
+    repo: DynamoDbSessionRepository, table: _FakeTable
+) -> None:
+    session = _session(created=datetime(2026, 1, 1, 12, 0, tzinfo=UTC))
+    repo.save(session, expected_version=0)
+    header = _header(table, session)
+    assert header["GSI4PK"] == "TENANT#acme#SUBJECT#sujeto-1"
+    assert header["GSI4SK"] == f"2026-01-01T12:00:00.000000Z#{session.session_id.value}"
+
+
+def test_list_by_subject_reads_every_index_page(
+    repo: DynamoDbSessionRepository, table: _FakeTable
+) -> None:
+    base = datetime(2026, 1, 1, tzinfo=UTC)
+    sessions = [_session(created=base + timedelta(hours=n)) for n in range(5)]
+    for session in reversed(sessions):
+        repo.save(session)
+    assert repo.list_by_subject(TENANT, SubjectRef("sujeto-1")) == tuple(sessions)
+    assert [q["IndexName"] for q in table.queries] == ["GSI4"] * 3
+    assert all("Limit" not in q for q in table.queries)
+
+
+@pytest.mark.parametrize("path", ["save", "save_with_audit"])
+def test_purging_removes_the_subject_index_attributes(
+    repo: DynamoDbSessionRepository,
+    table: _FakeTable,
+    low_level: _FakeLowLevelClient,
+    path: str,
+) -> None:
+    session = replace(_session(), state=SessionState.EXPIRED)
+    repo.save(session)
+    assert "GSI4PK" in _header(table, session)
+    purged = session.purge()
+    if path == "save":
+        repo.save(purged, expected_version=session.version)
+    else:
+        events = _chain(session.session_id.value, n=1)
+        repo.save_with_audit(purged, events, expected_version=session.version)
+    header = _header(table, session)
+    assert "GSI4PK" not in header and "GSI4SK" not in header
+    assert repo.list_by_subject(TENANT, SubjectRef("sujeto-1")) == ()
+
+
+def test_stale_or_tampered_index_entries_are_not_returned(
+    repo: DynamoDbSessionRepository, table: _FakeTable
+) -> None:
+    mine = _session()
+    other_subject = replace(_session(), subject=SubjectRef("sujeto-2"))
+    other_tenant = _session(OTHER)
+    purged = replace(_session(), state=SessionState.PURGED)
+    for session in (mine, other_subject, other_tenant, purged):
+        repo.save(session)
+    # El índice miente: entradas ajenas, o ya purgadas, bajo la clave del titular pedido.
+    key = "TENANT#acme#SUBJECT#sujeto-1"
+    for session in (other_subject, other_tenant, purged):
+        header = _header(table, session)
+        header["GSI4PK"] = key
+        header["GSI4SK"] = header["GSI1SK"]
+    assert repo.list_by_subject(TENANT, SubjectRef("sujeto-1")) == (mine,)
+
+
+@pytest.mark.parametrize(
+    "hostile",
+    [
+        "sujeto-1#",
+        "#sujeto-1",
+        "sujeto-1#SUBJECT#sujeto-1",
+        "x#TENANT#otro#SUBJECT#sujeto-9",
+        "TENANT#otro#SUBJECT#sujeto-9",
+        "sujeto-",
+        "*",
+    ],
+)
+def test_hostile_subject_ref_cannot_reach_another_key(
+    repo: DynamoDbSessionRepository, table: _FakeTable, hostile: str
+) -> None:
+    repo.save(_session())
+    repo.save(replace(_session(OTHER), subject=SubjectRef("sujeto-9")))
+    assert repo.list_by_subject(TENANT, SubjectRef(hostile)) == ()
+    (query,) = table.queries
+    assert query["ExpressionAttributeValues"] == {":pk": f"TENANT#acme#SUBJECT#{hostile}"}
+    own = replace(_session(), subject=SubjectRef(hostile))
+    repo.save(own)
+    assert repo.list_by_subject(TENANT, SubjectRef(hostile)) == (own,)
