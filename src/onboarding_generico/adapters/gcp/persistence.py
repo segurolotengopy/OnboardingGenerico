@@ -632,6 +632,36 @@ class FirestoreIdempotencyStore(IdempotencyStore):
     ) -> None:
         self._document(tenant_id, scope, key).set({"result": dict(result)}, merge=True)
 
+    def replace_result(
+        self,
+        tenant_id: TenantId,
+        scope: str,
+        key: str,
+        result: Mapping[str, Any],
+        *,
+        expected: Mapping[str, Any] | None,
+    ) -> bool:
+        db = _firestore(self._settings)
+        document = self._document(tenant_id, scope, key)
+
+        def _run(tx: Any) -> bool:
+            snapshot = document.get(transaction=tx)
+            data = (snapshot.to_dict() or {}) if snapshot.exists else {}
+            stored = data.get("result")
+            current = stored if isinstance(stored, dict) else None
+            if current != (None if expected is None else dict(expected)):
+                return False
+            # Sin `merge`: no debe sobrevivir ningún campo anterior dentro de `result`.
+            tx.set(document, {**data, "result": dict(result)})
+            return True
+
+        try:
+            return bool(firestore_transactional(_run)(db.transaction()))
+        except Exception as exc:
+            if _has_class_name(exc, "Aborted"):
+                return False  # contención: otro la está escribiendo
+            raise
+
 
 #: Tope del texto de una spec. Un documento de Firestore admite 1 MiB y `resolution` repite una
 #: parte del texto: con la mitad caben ambos.
