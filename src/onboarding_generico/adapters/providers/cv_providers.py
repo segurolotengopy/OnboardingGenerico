@@ -239,6 +239,9 @@ class TesseractOcr(OcrPort):
     recurso de la cadena de reserva: su precisión sobre documentos de
     identidad con fondos de seguridad es sensiblemente peor que la de los
     servicios gestionados, y por eso no es proveedor primario.
+
+    Solo lee PNG y JPEG, con los mismos controles de cabecera que `OpenCvAlignment`, antes de
+    que Pillow abra la imagen.
     """
 
     __slots__ = ("_languages", "_storage")
@@ -262,7 +265,11 @@ class TesseractOcr(OcrPort):
         import io
 
         raw = self._storage.get(tenant_id, ref)
-        image = pillow.open(io.BytesIO(raw))
+        header = read_header(raw)
+        if header is None:
+            raise ValidationError("la imagen del documento no se puede leer", field="image")
+        require_full_size(header)
+        image = pillow.open(io.BytesIO(raw), formats=("JPEG", "PNG"))
         data = pytesseract.image_to_data(
             image,
             lang="+".join(languages) if languages else self._languages,

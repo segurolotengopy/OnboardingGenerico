@@ -8,7 +8,7 @@ import pytest
 from image_headers import jpeg_bytes, png_bytes
 
 from onboarding_generico.adapters.providers import cv_providers
-from onboarding_generico.adapters.providers.cv_providers import OpenCvAlignment
+from onboarding_generico.adapters.providers.cv_providers import OpenCvAlignment, TesseractOcr
 from onboarding_generico.domain.value_objects import ObjectRef, TenantId
 from onboarding_generico.errors import MissingDependencyError, ValidationError
 
@@ -169,3 +169,54 @@ def test_the_sharpness_threshold_is_the_exact_variance(
     monkeypatch.setattr(cv2, "meanStdDev", lambda image: (None, [[variance**0.5]]))
     result = OpenCvAlignment(_Storage()).align(TENANT, REF)
     assert result.meets(min_sharpness=0.55, max_glare=0.30, min_resolution_px=1000) is meets
+
+
+class _Pillow:
+    def __init__(self) -> None:
+        self.opened: list[tuple[bytes, Any]] = []
+
+    def open(self, stream: Any, formats: Any = None) -> str:
+        self.opened.append((stream.read(), formats))
+        return "imagen"
+
+
+class _Tesseract:
+    class Output:
+        DICT = "dict"
+
+    def image_to_data(self, image: str, **options: Any) -> dict[str, list[Any]]:
+        return {"text": ["PEREZ"], "conf": [90]}
+
+
+def _install_ocr(monkeypatch: pytest.MonkeyPatch) -> _Pillow:
+    pillow = _Pillow()
+    modules = {"pytesseract": _Tesseract(), "PIL.Image": pillow}
+    monkeypatch.setattr(cv_providers, "_require", lambda name, package: modules[name])
+    return pillow
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        png_bytes(100, 100, animated=True),
+        jpeg_bytes(100, 100, progressive=True, scans=101),
+        jpeg_bytes(12001, 10000),
+        b"imagen",
+    ],
+    ids=["animated-png", "101-scans", "over-120mp", "no-header"],
+)
+def test_the_local_ocr_never_opens_an_image_it_cannot_trust(
+    monkeypatch: pytest.MonkeyPatch, data: bytes
+) -> None:
+    pillow = _install_ocr(monkeypatch)
+    with pytest.raises(ValidationError):
+        TesseractOcr(_Storage(data)).detect_text(TENANT, REF)
+    assert pillow.opened == []
+
+
+def test_a_common_image_reaches_the_local_ocr(monkeypatch: pytest.MonkeyPatch) -> None:
+    pillow = _install_ocr(monkeypatch)
+    data = jpeg_bytes(1900, 1200)
+    result = TesseractOcr(_Storage(data)).detect_text(TENANT, REF)
+    assert [block.text for block in result.blocks] == ["PEREZ"]
+    assert pillow.opened == [(data, ("JPEG", "PNG"))]
