@@ -857,7 +857,8 @@ def _aggregate(**changes: Any) -> Any:
         (lambda doc: {"aggregate": "[]"}, "AttributeError"),
         (lambda doc: {}, "KeyError"),
         (_aggregate(version=float("inf")), "OverflowError"),
-        (lambda doc: {"aggregate": "[" * 100_000}, "RecursionError"),
+        # Según la versión del intérprete, el anidamiento excesivo da uno u otro error.
+        (lambda doc: {"aggregate": "[" * 100_000}, "RecursionError|JSONDecodeError"),
     ],
 )
 def test_a_corrupt_document_behind_the_head_does_not_stop_the_sweep(
@@ -904,4 +905,6 @@ def test_a_corrupt_document_behind_the_head_does_not_stop_the_sweep(
         object.__setattr__(container, "sessions", real)
 
     warnings = _records(log, "registro ilegible en la rotación de altas por vencer")
-    assert [r["fields"] for r in warnings] == [{"tenant": "acme", "code": code}] * 2
+    assert [r["fields"]["tenant"] for r in warnings] == ["acme"] * 2
+    assert all(set(r["fields"]) == {"tenant", "code"} for r in warnings)
+    assert all(r["fields"]["code"] in code.split("|") for r in warnings)
