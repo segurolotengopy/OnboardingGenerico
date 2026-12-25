@@ -104,7 +104,7 @@ Se habilitan en el Terraform base. Consideraciones:
 | `tenant_scope_mismatch` | Rechazo por alcance | Servicio y trabajos |
 | `decryption_failed` | Fallo de descifrado o de integridad en el cifrador de campos | Servicio |
 
-Una clave destruida (`KeyDestroyedError`) no produce ninguna de las dos: es lo normal tras una baja. En AWS las señales quedan en los registros, pero todavía no hay alarma sobre ellas.
+Una clave destruida (`KeyDestroyedError`) no produce ninguna de las dos: es lo normal tras una baja. En AWS, Terraform define por cada señal un filtro de métrica sobre los grupos de registros de las funciones y una alarma que se dispara con cualquier valor mayor que 0 en 5 minutos y publica en el tema de alarmas; la alarma no identifica el comercio (se busca en los registros) y el aviso solo llega con una suscripción confirmada. Aún no se ha probado en una cuenta real.
 
 ## 3. Métricas y trazas
 
