@@ -348,9 +348,10 @@ data "aws_iam_policy_document" "gdpr_purge" {
   }
 }
 
-# `expire_sessions`: comprueba la concesion, lee las sesiones por estado y su auditoria, y
-# escribe la sesion vencida y su evento en una transaccion. Ademas guarda los cursores de los
-# recorridos de tramites trabados y de altas por vencer. No toca objetos ni claves.
+# `expire_sessions`: comprueba la concesion, lee las altas vencidas por el indice GSI5, las
+# trabadas por estado y su auditoria, y escribe la sesion vencida y su evento en una
+# transaccion. Ademas guarda los cursores de los recorridos de tramites trabados. No toca
+# objetos ni claves.
 data "aws_iam_policy_document" "expire_sessions" {
   source_policy_documents = [data.aws_iam_policy_document.base.json]
 
@@ -361,7 +362,7 @@ data "aws_iam_policy_document" "expire_sessions" {
       "dynamodb:GetItem",
       "dynamodb:Query",
       "dynamodb:PutItem",
-      # Guardar los cursores de los recorridos de trabadas y de altas por vencer.
+      # Guardar los cursores de los recorridos de trabadas.
       "dynamodb:UpdateItem",
     ]
     resources = [
