@@ -5,6 +5,9 @@ Una sesión que no llegó a decidirse antes de su fecha de vencimiento pasa a `E
 un alta abandonada no se purgaría nunca. Está pensado para un disparador programado y se
 puede repetir sin efecto: lo ya vencido deja de estar en los estados que se revisan.
 
+Las vencidas se buscan por fecha de vencimiento (`list_overdue`, ADR-0025). Una con el registro
+ilegible se salta y el trabajo termina en error después de barrer a todos los comercios.
+
 Vence también una captura completa cuya decisión no se pidió: el comercio debe pedirla
 dentro del plazo de la sesión.
 
@@ -19,13 +22,12 @@ No toca los expedientes decididos ni las sesiones terminales.
 from __future__ import annotations
 
 from collections.abc import Iterator
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Final, cast
+from typing import TYPE_CHECKING, Any, Final
 
 from ..domain.enums import EventType, SessionState
 from ..domain.session import (
-    EXPIRABLE_STATES,
     STALLED_AFTER,
     STALLED_STATES,
     OnboardingSession,
@@ -38,7 +40,7 @@ from .session_scan import SessionScan
 
 if TYPE_CHECKING:  # pragma: no cover
     from ..container import Container
-    from ..ports.repository import SessionPosition, SessionRepository
+    from ..ports.repository import ExpiryPosition
 
 _logger = get_logger("application.expire_stale_sessions")
 
@@ -49,11 +51,12 @@ DEFAULT_MAX_SESSIONS: Final[int] = 500
 #: vencidas no las dejen sin cupo. Lo que no usen vuelve a las vencidas.
 STALLED_RESERVE_DIVISOR: Final[int] = 5
 
-#: Mínimo de altas por vencer que se leen por estado. El puerto ordena por fecha de creación y no
-#: filtra por vencimiento: una ventana igual al tope podría llenarse de sesiones todavía vigentes.
-#: Se lee siempre la cabeza del listado y, si se llena, una ventana más que rota entre corridas
-#: (`SessionScan`): una vencida detrás de las vigentes se alcanza en un número finito de corridas.
-SCAN_WINDOW: Final[int] = 500
+#: Altas vencidas que se piden al repositorio de una vez.
+OVERDUE_PAGE: Final[int] = 200
+
+#: Tope de altas vencidas que se releen por comercio y corrida. Solo se supera el cupo de
+#: vencimientos cuando muchas posiciones no sirven: registros ilegibles o un listado atrasado.
+OVERDUE_READ_LIMIT: Final[int] = 5000
 
 #: Tope de trabadas que se leen por comercio, sumando sus estados. Cada una cuesta lecturas y los
 #: comercios se barren uno tras otro: sin tope, uno con muchas sesiones antiguas agota el tiempo del
@@ -92,11 +95,13 @@ class ExpireStaleSessionsResult:
     sessions_expired: tuple[str, ...]
     #: Sesiones que otra petición cambió durante el barrido; la siguiente corrida las revisa.
     skipped_changed: tuple[str, ...] = ()
-    #: Algún estado llenó su cupo de lectura, de trabadas o de altas por vencer: la corrida
-    #: siguiente continúa donde quedó. Puede salir verdadera sin que falte nada.
+    #: Se llegó al tope de lectura de altas vencidas o algún estado llenó el de trabadas. Puede
+    #: salir verdadera sin que falte nada.
     scan_limit_reached: bool = False
     #: La corrida venció tantas como su tope (contando las cambiadas): pueden quedar más.
     max_sessions_reached: bool = False
+    #: Altas vencidas cuyo registro no se pudo leer: se saltaron y siguen sin vencer.
+    unreadable_count: int = 0
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -107,6 +112,7 @@ class ExpireStaleSessionsResult:
             "skipped_count": len(self.skipped_changed),
             "scan_limit_reached": self.scan_limit_reached,
             "max_sessions_reached": self.max_sessions_reached,
+            "unreadable_count": self.unreadable_count,
         }
 
 
@@ -130,7 +136,10 @@ def sweep_tenants(requested: str | None, configured: tuple[str, ...]) -> tuple[s
 
 
 def expire_tenants(container: Container, tenants: tuple[str, ...]) -> list[dict[str, Any]]:
-    """Barre cada inquilino; un fallo no detiene a los demás y se informa al final."""
+    """Barre cada inquilino; un fallo o un registro ilegible no detienen a los demás.
+
+    Al terminar todos, lanza `ExpiryIncompleteError` si alguno falló o tuvo registros ilegibles.
+    """
     results: list[dict[str, Any]] = []
     failed = 0
     for tenant in tenants:
@@ -150,45 +159,13 @@ def expire_tenants(container: Container, tenants: tuple[str, ...]) -> list[dict[
             expired_count=len(outcome.sessions_expired),
             skipped_count=len(outcome.skipped_changed),
         )
+        if outcome.unreadable_count:
+            failed += 1
     if failed:
         raise ExpiryIncompleteError(
             f"barrido de vencimiento incompleto: {failed} de {len(tenants)} inquilinos"
         )
     return results
-
-
-class _UnreadableRecordError(Exception):
-    """La rotación no pudo leer un registro. Lleva solo un código: el texto puede citar el valor."""
-
-    def __init__(self, code: str) -> None:
-        super().__init__(code)
-        self.code = code
-
-
-class _RotationSessions:
-    """Lecturas de la rotación de vencidas: traduce el registro ilegible, y nada más."""
-
-    __slots__ = ("_sessions",)
-
-    def __init__(self, sessions: SessionRepository) -> None:
-        self._sessions = sessions
-
-    def list_by_state(
-        self,
-        tenant_id: TenantId,
-        state: SessionState,
-        *,
-        limit: int = 50,
-        older_than: datetime | None = None,
-        after: SessionPosition | None = None,
-    ) -> tuple[OnboardingSession, ...]:
-        try:
-            return self._sessions.list_by_state(
-                tenant_id, state, limit=limit, older_than=older_than, after=after
-            )
-        except _UNREADABLE_RECORD_ERRORS as exc:
-            code = exc.code if isinstance(exc, OnboardingError) else type(exc).__name__
-            raise _UnreadableRecordError(code) from None
 
 
 class ExpireStaleSessions:
@@ -211,8 +188,11 @@ class ExpireStaleSessions:
             changed: list[str] = []
             now = utc_now()
             full: list[SessionState] = []
-            crowded: list[SessionState] = []
-            candidates = self._candidates(tenant_id, command.max_sessions, now, full, crowded)
+            unreadable: list[str] = []
+            truncated: list[int] = []
+            candidates = self._candidates(
+                tenant_id, command.max_sessions, now, full, unreadable, truncated
+            )
             for session, reason in candidates:
                 audit = PendingAudit(self._c.sessions, tenant_id, session.session_id)
                 audit.append(
@@ -245,12 +225,12 @@ class ExpireStaleSessions:
                     full_states=len(full),
                     expired_count=len(expired),
                 )
-            if crowded:
+            if truncated:
                 _logger.warning(
                     "tope de lectura de altas por vencer alcanzado",
                     tenant=tenant_id.value,
-                    scan_window=max(command.max_sessions, SCAN_WINDOW),
-                    full_states=len(crowded),
+                    scan_limit=OVERDUE_READ_LIMIT,
+                    expired_count=len(expired),
                 )
             # Las cambiadas también ocuparon cupo.
             capped = len(expired) + len(changed) >= command.max_sessions
@@ -265,53 +245,57 @@ class ExpireStaleSessions:
                 tenant_id=tenant_id.value,
                 sessions_expired=tuple(expired),
                 skipped_changed=tuple(changed),
-                scan_limit_reached=bool(full or crowded),
+                scan_limit_reached=bool(full or truncated),
                 max_sessions_reached=capped,
+                unreadable_count=len(unreadable),
             )
 
     def _overdue(
-        self, tenant_id: TenantId, limit: int, now: datetime, crowded: list[SessionState]
-    ) -> list[tuple[datetime, OnboardingSession]]:
-        """Altas vencidas con su fecha, de la que venció antes a la que venció después.
+        self,
+        tenant_id: TenantId,
+        limit: int,
+        now: datetime,
+        unreadable: list[str],
+        truncated: list[int],
+    ) -> list[OnboardingSession]:
+        """Hasta `limit` altas vencidas, de la que venció antes a la que venció después.
 
-        Por estado lee la cabeza del listado, donde suele estar lo vencido, y, si se llena, otra
-        ventana que continúa donde quedó la anterior. La primera corrida con un cursor nuevo vuelve
-        a leer la cabeza. Los estados que llenan también esa ventana se agregan a `crowded`.
-
-        Un registro ilegible en la cabeza hace fallar el barrido del comercio. Uno que solo alcanza
-        la rotación la detiene en esa página hasta que se corrija o se elimine: se avisa, el estado
-        se agrega a `crowded` y se sigue con las cabezas y los demás estados.
+        Recorre las posiciones de `list_overdue` y relee cada una; descarta la que ya no existe o
+        ya no está vencida. Un registro ilegible se salta: su código se agrega a `unreadable`.
+        Los errores de aislamiento y del almacén se propagan. Si llega a `OVERDUE_READ_LIMIT`
+        posiciones sin reunir `limit` ni agotar el listado, lo anota en `truncated`.
         """
-        window = max(limit, SCAN_WINDOW)
-        # Solo las lecturas de la rotación toleran un registro ilegible, no las del cursor.
-        sessions = cast("SessionRepository", _RotationSessions(self._c.sessions))
-        scan = SessionScan(replace(self._c, sessions=sessions), tenant_id, "overdue")
-        found: dict[str, OnboardingSession] = {}
-        for state in sorted(EXPIRABLE_STATES):
-            head = self._c.sessions.list_by_state(tenant_id, state, limit=window)
-            found.update((s.session_id.value, s) for s in head if s.is_overdue(now=now))
-            if len(head) < window:
-                continue
-            scan.reads_capped = False
-            try:
-                for session in scan.walk(
-                    state, read_limit=window, keep=lambda s: s.is_overdue(now=now)
-                ):
-                    found[session.session_id.value] = session
-            except _UnreadableRecordError as exc:
-                # Sin identificador ni contenido: solo el comercio y el código.
-                _logger.warning(
-                    "registro ilegible en la rotación de altas por vencer",
-                    tenant=tenant_id.value,
-                    code=exc.code,
-                )
-                crowded.append(state)
-            else:
-                if scan.reads_capped:
-                    crowded.append(state)
-        return sorted(
-            ((s.expires_at or now, s) for s in found.values()), key=lambda entry: entry[0]
-        )
+        found: list[OnboardingSession] = []
+        read = 0
+        after: ExpiryPosition | None = None
+        while len(found) < limit:
+            size = min(OVERDUE_PAGE, OVERDUE_READ_LIMIT - read)
+            if size <= 0:
+                truncated.append(read)
+                break
+            page = self._c.sessions.list_overdue(tenant_id, now=now, limit=size, after=after)
+            for position in page:
+                read += 1
+                try:
+                    session = self._c.sessions.find(tenant_id, position.session_id)
+                except _UNREADABLE_RECORD_ERRORS as exc:
+                    # Sin identificador ni contenido: el texto del error puede citar el valor.
+                    code = exc.code if isinstance(exc, OnboardingError) else type(exc).__name__
+                    _logger.warning(
+                        "registro ilegible entre las altas vencidas",
+                        tenant=tenant_id.value,
+                        code=code,
+                    )
+                    unreadable.append(code)
+                    continue
+                if session is not None and session.is_overdue(now=now):
+                    found.append(session)
+                    if len(found) >= limit:
+                        break
+            if len(page) < size:
+                break
+            after = page[-1]
+        return found
 
     def _candidates(
         self,
@@ -319,7 +303,8 @@ class ExpireStaleSessions:
         limit: int,
         now: datetime,
         full: list[SessionState],
-        crowded: list[SessionState],
+        unreadable: list[str],
+        truncated: list[int],
     ) -> Iterator[tuple[OnboardingSession, str]]:
         """Vencidas y trabadas con su motivo, hasta `limit` entre los dos grupos.
 
@@ -338,8 +323,8 @@ class ExpireStaleSessions:
 
         Límites conocidos:
 
-        * Si en un estado entran en cada corrida tantas altas vigentes como la ventana de vencidas,
-          su cursor puede no dar la vuelta.
+        * Un registro ilegible de un estado trabado hace fallar el barrido del comercio, después
+          de vencidas las altas por fecha que entran en la primera parte del cupo.
         * Cuando las vencidas llenan su parte, con topes de 5 a 19 la reserva de trabadas es de 1 a
           3 y no alcanza a los cuatro estados. Con un tope menor que 4 no hay reparto. Los
           manejadores usan siempre el tope por omisión (500).
@@ -347,9 +332,9 @@ class ExpireStaleSessions:
           de una página por recorrido: la página se lee entera y solo se cuenta lo procesado. La
           segunda vuelta agrega recorridos.
         """
-        due = self._overdue(tenant_id, limit, now, crowded)
+        due = self._overdue(tenant_id, limit, now, unreadable, truncated)
         first = due[: limit - limit // STALLED_RESERVE_DIVISOR]
-        for _, session in first:
+        for session in first:
             yield session, "ttl_expired"
 
         remaining = limit - len(first)
@@ -390,7 +375,7 @@ class ExpireStaleSessions:
                     capped.append(state)
             pending = capped
 
-        for _, session in due[len(first) : len(first) + remaining]:
+        for session in due[len(first) : len(first) + remaining]:
             yield session, "ttl_expired"
 
     def _last_movement(self, tenant_id: TenantId, session: OnboardingSession) -> datetime:
