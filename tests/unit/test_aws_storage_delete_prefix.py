@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import logging
+import traceback
 from collections.abc import Iterator
 from typing import Any
 
@@ -15,8 +16,10 @@ from onboarding_generico.adapters.aws.persistence import S3ObjectStorage
 from onboarding_generico.config import Settings, load_settings
 from onboarding_generico.domain.value_objects import ObjectRef, TenantId
 from onboarding_generico.errors import (
+    MissingDependencyError,
     ObjectNotFoundError,
     OnboardingError,
+    ProviderUnavailableError,
     TenantIsolationError,
     ValidationError,
 )
@@ -380,38 +383,79 @@ def test_a_foreign_reference_is_discarded_and_signalled_once(
 _DOC_KEY = f"tenants/acme/sessions/{SID}/DOC_FRONT"
 
 
-def _deny(monkeypatch: pytest.MonkeyPatch, s3: _FakeS3, code: str, *operations: str) -> _S3Error:
-    error = _S3Error(code)
-
+def _deny(monkeypatch: pytest.MonkeyPatch, s3: _FakeS3, code: str, *operations: str) -> None:
     def _fail(**kw: Any) -> Any:
-        raise error
+        raise _S3Error(code)
 
     for operation in operations:
         monkeypatch.setattr(s3, operation, _fail)
-    return error
 
 
-@pytest.mark.parametrize("operation", ["exists", "get"])
-@pytest.mark.parametrize("code", ["403", "AccessDenied", "Forbidden", "SlowDown", "NoSuchBucket"])
+@pytest.mark.parametrize(
+    ("operation", "code"),
+    [
+        *(("exists", code) for code in ("403", "AccessDenied", "Forbidden", "SlowDown")),
+        *(("get", code) for code in ("AccessDenied", "SlowDown", "NoSuchBucket")),
+    ],
+)
 def test_a_read_failure_over_a_present_object_is_not_reported_as_missing(
     s3: _FakeS3, monkeypatch: pytest.MonkeyPatch, operation: str, code: str
 ) -> None:
     s3.add(DOCS, _DOC_KEY)
-    error = _deny(monkeypatch, s3, code, "head_object", "get_object")
-    with pytest.raises(_S3Error) as caught:
+    _deny(monkeypatch, s3, code, "head_object", "get_object")
+    with pytest.raises(ProviderUnavailableError):
         getattr(_storage(), operation)(TENANT, _ref(DOCS, _DOC_KEY))
-    assert caught.value is error
+
+
+def test_a_missing_bucket_looks_like_a_missing_object_to_exists(
+    s3: _FakeS3, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`HeadObject` no trae cuerpo de error: un depósito inexistente responde 404."""
+    _deny(monkeypatch, s3, "404", "head_object")
+    assert _storage().exists(TENANT, _ref(DOCS, _DOC_KEY)) is False
 
 
 @pytest.mark.parametrize("operation", ["exists", "get"])
-def test_a_403_with_a_denied_listing_propagates_the_original_error(
+def test_the_sdk_text_never_reaches_the_error_or_the_log(
+    s3: _FakeS3, monkeypatch: pytest.MonkeyPatch, log: io.StringIO, operation: str
+) -> None:
+    error = _S3Error("AccessDenied")
+    error.args = (f"arn:aws:s3:::{DOCS}/{_DOC_KEY} AccessDenied",)
+
+    def _fail(**kw: Any) -> Any:
+        raise error
+
+    for name in ("head_object", "get_object", "list_objects_v2"):
+        monkeypatch.setattr(s3, name, _fail)
+    with pytest.raises(ProviderUnavailableError) as caught:
+        getattr(_storage(), operation)(TENANT, _ref(DOCS, _DOC_KEY))
+
+    shown = "".join(traceback.format_exception(caught.value)) + json.dumps(caught.value.to_dict())
+    (record,) = [json.loads(line) for line in log.getvalue().splitlines()]
+    assert record["fields"] == {"error_code": "AccessDenied"}
+    for secret in (DOCS, _DOC_KEY, "arn:"):
+        assert secret not in shown and secret not in log.getvalue()
+
+
+@pytest.mark.parametrize("operation", ["exists", "get"])
+def test_a_failure_creating_the_client_is_not_a_read_result(
+    monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    def _missing(service: str, region: str) -> Any:
+        raise MissingDependencyError("boto3", "aws")
+
+    monkeypatch.setattr(persistence, "client", _missing)
+    with pytest.raises(MissingDependencyError):
+        getattr(_storage(), operation)(TENANT, _ref(DOCS, _DOC_KEY))
+
+
+@pytest.mark.parametrize("operation", ["exists", "get"])
+def test_a_403_with_a_denied_listing_is_a_read_failure(
     s3: _FakeS3, monkeypatch: pytest.MonkeyPatch, operation: str
 ) -> None:
-    error = _deny(monkeypatch, s3, "AccessDenied", "head_object", "get_object")
-    _deny(monkeypatch, s3, "AccessDenied", "list_objects_v2")
-    with pytest.raises(_S3Error) as caught:
+    _deny(monkeypatch, s3, "AccessDenied", "head_object", "get_object", "list_objects_v2")
+    with pytest.raises(ProviderUnavailableError):
         getattr(_storage(), operation)(TENANT, _ref(DOCS, _DOC_KEY))
-    assert caught.value is error
 
 
 @pytest.mark.parametrize("code", ["404", "NoSuchKey", "NoSuchVersion", "NotFound", "403"])

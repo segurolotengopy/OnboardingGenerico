@@ -293,7 +293,9 @@ def test_a_missing_object_is_reported(monkeypatch: pytest.MonkeyPatch) -> None:
         _compare()
 
 
-def test_a_denied_read_of_a_present_object_propagates(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_denied_read_of_a_present_object_is_a_read_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     fake = _install(monkeypatch)
     # La confirmación del 403 pide su cliente desde el módulo de persistencia.
     monkeypatch.setattr(persistence, "client", lambda service, region: fake)
@@ -304,8 +306,9 @@ def test_a_denied_read_of_a_present_object_propagates(monkeypatch: pytest.Monkey
         lambda **kwargs: {"Contents": [{"Key": kwargs["Prefix"]}]},
         raising=False,
     )
-    with pytest.raises(_ServiceError):
+    with pytest.raises(ProviderUnavailableError) as caught:
         _compare()
+    assert caught.value.__suppress_context__ is True
     assert fake.calls == []
 
 

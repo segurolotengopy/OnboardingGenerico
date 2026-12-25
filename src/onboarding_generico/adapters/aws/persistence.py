@@ -49,10 +49,16 @@ from ...errors import (
     ConfigurationError,
     IntegrityError,
     OnboardingError,
+    ProviderUnavailableError,
     SessionNotFoundError,
     ValidationError,
 )
-from ...observability import EVENT_TENANT_SCOPE_MISMATCH, report_security_event, tenant_scope_error
+from ...observability import (
+    EVENT_TENANT_SCOPE_MISMATCH,
+    get_logger,
+    report_security_event,
+    tenant_scope_error,
+)
 from ...ports.object_storage import ObjectStorage, PresignedUpload
 from ...ports.provisioning import PublishedSpec
 from ...ports.repository import (
@@ -1187,7 +1193,7 @@ class S3ObjectStorage(ObjectStorage):
             response = s3.get_object(Bucket=bucket, Key=ref.key)
         except Exception as exc:
             if not self._is_missing(exc, bucket, ref.key):
-                raise
+                raise self._read_failure(exc) from None
             raise ObjectNotFoundError("el objeto no existe", key=ref.key) from exc
         data = self._read_bounded(response["Body"], ref.key)
         if hashlib.sha256(data).hexdigest() != ref.sha256:
@@ -1201,7 +1207,10 @@ class S3ObjectStorage(ObjectStorage):
 
         Sin `s3:ListBucket` sobre la petición, S3 puede responder 403 por un objeto ausente.
         Por eso un 403 se confirma con un listado de la clave: solo cuenta como ausente si el
-        listado responde y no la contiene. Cualquier otra falla se propaga en el llamador.
+        listado responde y no la contiene. Cualquier otra falla la informa el llamador.
+
+        Límite: `HeadObject` no trae cuerpo de error, así que un depósito inexistente responde
+        `404` y cuenta como objeto ausente.
         """
         code = _error_code(exc)
         if code in {"404", "NoSuchKey", "NoSuchVersion", "NotFound"}:
@@ -1214,6 +1223,18 @@ class S3ObjectStorage(ObjectStorage):
         except Exception:
             return False
         return all(entry.get("Key") != key for entry in page.get("Contents", ()))
+
+    @staticmethod
+    def _read_failure(exc: Exception) -> ProviderUnavailableError:
+        """Error propio de una lectura fallida, sin el texto del SDK.
+
+        Ese texto puede citar ARN, depósito y clave: solo se registra el código. Se lanza con
+        `from None` para que la cadena de excepciones no lo arrastre.
+        """
+        get_logger("adapters.aws.storage").warning(
+            "lectura de S3 fallida", error_code=_error_code(exc) or "sin_codigo"
+        )
+        return ProviderUnavailableError("S3 no respondió al leer el objeto", provider_id="s3")
 
     def _read_bounded(self, body: Any, key: str) -> bytes:
         """Contenido del objeto, sin traer a memoria más de un byte por encima del tope.
@@ -1240,7 +1261,7 @@ class S3ObjectStorage(ObjectStorage):
             head = s3.head_object(Bucket=bucket, Key=ref.key)
         except Exception as exc:
             if not self._is_missing(exc, bucket, ref.key):
-                raise
+                raise self._read_failure(exc) from None
             return False
         # Una marca de sellado (vacía) no es un artefacto.
         return bool(head.get("ContentLength") != 0)
