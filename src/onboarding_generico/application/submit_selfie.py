@@ -259,9 +259,15 @@ class SubmitSelfie:
         similarity = 0.0
         matched = False
         grey_band = False
-        document = self._unchanged_document(tenant_id, session)
         face_step = _find_step(session, Capability.BIOMETRICS_FACEMATCH)
         blocked = face_step is not None and not session.can_run(face_step)
+        # El documento se lee solo si se va a comparar: una falla del almacén en una lectura
+        # que no hace falta no debe impedir que se guarde un resultado ya obtenido.
+        document = (
+            self._unchanged_document(tenant_id, session)
+            if liveness.passed and liveness.audited_image is not None and not blocked
+            else None
+        )
         if liveness.passed and liveness.audited_image is not None and document is not None:
             face = self._run_face_match(
                 tenant_id,

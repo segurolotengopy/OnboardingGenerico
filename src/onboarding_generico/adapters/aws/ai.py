@@ -496,6 +496,8 @@ class RekognitionFaceMatch(FaceMatchPort):
                 else None
             )
         except Exception as exc:
+            if not self._storage._is_missing(exc, bucket, ref.key):
+                raise self._storage._read_failure(exc) from None
             raise ObjectNotFoundError("el objeto no existe", key=ref.key) from exc
         if body is None:
             raise IntegrityError("el objeto no tiene una versión que fijar", key=ref.key)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import logging
+import traceback
 from collections.abc import Iterator
 from typing import Any
 
@@ -14,7 +15,14 @@ from onboarding_generico.adapters.aws import persistence
 from onboarding_generico.adapters.aws.persistence import S3ObjectStorage
 from onboarding_generico.config import Settings, load_settings
 from onboarding_generico.domain.value_objects import ObjectRef, TenantId
-from onboarding_generico.errors import OnboardingError, TenantIsolationError, ValidationError
+from onboarding_generico.errors import (
+    MissingDependencyError,
+    ObjectNotFoundError,
+    OnboardingError,
+    ProviderUnavailableError,
+    TenantIsolationError,
+    ValidationError,
+)
 from onboarding_generico.observability import configure_logging
 
 KMS_ARN = "arn:aws:kms:us-east-1:111122223333:key/11111111-2222-3333-4444-555555555555"
@@ -22,6 +30,14 @@ DOCS = "og-docs"
 BIO = "og-bio"
 TENANT = TenantId("acme")
 SID = "a" * 32
+
+
+class _S3Error(Exception):
+    """Misma forma que `botocore.exceptions.ClientError`."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.response = {"Error": {"Code": code}}
 
 
 class _FakeS3:
@@ -51,12 +67,22 @@ class _FakeS3:
     def get_object(self, **kw: Any) -> dict[str, Any]:
         found = [e for e in self.entries[kw["Bucket"]] if e[0] == kw["Key"] and not e[2]]
         if not found:
-            raise KeyError("NoSuchKey")
+            raise _S3Error("NoSuchKey")
         return {"Body": _Body(b"datos")}
 
     def head_object(self, **kw: Any) -> dict[str, Any]:
-        self.get_object(**kw)
+        try:
+            self.get_object(**kw)
+        except _S3Error as exc:
+            raise _S3Error("404") from exc  # `HeadObject` no tiene cuerpo de error
         return {}
+
+    def list_objects_v2(self, **kw: Any) -> dict[str, Any]:
+        live = [
+            e[0] for e in self.entries[kw["Bucket"]] if e[0].startswith(kw["Prefix"]) and not e[2]
+        ]
+        keys = sorted(dict.fromkeys(live))[: kw["MaxKeys"]]
+        return {"Contents": [{"Key": key} for key in keys]} if keys else {}
 
     def generate_presigned_url(self, method: str, **kw: Any) -> str:
         self.presigns.append({"method": method, **kw["Params"]})
@@ -352,3 +378,108 @@ def test_a_foreign_reference_is_discarded_and_signalled_once(
     assert record["fields"]["event"] == "tenant_scope_mismatch"
     assert record["tenant_id"] == TENANT.value and "otro" not in log.getvalue()
     assert s3.delete_calls == []
+
+
+_DOC_KEY = f"tenants/acme/sessions/{SID}/DOC_FRONT"
+
+
+def _deny(monkeypatch: pytest.MonkeyPatch, s3: _FakeS3, code: str, *operations: str) -> None:
+    def _fail(**kw: Any) -> Any:
+        raise _S3Error(code)
+
+    for operation in operations:
+        monkeypatch.setattr(s3, operation, _fail)
+
+
+@pytest.mark.parametrize(
+    ("operation", "code"),
+    [
+        *(("exists", code) for code in ("403", "AccessDenied", "Forbidden", "SlowDown")),
+        *(("get", code) for code in ("AccessDenied", "SlowDown", "NoSuchBucket")),
+    ],
+)
+def test_a_read_failure_over_a_present_object_is_not_reported_as_missing(
+    s3: _FakeS3, monkeypatch: pytest.MonkeyPatch, operation: str, code: str
+) -> None:
+    s3.add(DOCS, _DOC_KEY)
+    _deny(monkeypatch, s3, code, "head_object", "get_object")
+    with pytest.raises(ProviderUnavailableError):
+        getattr(_storage(), operation)(TENANT, _ref(DOCS, _DOC_KEY))
+
+
+def test_a_missing_bucket_looks_like_a_missing_object_to_exists(
+    s3: _FakeS3, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`HeadObject` no trae cuerpo de error: un depósito inexistente responde 404."""
+    _deny(monkeypatch, s3, "404", "head_object")
+    assert _storage().exists(TENANT, _ref(DOCS, _DOC_KEY)) is False
+
+
+@pytest.mark.parametrize("operation", ["exists", "get"])
+def test_the_sdk_text_never_reaches_the_error_or_the_log(
+    s3: _FakeS3, monkeypatch: pytest.MonkeyPatch, log: io.StringIO, operation: str
+) -> None:
+    error = _S3Error("AccessDenied")
+    error.args = (f"arn:aws:s3:::{DOCS}/{_DOC_KEY} AccessDenied",)
+
+    def _fail(**kw: Any) -> Any:
+        raise error
+
+    for name in ("head_object", "get_object", "list_objects_v2"):
+        monkeypatch.setattr(s3, name, _fail)
+    with pytest.raises(ProviderUnavailableError) as caught:
+        getattr(_storage(), operation)(TENANT, _ref(DOCS, _DOC_KEY))
+
+    shown = "".join(traceback.format_exception(caught.value)) + json.dumps(caught.value.to_dict())
+    (record,) = [json.loads(line) for line in log.getvalue().splitlines()]
+    assert record["fields"] == {"error_code": "AccessDenied"}
+    for secret in (DOCS, _DOC_KEY, "arn:"):
+        assert secret not in shown and secret not in log.getvalue()
+
+
+@pytest.mark.parametrize("operation", ["exists", "get"])
+def test_a_failure_creating_the_client_is_not_a_read_result(
+    monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    def _missing(service: str, region: str) -> Any:
+        raise MissingDependencyError("boto3", "aws")
+
+    monkeypatch.setattr(persistence, "client", _missing)
+    with pytest.raises(MissingDependencyError):
+        getattr(_storage(), operation)(TENANT, _ref(DOCS, _DOC_KEY))
+
+
+@pytest.mark.parametrize("operation", ["exists", "get"])
+def test_a_403_with_a_denied_listing_is_a_read_failure(
+    s3: _FakeS3, monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    _deny(monkeypatch, s3, "AccessDenied", "head_object", "get_object", "list_objects_v2")
+    with pytest.raises(ProviderUnavailableError):
+        getattr(_storage(), operation)(TENANT, _ref(DOCS, _DOC_KEY))
+
+
+@pytest.mark.parametrize("code", ["404", "NoSuchKey", "NoSuchVersion", "NotFound", "403"])
+@pytest.mark.parametrize("neighbour", [None, "-20"])
+def test_an_absent_object_is_reported_as_missing(
+    s3: _FakeS3, monkeypatch: pytest.MonkeyPatch, code: str, neighbour: str | None
+) -> None:
+    """Con 403, una clave vecina que comparte prefijo no cuenta como el objeto pedido."""
+    key = f"tenants/acme/sessions/{SID}/LIVENESS_REFERENCE-2"
+    if neighbour:
+        s3.add(BIO, f"tenants/acme/sessions/{SID}/LIVENESS_REFERENCE-20")
+    _deny(monkeypatch, s3, code, "head_object", "get_object")
+    assert _storage().exists(TENANT, _ref(BIO, key)) is False
+    with pytest.raises(ObjectNotFoundError):
+        _storage().get(TENANT, _ref(BIO, key))
+
+
+@pytest.mark.parametrize("code", ["texto con espacios y datos", "A" * 5000])
+def test_an_unexpected_error_code_is_not_logged(
+    s3: _FakeS3, monkeypatch: pytest.MonkeyPatch, log: io.StringIO, code: str
+) -> None:
+    _deny(monkeypatch, s3, code, "get_object")
+    with pytest.raises(ProviderUnavailableError):
+        _storage().get(TENANT, _ref(DOCS, _DOC_KEY))
+    (record,) = [json.loads(line) for line in log.getvalue().splitlines()]
+    assert record["fields"] == {"error_code": "sin_codigo"}
+    assert code not in log.getvalue()

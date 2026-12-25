@@ -29,6 +29,7 @@ from onboarding_generico.observability import (
     PII_KEYS,
     REDACTED,
     JsonFormatter,
+    accepted_correlation_id,
     configure_logging,
     correlation_scope,
     current_context,
@@ -420,3 +421,18 @@ def test_google_settings_are_read_from_the_environment() -> None:
     assert settings.oidc_audience == "onboarding-generico"
     assert settings.documentai_processor_id == "abc123"
     assert settings.documentai_location == "eu"
+
+
+@pytest.mark.parametrize("value", ["a" * 128, "Ab9._:-", "x"])
+def test_a_well_formed_correlation_id_is_kept(value: str) -> None:
+    assert accepted_correlation_id(value) == value
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["a" * 129, "uno\ndos", "uno\n", "con espacio", "persona@ejemplo", "ñ", "", None, 123, ["a"]],
+)
+def test_any_other_correlation_id_is_replaced(value: object) -> None:
+    accepted = accepted_correlation_id(value)
+    assert accepted != value
+    assert len(accepted) == 32 and int(accepted, 16) >= 0

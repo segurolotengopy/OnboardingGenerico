@@ -19,6 +19,7 @@ import contextvars
 import hashlib
 import json
 import logging
+import re
 import sys
 import uuid
 from collections.abc import Iterator, Mapping, MutableMapping
@@ -126,6 +127,17 @@ def current_context() -> CorrelationContext:
 
 def new_correlation_id() -> str:
     return uuid.uuid4().hex
+
+
+def accepted_correlation_id(value: object) -> str:
+    """Identificador de correlación recibido si tiene una forma admitida; si no, uno nuevo.
+
+    Admite de 1 a 128 letras ASCII, dígitos, `.`, `_`, `:` y `-`; el tope es el del contrato
+    (`api/openapi.yaml`). El valor rechazado no se registra.
+    """
+    if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", value):
+        return value
+    return new_correlation_id()
 
 
 @contextmanager
@@ -293,7 +305,8 @@ def get_logger(name: str, *, redact_pii: bool = True) -> StructuredLogger:
     return StructuredLogger(logging.getLogger(full_name), redact_pii=redact_pii)
 
 
-#: Los filtros de `modules/gcp/observability` buscan estos valores en `jsonPayload.fields.event`.
+#: Los filtros de `modules/gcp/observability` buscan estos valores en `jsonPayload.fields.event`,
+#: y los de `infra/terraform/modules/aws/observability`, con `{ $.fields.event = "<señal>" }`.
 EVENT_DECRYPTION_FAILED: Final[str] = "decryption_failed"
 EVENT_TENANT_SCOPE_MISMATCH: Final[str] = "tenant_scope_mismatch"
 
@@ -319,6 +332,7 @@ __all__ = [
     "CorrelationContext",
     "JsonFormatter",
     "StructuredLogger",
+    "accepted_correlation_id",
     "configure_logging",
     "correlation_scope",
     "current_context",

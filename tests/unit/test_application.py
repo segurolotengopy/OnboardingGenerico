@@ -41,6 +41,7 @@ from onboarding_generico.errors import (
     ConcurrencyError,
     DomainError,
     NoApplicableFlowSpecError,
+    ProviderUnavailableError,
     ValidationError,
 )
 
@@ -3230,3 +3231,64 @@ def test_a_session_in_review_is_only_settled_by_the_reviewer(
         )
     )
     assert resolution.session_state == str(SessionState.RETAINED)
+
+
+class _UnreadableDocument:
+    """Almacén que falla al leer el anverso con un error que no es ausencia."""
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+
+    def get(self, tenant_id: TenantId, ref: Any) -> bytes:
+        if ref.key.endswith("/DOC_FRONT"):
+            raise ProviderUnavailableError("almacén caído", provider_id="s3")
+        return bytes(self._inner.get(tenant_id, ref))
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+def test_a_failed_liveness_is_saved_even_if_the_document_cannot_be_read(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id)
+    object.__setattr__(container, "storage", _UnreadableDocument(container.storage))
+
+    result = _submit_selfie(container, tenant, upload, session_id, liveness_score=0.20)
+
+    assert result.liveness_passed is False
+    assert str(StepState.NEGATIVE) in result.steps.values()
+    stored = container.sessions.get(tenant, SessionId(session_id))
+    assert set(result.evidence_ids) <= {e.evidence_id for e in stored.evidences}
+    assert result.evidence_ids
+
+
+def test_a_missing_reference_photo_is_saved_even_if_the_document_cannot_be_read(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id)
+    object.__setattr__(container, "storage", _UnreadableDocument(container.storage))
+
+    result, spy = _submit_selfie_without_reference(container, tenant, upload, session_id)
+
+    assert spy.calls == 0
+    assert result.steps["biometric_matching"] == str(StepState.NEGATIVE)
+
+
+def test_a_blocked_face_match_is_saved_without_reading_the_document(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    session_id = _start(container).session_id
+    _scripted_document(container, tenant, upload, session_id, confidence=0.30)
+    assert container.sessions.get(tenant, SessionId(session_id)).document_image is not None
+    object.__setattr__(container, "storage", _UnreadableDocument(container.storage))
+
+    result = _submit_selfie(container, tenant, upload, session_id)
+
+    assert result.liveness_passed is True
+    assert "biometric_matching" not in result.steps
+    stored = container.sessions.get(tenant, SessionId(session_id))
+    assert result.evidence_ids
+    assert set(result.evidence_ids) <= {e.evidence_id for e in stored.evidences}

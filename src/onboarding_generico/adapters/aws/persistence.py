@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import json
 import operator
+import re
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -49,10 +50,16 @@ from ...errors import (
     ConfigurationError,
     IntegrityError,
     OnboardingError,
+    ProviderUnavailableError,
     SessionNotFoundError,
     ValidationError,
 )
-from ...observability import EVENT_TENANT_SCOPE_MISMATCH, report_security_event, tenant_scope_error
+from ...observability import (
+    EVENT_TENANT_SCOPE_MISMATCH,
+    get_logger,
+    report_security_event,
+    tenant_scope_error,
+)
 from ...ports.object_storage import ObjectStorage, PresignedUpload
 from ...ports.provisioning import PublishedSpec
 from ...ports.repository import (
@@ -775,8 +782,12 @@ class DynamoDbMutexLock(MutexLock):
                     "fence_token": fence,
                     "expires_at": now + ttl_seconds,
                 },
-                ConditionExpression="attribute_not_exists(PK) OR expires_at <= :now",
-                ExpressionAttributeValues={":now": now},
+                # `fence_token = :t` admite el reintento del SDK de una escritura ya aplicada:
+                # el testigo es un `uuid4` propio de esta llamada.
+                ConditionExpression=(
+                    "attribute_not_exists(PK) OR expires_at <= :now OR fence_token = :t"
+                ),
+                ExpressionAttributeValues={":now": now, ":t": fence},
             )
         except Exception as exc:
             # Solo la condición fallida significa ocupado; cualquier otro fallo se propaga.
@@ -803,6 +814,9 @@ class DynamoDbMutexLock(MutexLock):
         return True
 
     def is_held(self, tenant_id: TenantId, resource_name: str) -> bool:
+        """Exige `GetItem` sobre la tabla de cerrojos; ningún rol lo tiene y ningún caso de
+        uso lo llama.
+        """
         import time
 
         response = self._table().get_item(
@@ -1173,11 +1187,14 @@ class S3ObjectStorage(ObjectStorage):
         from ...errors import ObjectNotFoundError
 
         self._require_scope(tenant_id, ref.key)
+        bucket = self._bucket_for_key(ref.key)
+        # Fuera del `try`: si falta el SDK debe verse `MissingDependencyError`.
+        s3 = client("s3", self._settings.region)
         try:
-            response = client("s3", self._settings.region).get_object(
-                Bucket=self._bucket_for_key(ref.key), Key=ref.key
-            )
+            response = s3.get_object(Bucket=bucket, Key=ref.key)
         except Exception as exc:
+            if not self._is_missing(exc, bucket, ref.key):
+                raise self._read_failure(exc) from None
             raise ObjectNotFoundError("el objeto no existe", key=ref.key) from exc
         data = self._read_bounded(response["Body"], ref.key)
         if hashlib.sha256(data).hexdigest() != ref.sha256:
@@ -1185,6 +1202,42 @@ class S3ObjectStorage(ObjectStorage):
                 "el sha256 del objeto no coincide con el declarado (invariante I6)", key=ref.key
             )
         return data
+
+    def _is_missing(self, exc: Exception, bucket: str, key: str) -> bool:
+        """Indica si el error de lectura significa que el objeto no existe.
+
+        Sin `s3:ListBucket` sobre la petición, S3 puede responder 403 por un objeto ausente.
+        Por eso un 403 se confirma con un listado de la clave: solo cuenta como ausente si el
+        listado responde y no la contiene. Cualquier otra falla la informa el llamador.
+
+        Límite: `HeadObject` no trae cuerpo de error, así que un depósito inexistente responde
+        `404` y cuenta como objeto ausente.
+        """
+        code = _error_code(exc)
+        if code in {"404", "NoSuchKey", "NoSuchVersion", "NotFound"}:
+            return True
+        if code not in {"403", "AccessDenied", "Forbidden"}:
+            return False
+        s3 = client("s3", self._settings.region)
+        try:
+            page = s3.list_objects_v2(Bucket=bucket, Prefix=key, MaxKeys=1)
+        except Exception:
+            return False
+        return all(entry.get("Key") != key for entry in page.get("Contents", ()))
+
+    @staticmethod
+    def _read_failure(exc: Exception) -> ProviderUnavailableError:
+        """Error propio de una lectura fallida, sin el texto del SDK.
+
+        Ese texto puede citar ARN, depósito y clave: solo se registra el código. Se lanza con
+        `from None` para que la cadena de excepciones no lo arrastre. Un código con otra forma
+        que la esperada tampoco se registra.
+        """
+        code = _error_code(exc)
+        if not re.fullmatch(r"[A-Za-z0-9.]{1,64}", code):
+            code = "sin_codigo"
+        get_logger("adapters.aws.storage").warning("lectura de S3 fallida", error_code=code)
+        return ProviderUnavailableError("S3 no respondió al leer el objeto", provider_id="s3")
 
     def _read_bounded(self, body: Any, key: str) -> bytes:
         """Contenido del objeto, sin traer a memoria más de un byte por encima del tope.
@@ -1205,11 +1258,13 @@ class S3ObjectStorage(ObjectStorage):
         if not self._in_scope(tenant_id, ref.key):
             self._report_foreign_ref(tenant_id)
             return False
+        bucket = self._bucket_for_key(ref.key)
+        s3 = client("s3", self._settings.region)
         try:
-            head = client("s3", self._settings.region).head_object(
-                Bucket=self._bucket_for_key(ref.key), Key=ref.key
-            )
-        except Exception:
+            head = s3.head_object(Bucket=bucket, Key=ref.key)
+        except Exception as exc:
+            if not self._is_missing(exc, bucket, ref.key):
+                raise self._read_failure(exc) from None
             return False
         # Una marca de sellado (vacía) no es un artefacto.
         return bool(head.get("ContentLength") != 0)
