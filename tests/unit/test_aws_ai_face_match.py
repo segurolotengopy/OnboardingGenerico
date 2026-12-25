@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from onboarding_generico.adapters.aws import ai
+from onboarding_generico.adapters.aws import ai, persistence
 from onboarding_generico.adapters.aws.ai import RekognitionFaceMatch
 from onboarding_generico.config import Settings
 from onboarding_generico.domain.value_objects import ObjectRef, TenantId
@@ -279,11 +279,34 @@ def test_without_a_version_nothing_is_compared(
     assert fake.calls == []
 
 
+def _refuse(code: str) -> Any:
+    def _fail(**kwargs: Any) -> Any:
+        raise _ServiceError(code)
+
+    return _fail
+
+
 def test_a_missing_object_is_reported(monkeypatch: pytest.MonkeyPatch) -> None:
     fake = _install(monkeypatch)
-    monkeypatch.setattr(fake, "head_object", lambda **kwargs: {}["no existe"])
+    monkeypatch.setattr(fake, "head_object", _refuse("404"))
     with pytest.raises(ObjectNotFoundError):
         _compare()
+
+
+def test_a_denied_read_of_a_present_object_propagates(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = _install(monkeypatch)
+    # La confirmación del 403 pide su cliente desde el módulo de persistencia.
+    monkeypatch.setattr(persistence, "client", lambda service, region: fake)
+    monkeypatch.setattr(fake, "head_object", _refuse("AccessDenied"))
+    monkeypatch.setattr(
+        fake,
+        "list_objects_v2",
+        lambda **kwargs: {"Contents": [{"Key": kwargs["Prefix"]}]},
+        raising=False,
+    )
+    with pytest.raises(_ServiceError):
+        _compare()
+    assert fake.calls == []
 
 
 def test_a_missing_sdk_is_not_reported_as_a_missing_object(

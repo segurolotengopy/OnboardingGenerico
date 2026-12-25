@@ -14,7 +14,12 @@ from onboarding_generico.adapters.aws import persistence
 from onboarding_generico.adapters.aws.persistence import S3ObjectStorage
 from onboarding_generico.config import Settings, load_settings
 from onboarding_generico.domain.value_objects import ObjectRef, TenantId
-from onboarding_generico.errors import OnboardingError, TenantIsolationError, ValidationError
+from onboarding_generico.errors import (
+    ObjectNotFoundError,
+    OnboardingError,
+    TenantIsolationError,
+    ValidationError,
+)
 from onboarding_generico.observability import configure_logging
 
 KMS_ARN = "arn:aws:kms:us-east-1:111122223333:key/11111111-2222-3333-4444-555555555555"
@@ -22,6 +27,14 @@ DOCS = "og-docs"
 BIO = "og-bio"
 TENANT = TenantId("acme")
 SID = "a" * 32
+
+
+class _S3Error(Exception):
+    """Misma forma que `botocore.exceptions.ClientError`."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.response = {"Error": {"Code": code}}
 
 
 class _FakeS3:
@@ -51,12 +64,22 @@ class _FakeS3:
     def get_object(self, **kw: Any) -> dict[str, Any]:
         found = [e for e in self.entries[kw["Bucket"]] if e[0] == kw["Key"] and not e[2]]
         if not found:
-            raise KeyError("NoSuchKey")
+            raise _S3Error("NoSuchKey")
         return {"Body": _Body(b"datos")}
 
     def head_object(self, **kw: Any) -> dict[str, Any]:
-        self.get_object(**kw)
+        try:
+            self.get_object(**kw)
+        except _S3Error as exc:
+            raise _S3Error("404") from exc  # `HeadObject` no tiene cuerpo de error
         return {}
+
+    def list_objects_v2(self, **kw: Any) -> dict[str, Any]:
+        live = [
+            e[0] for e in self.entries[kw["Bucket"]] if e[0].startswith(kw["Prefix"]) and not e[2]
+        ]
+        keys = sorted(dict.fromkeys(live))[: kw["MaxKeys"]]
+        return {"Contents": [{"Key": key} for key in keys]} if keys else {}
 
     def generate_presigned_url(self, method: str, **kw: Any) -> str:
         self.presigns.append({"method": method, **kw["Params"]})
@@ -352,3 +375,55 @@ def test_a_foreign_reference_is_discarded_and_signalled_once(
     assert record["fields"]["event"] == "tenant_scope_mismatch"
     assert record["tenant_id"] == TENANT.value and "otro" not in log.getvalue()
     assert s3.delete_calls == []
+
+
+_DOC_KEY = f"tenants/acme/sessions/{SID}/DOC_FRONT"
+
+
+def _deny(monkeypatch: pytest.MonkeyPatch, s3: _FakeS3, code: str, *operations: str) -> _S3Error:
+    error = _S3Error(code)
+
+    def _fail(**kw: Any) -> Any:
+        raise error
+
+    for operation in operations:
+        monkeypatch.setattr(s3, operation, _fail)
+    return error
+
+
+@pytest.mark.parametrize("operation", ["exists", "get"])
+@pytest.mark.parametrize("code", ["403", "AccessDenied", "Forbidden", "SlowDown", "NoSuchBucket"])
+def test_a_read_failure_over_a_present_object_is_not_reported_as_missing(
+    s3: _FakeS3, monkeypatch: pytest.MonkeyPatch, operation: str, code: str
+) -> None:
+    s3.add(DOCS, _DOC_KEY)
+    error = _deny(monkeypatch, s3, code, "head_object", "get_object")
+    with pytest.raises(_S3Error) as caught:
+        getattr(_storage(), operation)(TENANT, _ref(DOCS, _DOC_KEY))
+    assert caught.value is error
+
+
+@pytest.mark.parametrize("operation", ["exists", "get"])
+def test_a_403_with_a_denied_listing_propagates_the_original_error(
+    s3: _FakeS3, monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    error = _deny(monkeypatch, s3, "AccessDenied", "head_object", "get_object")
+    _deny(monkeypatch, s3, "AccessDenied", "list_objects_v2")
+    with pytest.raises(_S3Error) as caught:
+        getattr(_storage(), operation)(TENANT, _ref(DOCS, _DOC_KEY))
+    assert caught.value is error
+
+
+@pytest.mark.parametrize("code", ["404", "NoSuchKey", "NoSuchVersion", "NotFound", "403"])
+@pytest.mark.parametrize("neighbour", [None, "-20"])
+def test_an_absent_object_is_reported_as_missing(
+    s3: _FakeS3, monkeypatch: pytest.MonkeyPatch, code: str, neighbour: str | None
+) -> None:
+    """Con 403, una clave vecina que comparte prefijo no cuenta como el objeto pedido."""
+    key = f"tenants/acme/sessions/{SID}/LIVENESS_REFERENCE-2"
+    if neighbour:
+        s3.add(BIO, f"tenants/acme/sessions/{SID}/LIVENESS_REFERENCE-20")
+    _deny(monkeypatch, s3, code, "head_object", "get_object")
+    assert _storage().exists(TENANT, _ref(BIO, key)) is False
+    with pytest.raises(ObjectNotFoundError):
+        _storage().get(TENANT, _ref(BIO, key))

@@ -1173,11 +1173,14 @@ class S3ObjectStorage(ObjectStorage):
         from ...errors import ObjectNotFoundError
 
         self._require_scope(tenant_id, ref.key)
+        bucket = self._bucket_for_key(ref.key)
+        # Fuera del `try`: si falta el SDK debe verse `MissingDependencyError`.
+        s3 = client("s3", self._settings.region)
         try:
-            response = client("s3", self._settings.region).get_object(
-                Bucket=self._bucket_for_key(ref.key), Key=ref.key
-            )
+            response = s3.get_object(Bucket=bucket, Key=ref.key)
         except Exception as exc:
+            if not self._is_missing(exc, bucket, ref.key):
+                raise
             raise ObjectNotFoundError("el objeto no existe", key=ref.key) from exc
         data = self._read_bounded(response["Body"], ref.key)
         if hashlib.sha256(data).hexdigest() != ref.sha256:
@@ -1185,6 +1188,25 @@ class S3ObjectStorage(ObjectStorage):
                 "el sha256 del objeto no coincide con el declarado (invariante I6)", key=ref.key
             )
         return data
+
+    def _is_missing(self, exc: Exception, bucket: str, key: str) -> bool:
+        """Indica si el error de lectura significa que el objeto no existe.
+
+        Sin `s3:ListBucket` sobre la petición, S3 puede responder 403 por un objeto ausente.
+        Por eso un 403 se confirma con un listado de la clave: solo cuenta como ausente si el
+        listado responde y no la contiene. Cualquier otra falla se propaga en el llamador.
+        """
+        code = _error_code(exc)
+        if code in {"404", "NoSuchKey", "NoSuchVersion", "NotFound"}:
+            return True
+        if code not in {"403", "AccessDenied", "Forbidden"}:
+            return False
+        s3 = client("s3", self._settings.region)
+        try:
+            page = s3.list_objects_v2(Bucket=bucket, Prefix=key, MaxKeys=1)
+        except Exception:
+            return False
+        return all(entry.get("Key") != key for entry in page.get("Contents", ()))
 
     def _read_bounded(self, body: Any, key: str) -> bytes:
         """Contenido del objeto, sin traer a memoria más de un byte por encima del tope.
@@ -1205,11 +1227,13 @@ class S3ObjectStorage(ObjectStorage):
         if not self._in_scope(tenant_id, ref.key):
             self._report_foreign_ref(tenant_id)
             return False
+        bucket = self._bucket_for_key(ref.key)
+        s3 = client("s3", self._settings.region)
         try:
-            head = client("s3", self._settings.region).head_object(
-                Bucket=self._bucket_for_key(ref.key), Key=ref.key
-            )
-        except Exception:
+            head = s3.head_object(Bucket=bucket, Key=ref.key)
+        except Exception as exc:
+            if not self._is_missing(exc, bucket, ref.key):
+                raise
             return False
         # Una marca de sellado (vacía) no es un artefacto.
         return bool(head.get("ContentLength") != 0)
