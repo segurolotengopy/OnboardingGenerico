@@ -14,6 +14,9 @@ data "aws_region" "current" {}
 
 locals {
   name = "og-${var.env}"
+
+  # Deben ser iguales a las constantes EVENT_* de `observability.py`.
+  security_signals = toset(["decryption_failed", "tenant_scope_mismatch"])
 }
 
 # ---------------------------------------------------------------------------
@@ -240,6 +243,50 @@ resource "aws_cloudwatch_metric_alarm" "unique_data_key_ratio" {
   period              = 900
   evaluation_periods  = 2
   threshold           = var.unique_data_key_ratio_threshold
+  comparison_operator = "GreaterThanThreshold"
+  treat_missing_data  = "notBreaching"
+
+  alarm_actions = [aws_sns_topic.alarms.arn]
+
+  tags = var.tags
+}
+
+# ---------------------------------------------------------------------------
+# Senales de seguridad
+#
+# El codigo las registra en JSON con el nombre de la senal en `fields.event`. Un
+# filtro por senal y por grupo de registros; todos los grupos suman en la misma
+# metrica, sin dimensiones, y una alarma por senal.
+# ---------------------------------------------------------------------------
+
+resource "aws_cloudwatch_log_metric_filter" "security_signals" {
+  for_each = {
+    for pair in setproduct(local.security_signals, keys(var.function_log_group_names)) :
+    "${pair[0]}/${pair[1]}" => { signal = pair[0], function = pair[1] }
+  }
+
+  name           = "${local.name}-${each.value.signal}"
+  log_group_name = var.function_log_group_names[each.value.function]
+  pattern        = "{ $.fields.event = \"${each.value.signal}\" }"
+
+  metric_transformation {
+    name      = "${local.name}-${each.value.signal}"
+    namespace = var.custom_metric_namespace
+    value     = "1"
+  }
+}
+
+resource "aws_cloudwatch_metric_alarm" "security_signals" {
+  for_each = local.security_signals
+
+  alarm_name          = "${local.name}-${each.key}"
+  alarm_description   = "Senal de seguridad ${each.key} en los registros de las funciones. Ver RB-04."
+  namespace           = var.custom_metric_namespace
+  metric_name         = "${local.name}-${each.key}"
+  statistic           = "Sum"
+  period              = 300
+  evaluation_periods  = 1
+  threshold           = 0
   comparison_operator = "GreaterThanThreshold"
   treat_missing_data  = "notBreaching"
 

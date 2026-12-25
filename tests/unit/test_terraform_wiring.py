@@ -14,11 +14,15 @@ tópico y flujo, orquestador apagado y quién puede invocar Cloud Run.
 from __future__ import annotations
 
 import ast
+import io
+import json
+import logging
 import re
 from pathlib import Path
 
 import pytest
 
+from onboarding_generico import observability
 from onboarding_generico.domain.tenancy import DEDICATED_TIERS
 
 _ROOT = Path(__file__).resolve().parents[2]
@@ -1822,3 +1826,80 @@ def test_gcp_the_scope_alert_watches_the_service_and_the_jobs() -> None:
 def test_gcp_the_log_level_keeps_the_security_warnings(env: str) -> None:
     level = _attribute(_env_module(env, "gcp_compute"), "log_level").strip('"')
     assert level in {"DEBUG", "INFO", "WARNING"}
+
+
+# ---------------------------------------------------------------------------
+# Señales de seguridad en AWS
+# ---------------------------------------------------------------------------
+
+
+def _security_signals() -> set[str]:
+    return {value for name, value in vars(observability).items() if name.startswith("EVENT_")}
+
+
+def test_aws_the_security_signals_are_the_ones_the_code_reports() -> None:
+    declared = _attribute(_aws("observability"), "security_signals")
+    assert set(re.findall(r'"([a-z_]+)"', declared)) == _security_signals()
+
+
+def test_aws_each_security_signal_has_a_filter_and_an_alarm_on_the_same_metric() -> None:
+    text = _aws("observability")
+    metric_filter = _block(text, 'resource "aws_cloudwatch_log_metric_filter" "security_signals"')
+    alarm = _block(text, 'resource "aws_cloudwatch_metric_alarm" "security_signals"')
+
+    assert "setproduct(local.security_signals, keys(var.function_log_group_names))" in metric_filter
+    assert _attribute(metric_filter, "pattern") == (
+        r'"{ $.fields.event = \"${each.value.signal}\" }"'
+    )
+    transformation = _block(metric_filter, "metric_transformation")
+    assert _attribute(transformation, "name") == '"${local.name}-${each.value.signal}"'
+    assert _attribute(alarm, "metric_name") == '"${local.name}-${each.key}"'
+    namespace = "var.custom_metric_namespace"
+    assert _attribute(transformation, "namespace") == namespace
+    assert _attribute(alarm, "namespace") == namespace
+    assert _attribute(alarm, "for_each") == "local.security_signals"
+    assert _attribute(alarm, "alarm_actions") == "[aws_sns_topic.alarms.arn]"
+    assert "dimensions" not in transformation and "dimensions" not in alarm
+    # Una alarma con otro umbral, otra comparación u otro valor existe pero no avisa nunca.
+    assert _attribute(metric_filter, "log_group_name") == (
+        "var.function_log_group_names[each.value.function]"
+    )
+    assert _attribute(transformation, "value") == '"1"'
+    assert _attribute(alarm, "statistic") == '"Sum"'
+    assert _attribute(alarm, "threshold") == "0"
+    assert _attribute(alarm, "comparison_operator") == '"GreaterThanThreshold"'
+    assert _attribute(alarm, "treat_missing_data") == '"notBreaching"'
+
+
+def test_aws_the_function_log_groups_cover_every_function() -> None:
+    outputs = _read(_TERRAFORM / "modules" / "aws" / "compute" / "outputs.tf")
+    groups = _block(outputs, 'output "log_group_names"')
+    assert _attribute(groups, "value") == (
+        "{ for k, v in aws_cloudwatch_log_group.functions : k => v.name }"
+    )
+
+
+@pytest.mark.parametrize("env", _ENVS)
+def test_aws_observability_receives_the_function_log_groups(env: str) -> None:
+    groups = _attribute(_env_module(env, "aws_observability"), "function_log_group_names")
+    assert groups == "module.aws_compute[0].log_group_names"
+
+
+@pytest.mark.parametrize("signal", sorted(_security_signals()))
+def test_aws_the_log_line_carries_the_signal_where_the_filter_looks(signal: str) -> None:
+    """El filtro de CloudWatch lee `$.fields.event` de la línea que escribe `JsonFormatter`."""
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    handler.setFormatter(observability.JsonFormatter())
+    observability.get_logger("security")
+    logger = logging.getLogger("onboarding_generico.security")
+    previous = logger.level
+    logger.addHandler(handler)
+    logger.setLevel(logging.WARNING)
+    try:
+        observability.report_security_event(signal, tenant_id="acme", detail="texto fijo")
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(previous)
+
+    assert json.loads(stream.getvalue())["fields"]["event"] == signal

@@ -36,6 +36,12 @@ variable "monitored_function_names" {
   default     = {}
 }
 
+variable "function_log_group_names" {
+  description = "Mapa de nombre logico a nombre del log group de cada funcion Lambda donde buscar las senales de seguridad."
+  type        = map(string)
+  default     = {}
+}
+
 variable "custom_metric_namespace" {
   description = "Espacio de nombres de las metricas propias emitidas por el codigo con el formato de metricas embebidas de CloudWatch."
   type        = string
