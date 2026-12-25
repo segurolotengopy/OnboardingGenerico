@@ -373,7 +373,7 @@ El plano de datos son cuatro tablas, no una. La single-table cubre el **dominio 
 |---|---|---|---|---|
 | Tenant | `TENANT#<tid>` | `META` | `nombre_legal`, `jurisdiccion`, `tier`, `retencion`, `enrutamiento` | Plano de control |
 | Vínculo de capacidad | `TENANT#<tid>` | `CAP#<capability_id>#<version>` | `proveedor_primario`, `fallback[]`, `presupuesto` | |
-| Sesión | `TENANT#<tid>` | `SESSION#<session_id>` | `state`, `version`, `created_at` (UTC), `session_expires_at`, `GSI1PK`, `GSI1SK`, `GSI2PK`, `GSI2SK`, `aggregate` | Un solo ítem: `aggregate` es el JSON del códec con la sesión completa (pasos, artefactos, evidencias, atributos). Tope de 350 000 bytes; si lo supera, `ValidationError`. **No lleva `expires_at`**: ese es el atributo de TTL de la tabla. Bloqueo optimista sobre `version`. Los ítems `#STEP#`, `#ART#`, etc. de abajo son el diseño de referencia de un agregado dividido; hoy el adaptador de AWS no los escribe |
+| Sesión | `TENANT#<tid>` | `SESSION#<session_id>` | `state`, `version`, `created_at` (UTC), `session_expires_at`, `GSI1PK`, `GSI1SK`, `GSI2PK`, `GSI2SK`, `GSI5PK` y `GSI5SK` (solo mientras puede vencer), `aggregate` | Un solo ítem: `aggregate` es el JSON del códec con la sesión completa (pasos, artefactos, evidencias, atributos). Tope de 350 000 bytes; si lo supera, `ValidationError`. **No lleva `expires_at`**: ese es el atributo de TTL de la tabla. Bloqueo optimista sobre `version`. Los ítems `#STEP#`, `#ART#`, etc. de abajo son el diseño de referencia de un agregado dividido; hoy el adaptador de AWS no los escribe |
 | Paso | `TENANT#<tid>` | `SESSION#<sid>#STEP#<step_id>` | `estado`, `capacidad`, `proveedor`, `intentos`, `lock_expires_at`, `evidence_ref` | |
 | Artefacto | `TENANT#<tid>` | `SESSION#<sid>#ART#<slot>` | `puntero`, `sha256`, `bytes`, `clase_dato`, `purgable_desde` | |
 | Conjunto de claims | `TENANT#<tid>` | `SESSION#<sid>#CLAIMS` | `claims_canonicos` (cifrado), `identificadores_pais` (cifrado), `procedencias`, `conflictos`, `version` | Un único ítem por sesión; los campos PII van agrupados en un solo blob cifrado ([06 §3.2](06-criptografia-y-gestion-de-claves.md)) |
@@ -393,7 +393,7 @@ El plano de datos son cuatro tablas, no una. La single-table cubre el **dominio 
 
 ### 4.3 Índices secundarios
 
-Los cuatro llevan el tenant en la partition key. Es la condición innegociable del punto 2 de §4.1.
+Los cinco llevan el tenant en la partition key. Es la condición innegociable del punto 2 de §4.1.
 
 | Índice | PK | SK | Proyección | Patrón que resuelve |
 |---|---|---|---|---|
@@ -401,6 +401,7 @@ Los cuatro llevan el tenant en la partition key. Es la condición innegociable d
 | `GSI2` — por referencia externa | `GSI2PK = TENANT#<tid>#EXTREF` | `GSI2SK = <external_ref>` | INCLUDE `estado`, `decision` | Consulta del requirente por su propio identificador |
 | `GSI3-beacon` — índice determinista | `aws_dbe_b_TenantScopedIdentityCompound` | — | KEYS_ONLY | Búsqueda por campo cifrado (ver §4.5) |
 | `GSI4` — por titular | `GSI4PK = TENANT#<tid>#SUBJECT#<subject_ref>` | `GSI4SK = <created_at>#<session_id>` | KEYS_ONLY | Sesiones de un titular, para el aviso de fin de relación. Las marcas de purga salen del índice |
+| `GSI5` — por vencimiento | `GSI5PK = TENANT#<tid>#OVERDUE` | `GSI5SK = <expires_at>#<session_id>` | KEYS_ONLY | Altas vencidas, por fecha de vencimiento. Disperso: solo tiene las sesiones en `CREATED`, `COLLECTING` o `AWAITING_SUBJECT` con fecha de vencimiento ([ADR-0025](adr/0025-vencimiento-por-fecha-con-indice-disperso.md)) |
 
 Notas sobre esta forma concreta:
 
@@ -437,6 +438,7 @@ Notas sobre esta forma concreta:
 | AP-23 | Leer el catálogo completo de una capacidad | `Query(CAPABILITY#<id>)` | Tabla `capability-registry` |
 | AP-24 | Aplicar un cambio de plataforma | `TransactWriteItems` condicionado a `PLATFORM#PROVISIONING/REVISION`, con hasta 100 operaciones | Base y `capability-registry` |
 | AP-25 | Listar las sesiones de un titular | `Query(GSI4, TENANT#t#SUBJECT#ref)` paginada; cada una se relee con lectura consistente | GSI4 |
+| AP-26 | Listar las altas vencidas de un tenant | `Query(GSI5, TENANT#t#OVERDUE, SK < ahora)` paginada; cada una se relee con lectura consistente y se comprueba que siga vencida. En Google, el campo `expiry_due_at` | GSI5 |
 
 > **Cómo se añade un patrón nuevo.** Un patrón de acceso que no esté en esta tabla no se implementa con una consulta improvisada: se añade aquí primero, se comprueba que su clave empieza por `TENANT#` (o que su índice cumple §4.1, punto 2) y se le da un identificador `AP-xx` estable. La tabla es el contrato entre el dominio y el esquema físico, y `Scan` **está denegado por política IAM** ([05 §4](05-multitenancy-y-aislamiento.md)): un patrón no previsto no degrada el rendimiento, sencillamente no se puede ejecutar.
 

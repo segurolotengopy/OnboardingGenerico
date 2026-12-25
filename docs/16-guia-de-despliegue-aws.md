@@ -792,7 +792,7 @@ El paso 8 es el más importante de la verificación. **Debe devolver 404, no 403
 - [ ] El hook de token **falla cerrado**: un principal sin tenant no obtiene token (§4.4)
 - [ ] La *trust policy* permite **ambas** acciones: `sts:AssumeRoleWithWebIdentity` **y** `sts:TagSession`
 - [ ] La política ABAC usa `ForAllValues:` con `dynamodb:LeadingKeys`
-- [ ] **Los cuatro GSI tienen `TENANT#` en su partition key**
+- [ ] **Los cinco GSI tienen `TENANT#` en su partition key**
 - [ ] Existe sentencia separada para `s3:ListBucket` con condición sobre `s3:prefix`
 - [ ] `Deny` por región activo, con la lista de acciones globales exentas verificada
 - [ ] `Deny` de transporte inseguro activo

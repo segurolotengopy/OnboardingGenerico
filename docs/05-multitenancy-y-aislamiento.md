@@ -222,7 +222,8 @@ Política de permisos del rol tenant-scoped en AWS. Cada sentencia con su razón
         "arn:aws:dynamodb:us-east-1:111122223333:table/og-prd-core/index/GSI1",
         "arn:aws:dynamodb:us-east-1:111122223333:table/og-prd-core/index/GSI2",
         "arn:aws:dynamodb:us-east-1:111122223333:table/og-prd-core/index/GSI3",
-        "arn:aws:dynamodb:us-east-1:111122223333:table/og-prd-core/index/GSI4"
+        "arn:aws:dynamodb:us-east-1:111122223333:table/og-prd-core/index/GSI4",
+        "arn:aws:dynamodb:us-east-1:111122223333:table/og-prd-core/index/GSI5"
       ],
       "Condition": {
         "ForAllValues:StringLike": {
@@ -232,7 +233,7 @@ Política de permisos del rol tenant-scoped en AWS. Cada sentencia con su razón
     },
 ```
 
-> **Comentario 2 — el punto más delicado de toda la política.** `LeadingKeys` restringe la partition key **de la tabla base**. Un **LSI comparte esa PK y queda protegido automáticamente**; un **GSI no**. Por eso los cuatro GSI de este diseño llevan el `tenant_id` como primer componente de su propia partition key (`TENANT#<tid>#STATE#…`, `TENANT#<tid>#IDX#…`), y esta sentencia lo exige con `StringLike`. Un GSI cuya PK no empiece por el tenant queda **fuera del perímetro IAM** y hay que excluirlo explícitamente de la política — lo que en la práctica significa que no puede existir en este diseño.
+> **Comentario 2 — el punto más delicado de toda la política.** `LeadingKeys` restringe la partition key **de la tabla base**. Un **LSI comparte esa PK y queda protegido automáticamente**; un **GSI no**. Por eso los cinco GSI de este diseño llevan el `tenant_id` como primer componente de su propia partition key (`TENANT#<tid>#STATE#…`, `TENANT#<tid>#IDX#…`), y esta sentencia lo exige con `StringLike`. Un GSI cuya PK no empiece por el tenant queda **fuera del perímetro IAM** y hay que excluirlo explícitamente de la política — lo que en la práctica significa que no puede existir en este diseño.
 
 ```json
     {
@@ -489,7 +490,7 @@ Estas pruebas son **bloqueantes en CI** y se ejecutan además contra el entorno 
 | # | Prueba | Qué verifica | Resultado esperado | Nubes |
 |---|---|---|---|---|
 | **A-01** | Consulta con PK de otro tenant usando credenciales tenant-scoped | Perímetro IAM del plano de datos | `AccessDeniedException` | AWS |
-| **A-02** | Igual contra cada uno de los cuatro GSI | Que ningún GSI escape del perímetro | `AccessDeniedException` en los cuatro | AWS |
+| **A-02** | Igual contra cada uno de los cinco GSI | Que ningún GSI escape del perímetro | `AccessDeniedException` en los cinco | AWS |
 | **A-03** | `s3:ListBucket` con prefijo de otro tenant | Enumeración de claves ajenas | `AccessDenied` | AWS |
 | **A-04** | `GetObject` sobre objeto de otro tenant | Lectura de artefacto ajeno | `AccessDenied` | AWS |
 | **A-05** | `Decrypt` con contexto de cifrado del tenant equivocado | Que el AAD ata el texto cifrado al tenant | `AccessDeniedException` / fallo de descifrado | Ambas |
