@@ -1860,6 +1860,23 @@ def test_aws_each_security_signal_has_a_filter_and_an_alarm_on_the_same_metric()
     assert _attribute(alarm, "for_each") == "local.security_signals"
     assert _attribute(alarm, "alarm_actions") == "[aws_sns_topic.alarms.arn]"
     assert "dimensions" not in transformation and "dimensions" not in alarm
+    # Una alarma con otro umbral, otra comparación u otro valor existe pero no avisa nunca.
+    assert _attribute(metric_filter, "log_group_name") == (
+        "var.function_log_group_names[each.value.function]"
+    )
+    assert _attribute(transformation, "value") == '"1"'
+    assert _attribute(alarm, "statistic") == '"Sum"'
+    assert _attribute(alarm, "threshold") == "0"
+    assert _attribute(alarm, "comparison_operator") == '"GreaterThanThreshold"'
+    assert _attribute(alarm, "treat_missing_data") == '"notBreaching"'
+
+
+def test_aws_the_function_log_groups_cover_every_function() -> None:
+    outputs = _read(_TERRAFORM / "modules" / "aws" / "compute" / "outputs.tf")
+    groups = _block(outputs, 'output "log_group_names"')
+    assert _attribute(groups, "value") == (
+        "{ for k, v in aws_cloudwatch_log_group.functions : k => v.name }"
+    )
 
 
 @pytest.mark.parametrize("env", _ENVS)
