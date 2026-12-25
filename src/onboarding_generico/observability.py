@@ -305,7 +305,8 @@ def get_logger(name: str, *, redact_pii: bool = True) -> StructuredLogger:
     return StructuredLogger(logging.getLogger(full_name), redact_pii=redact_pii)
 
 
-#: Los filtros de `modules/gcp/observability` buscan estos valores en `jsonPayload.fields.event`.
+#: Los filtros de `modules/gcp/observability` buscan estos valores en `jsonPayload.fields.event`,
+#: y los de `infra/terraform/modules/aws/observability`, con `{ $.fields.event = "<señal>" }`.
 EVENT_DECRYPTION_FAILED: Final[str] = "decryption_failed"
 EVENT_TENANT_SCOPE_MISMATCH: Final[str] = "tenant_scope_mismatch"
 

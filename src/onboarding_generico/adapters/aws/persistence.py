@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import json
 import operator
+import re
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -1229,11 +1230,13 @@ class S3ObjectStorage(ObjectStorage):
         """Error propio de una lectura fallida, sin el texto del SDK.
 
         Ese texto puede citar ARN, depósito y clave: solo se registra el código. Se lanza con
-        `from None` para que la cadena de excepciones no lo arrastre.
+        `from None` para que la cadena de excepciones no lo arrastre. Un código con otra forma
+        que la esperada tampoco se registra.
         """
-        get_logger("adapters.aws.storage").warning(
-            "lectura de S3 fallida", error_code=_error_code(exc) or "sin_codigo"
-        )
+        code = _error_code(exc)
+        if not re.fullmatch(r"[A-Za-z0-9.]{1,64}", code):
+            code = "sin_codigo"
+        get_logger("adapters.aws.storage").warning("lectura de S3 fallida", error_code=code)
         return ProviderUnavailableError("S3 no respondió al leer el objeto", provider_id="s3")
 
     def _read_bounded(self, body: Any, key: str) -> bytes:

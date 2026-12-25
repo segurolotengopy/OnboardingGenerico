@@ -3275,3 +3275,20 @@ def test_a_missing_reference_photo_is_saved_even_if_the_document_cannot_be_read(
 
     assert spy.calls == 0
     assert result.steps["biometric_matching"] == str(StepState.NEGATIVE)
+
+
+def test_a_blocked_face_match_is_saved_without_reading_the_document(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    session_id = _start(container).session_id
+    _scripted_document(container, tenant, upload, session_id, confidence=0.30)
+    assert container.sessions.get(tenant, SessionId(session_id)).document_image is not None
+    object.__setattr__(container, "storage", _UnreadableDocument(container.storage))
+
+    result = _submit_selfie(container, tenant, upload, session_id)
+
+    assert result.liveness_passed is True
+    assert "biometric_matching" not in result.steps
+    stored = container.sessions.get(tenant, SessionId(session_id))
+    assert result.evidence_ids
+    assert set(result.evidence_ids) <= {e.evidence_id for e in stored.evidences}

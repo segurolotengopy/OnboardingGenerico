@@ -471,3 +471,15 @@ def test_an_absent_object_is_reported_as_missing(
     assert _storage().exists(TENANT, _ref(BIO, key)) is False
     with pytest.raises(ObjectNotFoundError):
         _storage().get(TENANT, _ref(BIO, key))
+
+
+@pytest.mark.parametrize("code", ["texto con espacios y datos", "A" * 5000])
+def test_an_unexpected_error_code_is_not_logged(
+    s3: _FakeS3, monkeypatch: pytest.MonkeyPatch, log: io.StringIO, code: str
+) -> None:
+    _deny(monkeypatch, s3, code, "get_object")
+    with pytest.raises(ProviderUnavailableError):
+        _storage().get(TENANT, _ref(DOCS, _DOC_KEY))
+    (record,) = [json.loads(line) for line in log.getvalue().splitlines()]
+    assert record["fields"] == {"error_code": "sin_codigo"}
+    assert code not in log.getvalue()
