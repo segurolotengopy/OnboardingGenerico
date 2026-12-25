@@ -41,7 +41,7 @@ from urllib.parse import quote
 from ...config import Settings
 from ...domain.enums import ArtifactSlot, Capability, SessionState
 from ...domain.events import AuditEvent
-from ...domain.session import OnboardingSession
+from ...domain.session import EXPIRABLE_STATES, OnboardingSession
 from ...domain.value_objects import (
     ObjectRef,
     ProviderRef,
@@ -64,6 +64,7 @@ from ...ports.provisioning import PublishedSpec
 from ...ports.repository import (
     CLAIMS_SCOPE,
     CapabilityRegistryRepository,
+    ExpiryPosition,
     FlowSpecRepository,
     IdempotencyStore,
     MutexLock,
@@ -230,6 +231,10 @@ class FirestoreSessionRepository(SessionRepository):
             "subject_ref": None if session.state is SessionState.PURGED else session.subject.value,
             "aggregate": session_to_document(session),
         }
+        # Campo disperso de vencimiento (ADR-0025): se omite, no se deja nulo, cuando la sesión
+        # ya no puede vencer. No se llama `expires_at` para no confundirlo con un TTL.
+        if session.state in EXPIRABLE_STATES and session.expires_at is not None:
+            payload["expiry_due_at"] = session.expires_at
 
         def _run(tx: Any) -> None:
             # Todas las lecturas antes de cualquier escritura y sin efectos
@@ -303,6 +308,42 @@ class FirestoreSessionRepository(SessionRepository):
             )
         query = query.limit(limit)
         return tuple(self._decode(tenant_id, document) for document in query.stream())
+
+    def list_overdue(
+        self,
+        tenant_id: TenantId,
+        *,
+        now: datetime,
+        limit: int = 50,
+        after: ExpiryPosition | None = None,
+    ) -> tuple[ExpiryPosition, ...]:
+        """Por `expiry_due_at` y, a igual fecha, por identificador de documento (`__name__`).
+
+        Basta el índice automático de un campo. Los documentos sin el campo quedan fuera de la
+        consulta. Solo se pide la fecha: no se descarga ni se decodifica el agregado.
+        """
+        if now.tzinfo is None:
+            raise ValidationError("now debe tener zona horaria", field="now")
+        if limit <= 0 or (after is not None and after.expires_at > now):
+            return ()
+        sessions = _tenant_root(self._db(), tenant_id).collection("sessions")
+        query = (
+            sessions.where("expiry_due_at", "<=", now)
+            .order_by("expiry_due_at")
+            .order_by("__name__")
+        )
+        if after is not None:
+            query = query.start_after(
+                {
+                    "expiry_due_at": after.expires_at,
+                    "__name__": sessions.document(after.session_id.value),
+                }
+            )
+        query = query.select(["expiry_due_at"]).limit(limit)
+        return tuple(
+            ExpiryPosition((document.to_dict() or {})["expiry_due_at"], SessionId(document.id))
+            for document in query.stream()
+        )
 
     def list_by_subject(
         self, tenant_id: TenantId, subject: SubjectRef

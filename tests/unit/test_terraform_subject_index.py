@@ -1,4 +1,4 @@
-"""El índice por titular de la tabla `core` que consulta el adaptador de DynamoDB.
+"""Los índices por titular y por vencimiento de la tabla `core` que consulta el adaptador.
 
 Pruebas de texto sobre `infra/terraform`: no ejecutan Terraform ni llaman a ninguna nube.
 """
@@ -26,8 +26,20 @@ def test_gsi4_is_keys_only() -> None:
     }
 
 
-@pytest.mark.parametrize("attribute", ["GSI4PK", "GSI4SK"])
-def test_gsi4_attributes_are_declared_as_strings(attribute: str) -> None:
+def test_gsi5_is_keys_only() -> None:
+    (block,) = re.findall(r'\{[^{}]*name\s*=\s*"GSI5"[^{}]*\}', _DATA)
+    fields = dict(re.findall(r'^\s*(\w+)\s*=\s*"?([\w-]+)"?\s*$', block, flags=re.MULTILINE))
+    assert fields == {
+        "name": "GSI5",
+        "hash_key": "GSI5PK",
+        "range_key": "GSI5SK",
+        "projection_type": "KEYS_ONLY",
+        "non_key_attributes": "null",
+    }
+
+
+@pytest.mark.parametrize("attribute", ["GSI4PK", "GSI4SK", "GSI5PK", "GSI5SK"])
+def test_index_attributes_are_declared_as_strings(attribute: str) -> None:
     assert re.search(rf'\{{ name = "{attribute}", type = "S" \}}', _DATA)
 
 

@@ -26,7 +26,7 @@ from onboarding_generico.domain.enums import (
     SessionState,
 )
 from onboarding_generico.domain.events import AuditChain, AuditEvent, verify_chain
-from onboarding_generico.domain.session import OnboardingSession, Step
+from onboarding_generico.domain.session import EXPIRABLE_STATES, OnboardingSession, Step
 from onboarding_generico.domain.value_objects import FlowSpecRef, SessionId, SubjectRef, TenantId
 from onboarding_generico.errors import (
     AuditSequenceConflictError,
@@ -128,10 +128,11 @@ class _FakeTable:
             )
         size = min(self.page_size, kw.get("Limit", self.page_size))
         page = rows[start : start + size]
-        # GSI4 es `KEYS_ONLY`: el índice no entrega el resto del ítem.
-        keys = ("PK", "SK", "GSI4PK", "GSI4SK")
+        # GSI4 y GSI5 son `KEYS_ONLY`: el índice no entrega el resto del ítem.
+        keys_only = index in ("GSI4", "GSI5")
+        keys = ("PK", "SK", f"{index}PK", f"{index}SK")
         out: dict[str, Any] = {
-            "Items": [{k: r[k] for k in keys} if index == "GSI4" else dict(r) for r in page]
+            "Items": [{k: r[k] for k in keys} if keys_only else dict(r) for r in page]
         }
         if start + size < len(rows) and len(page) == size:
             out["LastEvaluatedKey"] = {"PK": page[-1]["PK"], "SK": page[-1]["SK"]}
@@ -819,3 +820,43 @@ def test_a_retried_acquire_keeps_the_lock_it_already_wrote(
     token = lock.acquire(TENANT, "purge")
 
     assert lock.release(TENANT, "purge", token) is True
+
+
+def test_only_expirable_states_are_in_the_expiry_index(
+    repo: DynamoDbSessionRepository, table: _FakeTable
+) -> None:
+    session = _session()
+    assert session.expires_at is not None
+
+    def _keys() -> tuple[Any, Any]:
+        (item,) = table.items.values()
+        return item.get("GSI5PK"), item.get("GSI5SK")
+
+    present = (
+        "TENANT#acme#OVERDUE",
+        f"{persistence._sortable(session.expires_at)}#{session.session_id.value}",
+    )
+    for state in sorted(SessionState):
+        repo.save(replace(session, state=state))
+        assert _keys() == (present if state in EXPIRABLE_STATES else (None, None)), state
+        repo.save(replace(session, state=SessionState.AWAITING_SUBJECT))
+        assert _keys() == present
+    repo.save(replace(session, expires_at=None))
+    assert _keys() == (None, None)
+
+
+def test_the_expiry_listing_queries_only_the_sparse_index_of_the_tenant(
+    repo: DynamoDbSessionRepository, table: _FakeTable
+) -> None:
+    now = datetime(2026, 3, 1, tzinfo=UTC)
+    for tenant in (TENANT, TENANT, TENANT, OTHER):
+        repo.save(replace(_session(tenant), expires_at=now - timedelta(minutes=1)))
+
+    first = repo.list_overdue(TENANT, now=now, limit=3)
+    repo.list_overdue(TENANT, now=now, after=first[0])
+
+    assert len(first) == 3 and len(table.queries) == 3  # páginas de 2 elementos
+    for query in table.queries:
+        assert query["IndexName"] == "GSI5"
+        assert query["ExpressionAttributeNames"] == {"#pk": "GSI5PK", "#sk": "GSI5SK"}
+        assert query["ExpressionAttributeValues"][":pk"] == "TENANT#acme#OVERDUE"
