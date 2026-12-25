@@ -775,8 +775,12 @@ class DynamoDbMutexLock(MutexLock):
                     "fence_token": fence,
                     "expires_at": now + ttl_seconds,
                 },
-                ConditionExpression="attribute_not_exists(PK) OR expires_at <= :now",
-                ExpressionAttributeValues={":now": now},
+                # `fence_token = :t` admite el reintento del SDK de una escritura ya aplicada:
+                # el testigo es un `uuid4` propio de esta llamada.
+                ConditionExpression=(
+                    "attribute_not_exists(PK) OR expires_at <= :now OR fence_token = :t"
+                ),
+                ExpressionAttributeValues={":now": now, ":t": fence},
             )
         except Exception as exc:
             # Solo la condición fallida significa ocupado; cualquier otro fallo se propaga.
@@ -803,6 +807,9 @@ class DynamoDbMutexLock(MutexLock):
         return True
 
     def is_held(self, tenant_id: TenantId, resource_name: str) -> bool:
+        """Exige `GetItem` sobre la tabla de cerrojos; ningún rol lo tiene y ningún caso de
+        uso lo llama.
+        """
         import time
 
         response = self._table().get_item(

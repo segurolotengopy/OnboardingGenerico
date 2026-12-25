@@ -723,11 +723,16 @@ def test_reserve_does_not_hide_other_errors(
 
 
 class _LockTable:
-    """Tabla de cerrojos: clave solo `PK` y las dos condiciones del adaptador, como texto."""
+    """Tabla de cerrojos: clave solo `PK` y las condiciones del adaptador, como texto.
 
-    def __init__(self, error: str | None = None) -> None:
+    Con `retried`, cada `put_item` se aplica y se repite igual, como el reintento del SDK
+    cuando se pierde la respuesta.
+    """
+
+    def __init__(self, error: str | None = None, *, retried: bool = False) -> None:
         self.items: dict[str, dict[str, Any]] = {}
         self.error = error
+        self.retried = retried
 
     def Table(self, name: str) -> _LockTable:  # noqa: N802 - nombre de la API de boto3
         return self
@@ -739,13 +744,24 @@ class _LockTable:
     def put_item(self, **kw: Any) -> None:
         if self.error:
             raise _ClientError(self.error)
+        self._put(**kw)
+        if self.retried:
+            self._put(**kw)
+
+    def _put(self, **kw: Any) -> None:
         condition = re.fullmatch(
-            r"attribute_not_exists\(PK\) OR expires_at (<=?) :now", kw["ConditionExpression"]
+            r"attribute_not_exists\(PK\) OR expires_at (<=?) :now( OR fence_token = :t)?",
+            kw["ConditionExpression"],
         )
         assert condition
         expired = {"<": operator.lt, "<=": operator.le}[condition.group(1)]
+        values = kw["ExpressionAttributeValues"]
         current = self.items.get(kw["Item"]["PK"])
-        if current and not expired(current["expires_at"], kw["ExpressionAttributeValues"][":now"]):
+        if (
+            current
+            and not expired(current["expires_at"], values[":now"])
+            and not (condition.group(2) and current["fence_token"] == values[":t"])
+        ):
             raise _ClientError("ConditionalCheckFailedException")
         self.items[kw["Item"]["PK"]] = dict(kw["Item"])
 
@@ -791,3 +807,15 @@ def test_the_lock_can_be_taken_at_the_second_it_expires(monkeypatch: pytest.Monk
         lock.acquire(TENANT, "purge")
     now["value"] = 1010.0
     assert lock.acquire(TENANT, "purge") != first
+
+
+def test_a_retried_acquire_keeps_the_lock_it_already_wrote(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    table = _LockTable(retried=True)
+    monkeypatch.setattr(persistence, "resource", lambda service, region: table)
+    lock = persistence.DynamoDbMutexLock(Settings())
+
+    token = lock.acquire(TENANT, "purge")
+
+    assert lock.release(TENANT, "purge", token) is True
