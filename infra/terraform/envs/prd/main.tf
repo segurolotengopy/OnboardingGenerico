@@ -299,6 +299,7 @@ module "aws_observability" {
   api_stage_name           = "v1"
 
   monitored_function_names     = module.aws_compute[0].function_names
+  function_log_group_names     = module.aws_compute[0].log_group_names
   log_retention_days           = 400
   event_archive_retention_days = 730
   alarm_email_subscriptions    = var.alarm_email_subscriptions

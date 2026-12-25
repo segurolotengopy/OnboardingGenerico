@@ -6,7 +6,10 @@
   todo evento de origen `onboarding-generico` (y `onboarding.saga` con saga) a un log group de retencion larga.
 - **Topico SNS de alarmas** con suscripciones de correo opcionales.
 - **Alarmas**: ejecuciones fallidas y expiradas de la saga (solo con `enable_saga`), errores y estrangulamientos por funcion,
-  5XX de la API, peticiones estranguladas en la tabla core, y proporcion de data keys unicas.
+  5XX de la API, peticiones estranguladas en la tabla core, proporcion de data keys unicas, y las senales de seguridad
+  `decryption_failed` y `tenant_scope_mismatch`.
+- **Filtros de metrica** sobre los log groups de `function_log_group_names` (uno por senal y grupo) que alimentan las
+  dos alarmas de seguridad. Sin esa variable, las alarmas se crean pero nunca se disparan.
 - **Regla de muestreo de X-Ray** acotada a `/v1/*`.
 - **Panel de CloudWatch** con saga, API, tabla core y volumen por tenant.
 
@@ -23,6 +26,7 @@ module "observability" {
   api_stage_name           = "v1"
 
   monitored_function_names = module.compute.function_names
+  function_log_group_names = module.compute.log_group_names
   log_retention_days       = 400
 
   alarm_email_subscriptions = {
