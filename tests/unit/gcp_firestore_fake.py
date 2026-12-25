@@ -9,11 +9,18 @@ confirmar, la transacción se reejecuta.
 from __future__ import annotations
 
 import copy
+import operator
 from collections.abc import Callable, Iterator
 from typing import Any
 
 #: Tope de intentos por defecto del SDK.
 _MAX_ATTEMPTS = 5
+
+_OPERATORS: dict[str, Callable[[Any, Any], Any]] = {
+    "==": operator.eq,
+    "<": operator.lt,
+    "<=": operator.le,
+}
 
 
 class AlreadyExists(Exception):  # noqa: N818 - imita el nombre de google.api_core
@@ -172,10 +179,11 @@ class Query:
             for path, data in self._db.docs.items()
             if path.startswith(prefix) and "/" not in path[len(prefix) :]
         ]
+        # Como el servicio: un documento sin el campo filtrado u ordenado no sale en la consulta.
         for field, op, value in self._filters:
-            rows = [
-                (p, d) for p, d in rows if (d[field] == value if op == "==" else d[field] < value)
-            ]
+            compare = _OPERATORS[op]
+            rows = [(p, d) for p, d in rows if field in d and compare(d[field], value)]
+        rows = [(p, d) for p, d in rows if all(f in d for f in self._orders if f != "__name__")]
         # Firestore devuelve por identificador de documento, que además desempata el orden pedido.
         rows.sort(key=lambda row: row[0])
         if self._orders:

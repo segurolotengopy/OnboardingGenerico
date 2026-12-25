@@ -36,7 +36,7 @@ from typing import TYPE_CHECKING, Any, Final
 from ...config import Settings
 from ...domain.enums import ArtifactSlot, Capability, SessionState
 from ...domain.events import AuditEvent
-from ...domain.session import OnboardingSession
+from ...domain.session import EXPIRABLE_STATES, OnboardingSession
 from ...domain.value_objects import (
     ObjectRef,
     ProviderRef,
@@ -65,6 +65,7 @@ from ...ports.provisioning import PublishedSpec
 from ...ports.repository import (
     CLAIMS_SCOPE,
     CapabilityRegistryRepository,
+    ExpiryPosition,
     FlowSpecRepository,
     IdempotencyStore,
     MutexLock,
@@ -163,6 +164,11 @@ def _subject_partition(tenant_id: TenantId, subject: SubjectRef) -> str:
     return f"TENANT#{tenant_id.value}#SUBJECT#{subject.value}"
 
 
+def _overdue_partition(tenant_id: TenantId) -> str:
+    """Clave de partición de GSI5: las altas de un inquilino que todavía pueden vencer."""
+    return f"TENANT#{tenant_id.value}#OVERDUE"
+
+
 def _error_code(exc: Exception) -> str:
     """Código de error de AWS (`ClientError.response["Error"]["Code"]`), o vacío."""
     response = getattr(exc, "response", None)
@@ -216,7 +222,8 @@ class DynamoDbSessionRepository(SessionRepository):
     de la cabecera), PA-05 (`UpdateItem` con
     `ConditionExpression: version = :v` para el bloqueo optimista), PA-08
     (`PutItem` con `attribute_not_exists(SK)` para el log append-only), PA-09
-    (`Query` sobre GSI1 por estado) y el listado por titular (`Query` sobre GSI4).
+    (`Query` sobre GSI1 por estado), el listado por titular (`Query` sobre GSI4) y el de altas
+    vencidas (`Query` sobre GSI5).
 
     Nota de contrato: **estas primitivas viven aquí y no en el puerto**. El
     puerto habla de sesiones y estados; si expusiera `begins_with`, el
@@ -306,6 +313,11 @@ class DynamoDbSessionRepository(SessionRepository):
         if session.state is not SessionState.PURGED:
             item["GSI4PK"] = _subject_partition(session.tenant_id, session.subject)
             item["GSI4SK"] = item["GSI1SK"]
+        # GSI5: índice disperso de lo que puede vencer. Al salir de esos estados, el guardado
+        # reemplaza el ítem sin estos atributos y la sesión sale del índice (ADR-0025).
+        if session.state in EXPIRABLE_STATES and session.expires_at is not None:
+            item["GSI5PK"] = _overdue_partition(session.tenant_id)
+            item["GSI5SK"] = f"{_sortable(session.expires_at)}#{session.session_id.value}"
         if session.external_ref:
             item["GSI2PK"] = f"TENANT#{tenant}#EXTREF"
             item["GSI2SK"] = session.external_ref
@@ -469,6 +481,56 @@ class DynamoDbSessionRepository(SessionRepository):
             start_key = response.get("LastEvaluatedKey")
             if not start_key:
                 break
+        return tuple(found[:limit])
+
+    def list_overdue(
+        self,
+        tenant_id: TenantId,
+        *,
+        now: datetime,
+        limit: int = 50,
+        after: ExpiryPosition | None = None,
+    ) -> tuple[ExpiryPosition, ...]:
+        """`Query` paginada sobre GSI5 (`KEYS_ONLY`), de la que venció antes a la más reciente.
+
+        La fecha sale de la clave del índice y el identificador, de la clave de la tabla. El
+        límite superior termina en `$`, que sigue a `#`: incluye todo lo que vence en `now`. El
+        inferior de `after` termina en `#`, que excluye a esa misma sesión.
+        """
+        if now.tzinfo is None:
+            raise ValidationError("now debe tener zona horaria", field="now")
+        # Un `BETWEEN` invertido es un error, y en ese rango no hay nada.
+        if limit <= 0 or (after is not None and after.expires_at > now):
+            return ()
+        values: dict[str, Any] = {
+            ":pk": _overdue_partition(tenant_id),
+            ":upper": f"{_sortable(now)}$",
+        }
+        condition = "#pk = :pk AND #sk < :upper"
+        if after is not None:
+            values[":after"] = f"{_sortable(after.expires_at)}#{after.session_id.value}#"
+            condition = "#pk = :pk AND #sk BETWEEN :after AND :upper"
+        kwargs: dict[str, Any] = {
+            "IndexName": "GSI5",
+            "KeyConditionExpression": condition,
+            "ExpressionAttributeNames": {"#pk": "GSI5PK", "#sk": "GSI5SK"},
+            "ExpressionAttributeValues": values,
+            "ScanIndexForward": True,
+        }
+        found: list[ExpiryPosition] = []
+        while len(found) < limit:
+            response = self._table().query(**kwargs, Limit=limit - len(found))
+            for item in response.get("Items", []):
+                found.append(
+                    ExpiryPosition(
+                        datetime.fromisoformat(str(item["GSI5SK"]).split("#", 1)[0]),
+                        SessionId(str(item["SK"]).split("#", 1)[1]),
+                    )
+                )
+            start_key = response.get("LastEvaluatedKey")
+            if not start_key:
+                break
+            kwargs["ExclusiveStartKey"] = start_key
         return tuple(found[:limit])
 
     def list_by_subject(

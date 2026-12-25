@@ -66,7 +66,11 @@ from onboarding_generico.domain.enums import (  # noqa: E402
     DocumentType,
     SessionState,
 )
-from onboarding_generico.domain.session import PURGED_SUBJECT, OnboardingSession  # noqa: E402
+from onboarding_generico.domain.session import (  # noqa: E402
+    EXPIRABLE_STATES,
+    PURGED_SUBJECT,
+    OnboardingSession,
+)
 from onboarding_generico.domain.value_objects import (  # noqa: E402
     FlowSpecRef,
     ObjectRef,
@@ -80,6 +84,7 @@ from onboarding_generico.ports.human_review import HumanReviewPort  # noqa: E402
 from onboarding_generico.ports.object_storage import ObjectStorage  # noqa: E402
 from onboarding_generico.ports.repository import (  # noqa: E402
     CapabilityRegistryRepository,
+    ExpiryPosition,
     IdempotencyStore,
     MutexLock,
     SessionPosition,
@@ -309,6 +314,100 @@ def test_list_by_state_cursor_contract(subject_sessions: SessionRepository) -> N
 def test_a_session_position_needs_a_timezone() -> None:
     with pytest.raises(ValidationError):
         SessionPosition(datetime(2026, 1, 1), SessionId("0" * 32))
+
+
+_NOW = datetime(2026, 3, 1, 12, 0, tzinfo=UTC)
+
+
+def _due(
+    number: int,
+    seconds: int,
+    tenant_id: TenantId | None = None,
+    state: SessionState = SessionState.CREATED,
+) -> OnboardingSession:
+    """Alta que vence `seconds` después de `_NOW` (negativo: ya venció)."""
+    return replace(
+        _listed(number, 0, tenant_id), state=state, expires_at=_NOW + timedelta(seconds=seconds)
+    )
+
+
+def _due_position(session: OnboardingSession) -> ExpiryPosition:
+    assert session.expires_at is not None
+    return ExpiryPosition(session.expires_at, session.session_id)
+
+
+def test_list_overdue_contract(subject_sessions: SessionRepository) -> None:
+    # La fecha no sigue al identificador y hay empates que el identificador desempata.
+    overdue = [
+        _due(
+            (n * 7) % 11 + 1,
+            -60 * (n % 3),
+            state=sorted(EXPIRABLE_STATES)[n % 3],
+        )
+        for n in range(11)
+    ]
+    live = [_due(20, 1), _due(21, 3600)]
+    unbounded = replace(_due(22, 0), expires_at=None)
+    closed = [
+        _due(30 + n, -3600, state=state)
+        for n, state in enumerate(sorted(set(SessionState) - EXPIRABLE_STATES))
+    ]
+    for session in (*overdue, *live, unbounded, *closed):
+        subject_sessions.save(session)
+    expected = sorted((_due_position(s) for s in overdue), key=lambda position: position.order_key)
+
+    def _page(**kwargs: Any) -> tuple[ExpiryPosition, ...]:
+        return subject_sessions.list_overdue(_ACME, now=_NOW, **kwargs)
+
+    assert list(_page()) == expected  # incluye las que vencen exactamente en `now`
+    assert expected[-1].expires_at == _NOW
+    walked: list[ExpiryPosition] = []
+    after = None
+    while True:
+        page = _page(limit=2, after=after)
+        walked.extend(page)
+        if len(page) < 2:
+            break
+        after = page[-1]
+    assert walked == expected
+    assert _page(limit=0) == () and _page(limit=-1) == ()
+
+    just_before = subject_sessions.list_overdue(_ACME, now=_NOW - timedelta(microseconds=1))
+    assert list(just_before) == [p for p in expected if p.expires_at < _NOW]
+
+    later = ExpiryPosition(_NOW + timedelta(seconds=1), SessionId("0" * 32))
+    assert _page(after=later) == ()
+
+    # La sesión de la posición ya no está en el listado: se sigue desde el mismo lugar.
+    gone = next(s for s in overdue if s.session_id == expected[4].session_id)
+    subject_sessions.save(
+        replace(gone, state=SessionState.CANCELLED, version=2), expected_version=1
+    )
+    assert list(_page(after=expected[4])) == expected[5:]
+
+
+def test_list_overdue_never_crosses_tenants(subject_sessions: SessionRepository) -> None:
+    mine = [_due(number, -60) for number in (1, 3)]
+    theirs = [_due(number, -60, _OTHER) for number in (2, 4)]
+    for session in (*mine, *theirs):
+        subject_sessions.save(session)
+
+    for tenant_id, own, foreign in ((_ACME, mine, theirs), (_OTHER, theirs, mine)):
+        listed = subject_sessions.list_overdue(tenant_id, now=_NOW)
+        assert list(listed) == [_due_position(s) for s in own]
+        for session in foreign:
+            after = _due_position(session)
+            assert list(subject_sessions.list_overdue(tenant_id, now=_NOW, after=after)) == [
+                _due_position(s) for s in own if s.session_id.value > session.session_id.value
+            ]
+
+
+def test_expiry_dates_need_a_timezone(subject_sessions: SessionRepository) -> None:
+    with pytest.raises(ValidationError):
+        ExpiryPosition(datetime(2026, 1, 1), SessionId("0" * 32))
+    for limit in (0, 10):
+        with pytest.raises(ValidationError):
+            subject_sessions.list_overdue(_ACME, now=datetime(2026, 1, 1), limit=limit)
 
 
 def test_stalled_expiry_survives_the_repository(subject_sessions: SessionRepository) -> None:

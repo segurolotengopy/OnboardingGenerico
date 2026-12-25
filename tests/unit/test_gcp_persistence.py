@@ -28,7 +28,7 @@ from onboarding_generico.domain.enums import (
     SessionState,
 )
 from onboarding_generico.domain.events import AuditChain, verify_chain
-from onboarding_generico.domain.session import OnboardingSession, Step
+from onboarding_generico.domain.session import EXPIRABLE_STATES, OnboardingSession, Step
 from onboarding_generico.domain.value_objects import (
     FlowSpecRef,
     ObjectRef,
@@ -107,6 +107,7 @@ def test_roundtrip_with_liveness_binding_and_root_fields(
         "version",
         "subject_ref",
         "aggregate",
+        "expiry_due_at",
     }
     assert stored["subject_ref"] == "sujeto-1"
     assert stored["state"] == str(session.state)
@@ -930,3 +931,21 @@ def test_a_foreign_reference_is_discarded_and_signalled_once(gcs: _Gcs, operatio
     (record,) = [json.loads(line) for line in stream.getvalue().splitlines()]
     assert record["fields"]["event"] == "tenant_scope_mismatch"
     assert record["tenant_id"] == ACME.value and "otro" not in stream.getvalue()
+
+
+def test_the_expiry_field_is_present_only_while_the_session_can_expire(
+    db: _FakeFirestore, repo: FirestoreSessionRepository
+) -> None:
+    session = _session()
+    path = f"tenants/acme/sessions/{session.session_id.value}"
+    for state in sorted(SessionState):
+        repo.save(replace(session, state=state))
+        if state in EXPIRABLE_STATES:
+            assert db.docs[path]["expiry_due_at"] == session.expires_at, state
+        else:
+            # Omitido, no nulo: un nulo entraría en la consulta por fecha del servicio.
+            assert "expiry_due_at" not in db.docs[path], state
+        repo.save(replace(session, state=SessionState.AWAITING_SUBJECT))
+        assert db.docs[path]["expiry_due_at"] == session.expires_at
+    repo.save(replace(session, expires_at=None))
+    assert "expiry_due_at" not in db.docs[path]

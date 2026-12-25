@@ -32,6 +32,7 @@ from ...errors import (
 from ...ports.repository import (
     CLAIMS_SCOPE,
     CapabilityRegistryRepository,
+    ExpiryPosition,
     FlowSpecRepository,
     IdempotencyStore,
     MutexLock,
@@ -141,6 +142,29 @@ class InMemorySessionRepository(SessionRepository):
             ]
         matches.sort(key=lambda s: (s.created_at, s.session_id.value))
         return tuple(matches[:limit])
+
+    def list_overdue(
+        self,
+        tenant_id: TenantId,
+        *,
+        now: datetime,
+        limit: int = 50,
+        after: ExpiryPosition | None = None,
+    ) -> tuple[ExpiryPosition, ...]:
+        if now.tzinfo is None:
+            raise ValidationError("now debe tener zona horaria", field="now")
+        if limit <= 0:
+            return ()
+        with self._lock:
+            positions = [
+                ExpiryPosition(s.expires_at, s.session_id)
+                for (tid, _), s in self._sessions.items()
+                if tid == tenant_id.value and s.expires_at is not None and s.is_overdue(now=now)
+            ]
+        positions.sort(key=lambda p: p.order_key)
+        if after is not None:
+            positions = [p for p in positions if p.order_key > after.order_key]
+        return tuple(positions[:limit])
 
     def list_by_subject(
         self, tenant_id: TenantId, subject: SubjectRef

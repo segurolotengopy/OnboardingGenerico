@@ -45,6 +45,22 @@ class SessionPosition:
         return self.created_at, self.session_id.value
 
 
+@dataclass(frozen=True, slots=True)
+class ExpiryPosition:
+    """Lugar de un alta vencida: fecha de vencimiento e identificador de sesión."""
+
+    expires_at: datetime
+    session_id: SessionId
+
+    def __post_init__(self) -> None:
+        if self.expires_at.tzinfo is None:
+            raise ValidationError("expires_at debe tener zona horaria", field="expires_at")
+
+    @property
+    def order_key(self) -> tuple[datetime, str]:
+        return self.expires_at, self.session_id.value
+
+
 class SessionRepository(abc.ABC):
     """Persistencia del agregado `OnboardingSession`.
 
@@ -104,6 +120,27 @@ class SessionRepository(abc.ABC):
         El orden es por fecha de creación y, a igual fecha, por identificador. Con `after`,
         solo las posteriores a esa posición, que no tiene que existir ya. Menos resultados que
         `limit` significa que no hay más.
+        """
+
+    @abc.abstractmethod
+    def list_overdue(
+        self,
+        tenant_id: TenantId,
+        *,
+        now: datetime,
+        limit: int = 50,
+        after: ExpiryPosition | None = None,
+    ) -> tuple[ExpiryPosition, ...]:
+        """Altas del tenant en `EXPIRABLE_STATES` con `expires_at <= now`, sin decodificarlas.
+
+        El límite es inclusivo, como `OnboardingSession.is_expired`. El orden es por fecha de
+        vencimiento y, a igual fecha, por identificador. Con `after`, solo las posteriores a esa
+        posición, que no tiene que existir ya. Menos resultados que `limit` significa que no hay
+        más; con `limit <= 0` no devuelve nada. `now` sin zona horaria es un `ValidationError`.
+
+        Devuelve posiciones y no sesiones para que un registro ilegible no impida listar las
+        demás. Puede llevar atraso respecto de lo guardado: quien consume relee cada sesión y
+        comprueba que siga vencida.
         """
 
     @abc.abstractmethod
@@ -289,6 +326,7 @@ class FlowSpecRepository(abc.ABC):
 
 __all__ = [
     "CapabilityRegistryRepository",
+    "ExpiryPosition",
     "FlowSpecRepository",
     "IdempotencyStore",
     "MutexLock",
