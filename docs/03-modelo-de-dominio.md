@@ -438,7 +438,7 @@ Notas sobre esta forma concreta:
 | AP-23 | Leer el catálogo completo de una capacidad | `Query(CAPABILITY#<id>)` | Tabla `capability-registry` |
 | AP-24 | Aplicar un cambio de plataforma | `TransactWriteItems` condicionado a `PLATFORM#PROVISIONING/REVISION`, con hasta 100 operaciones | Base y `capability-registry` |
 | AP-25 | Listar las sesiones de un titular | `Query(GSI4, TENANT#t#SUBJECT#ref)` paginada; cada una se relee con lectura consistente | GSI4 |
-| AP-26 | Listar las altas vencidas de un tenant | `Query(GSI5, TENANT#t#OVERDUE, SK < ahora)` paginada; cada una se relee con lectura consistente y se comprueba que siga vencida. En Google, el campo `expiry_due_at` | GSI5 |
+| AP-26 | Listar las altas vencidas de un tenant | `Query(GSI5, TENANT#t#OVERDUE, SK hasta ahora, incluido)` paginada; cada una se relee con lectura consistente y se comprueba que siga vencida. En Google, el campo `expiry_due_at` | GSI5 |
 
 > **Cómo se añade un patrón nuevo.** Un patrón de acceso que no esté en esta tabla no se implementa con una consulta improvisada: se añade aquí primero, se comprueba que su clave empieza por `TENANT#` (o que su índice cumple §4.1, punto 2) y se le da un identificador `AP-xx` estable. La tabla es el contrato entre el dominio y el esquema físico, y `Scan` **está denegado por política IAM** ([05 §4](05-multitenancy-y-aislamiento.md)): un patrón no previsto no degrada el rendimiento, sencillamente no se puede ejecutar.
 
@@ -463,7 +463,7 @@ Los detalles criptográficos y la alternativa en GCP están en [06 — Criptogra
 |---|---|---|
 | `PK`, `SK` | `SIGN_ONLY` | Obligatorio: las claves no se pueden cifrar. Por eso no llevan PII. |
 | `estado`, `version`, `creada_en`, `expira_en` | `SIGN_ONLY` | Necesarios para consultas y condiciones; no son PII. |
-| `gsi1pk`…`gsi4sk` | `SIGN_ONLY` | Claves de índice. |
+| `gsi1pk`…`gsi5sk` | `SIGN_ONLY` | Claves de índice. |
 | `campos_documento` (nombre, número, fecha de nacimiento, domicilio) | `ENCRYPT_AND_SIGN` | PII agrupada en un único blob para minimizar operaciones criptográficas. |
 | `claims_canonicos`, `identificadores_pais` | `ENCRYPT_AND_SIGN` | El `IdentityClaimSet` es el núcleo del expediente; se cifra como un solo blob. |
 | `procedencias`, `conflictos` del claim set | `SIGN_ONLY` | Son metadatos de auditoría (qué fuente ganó, qué campos discreparon), no valores de identidad. Deben poder leerse sin descifrar. |

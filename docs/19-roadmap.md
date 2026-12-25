@@ -58,7 +58,7 @@ gantt
 |---|---|
 | Núcleo hexagonal con puertos y adaptadores en memoria | La suite de contrato pasa contra los adaptadores en memoria; las pruebas de arquitectura están en verde |
 | Modelo de dominio y máquina de estados | Recorrido completo de una sesión en local, con evidencia por paso |
-| **Esquema de claves definitivo** | Tabla desplegada con `TENANT#` en la clave de partición y en los cuatro índices |
+| **Esquema de claves definitivo** | Tabla desplegada con `TENANT#` en la clave de partición y en todos sus índices |
 | **Longitudes de beacon decididas y registradas en ADR** | ADR aprobado; prueba que verifica la longitud desplegada |
 | Cifrado de sobre por tenant con AAD | **Prueba A-06 en verde**: descifrado cruzado entre tenants falla |
 | IaC de AWS aplicable de extremo a extremo | `terraform apply` limpio en un entorno nuevo |

@@ -157,7 +157,7 @@ En AWS, el DB-ESDK permite configurar la acción criptográfica por atributo. La
 | Atributo | Directiva | Justificación |
 |---|---|---|
 | `pk`, `sk` | `SIGN_ONLY` | Restricción del SDK. **Consecuencia:** viajan en claro, por eso nunca contienen PII. Nunca `sk = DOC#<numero_documento>` |
-| `gsi1pk` … `gsi4sk` | `SIGN_ONLY` | Claves de índice; deben ser legibles por el motor de consultas |
+| `gsi1pk` … `gsi5sk` | `SIGN_ONLY` | Claves de índice; deben ser legibles por el motor de consultas |
 | `estado`, `version`, `seq` | `SIGN_ONLY` | Usados en `ConditionExpression` y en el bloqueo optimista |
 | `creada_en`, `expira_en`, `purgable_desde` | `SIGN_ONLY` | Usados por TTL, ciclos de vida y consultas de purga |
 | `tenant_id`, `jurisdiction` | `SIGN_ONLY` | Necesarios para enrutamiento y verificación del contexto |

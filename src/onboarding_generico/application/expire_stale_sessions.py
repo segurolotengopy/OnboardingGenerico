@@ -158,6 +158,7 @@ def expire_tenants(container: Container, tenants: tuple[str, ...]) -> list[dict[
             tenant=tenant,
             expired_count=len(outcome.sessions_expired),
             skipped_count=len(outcome.skipped_changed),
+            unreadable_count=outcome.unreadable_count,
         )
         if outcome.unreadable_count:
             failed += 1
