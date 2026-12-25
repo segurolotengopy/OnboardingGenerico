@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import io
 import json
 from collections.abc import Iterator
 from dataclasses import replace
@@ -22,6 +23,7 @@ from onboarding_generico.domain.value_objects import SessionId, TenantId
 from onboarding_generico.errors import ConfigurationError
 from onboarding_generico.handlers.aws import lambda_handlers as aws
 from onboarding_generico.handlers.gcp import entrypoints as gcp
+from onboarding_generico.observability import configure_logging
 
 PRINCIPAL = "svc-requester"
 VERIFIER = StubVerifier()
@@ -494,3 +496,50 @@ def test_gcp_a_new_upload_target_is_a_201(container: Container, tenant: TenantId
     assert status == 201, payload
     assert payload["slot"] == "DOC_FRONT"
     assert payload["object_key"].startswith(f"sessions/{session}/DOC_FRONT-")
+
+
+_BAD_CORRELATION_IDS = ["a" * 129, "uno\ndos", "con espacio", "persona@ejemplo", ""]
+
+
+@pytest.fixture
+def log() -> Iterator[io.StringIO]:
+    stream = io.StringIO()
+    configure_logging(level="DEBUG", stream=stream)
+    yield stream
+    configure_logging(level="CRITICAL")
+
+
+def _create_with_correlation_id(cloud: str, tenant: TenantId, value: str) -> int:
+    if cloud == "gcp":
+        headers = {**_auth(tenant), "x-correlation-id": value}
+        return _gcp("/v1/sessions", _CREATE_BODY, headers)[0]
+    event = {
+        "httpMethod": "POST",
+        "path": "/v1/sessions",
+        "body": json.dumps(_CREATE_BODY),
+        "headers": {"X-Correlation-Id": value},
+        "requestContext": {"authorizer": {"tenant_id": tenant.value, "principal": PRINCIPAL}},
+    }
+    return int(aws.api_sessions(event, None)["statusCode"])
+
+
+def _logged_correlation_ids(log: io.StringIO) -> set[str]:
+    return {json.loads(line)["correlation_id"] for line in log.getvalue().splitlines()}
+
+
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+@pytest.mark.parametrize("value", _BAD_CORRELATION_IDS)
+def test_an_invalid_correlation_header_is_replaced(
+    cloud: str, value: str, container: Container, tenant: TenantId, log: io.StringIO
+) -> None:
+    assert _create_with_correlation_id(cloud, tenant, value) == 201
+    (logged,) = _logged_correlation_ids(log)
+    assert logged != value and len(logged) == 32 and int(logged, 16) >= 0
+
+
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+def test_a_128_character_correlation_header_is_kept(
+    cloud: str, container: Container, tenant: TenantId, log: io.StringIO
+) -> None:
+    assert _create_with_correlation_id(cloud, tenant, "c" * 128) == 201
+    assert _logged_correlation_ids(log) == {"c" * 128}

@@ -21,7 +21,7 @@ from onboarding_generico.domain.value_objects import SessionId, TenantId, utc_no
 from onboarding_generico.errors import OnboardingError, ValidationError
 from onboarding_generico.handlers.gcp import entrypoints as gcp
 from onboarding_generico.handlers.gcp import jobs
-from onboarding_generico.observability import configure_logging
+from onboarding_generico.observability import configure_logging, current_context
 
 
 @pytest.fixture(autouse=True)
@@ -293,3 +293,39 @@ def test_a_dry_run_that_raises_still_fails(
 
     assert jobs.main(["purge", "--tenant-id", tenant.value, "--dry-run"]) == 1
     assert "detalle-secreto" not in log.getvalue()
+
+
+def _correlation_id_of_the_job(
+    job: str, monkeypatch: pytest.MonkeyPatch, tenant: TenantId, value: object
+) -> str:
+    seen: list[str] = []
+
+    def _spy(*args: Any) -> Any:
+        seen.append(current_context().correlation_id)
+        return {}
+
+    monkeypatch.setenv("OG_TENANT_IDS", tenant.value)
+    monkeypatch.setattr(gcp, "_purge", _spy)
+    monkeypatch.setattr(gcp, "expire_tenants", _spy)
+    run = gcp.purge_job if job == "purge" else gcp.expire_sessions_job
+    run({"tenant_id": tenant.value, "correlation_id": value})
+    (correlation_id,) = seen
+    return correlation_id
+
+
+@pytest.mark.parametrize("job", ["purge", "expire"])
+@pytest.mark.parametrize(
+    "value", ["a" * 129, "uno\ndos", "con espacio", "persona@ejemplo", "", 1234567]
+)
+def test_a_job_replaces_an_invalid_correlation_id(
+    job: str, value: object, monkeypatch: pytest.MonkeyPatch, tenant: TenantId
+) -> None:
+    accepted = _correlation_id_of_the_job(job, monkeypatch, tenant, value)
+    assert accepted != str(value) and len(accepted) == 32 and int(accepted, 16) >= 0
+
+
+@pytest.mark.parametrize("job", ["purge", "expire"])
+def test_a_job_keeps_a_128_character_correlation_id(
+    job: str, monkeypatch: pytest.MonkeyPatch, tenant: TenantId
+) -> None:
+    assert _correlation_id_of_the_job(job, monkeypatch, tenant, "c" * 128) == "c" * 128

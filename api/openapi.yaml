@@ -554,7 +554,10 @@ components:
       in: header
       required: false
       schema: { type: string, maxLength: 128 }
-      description: Se propaga a trazas y registros. Si no se envía, el middleware lo genera.
+      description: >-
+        Se propaga a trazas y registros. Admite de 1 a 128 caracteres entre letras ASCII,
+        dígitos, `.`, `_`, `:` y `-`. Si no se envía o no cumple, el servicio lo reemplaza por
+        uno generado, sin responder error.
 
   schemas:
     LivenessSessionTicket:

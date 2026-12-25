@@ -59,7 +59,7 @@ from ...config import load_settings
 from ...container import Container, build_container
 from ...domain.value_objects import SessionId, TenantId
 from ...errors import ConfigurationError, OnboardingError, ValidationError
-from ...observability import correlation_scope, get_logger, new_correlation_id
+from ...observability import accepted_correlation_id, correlation_scope, get_logger
 
 _logger = get_logger("handlers.aws")
 
@@ -725,7 +725,7 @@ def _notice_body(raw: bytes | None) -> dict[str, Any]:
 
 def _correlation_id(event: Mapping[str, Any]) -> str:
     headers = {k.lower(): v for k, v in dict(event.get("headers") or {}).items()}
-    return str(headers.get("x-correlation-id") or new_correlation_id())
+    return accepted_correlation_id(headers.get("x-correlation-id"))
 
 
 def _ok(payload: Mapping[str, Any], *, status: int = 200) -> dict[str, Any]:

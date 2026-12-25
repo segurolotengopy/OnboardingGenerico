@@ -19,6 +19,7 @@ import contextvars
 import hashlib
 import json
 import logging
+import re
 import sys
 import uuid
 from collections.abc import Iterator, Mapping, MutableMapping
@@ -126,6 +127,17 @@ def current_context() -> CorrelationContext:
 
 def new_correlation_id() -> str:
     return uuid.uuid4().hex
+
+
+def accepted_correlation_id(value: object) -> str:
+    """Identificador de correlación recibido si tiene una forma admitida; si no, uno nuevo.
+
+    Admite de 1 a 128 letras ASCII, dígitos, `.`, `_`, `:` y `-`; el tope es el del contrato
+    (`api/openapi.yaml`). El valor rechazado no se registra.
+    """
+    if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", value):
+        return value
+    return new_correlation_id()
 
 
 @contextmanager
@@ -319,6 +331,7 @@ __all__ = [
     "CorrelationContext",
     "JsonFormatter",
     "StructuredLogger",
+    "accepted_correlation_id",
     "configure_logging",
     "correlation_scope",
     "current_context",

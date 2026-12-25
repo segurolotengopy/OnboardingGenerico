@@ -56,7 +56,12 @@ from ...errors import (
     OnboardingError,
     ValidationError,
 )
-from ...observability import correlation_scope, get_logger, new_correlation_id
+from ...observability import (
+    accepted_correlation_id,
+    correlation_scope,
+    get_logger,
+    new_correlation_id,
+)
 
 if TYPE_CHECKING:  # pragma: no cover
     from fastapi import Request
@@ -165,7 +170,7 @@ def create_app() -> Any:
     @app.middleware("http")
     async def authorization_middleware(request: Any, call_next: Any) -> Any:
         """Autenticación y autorización **en el núcleo**, porque el gateway no basta."""
-        correlation_id = request.headers.get("x-correlation-id") or new_correlation_id()
+        correlation_id = accepted_correlation_id(request.headers.get("x-correlation-id"))
         # La ruta sale del `scope`: `request.url` puede incorporar la cabecera `Host`.
         path = request.scope["path"]
         if path == "/healthz":
@@ -407,7 +412,7 @@ def purge_job(payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
     # Un identificador vacío no debe convertirse en un barrido de todo el inquilino.
     if "session_id" in data and (not isinstance(session_id, str) or not session_id):
         raise ValidationError("session_id debe ser un texto no vacío", field="session_id")
-    with correlation_scope(correlation_id=str(data.get("correlation_id") or new_correlation_id())):
+    with correlation_scope(correlation_id=accepted_correlation_id(data.get("correlation_id"))):
         return _purge(
             PurgeCommand(
                 tenant_id=str(data["tenant_id"]),
@@ -484,7 +489,7 @@ def expire_sessions_job(payload: Mapping[str, Any] | None = None) -> dict[str, A
     Si alguno falla, lanza tras recorrerlos todos.
     """
     data = dict(payload or {})
-    with correlation_scope(correlation_id=str(data.get("correlation_id") or new_correlation_id())):
+    with correlation_scope(correlation_id=accepted_correlation_id(data.get("correlation_id"))):
         requested = str(data["tenant_id"]) if data.get("tenant_id") else None
         tenants = sweep_tenants(requested, load_settings().tenant_ids)
         results = expire_tenants(get_container(), tenants)
