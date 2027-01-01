@@ -410,7 +410,7 @@ Detalle completo en [06 — Criptografía](06-criptografia-y-gestion-de-claves.m
 
 **Plazo comprometido con el cliente: 35 días naturales** desde la solicitud efectiva, lo que acomoda la configuración por defecto de GCP con margen. El borrado del almacén primario es **inmediato**; los 35 días cubren las trazas residuales y la destrucción del material de segundo nivel cuando aplica.
 
-La ventana de destrucción de Cloud KMS se puede configurar entre **24 horas** y **120 días**, y queda fija desde la creación de la clave ([documentación de Cloud KMS](https://docs.cloud.google.com/kms/docs/key-states), consultada el 01/01/2027; D-08, cerrada). El plazo comprometido de 35 días no cambia.
+La ventana de destrucción de Cloud KMS se puede configurar entre **24 horas** y **120 días**, y queda fija desde la creación de la clave ([documentación de Cloud KMS](https://docs.cloud.google.com/kms/docs/key-states), consultada el 01/01/2027; D-08, cerrada). El mínimo de 24 h no rige para claves de solo importación, que admiten 0; este producto no usa claves importadas. El plazo comprometido de 35 días no cambia.
 
 En AWS ([ADR-0019](adr/0019-cifrado-de-campos-propio-en-aws.md)) la clave del inquilino se borra de `og-{env}-keystore` de inmediato y queda una lápida que impide recrearla; las instancias con la clave en caché dejan de usarla en 300 s como máximo. La tabla `keystore` no tiene recuperación a un punto en el tiempo, por lo que **destruir la clave de un inquilino es definitivo**. Con CMK dedicada se programa además su borrado en KMS a 30 días.
 

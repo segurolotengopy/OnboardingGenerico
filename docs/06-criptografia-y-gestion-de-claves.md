@@ -442,7 +442,7 @@ Este es el punto donde muchos compromisos contractuales se rompen: **ninguna de 
 
 Cita de la documentación de Cloud KMS: *"Cloud KMS doesn't let you destroy key versions immediately. Instead, you schedule a key version for destruction. The key version remains in the scheduled for destruction state for a configurable time."*
 
-La ventana de Cloud KMS admite un mínimo de **24 horas** y un máximo de **120 días**, y queda fija desde la creación de la clave ([documentación de Cloud KMS](https://docs.cloud.google.com/kms/docs/key-states), consultada el 01/01/2027; D-08, cerrada).
+La ventana de Cloud KMS admite un mínimo de **24 horas** y un máximo de **120 días**, y queda fija desde la creación de la clave ([documentación de Cloud KMS](https://docs.cloud.google.com/kms/docs/key-states), consultada el 01/01/2027; D-08, cerrada). El mínimo de 24 h no rige para claves de solo importación, que admiten 0; este producto no usa claves importadas.
 
 **Consecuencias contractuales directas:**
 
@@ -516,7 +516,7 @@ Por eso el núcleo tiene **dos puertos distintos**: `SecretPort` y `ConfigPort`.
 4. **Cada proveedor externo tiene su propio secreto**, no un secreto compartido. Rotar la credencial de un proveedor no debe obligar a reiniciar todo.
 5. **Rotación cada 90 días** por defecto, con doble credencial activa durante la ventana de transición para evitar cortes.
 6. **El acceso a secretos se audita.** Un acceso a la credencial de un proveedor desde un componente que no debería usarla es una señal de compromiso.
-7. **Las claves de firma de webhooks se rotan con solapamiento**: el requirente acepta ambas firmas durante la ventana, publicada con antelación en el contrato de API.
+7. **Las claves de firma de webhooks se rotan con solapamiento** (el webhook, `notify.webhook.v1`, está planificado y no construido): el requirente acepta ambas firmas durante la ventana, publicada con antelación en el contrato de API.
 
 ---
 

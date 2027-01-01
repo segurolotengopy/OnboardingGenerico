@@ -233,7 +233,7 @@ Política de permisos del rol tenant-scoped en AWS. Cada sentencia con su razón
     },
 ```
 
-> **Comentario 2 — el punto más delicado de toda la política.** `LeadingKeys` restringe la partition key **de la tabla base**. Un **LSI comparte esa PK y queda protegido automáticamente**; un **GSI no**. Por eso los cinco GSI de este diseño llevan el `tenant_id` como primer componente de su propia partition key (`TENANT#<tid>#STATE#…`, `TENANT#<tid>#IDX#…`), y esta sentencia lo exige con `StringLike`. Un GSI cuya PK no empiece por el tenant queda **fuera del perímetro IAM** y hay que excluirlo explícitamente de la política — lo que en la práctica significa que no puede existir en este diseño.
+> **Comentario 2 — el punto más delicado de toda la política.** `LeadingKeys` restringe la partition key **de la tabla base**. Un **LSI comparte esa PK y queda protegido automáticamente**; un **GSI no**. Por eso `GSI1`, `GSI2`, `GSI4` y `GSI5` llevan el `tenant_id` como primer componente de su propia partition key (`TENANT#<tid>#STATE#…`, `TENANT#<tid>#EXTREF`), y esta sentencia lo exige con `StringLike`. Un GSI cuya PK no empiece por el tenant queda **fuera del perímetro IAM**. Es el caso pendiente de `GSI3-beacon`: su clave sería la huella, que empieza por el identificador del comercio y no por `TENANT#`, así que esta condición no lo alcanzaría. Hoy no se escribe ([ADR-0026](adr/0026-search-fingerprints-deferred.md)); antes del primer uso hay que resolver cómo queda dentro del perímetro.
 
 ```json
     {
