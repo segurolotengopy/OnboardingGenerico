@@ -141,8 +141,8 @@ class ResolveDecision:
                 confirm_face_pass=not self._c.settings.document_face_auto_match,
                 # Defensa en profundidad del validador: un control que nadie ejecuta no se
                 # aprueba solo. No traba la sesión: va a revisión.
-                unexecuted_steps=[
-                    step.step_id
+                unexecuted_capabilities=[
+                    step.capability
                     for step in session.steps
                     if not step.is_terminal and step.capability not in EXECUTABLE_CAPABILITIES
                 ],

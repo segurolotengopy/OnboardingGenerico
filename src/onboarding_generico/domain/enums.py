@@ -159,6 +159,12 @@ class EvidenceKind(StrEnum):
     HUMAN_REVIEW = "HUMAN_REVIEW"
 
 
+class ReviewField(StrEnum):
+    """Campos que un motivo de revisión puede señalar: el nombre, nunca el valor."""
+
+    DOCUMENT_NUMBER = "document_number"
+
+
 class Verdict(StrEnum):
     """Resultado de una evidencia individual."""
 
@@ -285,6 +291,7 @@ __all__ = [
     "MrzFormat",
     "OnFailure",
     "ProviderKind",
+    "ReviewField",
     "RiskLevel",
     "SessionState",
     "Sex",
