@@ -101,7 +101,7 @@ Propiedades que se obtienen:
 
 1. **Aislamiento entre tenants.** Un blob cifrado con `tenant=acme` no se descifra con `tenant=globex`, aunque el atacante tenga ambas claves: el AAD forma parte de la autenticación de AES-GCM y una discrepancia produce fallo de etiqueta.
 2. **Antimovimiento.** El campo `record` impide reubicar un blob cifrado de un registro a otro dentro del mismo tenant.
-3. **Aplicación por IAM.** El grant de KMS con `EncryptionContextEquals={tenant=…}` y las condiciones `kms:EncryptionContext:tenant` de la política ABAC ([05](05-multitenancy-y-aislamiento.md) §4) se apoyan en el mismo contexto.
+3. **Aplicación por IAM.** El grant de KMS con `EncryptionContextEquals={tenant=…}` y las condiciones `kms:EncryptionContext:tenant` de la política ABAC ([05](05-multitenancy-y-aislamiento.md) §4) se apoyan en el mismo contexto. **Estado (01/01/2027):** el rol por comercio que lleva esas condiciones está definido en Terraform, pero el producto todavía no lo usa ([05](05-multitenancy-y-aislamiento.md) §8); hoy la separación entre comercios la dan el contexto de cifrado y el AAD, no IAM.
 4. **Trazabilidad.** El contexto aparece en los eventos de CloudTrail y de Cloud Audit Logs, lo que da trazabilidad **por propósito**, no solo por clave.
 
 > **Trampa operativa.** El contexto debe coincidir **exactamente** entre cifrado y descifrado. Una discrepancia produce `AccessDeniedException` **en el descifrado**, no un error de cifrado. El dato se escribe bien y solo falla al leerlo, potencialmente semanas después. Por eso el contexto se construye en **una sola función** del núcleo, y la suite de contrato incluye un caso de *round-trip* con contexto desalineado.

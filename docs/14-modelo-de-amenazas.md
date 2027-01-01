@@ -182,7 +182,7 @@ Leyenda: **S**poofing, **T**ampering, **R**epudiation, **I**nformation disclosur
 | STRIDE | Amenaza | Control |
 |---|---|---|
 | T | **Publicación de una especificación maliciosa** que baja umbrales | Revisión de cambios obligatoria con doble aprobación; validación V1–V7; despliegue canario con métricas de reversión; auditoría del actor. **Parcial:** actúa la validación; **sin control hoy** de doble aprobación ni de canario |
-| T | Compromiso del pipeline de construcción | Firma de artefactos y verificación en el despliegue; procedencia de la construcción; **exigencia de imágenes firmadas y atestadas antes de desplegar**. **Parcial:** AWS exige firma solo a los paquetes zip de Lambda; sin firma ni atestación de imágenes |
+| T | Compromiso del pipeline de construcción | Firma de artefactos y verificación en el despliegue; procedencia de la construcción; **exigencia de imágenes firmadas y atestadas antes de desplegar**. **Parcial:** AWS exige firma solo a los paquetes zip de Lambda; las imágenes se publican con procedencia y SBOM, sin firma, y nada los verifica antes de desplegar |
 | T | Dependencia comprometida | Fijación de versiones con hash; inventario de componentes; escaneo continuo |
 | I | Secretos en el repositorio o en logs de construcción | Escaneo de secretos como puerta bloqueante; ningún secreto en el repositorio; `.env.example` con valores ficticios |
 | E | Credenciales de despliegue de larga vida | Federación de identidad de carga de trabajo desde el sistema de CI, sin claves estáticas |
@@ -213,7 +213,7 @@ Estas son las que no aparecen en un modelo STRIDE genérico y son el núcleo del
 | **E-07** | **Abuso de API** | Uso del servicio para validar documentos robados a escala, o como oráculo de verificación | Limitación por tenant; presupuesto por sesión; **detección de patrones**: alto volumen con alta tasa de rechazo es la firma de un atacante usando el servicio como oráculo | 🟡 Medio |
 | **E-08** | **Exfiltración entre tenants** | Un tenant accede a datos de otro | Tres capas de [05](05-multitenancy-y-aislamiento.md); suite A-01…A-18 | 🟢 Bajo en AWS; 🟡 medio en GCP (sin prevención en el plano de datos). ⚠️ calificación supeditada a controles sin construir (ver §5); se recalifica antes de producción |
 | **E-09** | **Envenenamiento de la política** | Alteración de umbrales o de la especificación de flujo | Doble aprobación; canario con métricas de reversión; auditoría del actor; **una caída brusca de la tasa de rechazo es alerta**, no una buena noticia | 🟢 Bajo. ⚠️ calificación supeditada a controles sin construir (ver §5); se recalifica antes de producción |
-| **E-10** | **Compromiso del revisor** | Un revisor aprueba casos fraudulentos | Muestreo de calidad; segregación de funciones; log WORM; detección de anomalías por revisor | 🟡 Medio |
+| **E-10** | **Compromiso del revisor** | Un revisor aprueba casos fraudulentos | Muestreo de calidad; segregación de funciones; log WORM; detección de anomalías por revisor. ⚠️ El registro WORM está sin construir (ver §5) | 🟡 Medio |
 | **E-11** | **Cadena de suministro de proveedor** | Un subencargado comprometido devuelve resultados falsos o exfiltra datos | Verificación de esquema de respuesta; segunda fuente; minimización de datos enviados; DPA con obligaciones de notificación; fijación de certificado | 🟡 Medio |
 | **E-12** | **Inyección de prompt desde el documento** | Texto dirigido al modelo, impreso o superpuesto | D1–D8 ([08](08-ia-y-extraccion-semantica.md) §8); el modelo nunca es la última línea de defensa | 🟢 Bajo |
 
