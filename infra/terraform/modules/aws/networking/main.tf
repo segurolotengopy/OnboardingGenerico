@@ -33,6 +33,11 @@ resource "aws_vpc" "this" {
   tags = merge(var.tags, { Name = "${local.name}-vpc" })
 }
 
+# El grupo por defecto de la VPC queda sin reglas: nada debe comunicarse a traves de el.
+resource "aws_default_security_group" "this" {
+  vpc_id = aws_vpc.this.id
+}
+
 # Subredes privadas, una por zona de disponibilidad.
 resource "aws_subnet" "private" {
   for_each = var.private_subnets

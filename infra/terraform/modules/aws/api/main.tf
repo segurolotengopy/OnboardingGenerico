@@ -36,6 +36,10 @@ resource "aws_api_gateway_rest_api" "this" {
   minimum_compression_size = 1024
 
   tags = var.tags
+
+  lifecycle {
+    create_before_destroy = true
+  }
 }
 
 # ---------------------------------------------------------------------------
