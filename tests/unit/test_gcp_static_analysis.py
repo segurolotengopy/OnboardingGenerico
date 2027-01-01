@@ -7,7 +7,8 @@ from __future__ import annotations
 
 import re
 
-from test_terraform_wiring import _attribute, _block, _gcp
+import pytest
+from test_terraform_wiring import _attribute, _block, _env_module, _gcp, _resources
 
 
 def test_kms_keys_rotate_yearly_by_default() -> None:
@@ -39,3 +40,30 @@ def test_storage_data_access_is_audited() -> None:
     assert _attribute(audit, "for_each") == "toset(var.data_access_audited_services)"
     assert re.findall(r'log_type\s*=\s*"(\w+)"', audit).count("DATA_READ") == 1
     assert re.findall(r'log_type\s*=\s*"(\w+)"', audit).count("DATA_WRITE") == 1
+
+
+def test_no_member_is_exempted_from_the_data_access_audit() -> None:
+    for module in ("identity", "observability"):
+        audit = _block(_gcp(module), 'resource "google_project_iam_audit_config" "data_access"')
+        assert "exempted_members" not in audit, module
+
+
+@pytest.mark.parametrize("env", ["dev", "stg", "prd"])
+def test_no_environment_stops_auditing_storage(env: str) -> None:
+    identity = _env_module(env, "gcp_identity")
+    if "data_access_audited_services" in identity:
+        value = re.search(r"data_access_audited_services\s*=\s*\[(.*?)\]", identity, re.DOTALL)
+        assert value and '"storage.googleapis.com"' in value.group(1)
+
+
+def test_every_kms_key_takes_its_rotation_from_the_variable() -> None:
+    keys = _resources(_gcp("kms"), "google_kms_crypto_key")
+    assert len(keys) == 2
+    assert [_attribute(key, "rotation_period") for key in keys] == ["var.rotation_period"] * 2
+
+
+@pytest.mark.parametrize("env", ["dev", "stg", "prd"])
+def test_no_environment_overrides_the_yearly_rotation(env: str) -> None:
+    kms = _env_module(env, "gcp_kms")
+    if "rotation_period" in kms:
+        assert _attribute(kms, "rotation_period") == '"31536000s"'
