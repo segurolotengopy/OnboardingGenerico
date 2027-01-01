@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from ..domain.enums import DecisionOutcome, EventType, SessionState
+from ..domain.events import AuditChain
 from ..domain.session import TERMINAL_STATES
 from ..domain.value_objects import SessionId, TenantId
 from ..errors import ConcurrencyError, DomainError, ValidationError
@@ -219,6 +220,10 @@ class HandleManualReview:
                     "la sesión ya no admite una resolución de revisión",
                     state=str(session.state),
                 )
+
+            # I8, igual que la decisión automática: con la cadena rota no se resuelve.
+            trail = self._c.sessions.audit_trail(tenant_id, session_id)
+            AuditChain(tenant_id.value, session_id.value, trail).verify()
 
             read_version = session.version
             if session.state is SessionState.PENDING_REVIEW:

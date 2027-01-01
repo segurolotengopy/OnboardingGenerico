@@ -38,6 +38,7 @@ from onboarding_generico.domain.enums import DecisionOutcome, EventType, Session
 from onboarding_generico.domain.events import AuditChain, verify_chain
 from onboarding_generico.domain.value_objects import ObjectRef, SessionId, TenantId, utc_now
 from onboarding_generico.errors import (
+    AuditChainError,
     AuditSequenceConflictError,
     AuthorizationError,
     CapabilityNotProvisionedError,
@@ -3522,3 +3523,65 @@ def test_one_different_character_in_the_document_number_goes_to_review(
     assert sent.steps["cross_field_validation"] == str(cross)
     _submit_selfie(container, tenant, upload, session_id)
     assert _resolve(container, tenant, session_id).state == str(state)
+
+
+# --------------------------------------------------------------------------
+# Revisión humana y cadena de auditoría
+# --------------------------------------------------------------------------
+
+
+def _case_assigned_to_ana(container: Container, tenant: TenantId, upload: Any) -> tuple[str, str]:
+    session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id)
+    _submit_selfie(container, tenant, upload, session_id, similarity=0.78)
+    _resolve(container, tenant, session_id)
+    container.authorization.grant(TEST_PRINCIPAL, tenant, ["review:read", "review:resolve"])
+    case = HandleManualReview(container).assign_next(
+        AssignCaseCommand(tenant_id=tenant.value, reviewer="ana", principal=TEST_PRINCIPAL)
+    )
+    assert case is not None
+    return session_id, case.case_id
+
+
+def _resolve_case(container: Container, tenant: TenantId, case_id: str, outcome: str) -> Any:
+    return HandleManualReview(container).resolve(
+        ResolveCaseCommand(
+            tenant_id=tenant.value,
+            case_id=case_id,
+            reviewer="ana",
+            outcome=outcome,
+            principal=TEST_PRINCIPAL,
+        )
+    )
+
+
+@pytest.mark.parametrize("outcome", ["APPROVED", "REJECTED"])
+@pytest.mark.parametrize("damage", ["altered-event", "sequence-gap"])
+def test_manual_review_requires_an_intact_audit_chain(
+    container: Container, tenant: TenantId, upload: Any, damage: str, outcome: str
+) -> None:
+    session_id, case_id = _case_assigned_to_ana(container, tenant, upload)
+    trail = container.sessions._audit[(tenant.value, session_id)]  # type: ignore[attr-defined]
+    if damage == "altered-event":
+        trail[0] = dataclasses.replace(trail[0], actor="atacante")
+    else:
+        del trail[1]
+    before = container.sessions.get(tenant, SessionId(session_id))
+    events = list(trail)
+
+    with pytest.raises(AuditChainError):
+        _resolve_case(container, tenant, case_id, outcome)
+
+    assert container.sessions.get(tenant, SessionId(session_id)) == before
+    assert trail == events
+    case = container.human_review.get_case(tenant, case_id)
+    assert case is not None and case.state != "RESOLVED"
+
+
+@pytest.mark.parametrize("outcome", ["APPROVED", "REJECTED"])
+def test_manual_review_resolves_a_session_with_an_intact_chain(
+    container: Container, tenant: TenantId, upload: Any, outcome: str
+) -> None:
+    session_id, case_id = _case_assigned_to_ana(container, tenant, upload)
+    assert _resolve_case(container, tenant, case_id, outcome).outcome == outcome
+    verify_chain(container.sessions.audit_trail(tenant, SessionId(session_id)))
