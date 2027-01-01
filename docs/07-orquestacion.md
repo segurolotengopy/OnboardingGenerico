@@ -393,7 +393,7 @@ Los callbacks de Cloud Workflows tienen tres limitaciones que los hacen inadecua
 2. **Un solo slot pendiente por endpoint.** Un segundo callback recibe **HTTP 429**.
 3. **Sin heartbeat.** No hay forma de detectar que el trabajo externo sigue vivo.
 
-<!-- PENDIENTE DE VERIFICAR: si el parámetro `timeout` de `events.await_callback` admite valores documentados por encima de 43.200 s. La investigación de paridad GCP no encontró un techo documentado. Aunque los admitiera, el límite de un solo slot y la ausencia de heartbeat mantienen la decisión. -->
+43 200 s es el valor **por defecto** de la espera del callback, no un techo, y una ejecución puede durar hasta 1 año ([cuotas de Workflows](https://docs.cloud.google.com/workflows/quotas), consultada el 01/01/2027; D-07, cerrada). El patrón de relanzamiento se mantiene por el límite de un solo slot y la falta de heartbeat.
 
 **Patrón adoptado en GCP: persistir, terminar y relanzar.**
 

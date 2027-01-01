@@ -452,11 +452,11 @@ Este es el punto donde muchos compromisos contractuales se rompen: **ninguna de 
 
 Cita de la documentación de Cloud KMS: *"Cloud KMS doesn't let you destroy key versions immediately. Instead, you schedule a key version for destruction. The key version remains in the scheduled for destruction state for a configurable time."*
 
-<!-- PENDIENTE DE VERIFICAR: el valor mínimo configurable de `destroy_scheduled_duration` en Cloud KMS. Se cita habitualmente 24 h, pero la documentación oficial de destrucción y restauración no lo indica. Verificar antes de comprometer cualquier SLA de borrado. -->
+La ventana de Cloud KMS admite un mínimo de **24 horas** y un máximo de **120 días**, y queda fija desde la creación de la clave ([documentación de Cloud KMS](https://docs.cloud.google.com/kms/docs/key-states), consultada el 01/01/2027; D-08, cerrada).
 
 **Consecuencias contractuales directas:**
 
-1. Un compromiso de "borrado en 24 horas" **es incumplible con destrucción de clave** en AWS (mínimo 7 días) y probablemente también en GCP con la configuración por defecto (30 días).
+1. Un compromiso de "borrado en 24 horas" **es incumplible con destrucción de clave** en AWS (mínimo 7 días) y también en GCP con la configuración por defecto (30 días).
 2. La política de privacidad debe prometer un plazo `X ≥ ventana_de_destrucción + margen operativo`. El plazo comprometido por este producto es de **35 días naturales** desde la solicitud efectiva, lo que acomoda los 30 días de la configuración por defecto de GCP con margen.
 3. Para plazos más cortos, el mecanismo **no es la destrucción de clave del KMS** sino la destrucción de la DEK envuelta —que está bajo control de la aplicación y puede borrarse de la tabla de inmediato— combinada con el borrado directo de los objetos. La destrucción de la branch key queda como garantía de segundo nivel. Con este esquema, el borrado efectivo es **inmediato para el almacén primario** y de hasta 35 días para las trazas residuales.
 

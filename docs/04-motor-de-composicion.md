@@ -442,7 +442,7 @@ Restricciones que el compilador debe respetar y verificar:
 
 Además, el compilador emite el patrón alternativo de espera larga: cuando un paso declara `espera: LARGA`, en el destino GCP no genera un `await_callback` sin más, porque el **timeout por defecto es de 43.200 s (12 h)** y hay **un solo slot por endpoint** (un segundo callback recibe HTTP 429), sin heartbeat. Genera el patrón de **persistir estado, terminar la ejecución y relanzar una nueva con `executions.run`** cuando llegue la decisión. Ver [07 — Orquestación](07-orquestacion.md) §8.
 
-<!-- PENDIENTE DE VERIFICAR: si el parámetro `timeout` de `events.await_callback` admite valores documentados por encima de 43.200 s. La referencia de paridad GCP lo señala como no verificado. Si admitiera valores mayores, el patrón de relanzamiento seguiría siendo preferible por el límite de un solo slot. -->
+43 200 s es el valor **por defecto** de la espera del callback, no un techo, y una ejecución puede durar hasta 1 año ([cuotas de Workflows](https://docs.cloud.google.com/workflows/quotas), consultada el 01/01/2027; D-07, cerrada). El patrón de relanzamiento se mantiene por el límite de un solo slot y la falta de heartbeat.
 
 ### 7.4 Plan de ejecución
 
