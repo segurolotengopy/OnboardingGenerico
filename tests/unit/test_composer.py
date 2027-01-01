@@ -8,6 +8,7 @@ import json
 from typing import Any
 
 import pytest
+from provisioning_support import without_mrz
 from test_provision_tenant import _state, _Stub
 
 from onboarding_generico.application import StartSession, StartSessionCommand
@@ -291,6 +292,38 @@ def test_v4_requires_face_match_with_document_and_liveness(
     document["decision_policy"]["rules"] = []
     report = FlowSpecValidator().validate(FlowSpec.parse(document))
     assert any("exige el paso de cotejo facial" in i.message for i in report.errors)
+
+
+_MRZ_WITHOUT_CROSS = (
+    "un flujo con lectura de MRZ debe incluir la validación cruzada: sin ella el número de "
+    "documento de la MRZ no se compara con el extraído"
+)
+
+
+def test_v4_rejects_the_mrz_step_without_the_cross_validation(
+    flow_spec_document: dict[str, Any],
+) -> None:
+    document = copy.deepcopy(flow_spec_document)
+    document["steps"] = [s for s in document["steps"] if s["id"] != "cross_field_validation"]
+    document["decision_policy"]["rules"] = []
+    for step in document["steps"]:
+        step["depends_on"] = [
+            "semantic_extraction" if d == "cross_field_validation" else d
+            for d in step.get("depends_on", [])
+        ]
+    report = FlowSpecValidator().validate(FlowSpec.parse(document))
+    assert [(i.check, i.message) for i in report.errors] == [("V4", _MRZ_WITHOUT_CROSS)]
+
+
+def test_v4_accepts_the_mrz_step_with_the_cross_validation(
+    flow_spec_document: dict[str, Any],
+) -> None:
+    assert FlowSpecValidator().validate(FlowSpec.parse(flow_spec_document)).ok
+
+
+def test_v4_accepts_a_flow_without_the_mrz_step(flow_spec_document: dict[str, Any]) -> None:
+    document = without_mrz(copy.deepcopy(flow_spec_document))
+    assert FlowSpecValidator().validate(FlowSpec.parse(document)).ok
 
 
 def test_v4_requires_the_document_front_artifact(flow_spec_document: dict[str, Any]) -> None:
