@@ -254,6 +254,21 @@ def test_start_session_opens_the_audit_chain(container: Container, tenant: Tenan
     verify_chain(trail)
 
 
+def test_a_session_that_cannot_be_saved_leaves_neither_session_nor_event(
+    container: Container, tenant: TenantId
+) -> None:
+    written: list[str] = []
+
+    def _down(real: Any, event: Any) -> None:
+        written.append(event.session_id)
+        raise OSError("escritura caída")
+
+    with _AuditWrites(container, "SESSION_CREATED", _down), pytest.raises(OSError):
+        _start(container)
+    assert container.sessions.list_session_ids(tenant) == ()
+    assert container.sessions.audit_trail(tenant, SessionId(written[0])) == ()
+
+
 # --------------------------------------------------------------------------
 # SubmitDocument
 # --------------------------------------------------------------------------

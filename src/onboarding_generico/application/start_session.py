@@ -22,11 +22,11 @@ from typing import TYPE_CHECKING, Any
 
 from ..composer.spec import back_face_steps
 from ..domain.enums import ArtifactSlot, Capability, DocumentType, EventType, SessionState
-from ..domain.events import AuditChain
 from ..domain.session import OnboardingSession, Step
 from ..domain.value_objects import SessionId, SubjectRef, TenantId
 from ..errors import CapabilityNotProvisionedError, ValidationError
 from ..observability import correlation_scope, get_logger
+from .pending_audit import PendingAudit
 from .tenant_state import assert_tenant_operational
 
 if TYPE_CHECKING:  # pragma: no cover - solo para tipado
@@ -160,10 +160,9 @@ class StartSession:
                 },
                 back_face_steps(spec.steps),
             )
-            self._c.sessions.save(session, expected_version=0)
-
-            chain = AuditChain(tenant_id.value, session.session_id.value)
-            event = chain.append(
+            # Sesión y evento génesis son un solo acto: no queda una sesión sin su evento.
+            audit = PendingAudit(self._c.sessions, tenant_id, session.session_id)
+            audit.append(
                 EventType.SESSION_CREATED,
                 actor=command.principal,
                 attributes={
@@ -174,7 +173,7 @@ class StartSession:
                     "spec_version": resolved.ref.version,
                 },
             )
-            self._c.sessions.append_audit_event(event)
+            audit.commit(session, expected_version=0)
 
             targets = self._upload_targets(tenant_id, session.session_id, spec)
             self._c.telemetry.increment(
