@@ -15,10 +15,11 @@ from __future__ import annotations
 import argparse
 import sys
 from pathlib import Path
+from typing import NoReturn
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
-from onboarding_generico.domain import mrz as mrz_mod  # noqa: E402
+from onboarding_generico.domain import mrz as mrz_mod
 
 # Ejemplos canónicos del Doc 9303 de la OACI. Son ficticios por diseño: el
 # titular "ERIKSSON, ANNA MARIA" y el Estado emisor "UTO" (Utopía) no existen.
@@ -39,8 +40,15 @@ EJEMPLOS: dict[str, list[str]] = {
 }
 
 
+class _AnalizadorSinEco(argparse.ArgumentParser):
+    """`argparse` repite en sus errores lo recibido, que puede ser una línea de la MRZ."""
+
+    def error(self, message: str) -> NoReturn:
+        self.exit(2, f"{self.prog}: argumentos no válidos. Consulte --help.\n")
+
+
 def main() -> int:
-    analizador = argparse.ArgumentParser(description=__doc__)
+    analizador = _AnalizadorSinEco(description=__doc__)
     analizador.add_argument("lineas", nargs="*", help="Líneas de la MRZ.")
     analizador.add_argument(
         "--ejemplo",
@@ -51,28 +59,24 @@ def main() -> int:
 
     lineas = EJEMPLOS[argumentos.ejemplo] if argumentos.ejemplo else argumentos.lineas
     if not lineas:
-        analizador.error("Indique las líneas de la MRZ o use --ejemplo.")
+        analizador.exit(2, "Indique las líneas de la MRZ o use --ejemplo.\n")
 
     print("Líneas de entrada:")
     for indice, linea in enumerate(lineas, start=1):
-        print(f"  {indice}: {linea!r}  ({len(linea)} caracteres)")
+        print(f"  {indice}: {len(linea)} caracteres")
     print()
 
     try:
         registro = mrz_mod.parse_mrz(lineas)
-    except Exception as error:  # noqa: BLE001 - herramienta de diagnóstico
+    except Exception as error:  # herramienta de diagnóstico
         print(f"No se pudo interpretar la MRZ: {error}")
         return 2
 
     print(f"Formato detectado: {registro.mrz_format}")
-    print(f"Estado emisor:     {registro.issuing_state}")
-    print(f"Documento:         {registro.document_code} {registro.document_number}")
+    # Con líneas desordenadas o mal leídas, este campo puede contener letras del titular.
+    if registro.is_valid:
+        print(f"Estado emisor:     {registro.issuing_state}")
     print(f"Tipo del catálogo: {registro.document_type}")
-    print(f"Titular:           {registro.surname}, {registro.given_names}")
-    print(f"Nacimiento:        {registro.birth_date}")
-    print(f"Expiración:        {registro.expiry_date}")
-    print(f"Nacionalidad:      {registro.nationality}")
-    print(f"Sexo:              {registro.sex}")
     print()
 
     print("Dígitos de control:")
