@@ -21,7 +21,12 @@ from dataclasses import dataclass
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Final
 
-from ..domain.decision import Decision, DecisionEngine, DecisionThresholds
+from ..domain.decision import (
+    REASON_DOC_INCOHERENT,
+    Decision,
+    DecisionEngine,
+    DecisionThresholds,
+)
 from ..domain.enums import (
     Capability,
     DecisionIssuer,
@@ -29,6 +34,7 @@ from ..domain.enums import (
     DecisionSource,
     EventType,
     EvidenceKind,
+    ReviewField,
     SessionState,
     Verdict,
 )
@@ -38,6 +44,7 @@ from ..domain.value_objects import SessionId, TenantId
 from ..errors import DomainError
 from ..observability import correlation_scope, get_logger
 from ..ports.events_bus import IntegrationEvent
+from ..ports.human_review import ReviewReason
 from .pending_audit import PendingAudit, verified_session_chain
 from .tenant_state import assert_tenant_operational
 
@@ -270,10 +277,12 @@ class ResolveDecision:
 
         if needs_review and session.state is SessionState.PROCESSING:
             session = session.transition_to(SessionState.PENDING_REVIEW)
+            details = _review_reasons(decision)
             case = self._c.human_review.open_case(
                 session.tenant_id,
                 session.session_id,
                 reasons=decision.reason_codes,
+                reason_details=details,
                 priority=_priority(decision),
                 # Referencias, nunca binarios: sin ellas el revisor decide a ciegas.
                 artifacts=tuple(artifact.ref for artifact in session.artifacts),
@@ -282,7 +291,11 @@ class ResolveDecision:
             audit.append(
                 EventType.REVIEW_OPENED,
                 actor=command.principal,
-                attributes={"case_id": case.case_id, "reasons": list(decision.reason_codes)},
+                attributes={
+                    "case_id": case.case_id,
+                    "reasons": list(decision.reason_codes),
+                    "reason_details": [reason.as_dict() for reason in details],
+                },
             )
             return session, review_case_id
 
@@ -400,7 +413,6 @@ def _needs_review(decision: Decision) -> bool:
         return False
     from ..domain.decision import (
         REASON_AML_HIT,
-        REASON_DOC_INCOHERENT,
         REASON_FACE_GREY_BAND,
         REASON_FACE_PARTIAL_MATCH,
         REASON_FACE_PORTRAIT_IMPLAUSIBLE_SIZE,
@@ -436,6 +448,30 @@ def _needs_review(decision: Decision) -> bool:
         REASON_STEP_NOT_EXECUTED,
     }
     return bool(set(decision.reason_codes) & review_codes)
+
+
+def _review_reasons(decision: Decision) -> tuple[ReviewReason, ...]:
+    """Lo que ve el revisor de cada motivo, sin repetidos y en el orden de las razones.
+
+    Solo una incoherencia del documento señala un campo, y solo el número: el `field_name` de
+    las demás razones (por ejemplo, el peor campo del OCR) no se copia.
+    """
+    return tuple(
+        dict.fromkeys(
+            ReviewReason(
+                code=reason.code,
+                kind=reason.kind,
+                capability=reason.capability,
+                field_name=(
+                    ReviewField.DOCUMENT_NUMBER
+                    if reason.code == REASON_DOC_INCOHERENT
+                    and reason.field_name == ReviewField.DOCUMENT_NUMBER
+                    else None
+                ),
+            )
+            for reason in decision.reasons
+        )
+    )
 
 
 def _priority(decision: Decision) -> int:

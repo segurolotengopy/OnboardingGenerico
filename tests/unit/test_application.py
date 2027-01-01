@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import json
 import threading
 from datetime import timedelta
 from typing import Any
@@ -3973,3 +3974,131 @@ def test_an_uncompared_document_number_goes_to_review_whatever_else_differs(
     state, _, reasons = _decide_after_selfie(container, tenant, upload, session_id)
     assert state == str(SessionState.PENDING_REVIEW)
     assert ("INCONCLUSIVE_STEP", str(EvidenceKind.CROSS_FIELD)) in reasons
+
+
+# --------------------------------------------------------------------------
+# El revisor ve a qué se refiere cada motivo
+# --------------------------------------------------------------------------
+
+
+def _detail(
+    code: str,
+    kind: EvidenceKind | None = None,
+    capability: Capability | None = None,
+    field_name: str | None = None,
+) -> dict[str, str | None]:
+    return {
+        "code": code,
+        "kind": None if kind is None else str(kind),
+        "capability": None if capability is None else str(capability),
+        "field_name": field_name,
+    }
+
+
+def _review_details(
+    container: Container, tenant: TenantId, session_id: str
+) -> list[dict[str, Any]]:
+    """Detalles del caso que recibe el revisor, iguales a los del evento `REVIEW_OPENED`."""
+    container.authorization.grant(TEST_PRINCIPAL, tenant, ["review:read", "review:resolve"])
+    case = HandleManualReview(container).assign_next(
+        AssignCaseCommand(tenant_id=tenant.value, reviewer="ana", principal=TEST_PRINCIPAL)
+    )
+    assert case is not None
+    (opened,) = _events(container, tenant, session_id, "REVIEW_OPENED")
+    view = case.as_dict()
+    assert view["reason_details"] == opened.attributes["reason_details"]
+    assert view["reasons"] == opened.attributes["reasons"]
+    assert view["reasons"] == [detail["code"] for detail in view["reason_details"]]
+    written = json.dumps([view, dict(opened.attributes)])
+    for secret in ("D23145890", "D23145891", "<<<", "ERIKSSON"):
+        assert secret not in written
+    return list(view["reason_details"])
+
+
+def _decided_details(
+    container: Container, tenant: TenantId, upload: Any, session_id: str
+) -> list[dict[str, Any]]:
+    _decide_after_selfie(container, tenant, upload, session_id)
+    return _review_details(container, tenant, session_id)
+
+
+def test_the_review_says_that_the_mrz_is_missing(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    _middleware(container, tenant)
+    session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id, mrz_text=_NO_MRZ_TEXT)
+    assert _decided_details(container, tenant, upload, session_id) == [
+        _detail("MISSING_REQUIRED_EVIDENCE", EvidenceKind.MRZ)
+    ]
+
+
+def test_the_review_says_that_the_number_was_not_compared(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    _middleware(container, tenant)
+    session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id, claims={**CLAIMS, "id_number": ""})
+    assert _decided_details(container, tenant, upload, session_id) == [
+        _detail("INCONCLUSIVE_STEP", EvidenceKind.CROSS_FIELD)
+    ]
+
+
+def test_the_review_says_that_the_cross_check_is_missing_after_a_failed_reread(
+    container: Container,
+    tenant: TenantId,
+    upload: Any,
+    flow_spec_document: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _middleware(container, tenant)
+    document = dict(_two_face_variants(flow_spec_document))["dos caras TrueFalseTrueTrueTrue"]
+    steps = {s["id"]: s for s in document["steps"]}
+    steps["mrz_parse"]["depends_on"] = ["data_extraction_ocr"]
+    steps["cross_field_validation"]["depends_on"].append("data_extraction_ocr_back")
+    _publish_variant(container, document)
+    session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id)
+
+    def _unreadable(*_args: Any, **_kwargs: Any) -> Any:
+        raise MrzParseError("no se localizó una MRZ en la imagen")
+
+    monkeypatch.setattr(container.mrz, "read", _unreadable)
+    back, _, _ = upload(container, tenant, f"sessions/{session_id}/DOC_BACK", b"imagen-dorso")
+    container.ocr.script(back, "TEXTO DEL DORSO")
+    _submit_back(container, tenant, upload, session_id)
+    assert _decided_details(container, tenant, upload, session_id) == [
+        _detail("MISSING_REQUIRED_EVIDENCE", EvidenceKind.CROSS_FIELD)
+    ]
+
+
+def test_the_review_says_which_capability_was_not_run(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    _middleware(container, tenant)
+    step = Step(step_id="extra_control", capability=Capability.AML_SCREENING, required=True)
+    session_id = _ready_to_decide(container, tenant, upload, step)
+    _resolve(container, tenant, session_id)
+    assert _review_details(container, tenant, session_id) == [
+        _detail("STEP_NOT_EXECUTED", capability=Capability.AML_SCREENING)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("changed", "field_name"),
+    [({"id_number": "D23145891"}, "document_number"), ({"birth_date": "1980-01-01"}, None)],
+    ids=["document-number", "birth-date"],
+)
+def test_the_review_says_whether_the_document_number_differs(
+    container: Container,
+    tenant: TenantId,
+    upload: Any,
+    changed: dict[str, str],
+    field_name: str | None,
+) -> None:
+    _middleware(container, tenant)
+    session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id, claims={**CLAIMS, **changed})
+    assert _decided_details(container, tenant, upload, session_id) == [
+        _detail("DOC_INCOHERENT", EvidenceKind.CROSS_FIELD, field_name=field_name)
+    ]
