@@ -604,3 +604,21 @@ def test_gcp_a_malformed_size_is_a_400_that_does_not_repeat_it(
     assert status == 400, payload
     assert payload["error"]["code"] == "OG_VALIDATION"
     assert _PERSONAL not in json.dumps(payload) + log.getvalue()
+
+
+@pytest.mark.parametrize("name", ["country", "tier"])
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+def test_free_text_in_the_new_session_body_never_reaches_the_log(
+    cloud: str, name: str, container: Container, tenant: TenantId, log: io.StringIO
+) -> None:
+    body = {**_CREATE_BODY, name: _PERSONAL}
+    if cloud == "gcp":
+        status, payload = _gcp("/v1/sessions", body, _auth(tenant))
+    else:
+        status, payload = _aws(
+            "POST", "/v1/sessions", body, {"tenant_id": tenant.value, "principal": PRINCIPAL}
+        )
+    assert status == 400, payload
+    assert payload["error"]["details"] == {"field": name}
+    assert _PERSONAL not in json.dumps(payload) + log.getvalue()
+    assert _PERSONAL not in repr(container.telemetry._counters)  # type: ignore[attr-defined]

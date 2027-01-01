@@ -3618,3 +3618,29 @@ def test_no_tolerance_admits_a_different_document_number(
     _submit_document(container, tenant, upload, session_id, claims={**CLAIMS, **changed})
     _submit_selfie(container, tenant, upload, session_id)
     assert _resolve(container, tenant, session_id).state == str(state)
+
+
+# --------------------------------------------------------------------------
+# País y nivel de aseguramiento: nada de texto libre
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("country", "Juana Perez 4567890"),
+        ("country", "mx"),
+        ("country", "*"),
+        ("country", ""),
+        ("tier", "Juana Perez 4567890"),
+        ("tier", "*"),
+    ],
+)
+def test_start_session_rejects_free_text_in_country_and_tier(
+    container: Container, tenant: TenantId, name: str, value: str
+) -> None:
+    with pytest.raises(ValidationError) as excinfo:
+        _start(container, **{name: value})
+    assert excinfo.value.details == {"field": name}
+    assert "Juana" not in str(excinfo.value)
+    assert container.sessions.list_session_ids(tenant) == ()
