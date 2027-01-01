@@ -52,6 +52,7 @@ locals {
 }
 
 resource "google_storage_bucket" "this" {
+  # checkov:skip=CKV_GCP_78:falso positivo, Checkov no resuelve el for_each; documents y biometrics tienen versionado (ver local.buckets)
   for_each = local.buckets
 
   name     = "${local.name}-${each.key}-${var.bucket_name_suffix}"
