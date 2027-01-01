@@ -791,7 +791,7 @@ def test_start_liveness_retries_once_when_the_audit_sequence_is_taken(
     with _AuditWrites(container, "LIVENESS_SESSION_CREATED", _another_writer_first):
         started = _start_liveness(container, tenant, session_id)
     stored = container.sessions.get(tenant, SessionId(session_id))
-    assert stored.attributes["liveness"]["id"] == started.provider_session_id
+    assert stored.attributes["liveness"]["provider_session_id"] == started.provider_session_id
     trail = container.sessions.audit_trail(tenant, SessionId(session_id))
     assert [str(e.event_type) for e in trail] == [
         "SESSION_CREATED",
