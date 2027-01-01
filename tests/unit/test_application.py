@@ -32,13 +32,17 @@ from onboarding_generico.application import (
     SubmitSelfieCommand,
     SubmitSelfieResult,
 )
+from onboarding_generico.application.resolve_decision import _review_reasons
 from onboarding_generico.composer.spec import FlowSpec
 from onboarding_generico.config import Settings
 from onboarding_generico.container import Container, provision_demo_tenant
+from onboarding_generico.domain.decision import Decision, DecisionReason
 from onboarding_generico.domain.document_region import BoundingBox
 from onboarding_generico.domain.enums import (
     Capability,
+    DecisionIssuer,
     DecisionOutcome,
+    DecisionSource,
     EventType,
     EvidenceKind,
     SessionState,
@@ -4102,3 +4106,38 @@ def test_the_review_says_whether_the_document_number_differs(
     assert _decided_details(container, tenant, upload, session_id) == [
         _detail("DOC_INCOHERENT", EvidenceKind.CROSS_FIELD, field_name=field_name)
     ]
+
+
+def test_the_review_names_the_number_even_within_a_wide_tolerance(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    _middleware(container, tenant, max_cross_field_discrepancies=5)
+    session_id = _start(container).session_id
+    changed = {**CLAIMS, "id_number": "D23145891"}
+    _submit_document(container, tenant, upload, session_id, claims=changed)
+    assert _decided_details(container, tenant, upload, session_id) == [
+        _detail("DOC_INCOHERENT", EvidenceKind.CROSS_FIELD, field_name="document_number")
+    ]
+
+
+def _details_of(*reasons: DecisionReason) -> list[dict[str, Any]]:
+    decision = Decision(
+        outcome=DecisionOutcome.MANUAL_REVIEW,
+        issuer=DecisionIssuer.MIDDLEWARE,
+        source=DecisionSource.AUTOMATED_POLICY,
+        reasons=reasons,
+    )
+    return [detail.as_dict() for detail in _review_reasons(decision)]
+
+
+def test_the_worst_ocr_field_is_not_copied_to_the_review() -> None:
+    reason = DecisionReason(
+        code="OCR_LOW_CONFIDENCE", kind=EvidenceKind.OCR, field_name="document_number"
+    )
+    assert _details_of(reason) == [_detail("OCR_LOW_CONFIDENCE", EvidenceKind.OCR)]
+
+
+def test_reasons_that_look_the_same_to_the_reviewer_give_one_detail() -> None:
+    first = DecisionReason(code="INCONCLUSIVE_STEP", kind=EvidenceKind.OCR, observed=0.1)
+    second = dataclasses.replace(first, observed=0.2)
+    assert _details_of(first, second) == [_detail("INCONCLUSIVE_STEP", EvidenceKind.OCR)]
