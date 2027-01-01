@@ -319,7 +319,7 @@ aws dynamodb describe-table --table-name "og-${OG_ENV}-core" \
     }'
 ```
 
-**Compruebe que las cuatro claves de partición de los GSI empiezan por `TENANT#`.** Si alguna no lo hace, deténgase aquí.
+**Compruebe que las claves de partición de `GSI1`, `GSI2`, `GSI4` y `GSI5` empiezan por `TENANT#`.** Si alguna no lo hace, deténgase aquí. El quinto índice, `GSI3-beacon`, usa como clave el atributo del beacon, que no lleva ese prefijo y que el código actual no escribe.
 
 > **Decisión requerida: ¿modo de capacidad bajo demanda o aprovisionada?**
 >
@@ -792,7 +792,7 @@ El paso 8 es el más importante de la verificación. **Debe devolver 404, no 403
 - [ ] El hook de token **falla cerrado**: un principal sin tenant no obtiene token (§4.4)
 - [ ] La *trust policy* permite **ambas** acciones: `sts:AssumeRoleWithWebIdentity` **y** `sts:TagSession`
 - [ ] La política ABAC usa `ForAllValues:` con `dynamodb:LeadingKeys`
-- [ ] **Los cinco GSI tienen `TENANT#` en su partition key**
+- [ ] **`GSI1`, `GSI2`, `GSI4` y `GSI5` tienen `TENANT#` en su partition key**, y `GSI3-beacon` (de cinco, el restante) está vacío
 - [ ] Existe sentencia separada para `s3:ListBucket` con condición sobre `s3:prefix`
 - [ ] `Deny` por región activo, con la lista de acciones globales exentas verificada
 - [ ] `Deny` de transporte inseguro activo

@@ -221,7 +221,7 @@ Política de permisos del rol tenant-scoped en AWS. Cada sentencia con su razón
       "Resource": [
         "arn:aws:dynamodb:us-east-1:111122223333:table/og-prd-core/index/GSI1",
         "arn:aws:dynamodb:us-east-1:111122223333:table/og-prd-core/index/GSI2",
-        "arn:aws:dynamodb:us-east-1:111122223333:table/og-prd-core/index/GSI3",
+        "arn:aws:dynamodb:us-east-1:111122223333:table/og-prd-core/index/GSI3-beacon",
         "arn:aws:dynamodb:us-east-1:111122223333:table/og-prd-core/index/GSI4",
         "arn:aws:dynamodb:us-east-1:111122223333:table/og-prd-core/index/GSI5"
       ],
