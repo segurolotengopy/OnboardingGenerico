@@ -331,3 +331,26 @@ def test_assigning_a_review_names_both_actions(spec: dict[str, Any]) -> None:
     """La ruta es `POST` (exige `review:resolve`) y el caso de uso exige `review:read`."""
     description = spec["paths"]["/reviews:next"]["post"]["description"]
     assert "`review:read`" in description and "`review:resolve`" in description
+
+
+def test_routes_that_write_audit_events_document_the_sequence_conflict(
+    spec: dict[str, Any],
+) -> None:
+    """Solo las rutas que escriben en la traza de una sesión existente pueden devolverlo."""
+    documented = set()
+    for path, item in spec["paths"].items():
+        response = item.get("post", {}).get("responses", {}).get("409", {})
+        if "$ref" in response:
+            response = _resolve(spec, response["$ref"])
+        if "`OG_AUDIT_SEQUENCE_CONFLICT`" in response.get("description", ""):
+            documented.add(path)
+    assert documented == {
+        "/sessions/{sessionId}/uploads",
+        "/sessions/{sessionId}/artifacts",
+        "/sessions/{sessionId}/liveness",
+        "/sessions/{sessionId}/selfie",
+        "/sessions/{sessionId}/decision",
+        "/reviews:next",
+        "/reviews:resolve",
+        "/subjects:relationship-ended",
+    }

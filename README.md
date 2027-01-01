@@ -93,7 +93,7 @@ Tres reglas estructurales gobiernan el diseño y explican casi todo lo demás:
 ├── api/                    Contratos: OpenAPI y esquemas JSON
 ├── deploy/docker/          Imágenes de contenedor y compose local
 ├── docs/                   Documentación de arquitectura, cumplimiento y operación
-│   ├── adr/                Registros de decisión de arquitectura (índice en README.md)
+│   ├── adr/                Registros de decisión de arquitectura (índice en adr/README.md)
 │   └── referencias/        Investigación verificada que respalda las decisiones
 ├── infra/terraform/        IaC para AWS y GCP (módulos + entornos dev/stg/prd)
 ├── scripts/                Utilidades de desarrollo y operación
