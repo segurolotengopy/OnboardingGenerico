@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import base64
 import contextlib
 import dataclasses
 import enum
@@ -30,6 +31,8 @@ from gcp_identity_support import StubVerifier
 from offboarding_support import requested_long_ago, suspend
 
 from onboarding_generico import application
+from onboarding_generico.adapters import aead
+from onboarding_generico.adapters.aead import TenantKey
 from onboarding_generico.application import (
     PurgeCommand,
     PurgeTenantData,
@@ -54,6 +57,11 @@ from onboarding_generico.application.request_upload import (
     RequestUploadTarget,
 )
 from onboarding_generico.container import Container, provision_demo_tenant
+from onboarding_generico.crypto.envelope import (
+    EnvelopeCipher,
+    EnvelopeFieldCipher,
+    LocalKeyProvider,
+)
 from onboarding_generico.domain.value_objects import SessionId, TenantId, utc_now
 from onboarding_generico.errors import (
     DecryptionError,
@@ -85,6 +93,12 @@ EVIDENCE: dict[str, tuple[str, ...]] = {
         f"{_AWS_KEYS}::test_wrapped_data_keys_round_trip_and_are_tenant_bound",
         f"{_GCP_KEYS}::test_field_cipher_round_trip_and_bindings",
         "tests/unit/test_aead.py::test_another_tenant_or_another_record_fails",
+        f"{_THIS}::test_the_aad_alone_binds_the_reference_cipher",
+        f"{_THIS}::test_the_aad_alone_binds_the_aead_cipher",
+        f"{_AWS_KEYS}::test_the_aad_alone_binds_data_to_its_tenant",
+        f"{_AWS_KEYS}::test_the_encryption_context_alone_binds_the_branch_key",
+        f"{_GCP_KEYS}::test_the_aad_alone_binds_data_to_its_tenant",
+        f"{_GCP_KEYS}::test_the_kms_aad_alone_binds_the_branch_key",
     ),
     "A-06": (
         "tests/unit/test_crypto.py::test_decrypting_with_another_tenant_fails",
@@ -95,6 +109,8 @@ EVIDENCE: dict[str, tuple[str, ...]] = {
         f"{_THIS}::test_another_tenants_session_is_indistinguishable_from_a_missing_one",
         "tests/unit/test_application.py::test_a_session_is_not_visible_from_another_tenant",
         "tests/unit/test_handlers_liveness.py::test_session_of_another_tenant_is_rejected",
+        "tests/unit/test_aws_session_repository.py::test_find_get_roundtrip_and_tenant_scope",
+        "tests/unit/test_gcp_persistence.py::test_tenant_isolation",
     ),
     "A-08": (
         f"{_THIS}::test_gcp_without_identity_creates_nothing",
@@ -120,7 +136,12 @@ EVIDENCE: dict[str, tuple[str, ...]] = {
         f"{_THIS}::test_concurrent_encryption_never_crosses_tenants",
         "tests/unit/test_platform.py::test_correlation_context_is_thread_local",
     ),
-    "A-15": ("tests/unit/test_crypto.py::test_beacon_is_deterministic_and_tenant_scoped",),
+    "A-15": (
+        f"{_THIS}::test_the_beacon_digest_differs_between_tenants",
+        f"{_AWS_KEYS}::test_the_beacon_digest_differs_between_tenants",
+        f"{_GCP_KEYS}::test_the_beacon_digest_differs_between_tenants",
+        "tests/unit/test_crypto.py::test_beacon_is_deterministic_and_tenant_scoped",
+    ),
     "A-16": (
         f"{_THIS}::test_offboarding_one_tenant_leaves_the_other_readable",
         f"{_AWS_KEYS}::test_destroying_one_tenant_key_leaves_the_other_readable",
@@ -185,6 +206,8 @@ def _inject_container(container: Container) -> Iterator[None]:
     gcp.reset_container(container)
     gcp.reset_token_verifier(VERIFIER)  # type: ignore[arg-type]
     yield
+    aws.reset_token_verifier(None)
+    gcp.reset_token_verifier(None)
     aws.reset_container(None)
     gcp.reset_container(None)
 
@@ -291,6 +314,90 @@ def _assert_nothing_was_created(container: Container) -> None:
     assert sessions._sessions == {} and sessions._audit == {}
     storage: Any = container.storage
     assert storage._objects == {} and storage._presigned == {}
+
+
+# --------------------------------------------------------------------------
+# A-05: con la misma clave para todos, solo los datos asociados separan
+# --------------------------------------------------------------------------
+
+
+class _OneKeyForAll:
+    """Fuente de claves que entrega el mismo material a cualquier comercio."""
+
+    def current_key(self, tenant_id: TenantId) -> TenantKey:
+        return TenantKey(1, b"k" * 32)
+
+    def key_for_version(self, tenant_id: TenantId, version: int) -> TenantKey:
+        return TenantKey(version, b"k" * 32)
+
+    def derive_key(self, tenant_id: TenantId, *, purpose: str, length: int = 32) -> bytes:
+        return b"d" * length
+
+    def data_key_for(self, tenant_id: TenantId, *, purpose: str = "field") -> tuple[bytes, bytes]:
+        return b"k" * 32, b"envuelta"
+
+    def unwrap(self, tenant_id: TenantId, wrapped_key: bytes, *, purpose: str = "field") -> bytes:
+        return b"k" * 32
+
+
+def test_the_aad_alone_binds_the_reference_cipher(
+    tenant: TenantId, other_tenant: TenantId, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    keys: Any = _OneKeyForAll()
+    envelopes = EnvelopeCipher(keys)
+    envelope = envelopes.encrypt(tenant, b"dato")
+    assert envelopes.decrypt(tenant, envelope) == b"dato"
+    with pytest.raises(DecryptionError):
+        envelopes.decrypt(other_tenant, envelope)
+
+    records = EnvelopeFieldCipher(envelopes, keys)
+    record = records.encrypt_item(tenant, {"id_number": "1"}, record_id="s")
+    with pytest.raises(DecryptionError, match="firma"):
+        records.decrypt_item(other_tenant, record, record_id="s")
+    # Con la firma rehecha para el otro comercio, todavía lo detiene el sobre del campo.
+    body = {k: v for k, v in record.items() if k != records.SIGNATURE_FIELD}
+    forged = {**body, records.SIGNATURE_FIELD: records._sign(other_tenant, body, "s")}
+    with pytest.raises(DecryptionError, match="sobre"):
+        records.decrypt_item(other_tenant, forged, record_id="s")
+
+    # La clave envuelta, con la misma clave de comercio para los dos.
+    monkeypatch.setattr(LocalKeyProvider, "_tenant_key", lambda *_: b"t" * 32)
+    local = LocalKeyProvider()
+    plaintext, wrapped = local.data_key_for(tenant)
+    assert local.unwrap(tenant, wrapped) == plaintext
+    with pytest.raises(DecryptionError):
+        local.unwrap(other_tenant, wrapped)
+
+
+def test_the_aad_alone_binds_the_aead_cipher(
+    tenant: TenantId, other_tenant: TenantId, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(aead, "key_info", lambda *a, **k: b"la-misma-derivacion")
+    keys = _OneKeyForAll()
+    cipher = aead.AesGcmFieldCipher(keys)
+    record = cipher.encrypt_item(tenant, {"id_number": "1"}, record_id="s")
+    assert cipher.decrypt_item(tenant, record, record_id="s") == {"id_number": "1"}
+    with pytest.raises(DecryptionError, match="firma"):
+        cipher.decrypt_item(other_tenant, record, record_id="s")
+    body = {k: v for k, v in record.items() if k != aead.SIGNATURE_FIELD}
+    salt = base64.b64decode(body[aead.META_FIELD]["salt"])
+    key = keys.current_key(other_tenant)
+    forged = {**body, aead.SIGNATURE_FIELD: cipher._sign(other_tenant, key, salt, "s", body)}
+    with pytest.raises(DecryptionError, match="campo"):
+        cipher.decrypt_item(other_tenant, forged, record_id="s")
+
+
+def test_the_beacon_digest_differs_between_tenants(
+    tenant: TenantId, other_tenant: TenantId
+) -> None:
+    """Sin el prefijo del comercio: una clave de índice común daría la misma huella."""
+    keys = LocalKeyProvider()
+    cipher = EnvelopeFieldCipher(EnvelopeCipher(keys), keys)
+    own, foreign = (
+        cipher.beacon(current, "email", "persona@example.com").partition("#")[2]
+        for current in (tenant, other_tenant)
+    )
+    assert own and foreign and own != foreign
 
 
 # --------------------------------------------------------------------------
@@ -438,6 +545,14 @@ def test_aws_denies_a_token_and_creates_nothing(
     # «anonymous»: la negativa es del token, no de un permiso que falte.
     assert response["principalId"] == "anonymous"
     assert response["context"] == {}
+    # Aun si la pasarela invocara el manejador con ese contexto, no se crearía nada.
+    event = {
+        "httpMethod": "POST",
+        "path": "/v1/sessions",
+        "body": json.dumps(_CREATE_BODY),
+        "requestContext": {"authorizer": response["context"]},
+    }
+    assert aws.api_sessions(event, None)["statusCode"] == 401
     _assert_nothing_was_created(container)
 
 
@@ -936,8 +1051,14 @@ def test_a_full_flow_of_two_tenants_leaks_nothing_to_telemetry(
         tenant.value: ("titular-ficticio-uno", "referencia-externa-uno"),
         other_tenant.value: ("titular-ficticio-dos", "referencia-externa-dos"),
     }
+    # Un tramo de registro por comercio: nada de lo escrito mientras se atiende a uno puede
+    # nombrar al otro, lleve o no `tenant_id` la línea.
+    segments: dict[str, str] = {}
     for shop, (subject, external) in private.items():
+        log.seek(0)
+        log.truncate()
         _full_flow(container, shop, subject, external)
+        segments[shop] = log.getvalue()
 
     telemetry: Any = container.telemetry
     metrics = repr(
@@ -946,25 +1067,45 @@ def test_a_full_flow_of_two_tenants_leaks_nothing_to_telemetry(
     assert "sessions_started" in metrics
     personal = [value for value in _CLAIMS.values() if len(value) > 3]
     personal += _TD1.split("\n") + [value for pair in private.values() for value in pair]
-    for text in (log.getvalue(), caplog.text, metrics):
+    for text in (*segments.values(), caplog.text, metrics):
         assert [value for value in personal if value in text] == []
 
-    messages: dict[str, set[str]] = {shop: set() for shop in private}
-    for line in log.getvalue().splitlines():
-        named = [shop for shop in private if re.search(rf"\b{shop}\b", line)]
-        assert len(named) <= 1, line
-        record = json.loads(line)
-        owner = record.get("tenant_id")
-        if owner:
-            assert named == [owner], line
-            messages[owner].add(record["message"])
-    # Sin estas líneas el recorrido no habría llegado a los pasos que se quieren vigilar.
-    for shop in private:
+    for shop, segment in segments.items():
+        messages: set[str] = set()
+        unattributed: set[str] = set()
+        for line in segment.splitlines():
+            assert [o for o in private if o != shop and re.search(rf"\b{o}\b", line)] == [], line
+            record = json.loads(line)
+            if record.get("tenant_id") is None:
+                unattributed.add(record["message"])
+            else:
+                assert record["tenant_id"] == shop, line
+                messages.add(record["message"])
+        # La única sin `tenant_id` es el defecto que fija la prueba `xfail` de abajo.
+        assert unattributed <= {"error de dominio"}, unattributed
+        # Sin estas líneas el recorrido no habría llegado a los pasos que se quieren vigilar.
         assert {
             "sesión creada",
             "decisión emitida",
             "caso asignado",
             "fin de relación registrado",
-        } <= messages[shop], messages[shop]
-    # La línea del rechazo se revisa igual, pero el manejador de AWS la emite sin `tenant_id`.
-    assert "error de dominio" in log.getvalue()
+        } <= messages, messages
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason="`api_sessions` registra el error fuera del `correlation_scope`: la línea sale sin "
+    "`tenant_id` y con correlación `unbound`",
+)
+def test_the_aws_error_line_carries_the_tenant(tenant: TenantId, log: io.StringIO) -> None:
+    status, _ = _aws_event(
+        "/v1/sessions/" + "0" * 32 + "/decision", tenant.value, PRINCIPAL, correlation_id="req-1"
+    )
+    assert status == 404
+    (line,) = [
+        record
+        for record in map(json.loads, log.getvalue().splitlines())
+        if record["message"] == "error de dominio"
+    ]
+    assert (line.get("tenant_id"), line["correlation_id"]) == (tenant.value, "req-1")
