@@ -184,7 +184,7 @@ El depósito se crea fuera de este árbol, antes de `terraform init`, con versio
 resource "google_kms_crypto_key" "root" {
   name                       = "og-${var.env}-${var.region}-root"
   key_ring                   = google_kms_key_ring.main.id
-  rotation_period            = "7776000s"   # 90 días
+  rotation_period            = "31536000s"   # 365 días (docs/06 §9)
   destroy_scheduled_duration = "2592000s"   # 30 días — verifique el mínimo antes de reducirlo
   purpose                    = "ENCRYPT_DECRYPT"
 }
