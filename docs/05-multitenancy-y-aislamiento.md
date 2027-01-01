@@ -483,30 +483,32 @@ Emitir métricas de forma síncrona por tenant desde el camino de la petición a
 
 > *"Una frontera que no has intentado romper es una frontera de la que no sabes si funciona."*
 
-Estas pruebas son **bloqueantes en CI** y se ejecutan además contra el entorno desplegado en cada promoción.
+Las pruebas que hoy existen son **bloqueantes en CI** y corren sin nube, contra adaptadores en memoria y dobles escritos a mano. No hay todavía ninguna que se ejecute contra emuladores ni contra un entorno desplegado.
 
 ### 8.1 Suite de aislamiento
 
-| # | Prueba | Qué verifica | Resultado esperado | Nubes |
-|---|---|---|---|---|
-| **A-01** | Consulta con PK de otro tenant usando credenciales tenant-scoped | Perímetro IAM del plano de datos | `AccessDeniedException` | AWS |
-| **A-02** | Igual contra cada uno de los cinco GSI | Que ningún GSI escape del perímetro | `AccessDeniedException` en los cinco | AWS |
-| **A-03** | `s3:ListBucket` con prefijo de otro tenant | Enumeración de claves ajenas | `AccessDenied` | AWS |
-| **A-04** | `GetObject` sobre objeto de otro tenant | Lectura de artefacto ajeno | `AccessDenied` | AWS |
-| **A-05** | `Decrypt` con contexto de cifrado del tenant equivocado | Que el AAD ata el texto cifrado al tenant | `AccessDeniedException` / fallo de descifrado | Ambas |
-| **A-06** | Descifrar un blob del tenant A con la branch key de B | Aislamiento criptográfico efectivo | Excepción de autenticación (etiqueta inválida) | Ambas |
-| **A-07** | Invocar cada caso de uso con `TenantContext` que no corresponde al `session_id` | Comprobación de propiedad en el dominio | `SessionNotFound` (no `Forbidden`, para no filtrar existencia) | Ambas |
-| **A-08** | Petición sin claim `tenant_id` | Fail-closed | `401`, sin creación de recursos | Ambas |
-| **A-09** | Token válido de otro emisor o audiencia | Validación de emisor | `401` | Ambas |
-| **A-10** | Asunción de rol sin `sts:TagSession` en la trust policy | Que la ausencia de tags no degrada a permisivo | Todas las operaciones denegadas | AWS |
-| **A-11** | Prueba de arquitectura: importación del SDK de almacén fuera del adaptador | Que no hay rutas alternativas de acceso | Fallo de compilación de la prueba | Ambas |
-| **A-12** | Prueba de arquitectura: caso de uso sin parámetro `TenantContext` | Que todo caso de uso está en el perímetro | Fallo | Ambas |
-| **A-13** | Ejecución concurrente de 200 peticiones de 20 tenants distintos, verificando que ninguna respuesta contiene datos de otro | Confusión de contexto bajo concurrencia (F2) | Cero cruces | Ambas |
-| **A-14** | Operación contra una región distinta de la jurisdicción del tenant | Residencia de datos como control técnico | Denegado | AWS (Deny por región); GCP con VPC-SC |
-| **A-15** | Consulta al índice determinista con el beacon de otro tenant | Que el índice está particionado por tenant | Sin resultados y sin error informativo | Ambas |
-| **A-16** | Purga del tenant A y verificación de que los datos de B siguen descifrables | Que el crypto-shredding está acotado | B intacto | Ambas |
-| **A-17** | Fuzzing del `tenant_id` en todos los parámetros de entrada | Inyección en el predicado (F3) | Sin acceso cruzado; entradas rechazadas por validación | Ambas |
-| **A-18** | Revisión de que ningún log, métrica o traza emitida contiene PII o el `tenant_id` de otro | Fuga por telemetría | Cero coincidencias del detector de PII | Ambas |
+La columna «Evidencia» dice qué demuestra hoy el repositorio: `CI` (el criterio queda cubierto por pruebas sin nube), `CI parcial` (cubierto en parte; se indica qué falta) o `Requiere nube` (solo se puede demostrar contra la infraestructura real, y hoy no se ha hecho). La prueba [`test_isolation_acceptance.py`](../tests/unit/test_isolation_acceptance.py) ata cada fila a funciones de prueba concretas.
+
+| # | Prueba | Qué verifica | Resultado esperado | Nubes | Evidencia |
+|---|---|---|---|---|---|
+| **A-01** | Consulta con PK de otro tenant usando credenciales tenant-scoped | Perímetro IAM del plano de datos | `AccessDeniedException` | AWS | Requiere nube |
+| **A-02** | Igual contra cada uno de los cinco GSI | Que ningún GSI escape del perímetro | `AccessDeniedException` en los cinco | AWS | Requiere nube |
+| **A-03** | `s3:ListBucket` con prefijo de otro tenant | Enumeración de claves ajenas | `AccessDenied` | AWS | Requiere nube |
+| **A-04** | `GetObject` sobre objeto de otro tenant | Lectura de artefacto ajeno | `AccessDenied` | AWS | Requiere nube |
+| **A-05** | `Decrypt` con contexto de cifrado del tenant equivocado | Que el AAD ata el texto cifrado al tenant | `AccessDeniedException` / fallo de descifrado | Ambas | CI |
+| **A-06** | Descifrar un blob del tenant A con la branch key de B | Aislamiento criptográfico efectivo | Excepción de autenticación (etiqueta inválida) | Ambas | CI |
+| **A-07** | Invocar cada caso de uso con `TenantContext` que no corresponde al `session_id` | Comprobación de propiedad en el dominio | `SessionNotFound` (no `Forbidden`, para no filtrar existencia) | Ambas | CI parcial: no existe `TenantContext` (se usa `tenant_id`); la purga responde `OG_VALIDATION` y la revisión un error de dominio, no `SessionNotFound` |
+| **A-08** | Petición sin claim `tenant_id` | Fail-closed | `401`, sin creación de recursos | Ambas | CI parcial: en AWS el autorizador niega (`Deny`, que API Gateway responde con `403`), no `401`; sin gateway desplegado |
+| **A-09** | Token válido de otro emisor o audiencia | Validación de emisor | `401` | Ambas | CI parcial: en AWS el autorizador niega (`Deny`, `403`), no `401`; en Google se prueba el verificador, no la respuesta de un gateway; sin proveedores de identidad reales |
+| **A-10** | Asunción de rol sin `sts:TagSession` en la trust policy | Que la ausencia de tags no degrada a permisivo | Todas las operaciones denegadas | AWS | Requiere nube |
+| **A-11** | Prueba de arquitectura: importación del SDK de almacén fuera del adaptador | Que no hay rutas alternativas de acceso | Fallo de compilación de la prueba | Ambas | CI |
+| **A-12** | Prueba de arquitectura: caso de uso sin parámetro `TenantContext` | Que todo caso de uso está en el perímetro | Fallo | Ambas | CI parcial: no existe `TenantContext`; se exige `tenant_id` sin valor por defecto, con excepciones nombradas (publicación global, aplicación de un plan y barrido de varios comercios) |
+| **A-13** | Ejecución concurrente de 200 peticiones de 20 tenants distintos, verificando que ninguna respuesta contiene datos de otro | Confusión de contexto bajo concurrencia (F2) | Cero cruces | Ambas | CI parcial: con adaptadores en memoria y un solo proceso; no cubre clientes de nube ni varias instancias |
+| **A-14** | Operación contra una región distinta de la jurisdicción del tenant | Residencia de datos como control técnico | Denegado | AWS (Deny por región); GCP con VPC-SC | Requiere nube (control sin construir) |
+| **A-15** | Consulta al índice determinista con el beacon de otro tenant | Que el índice está particionado por tenant | Sin resultados y sin error informativo | Ambas | CI parcial: se prueba que el beacon depende del comercio; ningún código escribe ni consulta el índice |
+| **A-16** | Purga del tenant A y verificación de que los datos de B siguen descifrables | Que el crypto-shredding está acotado | B intacto | Ambas | CI |
+| **A-17** | Fuzzing del `tenant_id` en todos los parámetros de entrada | Inyección en el predicado (F3) | Sin acceso cruzado; entradas rechazadas por validación | Ambas | CI parcial: mutaciones generadas, no fuzzing guiado por cobertura; por la API solo en AWS (en Google el comercio sale del token) |
+| **A-18** | Revisión de que ningún log, métrica o traza emitida contiene PII o el `tenant_id` de otro | Fuga por telemetría | Cero coincidencias del detector de PII | Ambas | CI parcial: no se emiten trazas; se buscan los datos de prueba, no hay un detector general de PII; sin registros de nube |
 
 ### 8.2 Prueba negativa de referencia
 
@@ -537,9 +539,9 @@ A-06 es la prueba más valiosa del conjunto porque **no depende de IAM**: pasa i
 
 ### 8.3 Verificación continua
 
-- La suite se ejecuta en cada *pull request* contra adaptadores en memoria y contra emuladores, y en cada promoción contra la infraestructura real de preproducción.
-- Una alarma vigila que las pruebas A-01 a A-05 y A-14 se hayan ejecutado con éxito en las últimas 24 horas en producción con un tenant sintético. Una política IAM puede quedar mal aplicada por un cambio de Terraform, y una prueba que solo corre en CI no lo detecta.
-- El detector de PII de A-18 se ejecuta también de forma continua sobre una muestra de logs de producción ([13](13-observabilidad-y-sre.md) §2).
+- Hoy la suite se ejecuta en cada *pull request*, solo contra adaptadores en memoria y dobles. La ejecución contra emuladores y contra la infraestructura de preproducción en cada promoción está pendiente: no hay nada desplegado.
+- Pendiente: una alarma que vigile que las pruebas A-01 a A-05 y A-14 se hayan ejecutado con éxito en las últimas 24 horas en producción con un tenant sintético. Una política IAM puede quedar mal aplicada por un cambio de Terraform, y una prueba que solo corre en CI no lo detecta.
+- Pendiente: ejecutar el detector de PII de A-18 de forma continua sobre una muestra de logs de producción ([13](13-observabilidad-y-sre.md) §2).
 
 ## 9. Cuadro de controles por nivel de garantía
 
