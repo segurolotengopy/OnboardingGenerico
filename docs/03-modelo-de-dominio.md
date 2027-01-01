@@ -444,6 +444,8 @@ Notas sobre esta forma concreta:
 
 ### 4.5 El conflicto entre beacons y `LeadingKeys`, y su resolución
 
+> **Estado ([ADR-0026](adr/0026-search-fingerprints-deferred.md)):** hoy el producto no busca por datos cifrados. El código calcula una huella de 128 bits que nada usa, y `GSI3-beacon` (AP-12) no se escribe. Lo que sigue es el diseño de referencia; antes del primer uso, cada campo necesita su ADR con la longitud.
+
 El AWS Database Encryption SDK materializa los beacons como atributos con prefijo `aws_dbe_b_` y los consulta a través de GSI creados sobre esos atributos, cuya partition key es **el beacon**. Eso colisiona frontalmente con la exigencia de que todo GSI tenga el tenant como PK.
 
 **Resolución adoptada:** se define un **campo virtual** cuya primera parte es el `tenant_id`, de modo que el beacon compuesto conserve el alcance de tenant y el GSI siga siendo tenant-scoped. La consulta se construye entonces con un valor del tipo `T-<tenant>~E-<beacon_email>`.
@@ -453,7 +455,7 @@ Consecuencias que hay que aceptar de forma explícita:
 - La **longitud de beacon se mide en bits y no puede cambiarse** tras escribir registros. Es una decisión irreversible del día cero. La fórmula de dimensionado es `colisiones = Población × 2^(−longitud)`, con rango recomendado `2 ≤ colisiones < √(Población)` y regla simple `b = log₂(p) − 1`. La población mínima requerida es de **16 valores únicos**.
 - Copiar el `length(15)` de los ejemplos de la documentación es un valor de demostración, no una recomendación: con población de 100.000 el rango recomendado es de **8 a 15 bits**, y a 15 bits se obtienen ≈1,5 falsos positivos por valor.
 - **Los beacons filtran la distribución de los datos.** Para campos de baja cardinalidad y alta sensibilidad (nacionalidad, condición de PEP, nivel de riesgo AML) el beacon revela más de lo aceptable. **No se indexan por beacon**; esas consultas se resuelven con agregados precalculados o filtrando en cliente tras una consulta acotada por tenant.
-- Los beacons **solo se calculan para registros nuevos** y no se aplican retroactivamente. Todo campo que pueda necesitar búsqueda en el futuro necesita beacon desde el inicio.
+- Los beacons **solo se calculan para registros nuevos** y no se aplican retroactivamente. Habilitar la búsqueda de un campo después exige calcular la huella de los registros ya escritos.
 
 Los detalles criptográficos y la alternativa en GCP están en [06 — Criptografía](06-criptografia-y-gestion-de-claves.md) §6.
 

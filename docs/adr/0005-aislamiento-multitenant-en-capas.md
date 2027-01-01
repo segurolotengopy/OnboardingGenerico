@@ -87,6 +87,7 @@ Cuatro capas: **identidad** (el hook falla cerrado —sin tenant asignado **no s
 - Añade latencia y coste de KMS, que obligan a caché de material criptográfico y a resolver el *cache stampede*.
 - Buscar por igualdad sobre un campo cifrado exige un índice determinista aparte, con análisis de fuga de frecuencia propio.
 - El *crypto-shredding* queda sujeto a los plazos de destrucción de la nube; en Cloud KMS no es inmediato (30 días por defecto, configurable) y **el mínimo configurable no está verificado**.
+  - *Nota del 01/01/2027:* verificado después (D-08). Cloud KMS admite una ventana de destrucción de 24 h a 120 días, fija desde la creación de la clave ([estados de clave](https://docs.cloud.google.com/kms/docs/key-states), consultada el 01/01/2027).
 - Más piezas: material por tenant, rotación, jerarquía, caché.
 
 ## Decisión
@@ -129,6 +130,7 @@ Se conserva la infraestructura dedicada como **tier comercial**, no como modelo 
 - **Si el coste o la latencia del cifrado por tenant hacen inviable un segmento de alto volumen**, hay que revisar la jerarquía de claves antes que relajar el control.
 - **Si `crypto.decrypt_failures_by_context` supera cero en producción**, se investiga como posible error de alcance, no como fallo criptográfico.
 - **Si el mínimo configurable de `destroy_scheduled_duration` en Cloud KMS resulta incompatible con un SLA de borrado** —dato hoy **no verificado**—, hay que rediseñar el *crypto-shredding* en GCP.
+  - *Nota del 01/01/2027:* el dato ya está verificado (D-08). Cloud KMS admite una ventana de destrucción de 24 h a 120 días, fija desde la creación de la clave ([estados de clave](https://docs.cloud.google.com/kms/docs/key-states), consultada el 01/01/2027).
 - **Si los tenants con base de datos dedicada se aproximan al tope de 100 por proyecto en Firestore**, hay que decidir entre proyecto por tenant o consolidación antes de llegar al límite.
 
 ## Referencias

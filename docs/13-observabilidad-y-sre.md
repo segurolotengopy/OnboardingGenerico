@@ -17,7 +17,7 @@
 
 | # | Principio | Consecuencia |
 |---|---|---|
-| **T1** | **Ningún log contiene PII.** Ni en claro, ni parcialmente redactado, ni en un campo de excepción. | Un log con PII es un dato que el crypto-shredding no alcanza ([12](12-retencion-y-borrado.md) §6.6) |
+| **T1** | **Ningún log contiene PII.** Ni en claro, ni parcialmente redactado, ni en un campo de excepción. Única excepción: la IP de origen en el registro de acceso de la API en AWS ([12](12-retencion-y-borrado.md) §2). | Un log con PII es un dato que el crypto-shredding no alcanza ([12](12-retencion-y-borrado.md) §6.6) |
 | **T2** | **Toda señal lleva `tenant_id` y `session_id`.** | Un log sin `tenant_id` no sirve para investigar un incidente de aislamiento |
 | **T3** | **OpenTelemetry es la instrumentación única.** | Es el denominador común de ambas nubes; evita dos instrumentaciones y dos modelos de traza |
 | **T4** | **Las métricas por tenant se emiten embebidas en el log, sin llamadas API síncronas.** | Emitirlas de forma síncrona desde el camino de la petición añade latencia y consume cuota |
@@ -169,7 +169,7 @@ graph TD
     S --> P8["step.aml"]
     S --> W3["review.case<br/><i>span largo, opcional</i>"]
     S --> D["decision.emit"]
-    R --> N["notify.webhook"]
+    R --> N["notify.webhook (planificada)"]
 
     style W1 fill:#4a2c1a,color:#fff
     style W2 fill:#4a2c1a,color:#fff
@@ -196,7 +196,7 @@ Puntos de diseño:
 | **SLI-3** | **Latencia del pipeline automatizado** | p95 desde el *commit* de artefactos hasta el fin del sub-flujo | Traza |
 | **SLI-4** | **Tiempo hasta el veredicto (automático)** | p95 desde el *commit* hasta `DECIDED`, excluyendo sesiones derivadas | Dominio |
 | **SLI-5** | **Tasa de éxito del pipeline** | Sesiones que alcanzan estado terminal sin `FAILED` / total | Dominio |
-| **SLI-6** | **Frescura del veredicto notificado** | p95 desde `DECIDED` hasta webhook entregado con 2xx | Dominio |
+| **SLI-6** | **Frescura del veredicto notificado** | p95 desde `DECIDED` hasta webhook entregado con 2xx. El webhook (`notify.webhook.v1`) está **planificado** y no construido | Dominio |
 | **SLI-7** | **Corrección del aislamiento** | Ejecuciones exitosas de la suite de aislamiento en producción / esperadas | Prueba sintética |
 | **SLI-8** | **Cumplimiento de purga** | Titulares purgados dentro de plazo / titulares con `purgable_desde` vencido | Dominio |
 

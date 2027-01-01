@@ -193,6 +193,27 @@ def test_nonces_and_salts_are_unique(cipher: AesGcmFieldCipher) -> None:
     assert len(nonces) == len(salts) == 10_000
 
 
+def test_beacon_keeps_128_bits(cipher: AesGcmFieldCipher) -> None:
+    """Longitud fijada por el ADR-0026: cambiarla exige un ADR nuevo."""
+    owner, digest = cipher.beacon(TENANT, "id_number", "D23145890").split("#")
+    assert owner == TENANT.value
+    assert len(bytes.fromhex(digest)) * 8 == 128
+
+
+@pytest.mark.parametrize(
+    ("field_name", "value", "expected"),
+    [
+        # El valor incluye `=`, `|` y `%` a propósito: el valor no se escapa; el nombre sí.
+        ("id_number", "a=b|c%d", "acme#65e2743531ac985f985e08d53cabd07b"),
+        ("a=b", "c", "acme#5e86dcdb5fe76bc5c44203c523585b53"),
+    ],
+)
+def test_beacon_bytes_do_not_change(
+    cipher: AesGcmFieldCipher, field_name: str, value: str, expected: str
+) -> None:
+    assert cipher.beacon(TENANT, field_name, value) == expected
+
+
 def test_reading_after_rotation_and_stable_index(cipher: AesGcmFieldCipher, keys: _Keys) -> None:
     before = cipher.encrypt_item(TENANT, ITEM, record_id="s-1")
     index = cipher.beacon(TENANT, "id_number", "D23145890")
