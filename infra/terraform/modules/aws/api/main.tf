@@ -215,7 +215,7 @@ resource "aws_lambda_permission" "api" {
 # ---------------------------------------------------------------------------
 
 resource "aws_cloudwatch_log_group" "access" {
-  # checkov:skip=CKV_AWS_338:Registros operacionales: docs/12 §2 fija de 30 a 90 dias; prd usa 400.
+  # checkov:skip=CKV_AWS_338:Guarda la IP de origen, dato personal: 90 dias como maximo (docs/12 §2; decision del titular del 01/01/2027).
   name              = "/aws/apigateway/${local.name}-api/access"
   retention_in_days = var.log_retention_days
   kms_key_id        = var.log_kms_key_arn

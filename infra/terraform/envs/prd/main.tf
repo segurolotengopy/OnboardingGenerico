@@ -170,8 +170,8 @@ module "aws_networking" {
   # interfaz se pagarian sin uso. Vuelva a `true` cuando se pase `vpc_config` al modulo de
   # computo.
   enable_interface_endpoints = false
-  # Solo si algun adaptador llama a un proveedor SaaS externo. Manteniendolo en
-  # false, el egreso a Internet es imposible por construccion.
+  # El NAT solo da salida a Internet a lo que corra dentro de la VPC. Hoy las funciones corren
+  # fuera de ella (ningun entorno pasa `vpc_config`) y pueden salir a Internet con el valor que sea.
   enable_nat_gateway = var.enable_internet_egress
 }
 
@@ -351,7 +351,9 @@ module "aws_api" {
   tenant_usage_plans           = var.aws_tenant_usage_plans
   authorizer_cache_ttl_seconds = 0 # sin cache: la revocacion rige en la peticion siguiente
   enable_waf                   = true
-  log_retention_days           = 400
+  # Registro de acceso, con la IP de origen: dato personal con plazo de 90 dias (docs/12 §2;
+  # decision del titular del 01/01/2027).
+  log_retention_days = 90
 }
 
 module "aws_gdpr" {
