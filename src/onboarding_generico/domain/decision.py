@@ -54,6 +54,7 @@ REASON_REGISTRY_MISMATCH = "REGISTRY_MISMATCH"
 REASON_MISSING_EVIDENCE = "MISSING_REQUIRED_EVIDENCE"
 REASON_INCONCLUSIVE_STEP = "INCONCLUSIVE_STEP"
 REASON_DEFAULT_POLICY = "DEFAULT_POLICY"
+REASON_STEP_NOT_EXECUTED = "STEP_NOT_EXECUTED"
 
 
 #: Razón según el resultado del control del retrato que trae la evidencia. `INSIDE` solo llega
@@ -198,7 +199,7 @@ _OUTCOME_SEVERITY: dict[DecisionOutcome, int] = {
 class DecisionEngine:
     """Agrega evidencias y emite un veredicto con razones auditables."""
 
-    __slots__ = ("confirm_face_pass", "issuer", "required_kinds", "thresholds")
+    __slots__ = ("confirm_face_pass", "issuer", "required_kinds", "thresholds", "unexecuted_steps")
 
     def __init__(
         self,
@@ -207,6 +208,7 @@ class DecisionEngine:
         issuer: DecisionIssuer = DecisionIssuer.SIGNALS_ONLY,
         required_kinds: Iterable[EvidenceKind] = (),
         confirm_face_pass: bool = False,
+        unexecuted_steps: Iterable[str] = (),
     ) -> None:
         #: Con `True`, un cotejo facial superado lo confirma una persona antes de aprobar: es
         #: el interruptor apagado al decidir, aunque al comparar estuviera encendido (ADR-0021).
@@ -214,6 +216,8 @@ class DecisionEngine:
         self.thresholds = thresholds or DecisionThresholds()
         self.issuer = issuer
         self.required_kinds = tuple(required_kinds)
+        #: Pasos abiertos que ningún caso de uso ejecuta: sus controles no se hicieron.
+        self.unexecuted_steps = tuple(unexecuted_steps)
 
     # -- API pública -------------------------------------------------------
 
@@ -230,6 +234,7 @@ class DecisionEngine:
         outcome = DecisionOutcome.APPROVED
 
         outcome = self._worse(outcome, self._check_required(evidences, reasons))
+        outcome = self._worse(outcome, self._check_unexecuted(reasons))
         by_kind = _index_by_kind(evidences)
 
         for rule in (
@@ -282,6 +287,19 @@ class DecisionEngine:
                     detail="la política exige esta evidencia y no está presente",
                 )
             )
+        return DecisionOutcome.MANUAL_REVIEW
+
+    def _check_unexecuted(self, reasons: list[DecisionReason]) -> DecisionOutcome:
+        if not self.unexecuted_steps:
+            return DecisionOutcome.APPROVED
+        reasons.append(
+            DecisionReason(
+                code=REASON_STEP_NOT_EXECUTED,
+                observed=float(len(self.unexecuted_steps)),
+                threshold=0.0,
+                detail="el flujo declara un control que el sistema no ejecuta",
+            )
+        )
         return DecisionOutcome.MANUAL_REVIEW
 
     def _rule_mrz(
@@ -652,6 +670,7 @@ __all__ = [
     "REASON_PAD_FAILED",
     "REASON_PAD_INJECTION",
     "REASON_REGISTRY_MISMATCH",
+    "REASON_STEP_NOT_EXECUTED",
     "Decision",
     "DecisionEngine",
     "DecisionReason",

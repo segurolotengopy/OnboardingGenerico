@@ -34,8 +34,15 @@ from onboarding_generico.composer.spec import FlowSpec
 from onboarding_generico.config import Settings
 from onboarding_generico.container import Container, provision_demo_tenant
 from onboarding_generico.domain.document_region import BoundingBox
-from onboarding_generico.domain.enums import DecisionOutcome, EventType, SessionState, StepState
+from onboarding_generico.domain.enums import (
+    Capability,
+    DecisionOutcome,
+    EventType,
+    SessionState,
+    StepState,
+)
 from onboarding_generico.domain.events import AuditChain, verify_chain
+from onboarding_generico.domain.session import EXECUTABLE_CAPABILITIES, Step
 from onboarding_generico.domain.value_objects import ObjectRef, SessionId, TenantId, utc_now
 from onboarding_generico.errors import (
     AuditChainError,
@@ -3644,3 +3651,56 @@ def test_start_session_rejects_free_text_in_country_and_tier(
     assert excinfo.value.details == {"field": name}
     assert "Juana" not in str(excinfo.value)
     assert container.sessions.list_session_ids(tenant) == ()
+
+
+# --------------------------------------------------------------------------
+# Un control que nadie ejecuta nunca se aprueba solo
+# --------------------------------------------------------------------------
+
+
+def _ready_to_decide(container: Container, tenant: TenantId, upload: Any, *extra: Step) -> str:
+    """Flujo completo; los pasos `extra` entran a la sesión sin pasar por el validador."""
+    session_id = _start(container).session_id
+    if extra:
+        session = container.sessions.get(tenant, SessionId(session_id))
+        container.sessions.save(dataclasses.replace(session, steps=(*session.steps, *extra)))
+    _submit_document(container, tenant, upload, session_id)
+    _submit_selfie(container, tenant, upload, session_id)
+    return session_id
+
+
+@pytest.mark.parametrize("issuer", ["MIDDLEWARE", "SIGNALS_ONLY"])
+@pytest.mark.parametrize("required", [True, False])
+@pytest.mark.parametrize("capability", sorted(set(Capability) - EXECUTABLE_CAPABILITIES), ids=str)
+def test_a_step_that_nobody_runs_sends_the_session_to_review(
+    container: Container,
+    tenant: TenantId,
+    upload: Any,
+    capability: Capability,
+    required: bool,
+    issuer: str,
+) -> None:
+    container.config.register_tenant(tenant, {"jurisdiction": "MX", "decision_issuer": issuer})
+    step = Step(step_id="extra_control", capability=capability, required=required)
+    session_id = _ready_to_decide(container, tenant, upload, step)
+
+    decision = _resolve(container, tenant, session_id)
+
+    assert decision.state == str(SessionState.PENDING_REVIEW)
+    assert decision.outcome != str(DecisionOutcome.APPROVED)
+    assert "STEP_NOT_EXECUTED" in {reason["code"] for reason in decision.reasons}
+    (opened,) = _events(container, tenant, session_id, "REVIEW_OPENED")
+    assert "STEP_NOT_EXECUTED" in opened.attributes["reasons"]
+
+
+def test_a_flow_with_only_executable_steps_is_decided_as_before(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    session_id = _ready_to_decide(container, tenant, upload)
+    before = len(container.sessions.audit_trail(tenant, SessionId(session_id)))
+
+    decision = _resolve(container, tenant, session_id)
+
+    assert [reason["code"] for reason in decision.reasons] == ["DEFAULT_POLICY"]
+    trail = container.sessions.audit_trail(tenant, SessionId(session_id))
+    assert [str(e.event_type) for e in trail[before:]] == ["DECISION_ISSUED", "RETENTION_APPLIED"]

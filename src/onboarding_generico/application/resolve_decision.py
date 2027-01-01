@@ -33,7 +33,7 @@ from ..domain.enums import (
     Verdict,
 )
 from ..domain.events import AuditChain
-from ..domain.session import OnboardingSession
+from ..domain.session import EXECUTABLE_CAPABILITIES, OnboardingSession
 from ..domain.value_objects import SessionId, TenantId
 from ..errors import DomainError
 from ..observability import correlation_scope, get_logger
@@ -137,6 +137,13 @@ class ResolveDecision:
                 # El interruptor se consulta también al decidir: apagarlo alcanza a las altas
                 # abiertas que ya superaron el cotejo.
                 confirm_face_pass=not self._c.settings.document_face_auto_match,
+                # Defensa en profundidad del validador: un control que nadie ejecuta no se
+                # aprueba solo. No traba la sesión: va a revisión.
+                unexecuted_steps=[
+                    step.step_id
+                    for step in session.steps
+                    if not step.is_terminal and step.capability not in EXECUTABLE_CAPABILITIES
+                ],
             )
             trail = self._c.sessions.audit_trail(tenant_id, session_id)
             chain = AuditChain(tenant_id.value, session_id.value, trail)
@@ -395,6 +402,7 @@ def _needs_review(decision: Decision) -> bool:
         REASON_MRZ_CHECK_DIGIT,
         REASON_OCR_LOW_CONFIDENCE,
         REASON_REGISTRY_MISMATCH,
+        REASON_STEP_NOT_EXECUTED,
     )
 
     review_codes = {
@@ -413,6 +421,7 @@ def _needs_review(decision: Decision) -> bool:
         REASON_MRZ_CHECK_DIGIT,
         REASON_OCR_LOW_CONFIDENCE,
         REASON_REGISTRY_MISMATCH,
+        REASON_STEP_NOT_EXECUTED,
     }
     return bool(set(decision.reason_codes) & review_codes)
 
