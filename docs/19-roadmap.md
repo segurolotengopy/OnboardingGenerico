@@ -59,12 +59,12 @@ gantt
 | Núcleo hexagonal con puertos y adaptadores en memoria | La suite de contrato pasa contra los adaptadores en memoria; las pruebas de arquitectura están en verde |
 | Modelo de dominio y máquina de estados | Recorrido completo de una sesión en local, con evidencia por paso |
 | **Esquema de claves definitivo** | Tabla desplegada con `TENANT#` en la clave de partición y en todos sus índices |
-| **Longitudes de beacon decididas y registradas en ADR** | ADR aprobado; prueba que verifica la longitud desplegada |
+| **Longitudes de beacon decididas y registradas en ADR** | **Cumplido** con [ADR-0026](adr/0026-search-fingerprints-deferred.md): hoy no se busca por datos cifrados, la huella se conserva en 128 bits y una prueba fija esa longitud |
 | Cifrado de sobre por tenant con AAD | **Prueba A-06 en verde**: descifrado cruzado entre tenants falla |
 | IaC de AWS aplicable de extremo a extremo | `terraform apply` limpio en un entorno nuevo |
 | Verificación de humo | El recorrido de [16](16-guia-de-despliegue-aws.md) §8 completo, incluido el paso 8 de aislamiento |
 
-> **Por qué las decisiones irreversibles van en F0.** Las longitudes de beacon **no pueden cambiarse tras escribir registros**, y `dynamodb:LeadingKeys` **no es retrofit-able** sin migración de datos. Equivocarse aquí es el error más caro posible del proyecto.
+> **Por qué las decisiones irreversibles van en F0.** Las longitudes de beacon **no pueden cambiarse tras escribir registros** (hoy no se escribe ninguno), y `dynamodb:LeadingKeys` **no es retrofit-able** sin migración de datos. Equivocarse aquí es el error más caro posible del proyecto.
 
 ---
 
@@ -189,7 +189,7 @@ Escala: probabilidad y impacto de 1 (muy bajo) a 5 (muy alto). Exposición = pro
 
 | # | Riesgo | P | I | Exp. | Mitigación | Dueño |
 |---|---|---|---|---|---|---|
-| R-09 | **Longitud de beacon mal dimensionada** (irreversible) | 2 | 5 | **10** | Decisión en F0 con ADR; cálculo por campo y por población de tenant; prueba que verifica la longitud desplegada. **Si se descubre tarde, la solución es reescribir todos los registros** | Arquitectura |
+| R-09 | **Longitud de beacon mal dimensionada** (irreversible) | 2 | 5 | **10** | Sin búsqueda por datos cifrados hasta que cada campo tenga su ADR ([ADR-0026](adr/0026-search-fingerprints-deferred.md)), con cálculo por población de comercio y prueba de la longitud desplegada. **Si se descubre tarde, la solución es reescribir todos los registros** | Arquitectura |
 | R-10 | **Fuga entre tenants en GCP por ausencia de barrera de plataforma** | 2 | 5 | **10** | Cuatro controles compensatorios; A-06 como control determinante; auditoría con alerta; prueba de penetración específica en F2 | Seguridad |
 | R-11 | **La caché de material criptográfico no funciona y el sistema no escala** | 3 | 4 | **12** | Escenario C-4 obligatorio antes de cada promoción mayor; métrica `crypto.unique_data_keys_ratio` con alarma; **no usar `CachingCryptoMaterialsManager`** | Arquitectura |
 | R-12 | **Arranque en frío con red privada en GCP incompatible con el SLA de latencia** | 3 | 3 | 9 | Medirlo en F2 antes de comprometer SLA; instancias mínimas; evaluar si la ruta síncrona necesita red privada | SRE |

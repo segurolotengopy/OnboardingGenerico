@@ -300,19 +300,9 @@ Ambas mitades de la frase son críticas y ambas se malinterpretan con frecuencia
 
 Ejemplo con población de 100.000 valores únicos: rango recomendado **8–15 bits**; a 15 bits ≈ **1,5 falsos positivos por valor** y 66 % de probabilidad de mismo valor; a 14 bits ≈ **6,1 falsos positivos** y 33 %; a 8 bits ≈ **316 falsos positivos**, que es el máximo recomendado.
 
-Dimensionado adoptado en este producto, por campo y por población estimada **dentro de un tenant** (la población relevante es la del tenant, no la global, porque el beacon lleva el tenant en el campo virtual):
+**Estado en este producto ([ADR-0026](adr/0026-search-fingerprints-deferred.md)):** hoy no se busca por datos cifrados y **no hay longitudes por campo adoptadas**. El código calcula la huella completa de **128 bits** (`EnvelopeFieldCipher.beacon` y `AesGcmFieldCipher.beacon`), nada en el producto la usa y el índice `GSI3-beacon` no se escribe. Antes del primer uso de búsqueda por un campo cifrado se exige un ADR por campo que fije su longitud, con su análisis de fuga de información y de falsos positivos, y la prueba que verifica la longitud desplegada.
 
-| Campo | Población estimada por tenant grande | Longitud | Colisiones esperadas |
-|---|---|---|---|
-| `correo_normalizado` | 10⁶ | **19 bits** | ≈ 1,9 |
-| `numero_documento_normalizado` | 10⁶ | **19 bits** | ≈ 1,9 |
-| `telefono_normalizado` | 10⁵ | **16 bits** | ≈ 1,5 |
-| `referencia_externa` | 10⁶ | **19 bits** | ≈ 1,9 |
-| `nacionalidad` | ~200 | **no se indexa** | Ver §6.5 |
-| `condicion_pep` | 2 | **no se indexa** | Ver §6.5 |
-| `nivel_riesgo_aml` | 4 | **no se indexa** | Ver §6.5 |
-
-> Copiar el `length(15)` de los ejemplos de la documentación de forma uniforme, como hace el material introductorio, es un valor de demostración. En este diseño se calcula por campo, y la decisión queda registrada en un ADR porque no se puede revisar después.
+> Las fórmulas anteriores sirven de insumo para ese ADR. Copiar el `length(15)` de los ejemplos de la documentación, como hace el material introductorio, es usar un valor de demostración.
 
 ### 6.4 El conflicto con el aislamiento de tenant, y su resolución
 
@@ -330,7 +320,7 @@ VirtualField tenantEmail = VirtualField.builder()
     .build();
 
 StandardBeacon tenantEmailBeacon = StandardBeacon.builder()
-    .name("TenantEmail").length(19).build();   // 19 BITS, decisión irreversible
+    .name("TenantEmail").length(bits).build(); // en BITS; la fija el ADR de cada campo
 ```
 
 Consecuencias que se aceptan explícitamente:
@@ -355,7 +345,7 @@ Para campos de **baja cardinalidad y alta sensibilidad**, el beacon revela más 
 - No hay búsqueda por prefijo sobre un campo cifrado individual sin compound beacon.
 - No hay comparaciones de orden (`>`, `<`) sobre valores cifrados.
 - No hay búsqueda de texto libre.
-- Cualquier campo que **pueda** necesitar búsqueda en el futuro debe tener beacon **desde el inicio**, aunque no se use, porque no se aplican retroactivamente. Esto obliga a un ejercicio de previsión incómodo pero necesario en la fase de diseño.
+- No se aplican retroactivamente: habilitar la búsqueda de un campo después exige calcular la huella de los registros ya escritos. Hoy no se escribe ninguna y ese costo queda aceptado ([ADR-0026](adr/0026-search-fingerprints-deferred.md)).
 
 ## 7. Ausencia de DB-ESDK en GCP y la alternativa
 

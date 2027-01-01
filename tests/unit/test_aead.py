@@ -193,6 +193,13 @@ def test_nonces_and_salts_are_unique(cipher: AesGcmFieldCipher) -> None:
     assert len(nonces) == len(salts) == 10_000
 
 
+def test_beacon_keeps_128_bits(cipher: AesGcmFieldCipher) -> None:
+    """Longitud fijada por el ADR-0026: cambiarla exige un ADR nuevo."""
+    owner, digest = cipher.beacon(TENANT, "id_number", "D23145890").split("#")
+    assert owner == TENANT.value
+    assert len(bytes.fromhex(digest)) * 8 == 128
+
+
 def test_reading_after_rotation_and_stable_index(cipher: AesGcmFieldCipher, keys: _Keys) -> None:
     before = cipher.encrypt_item(TENANT, ITEM, record_id="s-1")
     index = cipher.beacon(TENANT, "id_number", "D23145890")
