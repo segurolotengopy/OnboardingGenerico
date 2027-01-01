@@ -301,3 +301,104 @@ def test_cross_check_detects_major_and_minor(mrz_samples: dict[str, Any]) -> Non
     assert "birth_date" in result.discrepancies
     assert "id_number" in result.minor_discrepancies
     assert "D23145890" not in str(result.as_dict())
+
+
+# --------------------------------------------------------------------------
+# Número de documento de más de 9 caracteres (Doc 9303, partes 5 y 6, nota j)
+# --------------------------------------------------------------------------
+
+_LONG_TD1_LINE2 = "3407127M9507122UTO<<<<<<<<<<<"
+_LONG_TD1_LINE3 = "STEVENSON<<PETER<JOHN<<<<<<<<<"
+_LONG_TD2_LINE1 = "I<UTOSTEVENSON<<PETER<JOHN<<<<<<<<<<"
+
+#: línea superior, dígito compuesto, número, su dígito, opcionales y si el número cuadra.
+_LONG_TD1_CASES = {
+    "official": ("I<UTOD23145890<7349<<<<<<<<<<<", "2", "D23145890734", "9", "", True),
+    "with_optional": ("I<UTOD23145890<7349<ABC12<<<<<", "0", "D23145890734", "9", "ABC12", True),
+    "longest": (
+        "I<UTOD23145890<ABCDEFGH123456<",
+        "6",
+        "D23145890ABCDEFGH12345",
+        "6",
+        "",
+        True,
+    ),
+    "wrong_digit": ("I<UTOD23145890<7340<<<<<<<<<<<", "5", "D23145890734", "0", "", False),
+    "no_extension": ("I<UTOD23145890<<<<<<<<<<<<<<<<", "3", "D23145890", "<", "", False),
+    "single_character": ("I<UTOD23145890<7<<<<<<<<<<<<<<", "4", "D23145890", "<", "7", False),
+    "non_digit_check": ("I<UTOD23145890<734A<<<<<<<<<<<", "5", "D23145890", "<", "734A", False),
+    "unterminated": (
+        "I<UTOD23145890<7349ABCDEFGHIJ1",
+        "6",
+        "D23145890",
+        "<",
+        "7349ABCDEFGHIJ1",
+        False,
+    ),
+    "filler_in_number": ("I<UTOD2314<<<<<7349<<<<<<<<<<<", "4", "D2314", "<", "7349", False),
+    "short_number": (
+        "I<UTOD231458907ABC123XYZ<<<<<<",
+        "1",
+        "D23145890",
+        "7",
+        "ABC123XYZ",
+        True,
+    ),
+}
+
+#: línea inferior, número, su dígito, opcionales y si el número cuadra.
+_LONG_TD2_CASES = {
+    "official": ("D23145890<UTO3407127M95071227349<<<8", "D23145890734", "9", "", True),
+    "longest": ("D23145890<UTO3407127M9507122ABC125<6", "D23145890ABC12", "5", "", True),
+    "wrong_digit": ("D23145890<UTO3407127M95071227340<<<5", "D23145890734", "0", "", False),
+    "no_extension": ("D23145890<UTO3407127M9507122<<<<<<<3", "D23145890", "<", "", False),
+    "unterminated": ("D23145890<UTO3407127M95071227349AB16", "D23145890", "<", "7349AB1", False),
+    "short_number": ("D231458907UTO3407127M9507122ABC12<<0", "D23145890", "7", "ABC12", True),
+}
+
+
+def _assert_document_number(
+    lines: list[str], number: str, digit: str, optional: str, valid: bool
+) -> None:
+    record = parse_mrz(lines)
+    assert record.document_number == number
+    assert record.document_number_check == digit
+    assert record.optional_data_1 == optional
+    assert record.check_results["document_number"] is valid
+    assert record.failed_checks == (() if valid else ("document_number",))
+
+
+@pytest.mark.parametrize("case", sorted(_LONG_TD1_CASES))
+def test_td1_long_document_number(case: str) -> None:
+    line1, composite, number, digit, optional, valid = _LONG_TD1_CASES[case]
+    lines = [line1, _LONG_TD1_LINE2 + composite, _LONG_TD1_LINE3]
+    _assert_document_number(lines, number, digit, optional, valid)
+
+
+@pytest.mark.parametrize("case", sorted(_LONG_TD2_CASES))
+def test_td2_long_document_number(case: str) -> None:
+    line2, number, digit, optional, valid = _LONG_TD2_CASES[case]
+    _assert_document_number([_LONG_TD2_LINE1, line2], number, digit, optional, valid)
+
+
+def test_ambiguous_continuation_is_read_as_a_long_document_number() -> None:
+    """Un número de 9 con control `<` y opcionales `7349<` se lee según la norma: es largo."""
+    line1, composite, number, *_ = _LONG_TD1_CASES["official"]
+    record = parse_mrz([line1, _LONG_TD1_LINE2 + composite, _LONG_TD1_LINE3])
+
+    assert record.document_number == number
+    assert record.optional_data_1 == ""
+
+    short = IdentityClaimSet.create(id_number=number[:9], source="ocr")
+    result = cross_check(record, short)
+    assert "id_number" in result.discrepancies + result.minor_discrepancies
+
+
+def test_cross_check_matches_the_whole_long_document_number() -> None:
+    line1, composite, number, *_ = _LONG_TD1_CASES["official"]
+    record = parse_mrz([line1, _LONG_TD1_LINE2 + composite, _LONG_TD1_LINE3])
+
+    result = cross_check(record, IdentityClaimSet.create(id_number=number, source="ocr"))
+
+    assert result.discrepancies == ()
+    assert result.minor_discrepancies == ()

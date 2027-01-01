@@ -21,7 +21,7 @@
 |---|---|---|---|
 | O1 | Un texto cifrado de un tenant **no puede descifrarse** con material de otro | Cifrado de sobre con clave por tenant y `tenant_id` en el Associated Data | Prueba A-06 ([05](05-multitenancy-y-aislamiento.md) §8) |
 | O2 | El operador de la plataforma no puede leer datos de un tenant del tier `DEDICADO` sin dejar traza y sin autorización de la clave | CMK del tenant con política propia; toda operación registrada | Revisión de CloudTrail / Cloud Audit Logs |
-| O3 | Un registro alterado en el almacén se detecta | Firma del registro completo (DB-ESDK) o firma de aplicación (GCP) | Prueba de detección de manipulación |
+| O3 | Una alteración del elemento cifrado (datos de identidad extraídos) es detectable al descifrarlo; no cubre la sesión, y ninguna lectura del producto lo descifra todavía | Firma HMAC de ese elemento ([ADR-0019](adr/0019-cifrado-de-campos-propio-en-aws.md), [ADR-0022](adr/0022-cifrado-de-campos-propio-en-google.md)) | Prueba de detección de manipulación del cifrador |
 | O4 | El borrado de datos de un titular es efectivo dentro de un plazo comprometible | Crypto-shredding con plazos reales y documentados (§8) | Auditoría de purga |
 | O5 | El coste y la latencia del cifrado no hacen inviable el sistema | Caché de material criptográfico con carga atómica (§4) | Prueba de carga y métrica de llamadas a KMS por operación |
 | O6 | Se puede buscar por campos cifrados sin descifrar toda la tabla | Índice determinista con las limitaciones declaradas (§6, §7) | Prueba de consulta indexada |
@@ -101,7 +101,7 @@ Propiedades que se obtienen:
 
 1. **Aislamiento entre tenants.** Un blob cifrado con `tenant=acme` no se descifra con `tenant=globex`, aunque el atacante tenga ambas claves: el AAD forma parte de la autenticación de AES-GCM y una discrepancia produce fallo de etiqueta.
 2. **Antimovimiento.** El campo `record` impide reubicar un blob cifrado de un registro a otro dentro del mismo tenant.
-3. **Aplicación por IAM.** El grant de KMS con `EncryptionContextEquals={tenant=…}` y las condiciones `kms:EncryptionContext:tenant` de la política ABAC ([05](05-multitenancy-y-aislamiento.md) §4) se apoyan en el mismo contexto.
+3. **Aplicación por IAM.** El grant de KMS con `EncryptionContextEquals={tenant=…}` y las condiciones `kms:EncryptionContext:tenant` de la política ABAC ([05](05-multitenancy-y-aislamiento.md) §4) se apoyan en el mismo contexto. **Estado (01/01/2027):** el rol por comercio que lleva esas condiciones está definido en Terraform, pero el producto todavía no lo usa ([05](05-multitenancy-y-aislamiento.md) §8); hoy la separación entre comercios la dan el contexto de cifrado y el AAD, no IAM.
 4. **Trazabilidad.** El contexto aparece en los eventos de CloudTrail y de Cloud Audit Logs, lo que da trazabilidad **por propósito**, no solo por clave.
 
 > **Trampa operativa.** El contexto debe coincidir **exactamente** entre cifrado y descifrado. Una discrepancia produce `AccessDeniedException` **en el descifrado**, no un error de cifrado. El dato se escribe bien y solo falla al leerlo, potencialmente semanas después. Por eso el contexto se construye en **una sola función** del núcleo, y la suite de contrato incluye un caso de *round-trip* con contexto desalineado.
@@ -153,6 +153,8 @@ En AWS, el DB-ESDK permite configurar la acción criptográfica por atributo. La
 | `DO_NOTHING` | Ni cifrado ni autenticación | Contadores y métricas agregadas sin valor ni riesgo |
 
 ### 4.1 Tabla de directivas del middleware
+
+> **Diseño de referencia, no construido.** Nota del 01/01/2027: hoy solo se cifran y firman los datos de identidad extraídos del documento, en un elemento aparte de la sesión. La sesión (estado, pasos, evidencias y veredicto) se guarda sin firma, y ninguna lectura del producto descifra ni verifica ese elemento: el cifrado es hoy solo custodia. La clasificación `SIGN_ONLY` existe en `crypto/field_policy.py`, pero la sesión y la auditoría no pasan por el cifrador. La auditoría tiene encadenamiento de hash; no hay copia WORM ni verificación periódica.
 
 | Atributo | Directiva | Justificación |
 |---|---|---|
@@ -368,6 +370,8 @@ Para campos de **baja cardinalidad y alta sensibilidad**, el beacon revela más 
 Lo define el [ADR-0022](adr/0022-cifrado-de-campos-propio-en-google.md): `AesGcmFieldCipher` cifra campo a campo y firma el registro; `FirestoreKeyProvider` guarda la clave versionada de cada tenant en Firestore, envuelta por su llave de Cloud KMS, y la cachea en proceso con carga atómica.
 
 ### 7.3 Firma de registro en el adaptador GCP
+
+> **Diseño de referencia, no construido.** Nota del 01/01/2027: hoy solo se cifran y firman los datos de identidad extraídos del documento, en un elemento aparte de la sesión. La sesión (estado, pasos, evidencias y veredicto) se guarda sin firma, y ninguna lectura del producto descifra ni verifica ese elemento: el cifrado es hoy solo custodia. Tampoco hay verificación en cada lectura, ni en Google ni en AWS.
 
 Sin la firma de registro del DB-ESDK, un atacante con escritura en Firestore podría alterar atributos `SIGN_ONLY` (estado, umbrales aplicados, versión de modelo) sin que nada lo detecte. Se reconstruye con un MAC sobre la representación canónica del registro:
 
