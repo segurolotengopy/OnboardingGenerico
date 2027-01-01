@@ -53,6 +53,18 @@ def test_runtime_removes_pip_from_the_base_interpreter() -> None:
     assert "\nUSER appuser\n" in runtime
 
 
+def test_runtime_removes_the_bundled_pip_installer() -> None:
+    runtime = _stage("runtime")
+
+    # En la misma capa que quita `pip` y sin `-f`, para que una ruta errónea falle.
+    assert re.search(
+        r"(?m)^RUN /usr/local/bin/python -m pip uninstall -y pip +"
+        r"&& rm -r /usr/local/lib/python3\.14/ensurepip +&& ",
+        runtime,
+    )
+    assert runtime.startswith("FROM python:3.14-slim AS runtime")
+
+
 def test_dockerfile_healthcheck_queries_healthz_with_python() -> None:
     match = re.search(r"(?m)^HEALTHCHECK (.*?)CMD (\[.*\])$", _stage("runtime"))
 

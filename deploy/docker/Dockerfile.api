@@ -44,9 +44,12 @@ ENV PATH="/opt/venv/bin:$PATH" \
     OG_CLOUD_PROVIDER=gcp \
     OG_REDACT_PII=true
 
-# No se instalan paquetes del sistema y se quita el `pip` del intérprete base:
-# menos superficie de ataque y menos alertas en el escaneo de la imagen.
+# No se instalan paquetes del sistema y se quita el `pip` del intérprete base, junto
+# con `ensurepip`, cuyo instalador empaquetado permitiría reponerlo: menos superficie
+# de ataque y menos alertas en el escaneo de la imagen. Sin `-f`: si la ruta cambia
+# con la base, la construcción falla.
 RUN /usr/local/bin/python -m pip uninstall -y pip \
+    && rm -r /usr/local/lib/python3.14/ensurepip \
     && useradd --create-home --uid 10001 appuser
 
 COPY --from=builder /opt/venv /opt/venv
