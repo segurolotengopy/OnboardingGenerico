@@ -47,13 +47,12 @@ jobs:
         with: { python-version: "3.14" }
       # El formateador SARIF de bandit vive en el extra `sarif`; sin él,
       # `-f sarif` es una opción inválida y no se genera ningún informe.
-      - run: pip install "bandit[toml,sarif]" ruff
+      # Versión fija: una regla nueva no debe romper la puerta sin un cambio revisado.
+      - run: pip install "bandit[toml,sarif]==1.9.4" ruff
       - name: Bandit
-        # `--exit-zero` neutraliza solo el código de salida por hallazgos, no los
-        # errores de invocación: si bandit no puede escribir el informe, el paso
-        # falla en vez de dejar el hueco que antes ocultaba `|| true`. Los
-        # hallazgos se revisan en el panel de Code Scanning.
-        run: bandit -r src/onboarding_generico -f sarif -o bandit.sarif --exit-zero
+        # Un hallazgo hace fallar el paso; el informe se publica igual. Un falso
+        # positivo se marca en la línea con `# nosec <ID>` y su motivo.
+        run: bandit -r src/onboarding_generico -f sarif -o bandit.sarif
       - name: Reglas de seguridad de ruff
         run: ruff check --select S src
       - name: Publicar hallazgos de Bandit
@@ -132,7 +131,14 @@ jobs:
           framework: terraform
           output_format: cli,sarif
           output_file_path: console,checkov.sarif
-          soft_fail: true
+          soft_fail: false
+      - name: Quitar del informe las excepciones escritas
+        # Las excepciones (`checkov:skip`) salen como resultados suprimidos y el panel
+        # las muestra como abiertas.
+        if: always() && hashFiles('checkov.sarif') != ''
+        run: >-
+          jq '.runs[].results |= map(select((.suppressions // []) | length == 0))'
+          checkov.sarif > checkov-active.sarif
       - uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
-        if: always()
-        with: { sarif_file: checkov.sarif }
+        if: always() && hashFiles('checkov-active.sarif') != ''
+        with: { sarif_file: checkov-active.sarif }
