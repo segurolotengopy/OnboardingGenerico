@@ -458,7 +458,7 @@ Datos de contexto de la alternativa Gemini, por si el puerto tuviera que soporta
 | Confianza global de extracción | ≥ 0,90 | 0,70–0,90 | < 0,70 |
 | Confianza de campo obligatorio | ≥ 0,85 | 0,60–0,85 | < 0,60 |
 | Dígitos de control del MRZ | Todos válidos | Un dígito de campo inválido | Dígito compuesto inválido con individuales válidos |
-| Coherencia frontal ↔ MRZ | 0 discrepancias | Cualquier discrepancia que supere la tolerancia del comercio, y siempre la del número de documento; también la de fecha de nacimiento | — (el cruce no rechaza por sí solo: deriva a revisión humana) |
+| Coherencia frontal ↔ MRZ | 0 discrepancias, o hasta 2 menores (un solo carácter), nunca en el número de documento | Discrepancia en el número de documento (siempre), cualquier otra de más de un carácter, o más de 2 menores | — (el cruce no rechaza por sí solo: deriva a revisión humana) |
 | Formato de identificador nacional | Válido | — | Inválido (no cumple el patrón de la plantilla) |
 | Coherencia de `bbox` con la plantilla | Todas plausibles | Una fuera de región | Varias fuera de región |
 | `contenido_sospechoso` | `false` | — | `true` → revisión obligatoria y alerta de seguridad |
