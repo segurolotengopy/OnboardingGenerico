@@ -226,27 +226,27 @@ Consecuencia honesta para el discurso comercial: el producto **eleva sustancialm
 | Control | Amenazas que mitiga | Documento |
 |---|---|---|
 | Cifrado de sobre por tenant con AAD | E-08, I de 3.5, I de 3.6 | [06](06-criptografia-y-gestion-de-claves.md) §3 |
-| ABAC con `LeadingKeys` y prefijos | E-08, E de 3.2, E de 3.5 | [05](05-multitenancy-y-aislamiento.md) §4 |
+| ABAC con `LeadingKeys` y prefijos. **Sin control hoy:** rol definido en Terraform, sin uso por el producto: no protege ninguna petición ([`CHANGELOG.md`](../CHANGELOG.md), «Defecto anterior, política por comercio que niega los índices») | E-08, E de 3.2, E de 3.5 | [05](05-multitenancy-y-aislamiento.md) §4 |
 | Repositorio único con alcance de tenant | E-08 | [05](05-multitenancy-y-aislamiento.md) §6.3 |
 | Fail-closed en la resolución de tenant | S de 3.1 | [05](05-multitenancy-y-aislamiento.md) §3.1 |
-| Verificación de firma y frescura de callbacks | E-03, S/T de 3.4 | [07](07-orquestacion.md) §4.2 |
+| Verificación de firma y frescura de callbacks. **Sin control hoy:** el código no recibe ni verifica callbacks | E-03, S/T de 3.4 | [07](07-orquestacion.md) §4.2 |
 | Consumo único del token de espera | E-03 | [07](07-orquestacion.md) §4.2 |
-| Idempotencia por `(session, step, attempt_key)` | D de 3.3, integridad bajo at-least-once | [07](07-orquestacion.md) §6.2 |
+| Idempotencia por `(session, step, attempt_key)`. **Sin control hoy:** ningún caso de uso de verificación la aplica; el almacén solo se usa en el barrido y la baja | D de 3.3, integridad bajo at-least-once | [07](07-orquestacion.md) §6.2 |
 | PAD certificado con IAPAR < 0,07 | E-02, E-04 | [09](09-biometria-y-liveness.md) §4 |
-| Detección de inyección del proveedor | E-01 | [09](09-biometria-y-liveness.md) §5 |
+| Detección de inyección del proveedor. **Sin control en AWS:** Rekognition no informa inyección («no evaluada») | E-01 | [09](09-biometria-y-liveness.md) §5 |
 | Validación de dígitos de control MRZ | E-06 | [08](08-ia-y-extraccion-semantica.md) §3 |
-| Cotejo contra registro gubernamental | E-05, E-06 | [04](04-motor-de-composicion.md) §10 |
-| Defensa D1–D8 contra inyección de prompt | E-12 | [08](08-ia-y-extraccion-semantica.md) §8 |
+| Cotejo contra registro gubernamental. **Sin control hoy:** no hay adaptador ni caso de uso que lo ejecute | E-05, E-06 | [04](04-motor-de-composicion.md) §10 |
+| Defensa D1–D8 contra inyección de prompt. **Parcial:** D1 a D4 y D7 no están construidas; actúan la comprobación contra el texto OCR (D5) y el cruce con la MRZ (D6) | E-12 | [08](08-ia-y-extraccion-semantica.md) §8 |
 | Log de auditoría encadenado en WORM: el encadenamiento existe; WORM y verificación periódica, sin construir (requisito previo a producción, ADR-0015) | R de todos los componentes, E-09, E-10 | [03](03-modelo-de-dominio.md) §4.2 |
 | Firma de registro verificada en lectura. **Sin control hoy:** la sesión no lleva firma. La firma HMAC cubre solo los datos de identidad cifrados y ninguna lectura del producto la verifica todavía. Requisito previo a producción | T de 3.5 | [06](06-criptografia-y-gestion-de-claves.md) §7.3 |
-| **Protección antiautomatización**: detección de bots, analítica de comportamiento, WAF, análisis de tráfico | E-07, D de 3.1 | Exigido por NIST SP 800-63A-4 |
-| Limitación en tres niveles y presupuesto por sesión | E-07, D de 3.1, D de 3.3 | [05](05-multitenancy-y-aislamiento.md) §7.2 |
-| Doble aprobación en publicación de especificaciones | E-09, T de 3.8 | [04](04-motor-de-composicion.md) §8 |
-| Canario con reversión por métricas | E-09 | [04](04-motor-de-composicion.md) §8.2 |
+| **Protección antiautomatización**: detección de bots, analítica de comportamiento, WAF, análisis de tráfico. **Parcial:** Terraform de AWS define WAF con reglas comunes y límite por IP; sin detección de bots ni analítica de comportamiento | E-07, D de 3.1 | Exigido por NIST SP 800-63A-4 |
+| Limitación en tres niveles y presupuesto por sesión. **Parcial:** plan de uso y concurrencia reservada en Terraform; sin cubeta de tokens en la aplicación ni presupuesto por sesión | E-07, D de 3.1, D de 3.3 | [05](05-multitenancy-y-aislamiento.md) §7.2 |
+| Doble aprobación en publicación de especificaciones. **Sin control hoy:** la publicación no pide aprobador | E-09, T de 3.8 | [04](04-motor-de-composicion.md) §8 |
+| Canario con reversión por métricas. **Sin control hoy:** no hay canario ni reversión por métricas | E-09 | [04](04-motor-de-composicion.md) §8.2 |
 | Sin PII en telemetría | I de 3.9 | [13](13-observabilidad-y-sre.md) §2 |
 | Privilegio mínimo por capacidad | E de 3.3 | [02](02-arquitectura.md) §3 |
-| Perímetro contra exfiltración (VPC-SC en GCP) | Exfiltración con credencial robada | [10](10-multicloud-aws-gcp.md) §5.9 |
-| Imágenes firmadas y atestadas antes de desplegar | T de 3.8 | [16](16-guia-de-despliegue-aws.md), [17](17-guia-de-despliegue-gcp.md) |
+| Perímetro contra exfiltración (VPC-SC en GCP). **Sin control hoy:** el perímetro está comentado en Terraform | Exfiltración con credencial robada | [10](10-multicloud-aws-gcp.md) §5.9 |
+| Imágenes firmadas y atestadas antes de desplegar. **Sin control hoy para imágenes:** Terraform de AWS solo exige firma a los paquetes zip de Lambda | T de 3.8 | [16](16-guia-de-despliegue-aws.md), [17](17-guia-de-despliegue-gcp.md) |
 
 ## 6. Gestión de vulnerabilidades
 
