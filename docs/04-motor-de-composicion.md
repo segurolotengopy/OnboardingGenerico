@@ -231,6 +231,8 @@ pasos:
     dependencias: [ocr_reverso]
     entrada: {bloques: "${pasos.ocr_reverso.salida.bloques}", formato_esperado: TD1}
     obligatorio: false          # no todos los INE presentan MRZ legible
+    # `obligatorio: false` no evita la revisión: sin lectura de la MRZ la sesión va a una
+    # persona, salvo que el inquilino tenga `thresholds.require_mrz: false` (08 §3.3)
 
   - id: extraccion
     capacidad: "extraction.semantic.v1@^2.1"
@@ -384,6 +386,8 @@ El validador ejecuta siete comprobaciones en orden. Un fallo detiene la publicac
 | V7 | **Reglas de cumplimiento**: `emisor_del_veredicto` compatible con las jurisdicciones; los pasos `compensable: false` no preceden a pasos que puedan fallar y forzar abandono | `MIDDLEWARE` con `pais: [BO]`; llamada facturable a registro oficial antes del liveness |
 
 Regla de V2 sobre ejecutores: una capacidad que ningún caso de uso ejecuta (`capture.quality.v1`, `forgery.detection.v1`, `registry.verify.v1`, `aml.screening.v1`, `review.human.v1` y `notify.webhook.v1`) se rechaza en cualquier entorno, con el mensaje `«{capability}» todavía no se puede usar en un flujo: ningún caso de uso la ejecuta`.
+
+Regla de V4 sobre la MRZ: un flujo que declare `mrz.parse.v1` sin `validation.crossfield.v1` se rechaza en cualquier entorno, porque el número de documento de la MRZ nunca se compararía con el extraído. El mensaje es `un flujo con lectura de MRZ debe incluir la validación cruzada: sin ella el número de documento de la MRZ no se compara con el extraído`.
 
 V7 merece énfasis: colocar un paso no compensable temprano en el DAG significa gastar dinero y consumir cuota antes de saber si la sesión va a completarse. El planificador lo señala como advertencia si el paso podría moverse más tarde sin romper dependencias.
 
@@ -621,7 +625,7 @@ pasos:
   - id: mrz
     capacidad: "mrz.parse.v1@^1.2"
     dependencias: [ocr_frontal, ocr_reverso]
-    obligatorio: false
+    obligatorio: false          # no evita la revisión si falta la lectura (08 §3.3)
     entrada:
       bloques: "${pasos.ocr_reverso.salida.bloques ?? pasos.ocr_frontal.salida.bloques}"
       formato_esperado: "${sesion.tipo_documento == 'PASAPORTE' ? 'TD3' : 'TD1'}"

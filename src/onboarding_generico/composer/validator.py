@@ -429,6 +429,14 @@ class FlowSpecValidator:
             fail("un flujo con documento o cotejo facial exige 'DOC_FRONT'", "$.required_artifacts")
         if has_document and Capability.BIOMETRICS_LIVENESS in capabilities and not has_face_match:
             fail("un flujo con documento y prueba de vida exige el paso de cotejo facial")
+        if (
+            Capability.MRZ_PARSE in capabilities
+            and Capability.VALIDATION_CROSSFIELD not in capabilities
+        ):
+            fail(
+                "un flujo con lectura de MRZ debe incluir la validación cruzada: sin ella el "
+                "número de documento de la MRZ no se compara con el extraído"
+            )
 
     # -- V5 ----------------------------------------------------------------
 

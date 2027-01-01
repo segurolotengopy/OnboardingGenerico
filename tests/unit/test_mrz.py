@@ -403,3 +403,31 @@ def test_cross_check_matches_the_whole_long_document_number() -> None:
 
     assert result.discrepancies == ()
     assert result.minor_discrepancies == ()
+
+
+def test_cross_check_without_a_document_number_on_the_claims_side_is_not_compared(
+    mrz_samples: dict[str, Any],
+) -> None:
+    """El resto coincide, pero sin número en ambos lados no hay coherencia que afirmar."""
+    record = parse_mrz(mrz_samples["canonical"]["td1"]["lines"])
+    for number in ("", "---"):
+        claims = IdentityClaimSet.create(
+            first_name="Anna Maria",
+            last_name="Eriksson",
+            id_number=number,
+            birth_date=date(1974, 8, 12),
+            source="ocr",
+        )
+        assert cross_check(record, claims).compared is False
+
+
+def test_cross_check_without_a_document_number_on_the_mrz_side_is_not_compared(
+    mrz_samples: dict[str, Any],
+) -> None:
+    _, second, third = mrz_samples["canonical"]["td1"]["lines"]
+    record = parse_mrz(["I<UTO".ljust(30, "<"), second, third], strict=False)
+    claims = IdentityClaimSet.create(
+        id_number="D23145890", birth_date=date(1974, 8, 12), source="ocr"
+    )
+    assert record.to_claims().id_number == ""
+    assert cross_check(record, claims).compared is False

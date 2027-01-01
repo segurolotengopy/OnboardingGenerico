@@ -25,6 +25,7 @@ from ...domain.tenancy import (
     DEFAULT_TENANT_CONFIG,
     KNOWN_TIERS,
     prohibits_delegation,
+    read_thresholds,
     require_known_tier,
     require_valid_jurisdiction,
 )
@@ -112,7 +113,7 @@ class DynamoDbConfigProvider(_CoreTable, ConfigProvider):
 
     def get_thresholds(self, tenant_id: TenantId) -> Mapping[str, float]:
         thresholds = self.get_tenant_config(tenant_id).get("thresholds", {})
-        return {str(k): float(v) for k, v in dict(thresholds).items()}
+        return read_thresholds(dict(thresholds))
 
     def get_decision_issuer(self, tenant_id: TenantId) -> DecisionIssuer:
         config = self.get_tenant_config(tenant_id)

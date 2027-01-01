@@ -6,7 +6,9 @@ evidencia por paso. Puntos que conviene explicitar:
 - El artefacto se registra por **referencia**, con su sha256 verificado antes
   de que ningún paso lo consuma (invariante I6).
 - La MRZ es opcional: no todos los documentos LATAM presentan una legible. Si
-  falta, el paso se marca `SKIPPED`, no `FAILED`.
+  falta, el paso se marca `SKIPPED`, no `FAILED`. `SKIPPED` no implica aprobación: si el flujo
+  declara la MRZ y no hay lectura, la decisión lo manda a revisión humana, salvo que el
+  inquilino apague `require_mrz`.
 - La validación cruzada MRZ ↔ OCR produce una evidencia con el **número** de
   discrepancias por campo, nunca los valores: el expediente de auditoría no
   puede llevar PII en claro.
@@ -570,7 +572,8 @@ class SubmitDocument:
             record = self._c.mrz.read(tenant_id, ref)
         except MrzParseError:
             # No todos los documentos LATAM llevan MRZ legible: es SKIPPED,
-            # no FAILED. Marcarlo como fallo dispararía reintentos inútiles.
+            # no FAILED. Marcarlo como fallo dispararía reintentos inútiles. La falta de la
+            # evidencia la valora la decisión (`require_mrz`).
             session = self._advance(session, step_id, provider, StepState.SKIPPED, None)
             steps[step_id] = str(StepState.SKIPPED)
             return None, session
@@ -624,15 +627,17 @@ class SubmitDocument:
         if mrz_result is None:
             # Sin MRZ no hay con qué contrastar: el paso no aplica y se cierra como omitido,
             # igual que `mrz_parse`. Abierto, nadie lo ejecutaría y la sesión no podría decidirse.
+            # Omitido no es aprobado: la decisión valora la evidencia que falta.
             session = self._advance(session, step_id, provider, StepState.SKIPPED, None)
             if session.step(step_id).is_terminal:
                 steps[step_id] = str(StepState.SKIPPED)
             return session
-        # Sin datos con qué comparar no hay coherencia que afirmar: revisión humana.
-        empty = mrz_result.is_consistent and not mrz_result.compared
+        # Sin el número en las dos fuentes no hay coherencia que afirmar, coincida o no el
+        # resto: revisión humana, que ningún umbral relaja. Una MRZ inválida ya va a revisión.
+        uncompared = mrz_result.mrz_valid and not mrz_result.compared
         verdict = Verdict.PASS if mrz_result.is_consistent else Verdict.FAIL
         state = StepState.SUCCEEDED if mrz_result.is_consistent else StepState.NEGATIVE
-        if empty:
+        if uncompared:
             # La evidencia inconclusa lleva a revisión; el paso se cierra como omitido para
             # no impedir el cotejo facial que dependa de él.
             verdict, state = Verdict.INCONCLUSIVE, StepState.SKIPPED

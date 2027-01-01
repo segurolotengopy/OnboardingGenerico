@@ -756,7 +756,7 @@ components:
           type: object
           required: [valid, failed_checks]
           properties:
-            valid: { type: [boolean, 'null'], description: Nulo si el documento no tiene MRZ o no se leyó. }
+            valid: { type: [boolean, 'null'], description: 'Nulo si el documento no tiene MRZ o no se leyó. Si el flujo declara el paso de MRZ, la falta de lectura lleva a revisión humana, salvo que el inquilino tenga `require_mrz: false`.' }
             failed_checks: { type: array, items: { type: string } }
         cross_check:
           type: object
@@ -785,7 +785,7 @@ components:
             type: object
             required: [code]
             properties:
-              code: { type: string, examples: [MRZ_CHECKDIGIT_MISMATCH] }
+              code: { type: string, examples: [MRZ_CHECK_DIGIT_FAILED] }
               kind: { type: [string, 'null'] }
               observed: { description: Valor observado, si aplica. }
               threshold: { description: Umbral aplicado, si aplica. }
