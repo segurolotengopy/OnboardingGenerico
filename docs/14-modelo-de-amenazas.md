@@ -99,10 +99,10 @@ Leyenda: **S**poofing, **T**ampering, **R**epudiation, **I**nformation disclosur
 | T | Manipulación del `tenant_id` en el cuerpo de la petición | **El `tenant_id` se toma exclusivamente del contexto del autorizador**, nunca del cuerpo | Prueba A-17 |
 | T | Alteración de parámetros del flujo (umbrales, pasos) | Los umbrales vienen de la especificación publicada, **no de la petición** | Revisión de contrato de API |
 | R | El tenant niega haber iniciado una sesión | Log de auditoría encadenado con `jti` del token y actor | Reconstrucción de sesión |
-| I | Enumeración de sesiones ajenas | `SessionNotFound` en lugar de `Forbidden` — no filtra existencia | Prueba A-07 |
+| I | Enumeración de sesiones ajenas | Una sesión ajena es indistinguible de una inexistente (`OG_SESSION_NOT_FOUND`; la purga responde `OG_VALIDATION` y la revisión un error de dominio) — no filtra existencia | Prueba A-07 |
 | I | Filtración por mensajes de error detallados | Taxonomía de errores cerrada; sin trazas internas en la respuesta | Revisión de respuestas de error |
 | D | Inundación de creación de sesiones | Limitación en tres niveles; presupuesto por tenant; WAF | Escenario de carga C-3 |
-| E | Escalada por confusión de contexto bajo concurrencia | `TenantContext` **inmutable y pasado explícitamente**, nunca en estado implícito por hilo | Prueba A-13 |
+| E | Escalada por confusión de contexto bajo concurrencia | `tenant_id` **explícito en cada comando** de caso de uso; el contexto implícito (`contextvars`) solo etiqueta los registros | Prueba A-13 |
 
 ### 3.2 Carga de artefactos (URL prefirmada)
 
@@ -173,7 +173,7 @@ Leyenda: **S**poofing, **T**ampering, **R**epudiation, **I**nformation disclosur
 | I | **Exfiltración de PII por el revisor** | Acceso mínimo: se muestra solo lo necesario para la discrepancia concreta; sin exportación masiva; marca de agua en la UI; registro de cada visualización |
 | I | Acaparamiento de casos para acceder a datos | Cuota de casos concurrentes por revisor; alerta sobre patrones anómalos |
 | D | Cola saturada | Ver runbook RB-02 |
-| E | Revisor con acceso a casos de otro tenant | La cola se filtra por `TenantContext`; prueba A-07 |
+| E | Revisor con acceso a casos de otro tenant | La cola se filtra por `tenant_id`; prueba A-07 |
 
 ### 3.8 Plano de control y CI/CD
 
