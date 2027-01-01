@@ -5,11 +5,16 @@ Lee los flujos y los archivos `*.tf` de `infra/` como texto y datos: no ejecuta 
 
 from __future__ import annotations
 
+import json
 import re
+import shlex
+import shutil
+import subprocess
 from collections import Counter
 from pathlib import Path
 from typing import Any
 
+import pytest
 import yaml
 
 _ROOT = Path(__file__).resolve().parents[2]
@@ -17,7 +22,11 @@ _WORKFLOW = _ROOT / ".github" / "workflows" / "seguridad.yml"
 _CI = _ROOT / ".github" / "workflows" / "ci.yml"
 _INFRA = _ROOT / "infra"
 
-_SKIP = re.compile(r"checkov:skip=([A-Za-z0-9_]+)(?::(.*))?")
+#: Las mismas formas que reconoce Checkov (`COMMENT_REGEX` en
+#: `checkov/common/comment/enum.py`).
+_SKIP = re.compile(
+    r"(?:checkov|bridgecrew|cortex):skip= *([A-Za-z_\d-]+(?:,[A-Za-z_\d-]+)*)?(?::(.*))?"
+)
 
 #: Excepciones vigentes de Checkov: un par (archivo, control) por cada `checkov:skip`,
 #: repetido si el control se omite en varios recursos. Ordenada.
@@ -88,7 +97,9 @@ def _skips() -> list[tuple[str, int, str, str]]:
         name = path.relative_to(_ROOT).as_posix()
         for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
             if match := _SKIP.search(line):
-                found.append((name, number, match.group(1), (match.group(2) or "").strip()))
+                reason = (match.group(2) or "").strip()
+                for check in (match.group(1) or "").split(","):
+                    found.append((name, number, check, reason))
     return found
 
 
@@ -135,3 +146,25 @@ def test_ci_installs_opencv_for_the_memory_peak_test() -> None:
     extras = re.search(r'pip install -e "\.\[([^\]]+)\]"', script)
     assert extras is not None
     assert "aws-vision" in extras.group(1).split(",")
+
+
+def test_the_checkov_filter_keeps_only_the_findings_without_skips() -> None:
+    if not shutil.which("jq"):
+        pytest.skip("jq no está instalado: no se puede ejecutar el filtro del flujo")
+    scripts = [s["run"] for s in _steps() if "checkov-active.sarif" in s.get("run", "")]
+    assert len(scripts) == 1
+    program, expression, *rest = shlex.split(scripts[0])
+    assert program == "jq"
+    assert rest == ["checkov.sarif", ">", "checkov-active.sarif"]
+    active = {"ruleId": "activo"}
+    skipped = {"ruleId": "suprimido", "suppressions": [{"kind": "inSource"}]}
+
+    done = subprocess.run(  # noqa: S603 - filtro del propio repositorio
+        ["jq", expression],  # noqa: S607
+        input=json.dumps({"runs": [{"results": [skipped, active]}]}),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+    assert json.loads(done.stdout)["runs"][0]["results"] == [active]

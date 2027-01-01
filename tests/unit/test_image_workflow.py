@@ -115,6 +115,9 @@ def test_the_gate_cannot_be_ignored() -> None:
     job = _jobs()["escanear"]
     assert "continue-on-error" not in job
     assert not [step for step in job["steps"] if "continue-on-error" in step]
+    gates = [s for s in job["steps"] if s.get("with", {}).get("exit-code") == "1"]
+    assert len(gates) == 1
+    assert "if" not in gates[0]
 
 
 def test_only_the_build_job_can_publish_packages() -> None:
