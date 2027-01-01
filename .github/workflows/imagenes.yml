@@ -17,7 +17,6 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 jobs:
   construir:
@@ -25,6 +24,8 @@ jobs:
     # La ejecución programada solo escanea; no publica imágenes.
     if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
+    # Es el único trabajo que publica en el registro de contenedores.
+    permissions: { contents: read, packages: write }
     strategy:
       fail-fast: false
       matrix:
@@ -99,7 +100,8 @@ jobs:
           severity: CRITICAL,HIGH
           # Sin esto la acción ignora `severity` en SARIF y publica todas.
           limit-severities-for-sarif: true
-          # El panel muestra solo lo que se puede corregir; lo demás queda en la bitácora.
+          # El panel muestra solo lo que se puede corregir: las graves sin arreglo quedan en
+          # la bitácora de esta ejecución; las medias y bajas no se informan.
           ignore-unfixed: true
           trivyignores: .trivyignore.yaml
       - uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
@@ -118,6 +120,43 @@ jobs:
           trivyignores: .trivyignore.yaml
           exit-code: "0"
           skip-setup-trivy: true
+      - name: Datos para el resumen de fallas graves
+        if: always()
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.IMAGEN }}
+          format: json
+          output: trivy-report.json
+          severity: CRITICAL,HIGH
+          ignore-unfixed: false
+          trivyignores: .trivyignore.yaml
+          exit-code: "0"
+          skip-setup-trivy: true
+      - name: Resumen de fallas graves
+        # Una falla crítica sin arreglo no detiene el trabajo, pero no pasa en silencio.
+        if: always() && hashFiles('trivy-report.json') != ''
+        env:
+          NOMBRE: ${{ matrix.imagen }}
+        run: |
+          contar() {
+            jq --arg grave "$1" --argjson arreglo "$2" \
+              '[.Results[]?.Vulnerabilities[]?
+                | select(.Severity == $grave and ((.FixedVersion // "") != "") == $arreglo)]
+               | length' trivy-report.json
+          }
+          {
+            echo "### Fallas graves de la imagen ${NOMBRE}"
+            echo
+            echo "| Severidad | Con arreglo | Sin arreglo |"
+            echo "|---|---|---|"
+            for grave in CRITICAL HIGH; do
+              echo "| ${grave} | $(contar "$grave" true) | $(contar "$grave" false) |"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+          criticas=$(contar CRITICAL false)
+          if [ "$criticas" -gt 0 ]; then
+            echo "::warning::Hay ${criticas} fallas CRITICAL sin arreglo en la imagen ${NOMBRE}."
+          fi
       - name: Puerta de fallas graves con arreglo
         # Falla si algo grave ya tiene parche o si venció una excepción.
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
