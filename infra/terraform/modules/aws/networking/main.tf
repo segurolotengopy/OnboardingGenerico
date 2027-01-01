@@ -1,12 +1,15 @@
 # ---------------------------------------------------------------------------
 # Red privada para el middleware de onboarding.
 #
-# Diseño: no hay subredes publicas ni Internet Gateway. Todo el computo
-# serverless corre en subredes privadas y alcanza los servicios de AWS a traves
-# de VPC endpoints. Si un adaptador necesita salir a Internet (proveedor SaaS de
-# liveness, buro de credito) se agrega un NAT Gateway de forma explicita con
-# `var.enable_nat_gateway`, para que el egreso a Internet sea una decision
-# consciente y auditable, nunca el valor por defecto.
+# Diseño: no hay subredes publicas ni Internet Gateway. La red esta preparada
+# para que el computo serverless corra en subredes privadas y alcance los
+# servicios de AWS a traves de VPC endpoints, con NAT Gateway explicito
+# (`var.enable_nat_gateway`) si un adaptador necesita salir a Internet.
+#
+# Estado actual (01/01/2027): ningun entorno pasa `vpc_config` a las funciones,
+# asi que hoy NO corren dentro de esta VPC y salen por la red de AWS. Las
+# conexiones de interfaz estan apagadas en dev, stg y prd por decision del
+# titular. Poner las funciones en la VPC es una decision pendiente.
 # ---------------------------------------------------------------------------
 
 locals {
