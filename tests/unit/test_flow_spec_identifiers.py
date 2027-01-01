@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 from provisioning_support import spec_document
 
-from onboarding_generico.composer.spec import FlowSpec
+from onboarding_generico.composer.spec import _NAME_RE, _SCOPE_RE, FlowSpec
 from onboarding_generico.errors import SpecValidationError
 
 _SCHEMA = json.loads(
@@ -159,3 +159,31 @@ def test_a_capability_with_non_ascii_digits_is_rejected(capability: str) -> None
     document["steps"][0]["capability"] = capability
     with pytest.raises(SpecValidationError):
         FlowSpec.parse(document)
+
+
+#: Patrones tal como estaban escritos antes de enumerar la puntuación de forma explícita.
+_PREVIOUS_PATTERNS = {
+    "name": (_NAME_RE, r"""^(?! )[ -"$-.0-~]{1,128}(?<! )$"""),
+    "tenant": (_SCOPE_RE, r"""^(?! )[ -"$-.0-9;-~]{1,63}(?<! )$"""),
+}
+
+#: Todo el plano básico y una muestra de los planos superiores, hasta el último punto de código.
+_CODE_POINTS = (*range(0x10000), *range(0x10000, 0x110000, 0x101), 0x1F600, 0x10FFFF)
+
+
+@pytest.mark.parametrize("field", sorted(_PREVIOUS_PATTERNS))
+def test_identifier_patterns_accept_the_same_characters_as_before(field: str) -> None:
+    current, previous_source = _PREVIOUS_PATTERNS[field]
+    previous = re.compile(previous_source)
+    schema = re.compile(_FIELDS[field][1]["pattern"])
+    differences = []
+    for code_point in _CODE_POINTS:
+        char = chr(code_point)
+        # Solo, en medio y en los extremos: las reglas de los espacios dependen de la posición.
+        for value in (char, f"a{char}a", f"{char}a", f"a{char}"):
+            expected = previous.fullmatch(value) is not None
+            if (current.fullmatch(value) is not None) is not expected or (
+                schema.fullmatch(value) is not None
+            ) is not expected:
+                differences.append(f"U+{code_point:04X} en {value!r}")
+    assert differences[:10] == []

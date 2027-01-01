@@ -53,8 +53,8 @@ _CAPABILITY_RE = re.compile(
 # control ni espacios en los extremos. El nombre y el ámbito forman claves de almacenamiento:
 # `/` separa segmentos del objeto publicado, `#` separa la versión en la cabecera y el primer `:`
 # separa el ámbito del nombre. El proveedor no forma parte de ninguna clave de la especificación.
-_NAME_RE = re.compile(r"""^(?! )[ -"$-.0-~]{1,128}(?<! )$""")
-_SCOPE_RE = re.compile(r"""^(?! )[ -"$-.0-9;-~]{1,63}(?<! )$""")
+_NAME_RE = re.compile(r"""^(?! )[ !"$%&'()*+,\-.0-~]{1,128}(?<! )$""")
+_SCOPE_RE = re.compile(r"""^(?! )[ !"$%&'()*+,\-.0-9;-~]{1,63}(?<! )$""")
 _PROVIDER_RE = re.compile(r"^[!-~](?:[ -~]{0,126}[!-~])?$")
 _DOCUMENT_TYPES = frozenset(str(member) for member in DocumentType) | {"*"}
 _TIERS = frozenset({"IAL1", "IAL2", "IAL3", "*"})
