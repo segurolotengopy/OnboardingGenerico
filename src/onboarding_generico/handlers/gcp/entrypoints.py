@@ -255,7 +255,7 @@ def create_app() -> Any:
                 object_key=str(_required(payload, "object_key")),
                 sha256=str(_required(payload, "sha256")),
                 content_type=str(payload.get("content_type", "image/jpeg")),
-                size_bytes=int(payload.get("size_bytes", 0)),
+                size_bytes=_int_field(payload, "size_bytes"),
                 principal=request.state.principal,
                 correlation_id=request.state.correlation_id,
             )
@@ -285,7 +285,7 @@ def create_app() -> Any:
                 object_key=str(_required(payload, "object_key")),
                 sha256=str(_required(payload, "sha256")),
                 liveness_session_id=payload.get("liveness_session_id"),
-                size_bytes=int(payload.get("size_bytes", 0)),
+                size_bytes=_int_field(payload, "size_bytes"),
                 principal=request.state.principal,
                 correlation_id=request.state.correlation_id,
             )
@@ -362,6 +362,17 @@ def _required(payload: Mapping[str, Any], name: str) -> Any:
     if name not in payload:
         raise ValidationError(f"falta el campo '{name}'")
     return payload[name]
+
+
+def _int_field(payload: Mapping[str, Any], name: str) -> int:
+    """Entero del cuerpo; 0 si falta. El error nombra el campo, nunca su contenido.
+
+    El mensaje de la excepción de la biblioteca repite el valor y el servidor lo registraría.
+    """
+    try:
+        return int(payload.get(name, 0))
+    except (TypeError, ValueError, OverflowError):
+        raise ValidationError(f"{name} debe ser un número entero", field=name) from None
 
 
 def _notice_body(raw: bytes) -> dict[str, Any]:

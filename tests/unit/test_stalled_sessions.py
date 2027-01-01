@@ -287,6 +287,12 @@ class _Interleaved:
 
 def _assigned_case(container: Container, tenant: TenantId) -> tuple[SessionId, str]:
     session_id = _add(container, tenant, SessionState.PENDING_REVIEW)
+    # Como toda sesión real: la revisión exige que la auditoría empiece por su creación.
+    container.sessions.append_audit_event(
+        AuditChain(tenant.value, session_id.value).append(
+            EventType.SESSION_CREATED, actor=PRINCIPAL, attributes={}, occurred_at=CREATED
+        )
+    )
     case_id = _open_case(container, tenant, session_id)
     HandleManualReview(container).assign_next(
         AssignCaseCommand(tenant_id=tenant.value, reviewer="ana", principal=PRINCIPAL)

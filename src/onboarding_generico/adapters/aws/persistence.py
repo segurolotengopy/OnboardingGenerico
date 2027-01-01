@@ -589,7 +589,12 @@ class DynamoDbSessionRepository(SessionRepository):
         return session
 
     def append_audit_event(self, event: AuditEvent) -> AuditEvent:
-        """PA-08: `PutItem` condicional. La política IAM **no concede `UpdateItem`**.
+        """PA-08: `PutItem` condicional.
+
+        IAM **no** impide modificar ni borrar eventos: los roles de la API y de la purga tienen
+        esos permisos sobre la tabla, y un `Deny` no puede filtrar por clave de ordenación. Hoy
+        protegen solo esta escritura condicional y el encadenamiento de hash. El `Deny` y la copia
+        inalterable son requisito previo a producción (ADR-0015).
 
         La clave `AUDIT#<sid>#<seq:010d>` no lleva fecha: dos escritores con la misma
         secuencia chocan en la misma clave y el perdedor recibe

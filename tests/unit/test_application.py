@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 from offboarding_support import requested_long_ago, suspend
+from test_flow_variants import _two_face_variants
 
 from onboarding_generico.application import (
     AssignCaseCommand,
@@ -29,13 +30,23 @@ from onboarding_generico.application import (
     SubmitSelfieCommand,
     SubmitSelfieResult,
 )
+from onboarding_generico.composer.spec import FlowSpec
 from onboarding_generico.config import Settings
 from onboarding_generico.container import Container, provision_demo_tenant
 from onboarding_generico.domain.document_region import BoundingBox
-from onboarding_generico.domain.enums import DecisionOutcome, SessionState, StepState
-from onboarding_generico.domain.events import verify_chain
+from onboarding_generico.domain.enums import (
+    Capability,
+    DecisionOutcome,
+    EventType,
+    SessionState,
+    StepState,
+)
+from onboarding_generico.domain.events import AuditChain, verify_chain
+from onboarding_generico.domain.session import EXECUTABLE_CAPABILITIES, Step
 from onboarding_generico.domain.value_objects import ObjectRef, SessionId, TenantId, utc_now
 from onboarding_generico.errors import (
+    AuditChainError,
+    AuditSequenceConflictError,
     AuthorizationError,
     CapabilityNotProvisionedError,
     ConcurrencyError,
@@ -251,6 +262,21 @@ def test_start_session_opens_the_audit_chain(container: Container, tenant: Tenan
     assert len(trail) == 1
     assert str(trail[0].event_type) == "SESSION_CREATED"
     verify_chain(trail)
+
+
+def test_a_session_that_cannot_be_saved_leaves_neither_session_nor_event(
+    container: Container, tenant: TenantId
+) -> None:
+    written: list[str] = []
+
+    def _down(real: Any, event: Any) -> None:
+        written.append(event.session_id)
+        raise OSError("escritura caída")
+
+    with _AuditWrites(container, "SESSION_CREATED", _down), pytest.raises(OSError):
+        _start(container)
+    assert container.sessions.list_session_ids(tenant) == ()
+    assert container.sessions.audit_trail(tenant, SessionId(written[0])) == ()
 
 
 # --------------------------------------------------------------------------
@@ -716,6 +742,104 @@ def test_start_liveness_binds_the_id_to_the_session(container: Container, tenant
     assert session.attributes["liveness"]["consumed"] is False
     trail = container.sessions.audit_trail(tenant, SessionId(session_id))
     assert started.client_token not in str([event.attributes for event in trail])
+
+
+class _AuditWrites:
+    """Interviene las escrituras que llevan un evento del tipo dado, por cualquiera de las vías."""
+
+    def __init__(self, container: Container, kind: str, before: Any) -> None:
+        self._container = container
+        self._real = container.sessions
+        self._kind = kind
+        self._before = before
+
+    def __enter__(self) -> _AuditWrites:
+        object.__setattr__(self._container, "sessions", self)
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        object.__setattr__(self._container, "sessions", self._real)
+
+    def save_with_audit(self, session: Any, events: Any, **kwargs: Any) -> Any:
+        for event in events:
+            if str(event.event_type) == self._kind:
+                self._before(self._real, event)
+        return self._real.save_with_audit(session, events, **kwargs)
+
+    def append_audit_event(self, event: Any) -> Any:
+        if str(event.event_type) == self._kind:
+            self._before(self._real, event)
+        return self._real.append_audit_event(event)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._real, name)
+
+
+def _audit_write_fails(real: Any, event: Any) -> None:
+    raise OSError("escritura caída")
+
+
+def _sequence_always_taken(real: Any, event: Any) -> None:
+    raise AuditSequenceConflictError("secuencia ocupada", sequence=event.sequence)
+
+
+def test_start_liveness_that_cannot_be_saved_leaves_the_session_unbound(
+    container: Container, tenant: TenantId
+) -> None:
+    session_id = _start(container).session_id
+    real = container.sessions
+    before = real.get(tenant, SessionId(session_id))
+    down = _AuditWrites(container, "LIVENESS_SESSION_CREATED", _audit_write_fails)
+    with down, pytest.raises(OSError):
+        _start_liveness(container, tenant, session_id)
+    assert real.get(tenant, SessionId(session_id)) == before
+    trail = real.audit_trail(tenant, SessionId(session_id))
+    assert [str(e.event_type) for e in trail] == ["SESSION_CREATED"]
+    verify_chain(trail)
+
+
+def test_start_liveness_retries_once_when_the_audit_sequence_is_taken(
+    container: Container, tenant: TenantId
+) -> None:
+    session_id = _start(container).session_id
+    occupied: list[int] = []
+
+    def _another_writer_first(real: Any, event: Any) -> None:
+        if not occupied:
+            occupied.append(event.sequence)
+            trail = real.audit_trail(tenant, SessionId(session_id))
+            chain = AuditChain(tenant.value, session_id, trail)
+            real.append_audit_event(
+                chain.append(EventType.ARTIFACT_REGISTERED, actor="otro", attributes={})
+            )
+
+    with _AuditWrites(container, "LIVENESS_SESSION_CREATED", _another_writer_first):
+        started = _start_liveness(container, tenant, session_id)
+    stored = container.sessions.get(tenant, SessionId(session_id))
+    assert stored.attributes["liveness"]["provider_session_id"] == started.provider_session_id
+    trail = container.sessions.audit_trail(tenant, SessionId(session_id))
+    assert [str(e.event_type) for e in trail] == [
+        "SESSION_CREATED",
+        "ARTIFACT_REGISTERED",
+        "LIVENESS_SESSION_CREATED",
+    ]
+    verify_chain(trail)
+
+
+def test_start_liveness_answers_409_and_changes_nothing_if_the_sequence_stays_taken(
+    container: Container, tenant: TenantId
+) -> None:
+    session_id = _start(container).session_id
+    before = container.sessions.get(tenant, SessionId(session_id))
+    taken = _AuditWrites(container, "LIVENESS_SESSION_CREATED", _sequence_always_taken)
+    with taken, pytest.raises(AuditSequenceConflictError) as excinfo:
+        _start_liveness(container, tenant, session_id)
+    assert excinfo.value.http_status == 409
+    assert excinfo.value.code == "OG_AUDIT_SEQUENCE_CONFLICT"
+    assert container.sessions.get(tenant, SessionId(session_id)) == before
+    trail = container.sessions.audit_trail(tenant, SessionId(session_id))
+    assert [str(e.event_type) for e in trail] == ["SESSION_CREATED"]
+    verify_chain(trail)
 
 
 def test_start_liveness_requires_authorization(container: Container, tenant: TenantId) -> None:
@@ -3087,7 +3211,12 @@ def test_a_match_pending_review_is_not_a_rejection_if_saving_fails(
     session_id = _start(container).session_id
     _submit_document(container, tenant, upload, session_id)
 
-    def _down(*args: Any, **kwargs: Any) -> None:
+    real = container.sessions.save_with_audit
+
+    def _down(session: Any, events: Any, **kwargs: Any) -> Any:
+        # La creación de la prueba de vida sí se guarda: el fallo es del resultado.
+        if any(str(e.event_type) == "LIVENESS_SESSION_CREATED" for e in events):
+            return real(session, events, **kwargs)
         raise ConcurrencyError("no se pudo guardar")
 
     monkeypatch.setattr(container.sessions, "save_with_audit", _down)
@@ -3292,3 +3421,340 @@ def test_a_blocked_face_match_is_saved_without_reading_the_document(
     stored = container.sessions.get(tenant, SessionId(session_id))
     assert result.evidence_ids
     assert set(result.evidence_ids) <= {e.evidence_id for e in stored.evidences}
+
+
+# --------------------------------------------------------------------------
+# MRZ con una fecha ilegible
+# --------------------------------------------------------------------------
+
+_UNREADABLE_DATES = [
+    "AB01012F1204159UTO<<<<<<<<<<<6",
+    "7408122FAB01019UTO<<<<<<<<<<<6",
+    "7413402F1204159UTO<<<<<<<<<<<6",
+]
+#: El mismo ejemplo con el dígito de control de la fecha de nacimiento cambiado.
+_WRONG_CHECK_DIGIT = "7408123F1204159UTO<<<<<<<<<<<6"
+
+
+def _mrz_with_dates(line: str) -> str:
+    first, _, third = TD1_CANONICAL.split("\n")
+    return "\n".join([first, line, third])
+
+
+def _mrz_outcome(container: Container, tenant: TenantId, upload: Any, line: str) -> Any:
+    session_id = _start(container).session_id
+    sent = _submit_document(container, tenant, upload, session_id, mrz_text=_mrz_with_dates(line))
+    _submit_selfie(container, tenant, upload, session_id)
+    decision = _resolve(container, tenant, session_id)
+    return (
+        sent.steps,
+        sent.mrz_valid,
+        decision.state,
+        decision.outcome,
+        [reason["code"] for reason in decision.reasons],
+    )
+
+
+@pytest.mark.parametrize("line", _UNREADABLE_DATES)
+def test_an_mrz_with_an_unreadable_date_ends_like_one_with_a_wrong_check_digit(
+    container: Container, tenant: TenantId, upload: Any, line: str
+) -> None:
+    unreadable = _mrz_outcome(container, tenant, upload, line)
+    assert unreadable == _mrz_outcome(container, tenant, upload, _WRONG_CHECK_DIGIT)
+    assert unreadable[0]["mrz_parse"] == str(StepState.NEGATIVE)
+    assert unreadable[2] == str(SessionState.PENDING_REVIEW)
+
+
+def test_an_unreadable_front_mrz_is_contrasted_again_when_the_back_arrives(
+    container: Container, tenant: TenantId, upload: Any, flow_spec_document: dict[str, Any]
+) -> None:
+    document = dict(_two_face_variants(flow_spec_document))["dos caras TrueTrueTrueTrueTrue"]
+    steps = {s["id"]: s for s in document["steps"]}
+    steps["mrz_parse"]["depends_on"] = ["data_extraction_ocr"]
+    document["metadata"]["version"] = "9.0.0"
+    container.spec_registry.publish(FlowSpec.parse(document))
+    session_id = _start(container).session_id
+    mrz_text = _mrz_with_dates(_UNREADABLE_DATES[0])
+    _submit_document(container, tenant, upload, session_id, mrz_text=mrz_text)
+
+    back, _, _ = upload(container, tenant, f"sessions/{session_id}/DOC_BACK", b"imagen-dorso")
+    container.ocr.script(back, "TEXTO DEL DORSO")
+    sent = _submit_back(container, tenant, upload, session_id)
+
+    assert sent.steps["cross_field_validation"] == str(StepState.NEGATIVE)
+    assert sent.mrz_valid is False
+
+
+def test_only_the_dates_of_the_mrz_are_forgiven(
+    container: Container, tenant: TenantId, upload: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Una petición mal formada o un error del lector que no es de lectura siguen dando 400."""
+    session_id = _start(container).session_id
+    with pytest.raises(ValidationError):
+        SubmitDocument(container).execute(
+            _document_command(tenant, session_id, "NOPE", "k", "0" * 64, 1)
+        )
+
+    def _rejects(*args: Any, **kwargs: Any) -> Any:
+        raise ValidationError("referencia inválida", field="ref")
+
+    monkeypatch.setattr(type(container.mrz), "read", _rejects)
+    with pytest.raises(ValidationError, match="referencia inválida"):
+        _submit_document(container, tenant, upload, session_id)
+
+
+# --------------------------------------------------------------------------
+# Número de documento distinto entre la MRZ y lo extraído
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("changed", "cross", "state"),
+    [
+        ({"id_number": "D23145891"}, StepState.NEGATIVE, SessionState.PENDING_REVIEW),
+        ({"first_name": "ANNA MARIE"}, StepState.SUCCEEDED, SessionState.RETAINED),
+        ({"id_number": "d23145890<<<"}, StepState.SUCCEEDED, SessionState.RETAINED),
+    ],
+    ids=["number-one-character", "name-one-character", "number-format-only"],
+)
+def test_one_different_character_in_the_document_number_goes_to_review(
+    container: Container,
+    tenant: TenantId,
+    upload: Any,
+    changed: dict[str, str],
+    cross: StepState,
+    state: SessionState,
+) -> None:
+    session_id = _start(container).session_id
+    sent = _submit_document(container, tenant, upload, session_id, claims={**CLAIMS, **changed})
+    assert sent.steps["cross_field_validation"] == str(cross)
+    _submit_selfie(container, tenant, upload, session_id)
+    assert _resolve(container, tenant, session_id).state == str(state)
+
+
+# --------------------------------------------------------------------------
+# Revisión humana y cadena de auditoría
+# --------------------------------------------------------------------------
+
+
+def _case_assigned_to_ana(container: Container, tenant: TenantId, upload: Any) -> tuple[str, str]:
+    session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id)
+    _submit_selfie(container, tenant, upload, session_id, similarity=0.78)
+    _resolve(container, tenant, session_id)
+    container.authorization.grant(TEST_PRINCIPAL, tenant, ["review:read", "review:resolve"])
+    case = HandleManualReview(container).assign_next(
+        AssignCaseCommand(tenant_id=tenant.value, reviewer="ana", principal=TEST_PRINCIPAL)
+    )
+    assert case is not None
+    return session_id, case.case_id
+
+
+def _resolve_case(container: Container, tenant: TenantId, case_id: str, outcome: str) -> Any:
+    return HandleManualReview(container).resolve(
+        ResolveCaseCommand(
+            tenant_id=tenant.value,
+            case_id=case_id,
+            reviewer="ana",
+            outcome=outcome,
+            principal=TEST_PRINCIPAL,
+        )
+    )
+
+
+@pytest.mark.parametrize("outcome", ["APPROVED", "REJECTED"])
+@pytest.mark.parametrize("damage", ["altered-event", "sequence-gap"])
+def test_manual_review_requires_an_intact_audit_chain(
+    container: Container, tenant: TenantId, upload: Any, damage: str, outcome: str
+) -> None:
+    session_id, case_id = _case_assigned_to_ana(container, tenant, upload)
+    trail = container.sessions._audit[(tenant.value, session_id)]  # type: ignore[attr-defined]
+    if damage == "altered-event":
+        trail[0] = dataclasses.replace(trail[0], actor="atacante")
+    else:
+        del trail[1]
+    before = container.sessions.get(tenant, SessionId(session_id))
+    events = list(trail)
+
+    with pytest.raises(AuditChainError):
+        _resolve_case(container, tenant, case_id, outcome)
+
+    assert container.sessions.get(tenant, SessionId(session_id)) == before
+    assert trail == events
+    case = container.human_review.get_case(tenant, case_id)
+    assert case is not None and case.state != "RESOLVED"
+
+
+@pytest.mark.parametrize("outcome", ["APPROVED", "REJECTED"])
+def test_manual_review_resolves_a_session_with_an_intact_chain(
+    container: Container, tenant: TenantId, upload: Any, outcome: str
+) -> None:
+    session_id, case_id = _case_assigned_to_ana(container, tenant, upload)
+    assert _resolve_case(container, tenant, case_id, outcome).outcome == outcome
+    verify_chain(container.sessions.audit_trail(tenant, SessionId(session_id)))
+
+
+# --------------------------------------------------------------------------
+# El número de documento no cabe en ninguna tolerancia
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("tolerance", [1, 2])
+@pytest.mark.parametrize(
+    ("changed", "state"),
+    [
+        ({"id_number": "D23145891"}, SessionState.PENDING_REVIEW),
+        ({"birth_date": "1974-08-13"}, SessionState.RETAINED),
+    ],
+    ids=["document-number", "other-field"],
+)
+def test_no_tolerance_admits_a_different_document_number(
+    container: Container,
+    tenant: TenantId,
+    upload: Any,
+    tolerance: int,
+    changed: dict[str, str],
+    state: SessionState,
+) -> None:
+    thresholds = {"max_cross_field_discrepancies": tolerance, "max_minor_discrepancies": tolerance}
+    container.config.register_tenant(
+        tenant,
+        {"jurisdiction": "MX", "decision_issuer": "MIDDLEWARE", "thresholds": thresholds},
+    )
+    session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id, claims={**CLAIMS, **changed})
+    _submit_selfie(container, tenant, upload, session_id)
+    assert _resolve(container, tenant, session_id).state == str(state)
+
+
+# --------------------------------------------------------------------------
+# País y nivel de aseguramiento: nada de texto libre
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("country", "Juana Perez 4567890"),
+        ("country", "mx"),
+        ("country", "*"),
+        ("country", ""),
+        ("tier", "Juana Perez 4567890"),
+        ("tier", "*"),
+    ],
+)
+def test_start_session_rejects_free_text_in_country_and_tier(
+    container: Container, tenant: TenantId, name: str, value: str
+) -> None:
+    with pytest.raises(ValidationError) as excinfo:
+        _start(container, **{name: value})
+    assert excinfo.value.details == {"field": name}
+    assert "Juana" not in str(excinfo.value)
+    assert container.sessions.list_session_ids(tenant) == ()
+
+
+# --------------------------------------------------------------------------
+# Un control que nadie ejecuta nunca se aprueba solo
+# --------------------------------------------------------------------------
+
+
+def _ready_to_decide(container: Container, tenant: TenantId, upload: Any, *extra: Step) -> str:
+    """Flujo completo; los pasos `extra` entran a la sesión sin pasar por el validador."""
+    session_id = _start(container).session_id
+    if extra:
+        session = container.sessions.get(tenant, SessionId(session_id))
+        container.sessions.save(dataclasses.replace(session, steps=(*session.steps, *extra)))
+    _submit_document(container, tenant, upload, session_id)
+    _submit_selfie(container, tenant, upload, session_id)
+    return session_id
+
+
+@pytest.mark.parametrize("issuer", ["MIDDLEWARE", "SIGNALS_ONLY"])
+@pytest.mark.parametrize("required", [True, False])
+@pytest.mark.parametrize("capability", sorted(set(Capability) - EXECUTABLE_CAPABILITIES), ids=str)
+def test_a_step_that_nobody_runs_sends_the_session_to_review(
+    container: Container,
+    tenant: TenantId,
+    upload: Any,
+    capability: Capability,
+    required: bool,
+    issuer: str,
+) -> None:
+    container.config.register_tenant(tenant, {"jurisdiction": "MX", "decision_issuer": issuer})
+    step = Step(step_id="extra_control", capability=capability, required=required)
+    session_id = _ready_to_decide(container, tenant, upload, step)
+
+    decision = _resolve(container, tenant, session_id)
+
+    assert decision.state == str(SessionState.PENDING_REVIEW)
+    assert decision.outcome != str(DecisionOutcome.APPROVED)
+    assert "STEP_NOT_EXECUTED" in {reason["code"] for reason in decision.reasons}
+    (opened,) = _events(container, tenant, session_id, "REVIEW_OPENED")
+    assert "STEP_NOT_EXECUTED" in opened.attributes["reasons"]
+
+
+def test_a_flow_with_only_executable_steps_is_decided_as_before(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    session_id = _ready_to_decide(container, tenant, upload)
+    before = len(container.sessions.audit_trail(tenant, SessionId(session_id)))
+
+    decision = _resolve(container, tenant, session_id)
+
+    assert [reason["code"] for reason in decision.reasons] == ["DEFAULT_POLICY"]
+    trail = container.sessions.audit_trail(tenant, SessionId(session_id))
+    assert [str(e.event_type) for e in trail[before:]] == ["DECISION_ISSUED", "RETENTION_APPLIED"]
+
+
+# --------------------------------------------------------------------------
+# Auditoría borrada o sin su evento inicial
+# --------------------------------------------------------------------------
+
+
+def _damage_start(container: Container, tenant: TenantId, session_id: str, damage: str) -> None:
+    """Borra la auditoría entera, o su inicio dejando un resto bien encadenado."""
+    trail = container.sessions._audit[(tenant.value, session_id)]  # type: ignore[attr-defined]
+    rest = [] if damage == "empty" else trail[1:]
+    trail.clear()
+    chain = AuditChain(tenant.value, session_id)
+    trail.extend(
+        chain.append(e.event_type, actor=e.actor, attributes=dict(e.attributes)) for e in rest
+    )
+
+
+@pytest.mark.parametrize("damage", ["empty", "without-genesis"])
+def test_the_automatic_decision_requires_the_genesis_event(
+    container: Container, tenant: TenantId, upload: Any, damage: str
+) -> None:
+    session_id = _ready_to_decide(container, tenant, upload)
+    _to_processing(container, tenant, session_id)
+    _damage_start(container, tenant, session_id, damage)
+    before = container.sessions.get(tenant, SessionId(session_id))
+    events = container.sessions.audit_trail(tenant, SessionId(session_id))
+
+    with pytest.raises(AuditChainError) as excinfo:
+        ResolveDecision(container).execute(
+            ResolveDecisionCommand(
+                tenant_id=tenant.value, session_id=session_id, principal=TEST_PRINCIPAL
+            )
+        )
+
+    assert excinfo.value.code == "OG_AUDIT_CHAIN"
+    assert container.sessions.get(tenant, SessionId(session_id)) == before
+    assert container.sessions.audit_trail(tenant, SessionId(session_id)) == events
+
+
+@pytest.mark.parametrize("damage", ["empty", "without-genesis"])
+def test_the_manual_review_requires_the_genesis_event(
+    container: Container, tenant: TenantId, upload: Any, damage: str
+) -> None:
+    session_id, case_id = _case_assigned_to_ana(container, tenant, upload)
+    _damage_start(container, tenant, session_id, damage)
+    before = container.sessions.get(tenant, SessionId(session_id))
+    events = container.sessions.audit_trail(tenant, SessionId(session_id))
+
+    with pytest.raises(AuditChainError):
+        _resolve_case(container, tenant, case_id, "APPROVED")
+
+    assert container.sessions.get(tenant, SessionId(session_id)) == before
+    assert container.sessions.audit_trail(tenant, SessionId(session_id)) == events

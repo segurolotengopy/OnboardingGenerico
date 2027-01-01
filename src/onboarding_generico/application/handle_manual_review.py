@@ -26,7 +26,7 @@ from ..domain.value_objects import SessionId, TenantId
 from ..errors import ConcurrencyError, DomainError, ValidationError
 from ..observability import correlation_scope, get_logger
 from ..ports.saga import ResumeToken
-from .pending_audit import PendingAudit
+from .pending_audit import PendingAudit, verified_session_chain
 from .tenant_state import assert_tenant_operational
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -219,6 +219,9 @@ class HandleManualReview:
                     "la sesión ya no admite una resolución de revisión",
                     state=str(session.state),
                 )
+
+            # I8, igual que la decisión automática: con la cadena rota no se resuelve.
+            verified_session_chain(self._c.sessions, tenant_id, session_id)
 
             read_version = session.version
             if session.state is SessionState.PENDING_REVIEW:

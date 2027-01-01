@@ -1081,8 +1081,8 @@ def test_a_full_flow_of_two_tenants_leaks_nothing_to_telemetry(
             else:
                 assert record["tenant_id"] == shop, line
                 messages.add(record["message"])
-        # La única sin `tenant_id` es el defecto que fija la prueba `xfail` de abajo.
-        assert unattributed <= {"error de dominio"}, unattributed
+        # Toda línea del tramo, incluidas las de error, debe atribuirse a un comercio.
+        assert not unattributed, unattributed
         # Sin estas líneas el recorrido no habría llegado a los pasos que se quieren vigilar.
         assert {
             "sesión creada",
@@ -1092,12 +1092,6 @@ def test_a_full_flow_of_two_tenants_leaks_nothing_to_telemetry(
         } <= messages, messages
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="`api_sessions` registra el error fuera del `correlation_scope`: la línea sale sin "
-    "`tenant_id` y con correlación `unbound`",
-)
 def test_the_aws_error_line_carries_the_tenant(tenant: TenantId, log: io.StringIO) -> None:
     status, _ = _aws_event(
         "/v1/sessions/" + "0" * 32 + "/decision", tenant.value, PRINCIPAL, correlation_id="req-1"

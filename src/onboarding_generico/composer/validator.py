@@ -6,7 +6,8 @@ no hay nada que validar. Aquí van las comprobaciones semánticas:
 ======  ======================================================================
 Chequeo Qué verifica
 ======  ======================================================================
-V2      Las capacidades existen y el rango de versión resuelve.
+V2      Las capacidades existen, algún caso de uso las ejecuta y el rango de versión
+        resuelve.
 V3      Aplicabilidad: cada capacidad cubre los países y documentos declarados.
 V4      El grafo de dependencias es acíclico, conexo y todo paso es alcanzable.
 V5      Encaje de contratos entre la salida de un paso y la entrada del siguiente.
@@ -28,6 +29,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ..domain.enums import ArtifactSlot, Capability, DecisionIssuer
+from ..domain.session import EXECUTABLE_CAPABILITIES
 from ..errors import CapabilityNotProvisionedError, SpecValidationError
 from .registry import satisfies_range
 from .spec import FlowSpec, StepSpec, back_face_steps
@@ -208,6 +210,21 @@ class FlowSpecValidator:
         self, spec: FlowSpec, errors: list[ValidationIssue], resolved: dict[str, str]
     ) -> None:
         for index, step in enumerate(spec.steps):
+            if step.capability.capability not in EXECUTABLE_CAPABILITIES:
+                # Un paso que nadie ejecuta queda abierto para siempre y la decisión lo ignora:
+                # el flujo podría aprobarse sin el control que declara.
+                errors.append(
+                    ValidationIssue(
+                        check="V2",
+                        severity="error",
+                        message=(
+                            f"«{step.capability.capability}» todavía no se puede usar en un "
+                            "flujo: ningún caso de uso la ejecuta"
+                        ),
+                        path=f"$.steps[{index}].capability",
+                    )
+                )
+                continue
             version = self.catalog.resolve_version(
                 step.capability.capability, step.capability.version_range
             )

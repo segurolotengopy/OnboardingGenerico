@@ -238,8 +238,12 @@ class FieldDiscrepancy:
 
     @property
     def is_minor(self) -> bool:
-        """Diferencia de un solo carácter: típico error de OCR (`0`/`O`, `1`/`I`)."""
-        return self.edit_distance == 1
+        """Diferencia de un solo carácter: típico error de OCR (`0`/`O`, `1`/`I`).
+
+        El número de documento no admite tolerancia: un carácter distinto puede ser otro
+        documento, así que esa diferencia siempre es mayor y va a revisión.
+        """
+        return self.edit_distance == 1 and self.field_name != "id_number"
 
 
 def _levenshtein(left: str, right: str, *, cap: int = 8) -> int:

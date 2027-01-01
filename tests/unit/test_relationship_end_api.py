@@ -425,3 +425,30 @@ def test_the_subject_never_reaches_logs_metrics_or_traces(
     recorded = [getattr(telemetry, name) for name in type(telemetry).__slots__ if name != "_lock"]
     for text in (log.getvalue(), caplog.text, repr(recorded)):
         assert SUBJECT not in text
+
+
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+def test_the_domain_error_line_names_the_merchant_and_the_correlation_id(
+    cloud: str, tenant: TenantId, log: io.StringIO
+) -> None:
+    body = {**NOTICE, "ended_at": "fecha-invalida-xyz"}
+    headers = {"x-correlation-id": "corr-de-la-peticion"}
+    if cloud == "gcp":
+        status, _ = _gcp(PATH, body, {**_auth(tenant, PRINCIPAL), **headers})
+    else:
+        event = {
+            "httpMethod": "POST",
+            "path": PATH,
+            "body": json.dumps(body),
+            "headers": headers,
+            "requestContext": {"authorizer": {"tenant_id": tenant.value, "principal": PRINCIPAL}},
+        }
+        status = int(aws.api_sessions(event, None)["statusCode"])
+
+    assert status == 400
+    lines = [json.loads(line) for line in log.getvalue().splitlines()]
+    (line,) = [entry for entry in lines if entry["message"] == "error de dominio"]
+    assert line["tenant_id"] == tenant.value
+    assert line["correlation_id"] == "corr-de-la-peticion"
+    assert "fecha-invalida-xyz" not in log.getvalue()
+    assert SUBJECT not in log.getvalue()
