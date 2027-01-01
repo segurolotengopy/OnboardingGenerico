@@ -20,11 +20,13 @@ from onboarding_generico.domain.decision import (
     REASON_OCR_LOW_CONFIDENCE,
     REASON_PAD_FAILED,
     REASON_PAD_INJECTION,
+    REASON_STEP_NOT_EXECUTED,
     DecisionEngine,
     DecisionThresholds,
 )
 from onboarding_generico.domain.document_region import FACE_CHECK_CODES, DocumentFaceCheck
 from onboarding_generico.domain.enums import (
+    Capability,
     DecisionIssuer,
     DecisionOutcome,
     EvidenceKind,
@@ -404,3 +406,11 @@ def test_only_a_clean_pass_inside_the_document_approves(
     )
     assert (decision.outcome is DecisionOutcome.APPROVED) is approved
     assert (REASON_FACE_PORTRAIT_UNCONFIRMED in decision.reason_codes) is not approved
+
+
+def test_each_capability_that_nobody_runs_gets_its_own_reason() -> None:
+    aml, registry = Capability.AML_SCREENING, Capability.REGISTRY_VERIFY
+    engine = DecisionEngine(unexecuted_capabilities=[aml, registry, aml])
+    reasons = [r for r in engine.evaluate([]).reasons if r.code == REASON_STEP_NOT_EXECUTED]
+    assert [(r.capability, r.observed) for r in reasons] == [(aml, 2.0), (registry, 1.0)]
+    assert reasons[0].as_dict()["capability"] == "aml.screening.v1"

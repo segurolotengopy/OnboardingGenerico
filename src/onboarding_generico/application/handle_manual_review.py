@@ -25,6 +25,7 @@ from ..domain.session import TERMINAL_STATES
 from ..domain.value_objects import SessionId, TenantId
 from ..errors import ConcurrencyError, DomainError, ValidationError
 from ..observability import correlation_scope, get_logger
+from ..ports.human_review import ReviewReason
 from ..ports.saga import ResumeToken
 from .pending_audit import PendingAudit, verified_session_chain
 from .tenant_state import assert_tenant_operational
@@ -76,6 +77,7 @@ class ReviewCaseView:
     assigned_to: str | None
     sla_due_at: str | None
     artifact_urls: tuple[str, ...] = ()
+    reason_details: tuple[ReviewReason, ...] = ()
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -87,6 +89,7 @@ class ReviewCaseView:
             "assigned_to": self.assigned_to,
             "sla_due_at": self.sla_due_at,
             "artifact_urls": list(self.artifact_urls),
+            "reason_details": [reason.as_dict() for reason in self.reason_details],
         }
 
 
@@ -188,6 +191,7 @@ class HandleManualReview:
                 assigned_to=case.assigned_to,
                 sla_due_at=case.sla_due_at.isoformat() if case.sla_due_at else None,
                 artifact_urls=urls,
+                reason_details=case.reason_details,
             )
 
     def resolve(self, command: ResolveCaseCommand) -> ResolveCaseResult:

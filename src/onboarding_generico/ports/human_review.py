@@ -17,12 +17,61 @@ El log de decisiones va a almacenamiento inmutable (**S3 Object Lock** o
 from __future__ import annotations
 
 import abc
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
+from typing import Any, Final
 
-from ..domain.enums import DecisionOutcome
+from ..domain.enums import Capability, DecisionOutcome, EvidenceKind, ReviewField
 from ..domain.value_objects import ObjectRef, SessionId, TenantId
+from ..errors import ValidationError
+
+#: Forma de un código de razón estable; se exige completa para que no entre texto libre.
+_REASON_CODE: Final[re.Pattern[str]] = re.compile(r"[A-Z][A-Z0-9_]{0,63}")
+
+
+@dataclass(frozen=True, slots=True)
+class ReviewReason:
+    """A qué se refiere un motivo de revisión. Solo valores cerrados, nunca datos personales."""
+
+    code: str
+    kind: EvidenceKind | None = None
+    capability: Capability | None = None
+    field_name: ReviewField | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.code, str) or not _REASON_CODE.fullmatch(self.code):
+            raise ValidationError("código de razón no válido", field="code")
+        # Lo leído del almacén llega como texto: se convierte o se rechaza, sin repetirlo.
+        for name, enum in (
+            ("kind", EvidenceKind),
+            ("capability", Capability),
+            ("field_name", ReviewField),
+        ):
+            value = getattr(self, name)
+            if value is None:
+                continue
+            try:
+                object.__setattr__(self, name, enum(value))
+            except ValueError:
+                raise ValidationError("valor de motivo no reconocido", field=name) from None
+
+    @classmethod
+    def from_stored(cls, data: Mapping[str, Any]) -> ReviewReason:
+        """Lee un detalle guardado. Una clave de más se rechaza sin repetir nombre ni valor."""
+        try:
+            return cls(**data)
+        except TypeError:
+            raise ValidationError("valor de motivo no reconocido", field="reason_details") from None
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "code": self.code,
+            "kind": None if self.kind is None else str(self.kind),
+            "capability": None if self.capability is None else str(self.capability),
+            "field_name": None if self.field_name is None else str(self.field_name),
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,6 +89,8 @@ class ReviewCase:
     resume_token: str = ""
     artifacts: tuple[ObjectRef, ...] = ()
     created_at: datetime | None = None
+    #: Un detalle por motivo distinto; vacío en los casos anteriores a este campo.
+    reason_details: tuple[ReviewReason, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,6 +119,7 @@ class HumanReviewPort(abc.ABC):
         sla_seconds: int = 86_400,
         resume_token: str = "",
         artifacts: Sequence[ObjectRef] = (),
+        reason_details: Sequence[ReviewReason] = (),
     ) -> ReviewCase:
         """Crea el caso. `reasons` son códigos estables, nunca texto libre con PII."""
 
@@ -120,4 +172,4 @@ class HumanReviewPort(abc.ABC):
         """Conteo por estado, para la métrica de cola y las alertas de SLA."""
 
 
-__all__ = ["HumanReviewPort", "ReviewCase", "ReviewResolution"]
+__all__ = ["HumanReviewPort", "ReviewCase", "ReviewReason", "ReviewResolution"]

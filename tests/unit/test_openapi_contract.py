@@ -24,6 +24,8 @@ from onboarding_generico.application.start_liveness import StartLivenessResult
 from onboarding_generico.application.start_session import StartSessionResult, UploadTarget
 from onboarding_generico.application.submit_document import SubmitDocumentResult
 from onboarding_generico.application.submit_selfie import SubmitSelfieResult
+from onboarding_generico.domain.enums import Capability, EvidenceKind, ReviewField
+from onboarding_generico.ports.human_review import ReviewReason
 
 _SPEC = Path(__file__).resolve().parents[2] / "api" / "openapi.yaml"
 
@@ -282,6 +284,23 @@ def test_review_routes_match_the_handler(spec: dict[str, Any]) -> None:
     assert "ReviewNextRequest" not in spec["components"]["schemas"]
     assert "requestBody" not in spec["paths"]["/reviews:next"]["post"]
     assert "204" in spec["paths"]["/reviews:next"]["post"]["responses"]
+
+
+def test_review_reason_details_use_the_closed_values_of_the_code(spec: dict[str, Any]) -> None:
+    schema = _schema(spec, "ReviewCase")
+    assert "reason_details" not in schema["required"]
+    item = schema["properties"]["reason_details"]["items"]
+    assert set(item["properties"]) == set(ReviewReason("R1").as_dict())
+    for name, enum in (
+        ("kind", EvidenceKind),
+        ("capability", Capability),
+        ("field_name", ReviewField),
+    ):
+        declared = item["properties"][name]["enum"]
+        assert set(declared) == {*(member.value for member in enum), None}
+        assert len(declared) == len(enum) + 1
+    reason = spec["components"]["schemas"]["DecisionResult"]["properties"]["reasons"]["items"]
+    assert reason["properties"]["capability"]["type"] == ["string", "null"]
 
 
 def test_relationship_end_matches_the_request_and_response(spec: dict[str, Any]) -> None:

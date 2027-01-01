@@ -18,7 +18,7 @@ import inspect
 import pkgutil
 import sys
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -62,8 +62,11 @@ from onboarding_generico.crypto.envelope import (  # noqa: E402
 from onboarding_generico.crypto.material_cache import AtomicMaterialCache  # noqa: E402
 from onboarding_generico.domain.enums import (  # noqa: E402
     ArtifactSlot,
+    Capability,
     DecisionOutcome,
     DocumentType,
+    EvidenceKind,
+    ReviewField,
     SessionState,
 )
 from onboarding_generico.domain.session import (  # noqa: E402
@@ -80,7 +83,7 @@ from onboarding_generico.domain.value_objects import (  # noqa: E402
 )
 from onboarding_generico.errors import DomainError, ValidationError  # noqa: E402
 from onboarding_generico.ports import ALL_PORTS  # noqa: E402
-from onboarding_generico.ports.human_review import HumanReviewPort  # noqa: E402
+from onboarding_generico.ports.human_review import HumanReviewPort, ReviewReason  # noqa: E402
 from onboarding_generico.ports.object_storage import ObjectStorage  # noqa: E402
 from onboarding_generico.ports.repository import (  # noqa: E402
     CapabilityRegistryRepository,
@@ -1391,3 +1394,114 @@ def test_deleting_a_slot_takes_all_its_keys_and_no_other(slot_storage: Any) -> N
     assert all(slot_storage.exists(_ACME, refs[name]) for name in kept)
     assert slot_storage.exists(_OTHER, other)
     assert slot_storage.delete_session_slot(_ACME, _SESSION, ArtifactSlot.SELFIE) == 0
+
+
+_DETAILS = (
+    ReviewReason("MISSING_REQUIRED_EVIDENCE", kind=EvidenceKind.MRZ),
+    ReviewReason("STEP_NOT_EXECUTED", capability=Capability.AML_SCREENING),
+    ReviewReason(
+        "DOC_INCOHERENT",
+        kind=EvidenceKind.CROSS_FIELD,
+        field_name=ReviewField.DOCUMENT_NUMBER,
+    ),
+)
+
+
+def _detailed(review: HumanReviewPort) -> str:
+    return review.open_case(
+        _ACME, _SESSION, reasons=[d.code for d in _DETAILS], reason_details=_DETAILS
+    ).case_id
+
+
+def test_review_the_reason_details_survive_the_whole_case(review: HumanReviewPort) -> None:
+    case_id = _detailed(review)
+
+    def stored() -> tuple[ReviewReason, ...]:
+        case = review.get_case(_ACME, case_id)
+        assert case is not None
+        return case.reason_details
+
+    assert stored() == _DETAILS
+    taken = review.next_case(_ACME, "ana")
+    assert taken is not None and taken.reason_details == _DETAILS == stored()
+    assert review.release_case(_ACME, case_id).reason_details == _DETAILS == stored()
+    review.next_case(_ACME, "ana")
+    _close(review, case_id, "ana")
+    assert stored() == _DETAILS
+    assert all(isinstance(d.kind, EvidenceKind | None) for d in stored())
+
+
+@pytest.mark.parametrize(
+    ("module", "adapter"),
+    [(dynamo_review, "dynamodb"), (gcp_review, "firestore")],
+    ids=["dynamodb", "firestore"],
+)
+def test_review_a_case_stored_without_details_is_still_read(
+    module: Any, adapter: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Los casos guardados antes de `reason_details` no traen la clave."""
+
+    def _old_shape(value: Any) -> dict[str, Any]:
+        return {k: v for k, v in asdict(value).items() if k != "reason_details"}
+
+    monkeypatch.setattr(module, "asdict", _old_shape)
+    if adapter == "firestore":
+        install_firestore_review(monkeypatch, gcp_review)
+        review: HumanReviewPort = gcp_review.FirestoreHumanReview(Settings())
+    else:
+        fake = _Resource()
+        monkeypatch.setattr(dynamo_review, "resource", lambda service, region: fake)
+        review = dynamo_review.DynamoDbHumanReview(Settings())
+    case_id = _open(review)
+    case = review.get_case(_ACME, case_id)
+    assert case is not None and case.reasons == ("R1",) and case.reason_details == ()
+    taken = review.next_case(_ACME, "ana")
+    assert taken is not None and taken.reason_details == ()
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        {"code": "Juana Perez 4567890"},
+        {"code": "R1\n"},
+        {"code": "A" * 65},
+        {"code": None},
+        {"code": "R1", "kind": "Juana Perez 4567890"},
+        {"code": "R1", "capability": "Juana Perez 4567890"},
+        {"code": "R1", "field_name": "Juana Perez 4567890"},
+        {"code": "R1", "field_name": "birth_date"},
+    ],
+    ids=repr,
+)
+def test_review_a_reason_admits_no_free_text(values: dict[str, Any]) -> None:
+    with pytest.raises(ValidationError) as excinfo:
+        ReviewReason(**values)
+    assert "Juana" not in str(excinfo.value)
+    assert "Juana" not in repr(excinfo.value.details)
+
+
+@pytest.mark.parametrize("adapter", ["dynamodb", "firestore"])
+def test_review_a_stored_detail_with_an_unknown_key_is_rejected_without_repeating_it(
+    adapter: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = gcp_review if adapter == "firestore" else dynamo_review
+
+    def _tampered(value: Any) -> dict[str, Any]:
+        document = asdict(value)
+        for detail in document.get("reason_details", ()):
+            detail["Juana Perez"] = "4567890"
+        return document
+
+    monkeypatch.setattr(module, "asdict", _tampered)
+    if adapter == "firestore":
+        install_firestore_review(monkeypatch, gcp_review)
+        review: HumanReviewPort = gcp_review.FirestoreHumanReview(Settings())
+    else:
+        fake = _Resource()
+        monkeypatch.setattr(dynamo_review, "resource", lambda service, region: fake)
+        review = dynamo_review.DynamoDbHumanReview(Settings())
+    case_id = _detailed(review)
+    with pytest.raises(ValidationError) as excinfo:
+        review.get_case(_ACME, case_id)
+    shown = f"{excinfo.value} {excinfo.value.details}"
+    assert "Juana" not in shown and "4567890" not in shown

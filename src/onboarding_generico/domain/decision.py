@@ -16,6 +16,7 @@ Propiedades exigidas:
 from __future__ import annotations
 
 import math
+from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -24,10 +25,12 @@ from typing import Any
 from ..errors import ValidationError
 from .document_region import FACE_CHECK_CODES, DocumentFaceCheck
 from .enums import (
+    Capability,
     DecisionIssuer,
     DecisionOutcome,
     DecisionSource,
     EvidenceKind,
+    ReviewField,
     RiskLevel,
     Verdict,
 )
@@ -147,6 +150,7 @@ class DecisionReason:
     threshold: float | None = None
     field_name: str | None = None
     detail: str = ""
+    capability: Capability | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -156,6 +160,7 @@ class DecisionReason:
             "threshold": self.threshold,
             "field_name": self.field_name,
             "detail": self.detail,
+            "capability": str(self.capability) if self.capability else None,
         }
 
 
@@ -201,7 +206,13 @@ _OUTCOME_SEVERITY: dict[DecisionOutcome, int] = {
 class DecisionEngine:
     """Agrega evidencias y emite un veredicto con razones auditables."""
 
-    __slots__ = ("confirm_face_pass", "issuer", "required_kinds", "thresholds", "unexecuted_steps")
+    __slots__ = (
+        "confirm_face_pass",
+        "issuer",
+        "required_kinds",
+        "thresholds",
+        "unexecuted_capabilities",
+    )
 
     def __init__(
         self,
@@ -210,7 +221,7 @@ class DecisionEngine:
         issuer: DecisionIssuer = DecisionIssuer.SIGNALS_ONLY,
         required_kinds: Iterable[EvidenceKind] = (),
         confirm_face_pass: bool = False,
-        unexecuted_steps: Iterable[str] = (),
+        unexecuted_capabilities: Iterable[Capability] = (),
     ) -> None:
         #: Con `True`, un cotejo facial superado lo confirma una persona antes de aprobar: es
         #: el interruptor apagado al decidir, aunque al comparar estuviera encendido (ADR-0021).
@@ -218,8 +229,8 @@ class DecisionEngine:
         self.thresholds = thresholds or DecisionThresholds()
         self.issuer = issuer
         self.required_kinds = tuple(required_kinds)
-        #: Pasos abiertos que ningún caso de uso ejecuta: sus controles no se hicieron.
-        self.unexecuted_steps = tuple(unexecuted_steps)
+        #: Capacidad de cada paso abierto que ningún caso de uso ejecuta: su control no se hizo.
+        self.unexecuted_capabilities = tuple(unexecuted_capabilities)
 
     # -- API pública -------------------------------------------------------
 
@@ -292,16 +303,19 @@ class DecisionEngine:
         return DecisionOutcome.MANUAL_REVIEW
 
     def _check_unexecuted(self, reasons: list[DecisionReason]) -> DecisionOutcome:
-        if not self.unexecuted_steps:
+        if not self.unexecuted_capabilities:
             return DecisionOutcome.APPROVED
-        reasons.append(
-            DecisionReason(
-                code=REASON_STEP_NOT_EXECUTED,
-                observed=float(len(self.unexecuted_steps)),
-                threshold=0.0,
-                detail="el flujo declara un control que el sistema no ejecuta",
+        # Una razón por capacidad distinta, en orden de aparición; `observed` cuenta sus pasos.
+        for capability, steps in Counter(self.unexecuted_capabilities).items():
+            reasons.append(
+                DecisionReason(
+                    code=REASON_STEP_NOT_EXECUTED,
+                    observed=float(steps),
+                    threshold=0.0,
+                    detail="el flujo declara un control que el sistema no ejecuta",
+                    capability=capability,
+                )
             )
-        )
         return DecisionOutcome.MANUAL_REVIEW
 
     def _rule_mrz(
@@ -329,6 +343,8 @@ class DecisionEngine:
         for evidence in by_kind.get(EvidenceKind.CROSS_FIELD, ()):
             major = evidence.score("discrepancies")
             minor = evidence.score("minor_discrepancies")
+            mismatch = _raised(evidence, "document_number_mismatch")
+            number_field = str(ReviewField.DOCUMENT_NUMBER) if mismatch else None
             if major > self.thresholds.max_cross_field_discrepancies:
                 reasons.append(
                     DecisionReason(
@@ -336,11 +352,12 @@ class DecisionEngine:
                         kind=EvidenceKind.CROSS_FIELD,
                         observed=major,
                         threshold=float(self.thresholds.max_cross_field_discrepancies),
+                        field_name=number_field,
                         detail="discrepancias entre MRZ y datos extraídos",
                     )
                 )
                 worst = self._worse(worst, DecisionOutcome.MANUAL_REVIEW)
-            elif _raised(evidence, "document_number_mismatch"):
+            elif mismatch:
                 # Piso que ningún umbral del inquilino relaja: otro número puede ser otro
                 # documento.
                 reasons.append(
@@ -349,6 +366,7 @@ class DecisionEngine:
                         kind=EvidenceKind.CROSS_FIELD,
                         observed=1.0,
                         threshold=0.0,
+                        field_name=number_field,
                         detail="el número de documento de la MRZ no coincide con el extraído",
                     )
                 )

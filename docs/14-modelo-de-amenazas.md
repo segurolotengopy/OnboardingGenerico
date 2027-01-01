@@ -170,7 +170,7 @@ Leyenda: **S**poofing, **T**ampering, **R**epudiation, **I**nformation disclosur
 | STRIDE | Amenaza | Control |
 |---|---|---|
 | S | Suplantación de un revisor | Autenticación fuerte; sesión corta; acceso desde red controlada cuando aplique |
-| T | Aprobación indebida de un caso | Log WORM de decisiones con actor, motivo y evidencia consultada; muestreo de calidad; segregación entre quien configura umbrales y quien revisa. **Sin control hoy** sobre WORM: sin construir ([ADR-0015](adr/0015-cadena-de-auditoria-con-hash-encadenado.md)) |
+| T | Aprobación indebida de un caso | Log WORM de decisiones con actor, motivo y evidencia consultada; muestreo de calidad; segregación entre quien configura umbrales y quien revisa. **Sin control hoy** sobre WORM: sin construir ([ADR-0015](adr/0015-cadena-de-auditoria-con-hash-encadenado.md)). **Parcial** sobre el motivo: el caso y el evento `REVIEW_OPENED` dicen a qué se refiere cada uno (`reason_details`); no se exige que el revisor confirme haberlo leído ni se registra la evidencia consultada |
 | R | El revisor niega su decisión | Registro inmutable firmado. **Sin control hoy:** no hay WORM ni firma del registro; existe el encadenamiento de hash |
 | I | **Exfiltración de PII por el revisor** | Acceso mínimo: se muestra solo lo necesario para la discrepancia concreta; sin exportación masiva; marca de agua en la UI; registro de cada visualización |
 | I | Acaparamiento de casos para acceder a datos | Cuota de casos concurrentes por revisor; alerta sobre patrones anómalos |
