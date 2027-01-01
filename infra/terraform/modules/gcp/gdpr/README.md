@@ -35,7 +35,9 @@ alta. Un inquilino de `tenants` sin alta hace fallar el barrido. Cada entorno lo
 - 🔴 **La evidencia bajo Bucket Lock no puede borrarse.** La unica via es el **crypto-shredding** de la
   llave del tenant, y Cloud KMS **no permite destruccion inmediata**: la version queda restaurable
   durante `destroy_scheduled_duration` (30 dias por defecto). Cualquier promesa contractual de borrado
-  debe ser compatible con ese plazo. **PENDIENTE DE VERIFICAR** el minimo configurable.
+  debe ser compatible con ese plazo. El minimo configurable es de 24 horas y el maximo de 120 dias, fijo
+  desde la creacion de la llave (https://docs.cloud.google.com/kms/docs/key-states, consultada el
+  01/01/2027).
 - 🔴 **El TTL de Firestore no borra subcolecciones** y no es transaccional: los documentos expirados
   siguen apareciendo en consultas hasta que desaparecen de verdad, "tipicamente dentro de 24 horas". No
   sirve para acreditar cumplimiento.

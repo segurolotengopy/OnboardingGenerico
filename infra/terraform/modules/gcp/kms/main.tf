@@ -43,17 +43,16 @@ resource "google_kms_key_ring" "this" {
 # ---------------------------------------------------------------------------
 
 resource "google_kms_crypto_key" "platform" {
+  # checkov:skip=CKV_GCP_43:rotacion anual decidida para las claves maestras en docs/06 §9
   name     = "${local.name}-platform"
   key_ring = google_kms_key_ring.this.id
   purpose  = "ENCRYPT_DECRYPT"
 
   rotation_period = var.rotation_period
 
-  # Ventana antes de la destruccion efectiva de una version.
-  # PENDIENTE DE VERIFICAR: el valor minimo configurable no aparece documentado
-  # en la pagina de destruccion y restauracion de Cloud KMS. Se cita
-  # habitualmente 24 h, pero no esta confirmado. Verifiquelo antes de
-  # comprometer cualquier SLA de borrado.
+  # Ventana antes de la destruccion efectiva de una version: minimo 24 h y
+  # maximo 120 dias. Se fija al crear la llave y no puede cambiarse despues.
+  # Fuente: https://docs.cloud.google.com/kms/docs/key-states (consultada el 01/01/2027).
   destroy_scheduled_duration = var.destroy_scheduled_duration
 
   version_template {
@@ -129,6 +128,7 @@ resource "google_kms_crypto_key_iam_member" "platform_required_agents" {
 # ---------------------------------------------------------------------------
 
 resource "google_kms_crypto_key" "tenant" {
+  # checkov:skip=CKV_GCP_43:rotacion anual de las claves maestras de docs/06 §9, aplicada tambien a la llave de cada inquilino
   for_each = var.tenants
 
   # El nombre lo arma el codigo (FirestoreKeyProvider): `<llavero>/cryptoKeys/tenant-<id>`.

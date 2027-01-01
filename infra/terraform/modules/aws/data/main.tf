@@ -26,7 +26,7 @@ locals {
   # TENANT#<tenantId> para permanecer dentro del perimetro ABAC.
   core_gsis = [
     {
-      # Busqueda de casos por estado: GSI1PK = TENANT#<t>#STATUS#<estado>
+      # Busqueda de sesiones por estado: GSI1PK = TENANT#<t>#STATE#<estado>
       name            = "GSI1"
       hash_key        = "GSI1PK"
       range_key       = "GSI1SK"
@@ -39,7 +39,7 @@ locals {
       ]
     },
     {
-      # Cola de revision manual: GSI2PK = TENANT#<t>#REVIEW#<prioridad>
+      # Busqueda por referencia externa: GSI2PK = TENANT#<t>#EXTREF
       name               = "GSI2"
       hash_key           = "GSI2PK"
       range_key          = "GSI2SK"

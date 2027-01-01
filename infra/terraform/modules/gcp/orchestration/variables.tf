@@ -44,7 +44,7 @@ variable "review_service_url" {
 }
 
 variable "callback_timeout_seconds" {
-  description = "Tiempo de espera del callback de revision manual. El valor por defecto del servicio es 43200 segundos (12 horas). PENDIENTE DE VERIFICAR: no esta documentado un maximo por encima de ese valor. Si la revision puede cruzar un fin de semana, use el patron de persistir y relanzar en lugar de subir este numero."
+  description = "Tiempo de espera del callback de revision manual. El valor por defecto del servicio es 43200 segundos (12 horas), segun https://docs.cloud.google.com/workflows/docs/reference/stdlib/events/await_callback; la ejecucion completa del workflow dura hasta 1 ano, segun https://docs.cloud.google.com/workflows/quotas (ambas consultadas el 01/01/2027). Si la revision puede cruzar un fin de semana, use el patron de persistir y relanzar en lugar de subir este numero."
   type        = number
   default     = 43200
 }
