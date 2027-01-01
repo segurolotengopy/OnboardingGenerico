@@ -115,7 +115,8 @@ class SaasLivenessClient(LivenessPort):
         )
         opener = urllib.request.build_opener(_NoRedirects)
         try:
-            with opener.open(request, timeout=self._timeout) as response:  # nosec B310 # URL https validada arriba
+            # Esquema https validado arriba y sin redirecciones: la credencial solo va al proveedor.
+            with opener.open(request, timeout=self._timeout) as response:
                 parsed: dict[str, Any] = json.loads(response.read().decode("utf-8"))
                 return parsed
         except urllib.error.HTTPError as exc:
