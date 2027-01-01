@@ -43,6 +43,7 @@ resource "google_kms_key_ring" "this" {
 # ---------------------------------------------------------------------------
 
 resource "google_kms_crypto_key" "platform" {
+  # checkov:skip=CKV_GCP_43:rotacion anual decidida para las claves maestras en docs/06 §9
   name     = "${local.name}-platform"
   key_ring = google_kms_key_ring.this.id
   purpose  = "ENCRYPT_DECRYPT"
@@ -127,6 +128,7 @@ resource "google_kms_crypto_key_iam_member" "platform_required_agents" {
 # ---------------------------------------------------------------------------
 
 resource "google_kms_crypto_key" "tenant" {
+  # checkov:skip=CKV_GCP_43:rotacion anual de las claves maestras de docs/06 §9, aplicada tambien a la llave de cada inquilino
   for_each = var.tenants
 
   # El nombre lo arma el codigo (FirestoreKeyProvider): `<llavero>/cryptoKeys/tenant-<id>`.

@@ -52,7 +52,8 @@ locals {
 }
 
 resource "google_storage_bucket" "this" {
-  # checkov:skip=CKV_GCP_78:falso positivo, Checkov no resuelve el for_each; documents y biometrics tienen versionado (ver local.buckets)
+  # checkov:skip=CKV_GCP_78:documents y biometrics tienen versionado (Checkov no resuelve el for_each); staging guarda temporales de vida corta (7 dias por defecto) sin versionado a proposito
+  # checkov:skip=CKV_GCP_62:el acceso se audita con los registros DATA_READ y DATA_WRITE de gcp/identity (data_access_audited_services), no con registros de acceso del deposito
   for_each = local.buckets
 
   name     = "${local.name}-${each.key}-${var.bucket_name_suffix}"
@@ -139,6 +140,7 @@ resource "google_storage_bucket" "this" {
 # ---------------------------------------------------------------------------
 
 resource "google_storage_bucket" "evidence" {
+  # checkov:skip=CKV_GCP_62:el acceso se audita con los registros DATA_READ y DATA_WRITE de gcp/identity (data_access_audited_services), no con registros de acceso del deposito
   name     = "${local.name}-evidence-${var.bucket_name_suffix}"
   project  = var.project_id
   location = var.location
