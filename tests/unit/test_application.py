@@ -32,10 +32,11 @@ from onboarding_generico.application import (
 from onboarding_generico.config import Settings
 from onboarding_generico.container import Container, provision_demo_tenant
 from onboarding_generico.domain.document_region import BoundingBox
-from onboarding_generico.domain.enums import DecisionOutcome, SessionState, StepState
-from onboarding_generico.domain.events import verify_chain
+from onboarding_generico.domain.enums import DecisionOutcome, EventType, SessionState, StepState
+from onboarding_generico.domain.events import AuditChain, verify_chain
 from onboarding_generico.domain.value_objects import ObjectRef, SessionId, TenantId, utc_now
 from onboarding_generico.errors import (
+    AuditSequenceConflictError,
     AuthorizationError,
     CapabilityNotProvisionedError,
     ConcurrencyError,
@@ -716,6 +717,104 @@ def test_start_liveness_binds_the_id_to_the_session(container: Container, tenant
     assert session.attributes["liveness"]["consumed"] is False
     trail = container.sessions.audit_trail(tenant, SessionId(session_id))
     assert started.client_token not in str([event.attributes for event in trail])
+
+
+class _AuditWrites:
+    """Interviene las escrituras que llevan un evento del tipo dado, por cualquiera de las vías."""
+
+    def __init__(self, container: Container, kind: str, before: Any) -> None:
+        self._container = container
+        self._real = container.sessions
+        self._kind = kind
+        self._before = before
+
+    def __enter__(self) -> _AuditWrites:
+        object.__setattr__(self._container, "sessions", self)
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        object.__setattr__(self._container, "sessions", self._real)
+
+    def save_with_audit(self, session: Any, events: Any, **kwargs: Any) -> Any:
+        for event in events:
+            if str(event.event_type) == self._kind:
+                self._before(self._real, event)
+        return self._real.save_with_audit(session, events, **kwargs)
+
+    def append_audit_event(self, event: Any) -> Any:
+        if str(event.event_type) == self._kind:
+            self._before(self._real, event)
+        return self._real.append_audit_event(event)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._real, name)
+
+
+def _audit_write_fails(real: Any, event: Any) -> None:
+    raise OSError("escritura caída")
+
+
+def _sequence_always_taken(real: Any, event: Any) -> None:
+    raise AuditSequenceConflictError("secuencia ocupada", sequence=event.sequence)
+
+
+def test_start_liveness_that_cannot_be_saved_leaves_the_session_unbound(
+    container: Container, tenant: TenantId
+) -> None:
+    session_id = _start(container).session_id
+    real = container.sessions
+    before = real.get(tenant, SessionId(session_id))
+    down = _AuditWrites(container, "LIVENESS_SESSION_CREATED", _audit_write_fails)
+    with down, pytest.raises(OSError):
+        _start_liveness(container, tenant, session_id)
+    assert real.get(tenant, SessionId(session_id)) == before
+    trail = real.audit_trail(tenant, SessionId(session_id))
+    assert [str(e.event_type) for e in trail] == ["SESSION_CREATED"]
+    verify_chain(trail)
+
+
+def test_start_liveness_retries_once_when_the_audit_sequence_is_taken(
+    container: Container, tenant: TenantId
+) -> None:
+    session_id = _start(container).session_id
+    occupied: list[int] = []
+
+    def _another_writer_first(real: Any, event: Any) -> None:
+        if not occupied:
+            occupied.append(event.sequence)
+            trail = real.audit_trail(tenant, SessionId(session_id))
+            chain = AuditChain(tenant.value, session_id, trail)
+            real.append_audit_event(
+                chain.append(EventType.ARTIFACT_REGISTERED, actor="otro", attributes={})
+            )
+
+    with _AuditWrites(container, "LIVENESS_SESSION_CREATED", _another_writer_first):
+        started = _start_liveness(container, tenant, session_id)
+    stored = container.sessions.get(tenant, SessionId(session_id))
+    assert stored.attributes["liveness"]["id"] == started.provider_session_id
+    trail = container.sessions.audit_trail(tenant, SessionId(session_id))
+    assert [str(e.event_type) for e in trail] == [
+        "SESSION_CREATED",
+        "ARTIFACT_REGISTERED",
+        "LIVENESS_SESSION_CREATED",
+    ]
+    verify_chain(trail)
+
+
+def test_start_liveness_answers_409_and_changes_nothing_if_the_sequence_stays_taken(
+    container: Container, tenant: TenantId
+) -> None:
+    session_id = _start(container).session_id
+    before = container.sessions.get(tenant, SessionId(session_id))
+    taken = _AuditWrites(container, "LIVENESS_SESSION_CREATED", _sequence_always_taken)
+    with taken, pytest.raises(AuditSequenceConflictError) as excinfo:
+        _start_liveness(container, tenant, session_id)
+    assert excinfo.value.http_status == 409
+    assert excinfo.value.code == "OG_AUDIT_SEQUENCE_CONFLICT"
+    assert container.sessions.get(tenant, SessionId(session_id)) == before
+    trail = container.sessions.audit_trail(tenant, SessionId(session_id))
+    assert [str(e.event_type) for e in trail] == ["SESSION_CREATED"]
+    verify_chain(trail)
 
 
 def test_start_liveness_requires_authorization(container: Container, tenant: TenantId) -> None:
@@ -3087,7 +3186,12 @@ def test_a_match_pending_review_is_not_a_rejection_if_saving_fails(
     session_id = _start(container).session_id
     _submit_document(container, tenant, upload, session_id)
 
-    def _down(*args: Any, **kwargs: Any) -> None:
+    real = container.sessions.save_with_audit
+
+    def _down(session: Any, events: Any, **kwargs: Any) -> Any:
+        # La creación de la prueba de vida sí se guarda: el fallo es del resultado.
+        if any(str(e.event_type) == "LIVENESS_SESSION_CREATED" for e in events):
+            return real(session, events, **kwargs)
         raise ConcurrencyError("no se pudo guardar")
 
     monkeypatch.setattr(container.sessions, "save_with_audit", _down)

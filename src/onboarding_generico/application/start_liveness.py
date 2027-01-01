@@ -14,11 +14,11 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from ..domain.enums import Capability, EventType
-from ..domain.events import AuditChain
 from ..domain.session import liveness_attempt_ref
 from ..domain.value_objects import SessionId, TenantId
 from ..errors import DomainError
 from ..observability import correlation_scope, get_logger
+from .pending_audit import PendingAudit
 from .tenant_state import assert_tenant_operational
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -89,23 +89,18 @@ class StartLiveness:
                 raise DomainError("la sesión no tiene una prueba de vida pendiente")
             created = self._c.liveness.create_session(tenant_id)
             bound = session.bind_liveness_session(created.provider_session_id, created.provider_id)
-            self._c.sessions.save(bound, expected_version=session.version)
-            # La auditoría va después de guardar y sin el identificador (es también el token).
-            chain = AuditChain(
-                tenant_id.value,
-                session_id.value,
-                self._c.sessions.audit_trail(tenant_id, session_id),
+            # Sesión y auditoría son un solo acto: la sesión no queda atada sin su evento. El
+            # evento no lleva el identificador (es también el token).
+            audit = PendingAudit(self._c.sessions, tenant_id, session_id)
+            audit.append(
+                EventType.LIVENESS_SESSION_CREATED,
+                actor=command.principal,
+                attributes={
+                    "provider_id": created.provider_id,
+                    "attempt": liveness_attempt_ref(created.provider_session_id),
+                },
             )
-            self._c.sessions.append_audit_event(
-                chain.append(
-                    EventType.LIVENESS_SESSION_CREATED,
-                    actor=command.principal,
-                    attributes={
-                        "provider_id": created.provider_id,
-                        "attempt": liveness_attempt_ref(created.provider_session_id),
-                    },
-                )
-            )
+            audit.commit(bound, expected_version=session.version)
             _logger.info(
                 "prueba de vida creada y atada a la sesión", provider_id=created.provider_id
             )
