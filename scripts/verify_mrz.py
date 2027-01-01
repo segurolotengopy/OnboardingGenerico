@@ -55,7 +55,7 @@ def main() -> int:
 
     print("Líneas de entrada:")
     for indice, linea in enumerate(lineas, start=1):
-        print(f"  {indice}: {linea!r}  ({len(linea)} caracteres)")
+        print(f"  {indice}: {len(linea)} caracteres")
     print()
 
     try:
@@ -66,13 +66,7 @@ def main() -> int:
 
     print(f"Formato detectado: {registro.mrz_format}")
     print(f"Estado emisor:     {registro.issuing_state}")
-    print(f"Documento:         {registro.document_code} {registro.document_number}")
     print(f"Tipo del catálogo: {registro.document_type}")
-    print(f"Titular:           {registro.surname}, {registro.given_names}")
-    print(f"Nacimiento:        {registro.birth_date}")
-    print(f"Expiración:        {registro.expiry_date}")
-    print(f"Nacionalidad:      {registro.nationality}")
-    print(f"Sexo:              {registro.sex}")
     print()
 
     print("Dígitos de control:")
