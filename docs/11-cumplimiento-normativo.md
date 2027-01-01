@@ -457,7 +457,7 @@ Se listan aquí, por prioridad de impacto, los puntos que **requieren verificaci
 | 4 | Art. 66 del Instructivo UIF de Bolivia (plazo de conservación) | El instructivo remite a él y no fue recuperable | Instructivo EIF R.A. N° 16 completo |
 | 5 | **Interpretación del art. 32(II) UIF respecto de proveedores tecnológicos** | Determina la viabilidad del modelo de negocio en Bolivia | Consulta formal a UIF/ASFI |
 | 6 | Fechas de transición 19794-5 → 39794-5 | Define el roadmap del lector de chip | ICAO Doc 9303 Parte 10 |
-| 7 | Rango exacto del dígito compuesto de TD1 | Error de implementación de alto impacto | ICAO Doc 9303 Parte 5 |
+| 7 | Rango exacto del dígito compuesto de TD1 — **verificado** (D-06, cerrada) | Error de implementación de alto impacto | OACI, Doc 9303, 8.ª edición, 2021, [parte 5](https://www.icao.int/sites/default/files/publications/DocSeries/9303_p5_cons_en.pdf), §4.2.4, pág. 19 |
 | 8 | ¿ACER eliminado formalmente en 30107-3:2023? | Afecta a cómo se reportan las métricas PAD | ISO/IEC 30107-3:2023 |
 | 9 | Fechas EUDI en fuente oficial (no bufete) | Planificación del roadmap europeo | EUR-Lex, Reglamento (UE) 2024/1183 |
 | 10 | ¿Reglamento de la nueva LFPDPPP publicado? | Zonas de incertidumbre operativa en México | DOF / Secretaría Anticorrupción |

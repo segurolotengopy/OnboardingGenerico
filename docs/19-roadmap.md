@@ -237,7 +237,7 @@ Decisiones que **no** se han cerrado y que deben resolverse con dueño y fecha.
 | **D-03** | Plazo de retención KYC en México: ¿confirma la fuente primaria los 10 años? | Configuración de la política de retención | Cierre de F1 | Cumplimiento |
 | **D-04** | Plazo de conservación del expediente KYC en Bolivia (art. 66 del Instructivo UIF) | Configuración de la política; el suelo del GAFI es de 5 años | Cierre de F3 | Cumplimiento |
 | **D-05** | Combinaciones de evidencia para IAL2 en la revisión 4 de la norma | Qué nivel de aseguramiento puede reclamarse contractualmente | Cierre de F2 | Arquitectura |
-| **D-06** | Rango exacto del dígito compuesto de TD1 | Corrección de la implementación MRZ | Cierre de F1 | Ingeniería |
+| **D-06** | Rango exacto del dígito compuesto de TD1 — **cerrada** el 01/01/2027: confirmado en OACI, Doc 9303, 8.ª edición, 2021, [parte 5](https://www.icao.int/sites/default/files/publications/DocSeries/9303_p5_cons_en.pdf), §4.2.4, pág. 19 | Corrección de la implementación MRZ | Cierre de F1 | Ingeniería |
 | **D-07** | ¿Admite el timeout de callback de GCP valores por encima de 12 h? | Marginal: el patrón de relanzamiento se adopta igualmente por el límite de un slot | Cierre de F2 | Arquitectura |
 | **D-08** | Valor mínimo configurable de la ventana de destrucción en Cloud KMS | Permitiría reducir el plazo de borrado comprometido por debajo de 35 días | Cierre de F2 | Arquitectura |
 | **D-09** | ¿Se elimina formalmente ACER en la edición de 2023 de la norma PAD? | Redacción de las fichas de proveedor; la posición ya es no aceptar ACER | Cierre de F2 | Cumplimiento |

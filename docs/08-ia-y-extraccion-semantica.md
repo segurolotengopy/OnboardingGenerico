@@ -133,7 +133,7 @@ El compuesto se calcula **sobre la concatenación de subcadenas que ya incluyen 
 
 > ⚠️ **El error de implementación más común está en TD1:** el dígito compuesto **sí incluye el campo de datos opcionales de la línea superior (posiciones 16–30)**. Varias fuentes secundarias lo omiten.
 >
-> <!-- PENDIENTE DE VERIFICAR: el rango exacto del dígito compuesto de TD1 contra ICAO Doc 9303 Parte 5. La investigación de referencia lo marca como verificado solo en fuente secundaria. Validar antes de fijar la implementación. -->
+> El rango de TD1 de la tabla anterior está confirmado en fuente primaria: OACI, Doc 9303, 8.ª edición, 2021, [parte 5](https://www.icao.int/sites/default/files/publications/DocSeries/9303_p5_cons_en.pdf), §4.2.4, pág. 19 (D-06, cerrada).
 
 > **Nota de implementación en TD3:** cuando el campo de número personal está vacío (`<<<<<<<<<<<<<<`), Doc 9303 permite que el dígito de la posición 43 sea `<` en lugar de `0`. Un parser robusto **debe aceptar ambos**.
 
