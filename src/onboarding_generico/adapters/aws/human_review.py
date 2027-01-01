@@ -228,7 +228,7 @@ class DynamoDbHumanReview(HumanReviewPort):
             )
         document["reasons"] = tuple(document["reasons"])
         document["reason_details"] = tuple(
-            ReviewReason(**reason) for reason in document.get("reason_details", ())
+            ReviewReason.from_stored(reason) for reason in document.get("reason_details", ())
         )
         document["artifacts"] = tuple(ObjectRef(**ref) for ref in document["artifacts"])
         for name in ("sla_due_at", "created_at"):

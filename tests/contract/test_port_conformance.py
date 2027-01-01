@@ -1478,3 +1478,30 @@ def test_review_a_reason_admits_no_free_text(values: dict[str, Any]) -> None:
         ReviewReason(**values)
     assert "Juana" not in str(excinfo.value)
     assert "Juana" not in repr(excinfo.value.details)
+
+
+@pytest.mark.parametrize("adapter", ["dynamodb", "firestore"])
+def test_review_a_stored_detail_with_an_unknown_key_is_rejected_without_repeating_it(
+    adapter: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = gcp_review if adapter == "firestore" else dynamo_review
+
+    def _tampered(value: Any) -> dict[str, Any]:
+        document = asdict(value)
+        for detail in document.get("reason_details", ()):
+            detail["Juana Perez"] = "4567890"
+        return document
+
+    monkeypatch.setattr(module, "asdict", _tampered)
+    if adapter == "firestore":
+        install_firestore_review(monkeypatch, gcp_review)
+        review: HumanReviewPort = gcp_review.FirestoreHumanReview(Settings())
+    else:
+        fake = _Resource()
+        monkeypatch.setattr(dynamo_review, "resource", lambda service, region: fake)
+        review = dynamo_review.DynamoDbHumanReview(Settings())
+    case_id = _detailed(review)
+    with pytest.raises(ValidationError) as excinfo:
+        review.get_case(_ACME, case_id)
+    shown = f"{excinfo.value} {excinfo.value.details}"
+    assert "Juana" not in shown and "4567890" not in shown

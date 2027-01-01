@@ -57,6 +57,14 @@ class ReviewReason:
             except ValueError:
                 raise ValidationError("valor de motivo no reconocido", field=name) from None
 
+    @classmethod
+    def from_stored(cls, data: Mapping[str, Any]) -> ReviewReason:
+        """Lee un detalle guardado. Una clave de más se rechaza sin repetir nombre ni valor."""
+        try:
+            return cls(**data)
+        except TypeError:
+            raise ValidationError("valor de motivo no reconocido", field="reason_details") from None
+
     def as_dict(self) -> dict[str, Any]:
         return {
             "code": self.code,
