@@ -20,7 +20,7 @@ from .config_port import AuthorizationProvider, ConfigProvider
 from .crypto import FieldCipher, KeyProvider, MaterialCache, SecureRandom
 from .events_bus import EventBusPort, IntegrationEvent
 from .face_match import FaceMatchPort, FaceMatchResult
-from .human_review import HumanReviewPort, ReviewCase, ReviewResolution
+from .human_review import HumanReviewPort, ReviewCase, ReviewReason, ReviewResolution
 from .imaging import (
     AlignmentResult,
     DocumentAlignmentPort,
@@ -116,6 +116,7 @@ __all__ = [
     "PublishedSpec",
     "ResumeToken",
     "ReviewCase",
+    "ReviewReason",
     "ReviewResolution",
     "SagaHandle",
     "SagaStatus",

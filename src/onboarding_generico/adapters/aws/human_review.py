@@ -23,7 +23,12 @@ from ...domain.enums import DecisionOutcome
 from ...domain.value_objects import ObjectRef, SessionId, TenantId, utc_now
 from ...errors import ConcurrencyError, DomainError, ValidationError
 from ...observability import tenant_scope_error
-from ...ports.human_review import HumanReviewPort, ReviewCase, ReviewResolution
+from ...ports.human_review import (
+    HumanReviewPort,
+    ReviewCase,
+    ReviewReason,
+    ReviewResolution,
+)
 from ._client import resource
 from .persistence import _error_code, _pk, _sortable
 
@@ -62,6 +67,7 @@ class DynamoDbHumanReview(HumanReviewPort):
         sla_seconds: int = 86_400,
         resume_token: str = "",
         artifacts: Sequence[ObjectRef] = (),
+        reason_details: Sequence[ReviewReason] = (),
     ) -> ReviewCase:
         if not 0 <= priority <= _MAX_PRIORITY:
             raise ValidationError("prioridad fuera de rango", field="priority")
@@ -78,6 +84,7 @@ class DynamoDbHumanReview(HumanReviewPort):
             resume_token=resume_token,
             artifacts=tuple(artifacts),
             created_at=now,
+            reason_details=tuple(reason_details),
         )
         self._write(case, version=1)
         return case
@@ -220,6 +227,9 @@ class DynamoDbHumanReview(HumanReviewPort):
                 "el caso leído pertenece a otro inquilino", tenant_id=tenant_id.value
             )
         document["reasons"] = tuple(document["reasons"])
+        document["reason_details"] = tuple(
+            ReviewReason(**reason) for reason in document.get("reason_details", ())
+        )
         document["artifacts"] = tuple(ObjectRef(**ref) for ref in document["artifacts"])
         for name in ("sla_due_at", "created_at"):
             if document[name] is not None:

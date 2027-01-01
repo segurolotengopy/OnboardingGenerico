@@ -25,7 +25,12 @@ from ...domain.enums import DecisionOutcome
 from ...domain.value_objects import ObjectRef, SessionId, TenantId, utc_now
 from ...errors import DomainError, ValidationError
 from ...ports.events_bus import EventBusPort, IntegrationEvent
-from ...ports.human_review import HumanReviewPort, ReviewCase, ReviewResolution
+from ...ports.human_review import (
+    HumanReviewPort,
+    ReviewCase,
+    ReviewReason,
+    ReviewResolution,
+)
 from ...ports.saga import OnboardingSagaPort, ResumeToken, SagaHandle, SagaStatus
 from ...ports.telemetry import FORBIDDEN_DIMENSIONS, TelemetryPort
 
@@ -204,6 +209,7 @@ class InMemoryHumanReview(HumanReviewPort):
         sla_seconds: int = 86_400,
         resume_token: str = "",
         artifacts: Sequence[ObjectRef] = (),
+        reason_details: Sequence[ReviewReason] = (),
     ) -> ReviewCase:
         if not 0 <= priority <= 999_999_999:
             raise ValidationError("prioridad fuera de rango", field="priority")
@@ -221,6 +227,7 @@ class InMemoryHumanReview(HumanReviewPort):
                 resume_token=resume_token,
                 artifacts=tuple(artifacts),
                 created_at=utc_now(),
+                reason_details=tuple(reason_details),
             )
             self._cases[(tenant_id.value, case_id)] = case
             return case
@@ -249,6 +256,7 @@ class InMemoryHumanReview(HumanReviewPort):
                 resume_token=chosen.resume_token,
                 artifacts=chosen.artifacts,
                 created_at=chosen.created_at,
+                reason_details=chosen.reason_details,
             )
             self._cases[(tenant_id.value, chosen.case_id)] = assigned
             return assigned
@@ -268,6 +276,7 @@ class InMemoryHumanReview(HumanReviewPort):
                 resume_token=case.resume_token,
                 artifacts=case.artifacts,
                 created_at=case.created_at,
+                reason_details=case.reason_details,
             )
             self._cases[(tenant_id.value, case_id)] = released
             return released
@@ -297,6 +306,7 @@ class InMemoryHumanReview(HumanReviewPort):
                 resume_token=case.resume_token,
                 artifacts=case.artifacts,
                 created_at=case.created_at,
+                reason_details=case.reason_details,
             )
             resolution = ReviewResolution(
                 case_id=case_id,
