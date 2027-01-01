@@ -26,6 +26,7 @@ DEFAULT_TENANT_CONFIG: dict[str, Any] = {
         "liveness_min": 0.90,
         "ocr_min_field_confidence": 0.85,
         "forgery_max_score": 0.30,
+        "require_mrz": True,
     },
     "retention": {"inherits_from": "jurisdiction", "min_years": 5},
 }
