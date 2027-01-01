@@ -787,6 +787,7 @@ components:
             properties:
               code: { type: string, examples: [MRZ_CHECK_DIGIT_FAILED] }
               kind: { type: [string, 'null'] }
+              capability: { type: [string, 'null'], description: Capacidad del control que no se ejecutó. }
               observed: { description: Valor observado, si aplica. }
               threshold: { description: Umbral aplicado, si aplica. }
               field_name: { type: [string, 'null'] }
@@ -806,6 +807,26 @@ components:
         assigned_to: { type: [string, 'null'] }
         sla_due_at: { type: [string, 'null'], description: Vencimiento del SLA, en ISO 8601. }
         artifact_urls: { type: array, items: { type: string } }
+        reason_details:
+          type: array
+          description: |
+            A qué se refiere cada motivo, sin repetidos y solo con valores cerrados. Vacío en los
+            casos abiertos antes de que existiera el campo.
+          items:
+            type: object
+            required: [code, kind, capability, field_name]
+            properties:
+              code: { type: string, pattern: '^[A-Z][A-Z0-9_]{0,63}$' }
+              kind:
+                type: [string, 'null']
+                enum: [CAPTURE_QUALITY, DOCUMENT_ALIGNMENT, OCR, MRZ, SEMANTIC_EXTRACTION, CROSS_FIELD, FORGERY, LIVENESS, FACE_MATCH, REGISTRY, AML, HUMAN_REVIEW, null]
+              capability:
+                type: [string, 'null']
+                enum: [capture.quality.v1, document.alignment.v1, ocr.document.v1, mrz.parse.v1, extraction.semantic.v1, validation.crossfield.v1, forgery.detection.v1, biometrics.liveness.v2, biometrics.facematch.v1, registry.verify.v1, aml.screening.v1, review.human.v1, notify.webhook.v1, null]
+              field_name:
+                type: [string, 'null']
+                description: Nombre del campo que difiere, nunca su valor.
+                enum: [document_number, null]
 
     ReviewResolveRequest:
       type: object
