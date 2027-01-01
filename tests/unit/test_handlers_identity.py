@@ -20,7 +20,7 @@ from onboarding_generico.application import StartSession, StartSessionCommand
 from onboarding_generico.container import Container, provision_demo_tenant
 from onboarding_generico.domain.enums import SessionState
 from onboarding_generico.domain.value_objects import SessionId, TenantId
-from onboarding_generico.errors import ConfigurationError
+from onboarding_generico.errors import ConfigurationError, ValidationError
 from onboarding_generico.handlers.aws import lambda_handlers as aws
 from onboarding_generico.handlers.gcp import entrypoints as gcp
 from onboarding_generico.observability import configure_logging
@@ -566,3 +566,29 @@ def test_aws_a_malformed_size_is_a_400_that_does_not_repeat_it(
     assert payload["error"]["code"] == "OG_VALIDATION"
     assert payload["error"]["details"] == {"field": "size_bytes"}
     assert _PERSONAL not in json.dumps(payload) + log.getvalue()
+
+
+def _compose(tenant_id: Any) -> dict[str, Any]:
+    """Invocación directa del compositor: el evento es el cuerpo."""
+    return aws.composer(
+        {"tenant_id": tenant_id, "country": "MX", "document_type": "INE_2019"}, None
+    )
+
+
+@pytest.mark.parametrize(
+    "hostile", ["TENANT#acme", "ac/../me", " OR 1=1", "acme\n", "a" * 64, "", None]
+)
+def test_aws_composer_rejects_a_malformed_tenant_without_repeating_it(
+    hostile: Any, log: io.StringIO
+) -> None:
+    with pytest.raises(ValidationError) as excinfo:
+        _compose(hostile)
+    assert excinfo.value.details == {"field": "tenant_id"}
+    if hostile:
+        assert hostile not in str(excinfo.value) + log.getvalue()
+
+
+def test_aws_composer_still_answers_a_valid_tenant(tenant: TenantId) -> None:
+    response = _compose(tenant.value)
+    assert response["statusCode"] == 200
+    assert json.loads(response["body"])["spec"]["version"] == "1.0.0"

@@ -215,7 +215,8 @@ def composer(event: Mapping[str, Any], context: Any) -> dict[str, Any]:
     body = _body(event)
     with correlation_scope(correlation_id=_correlation_id(event)):
         resolved = container.spec_registry.resolve(
-            tenant_id=str(body["tenant_id"]),
+            # Validado antes de usarlo; el error no repite el valor recibido.
+            tenant_id=TenantId(str(body["tenant_id"])).value,
             country=str(body["country"]),
             document_type=str(body["document_type"]),
             tier=str(body.get("tier", "IAL2")),
