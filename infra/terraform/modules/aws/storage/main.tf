@@ -76,6 +76,8 @@ locals {
 # ---------------------------------------------------------------------------
 
 resource "aws_s3_bucket" "this" {
+  # checkov:skip=CKV2_AWS_6:Falso positivo por for_each: el bloqueo publico esta en aws_s3_bucket_public_access_block.this.
+  # checkov:skip=CKV_AWS_145:Falso positivo por for_each: cifrado aws:kms en aws_s3_bucket_server_side_encryption_configuration.this.
   for_each = local.buckets
 
   bucket        = "${local.name}-${each.key}-${local.suffix}"

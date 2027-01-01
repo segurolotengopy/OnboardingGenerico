@@ -243,6 +243,7 @@ resource "aws_api_gateway_deployment" "this" {
 }
 
 resource "aws_api_gateway_stage" "this" {
+  # checkov:skip=CKV2_AWS_51:El certificado de cliente autentica ante un servidor de destino; aqui el destino es Lambda (AWS_PROXY).
   rest_api_id   = aws_api_gateway_rest_api.this.id
   deployment_id = aws_api_gateway_deployment.this.id
   stage_name    = var.stage_name
