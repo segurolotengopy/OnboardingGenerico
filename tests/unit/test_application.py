@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 from offboarding_support import requested_long_ago, suspend
+from test_flow_variants import _two_face_variants
 
 from onboarding_generico.application import (
     AssignCaseCommand,
@@ -29,6 +30,7 @@ from onboarding_generico.application import (
     SubmitSelfieCommand,
     SubmitSelfieResult,
 )
+from onboarding_generico.composer.spec import FlowSpec
 from onboarding_generico.config import Settings
 from onboarding_generico.container import Container, provision_demo_tenant
 from onboarding_generico.domain.document_region import BoundingBox
@@ -3411,3 +3413,83 @@ def test_a_blocked_face_match_is_saved_without_reading_the_document(
     stored = container.sessions.get(tenant, SessionId(session_id))
     assert result.evidence_ids
     assert set(result.evidence_ids) <= {e.evidence_id for e in stored.evidences}
+
+
+# --------------------------------------------------------------------------
+# MRZ con una fecha ilegible
+# --------------------------------------------------------------------------
+
+_UNREADABLE_DATES = [
+    "AB01012F1204159UTO<<<<<<<<<<<6",
+    "7408122FAB01019UTO<<<<<<<<<<<6",
+    "7413402F1204159UTO<<<<<<<<<<<6",
+]
+#: El mismo ejemplo con el dígito de control de la fecha de nacimiento cambiado.
+_WRONG_CHECK_DIGIT = "7408123F1204159UTO<<<<<<<<<<<6"
+
+
+def _mrz_with_dates(line: str) -> str:
+    first, _, third = TD1_CANONICAL.split("\n")
+    return "\n".join([first, line, third])
+
+
+def _mrz_outcome(container: Container, tenant: TenantId, upload: Any, line: str) -> Any:
+    session_id = _start(container).session_id
+    sent = _submit_document(container, tenant, upload, session_id, mrz_text=_mrz_with_dates(line))
+    _submit_selfie(container, tenant, upload, session_id)
+    decision = _resolve(container, tenant, session_id)
+    return (
+        sent.steps,
+        sent.mrz_valid,
+        decision.state,
+        decision.outcome,
+        [reason["code"] for reason in decision.reasons],
+    )
+
+
+@pytest.mark.parametrize("line", _UNREADABLE_DATES)
+def test_an_mrz_with_an_unreadable_date_ends_like_one_with_a_wrong_check_digit(
+    container: Container, tenant: TenantId, upload: Any, line: str
+) -> None:
+    unreadable = _mrz_outcome(container, tenant, upload, line)
+    assert unreadable == _mrz_outcome(container, tenant, upload, _WRONG_CHECK_DIGIT)
+    assert unreadable[0]["mrz_parse"] == str(StepState.NEGATIVE)
+    assert unreadable[2] == str(SessionState.PENDING_REVIEW)
+
+
+def test_an_unreadable_front_mrz_is_contrasted_again_when_the_back_arrives(
+    container: Container, tenant: TenantId, upload: Any, flow_spec_document: dict[str, Any]
+) -> None:
+    document = dict(_two_face_variants(flow_spec_document))["dos caras TrueTrueTrueTrueTrue"]
+    steps = {s["id"]: s for s in document["steps"]}
+    steps["mrz_parse"]["depends_on"] = ["data_extraction_ocr"]
+    document["metadata"]["version"] = "9.0.0"
+    container.spec_registry.publish(FlowSpec.parse(document))
+    session_id = _start(container).session_id
+    mrz_text = _mrz_with_dates(_UNREADABLE_DATES[0])
+    _submit_document(container, tenant, upload, session_id, mrz_text=mrz_text)
+
+    back, _, _ = upload(container, tenant, f"sessions/{session_id}/DOC_BACK", b"imagen-dorso")
+    container.ocr.script(back, "TEXTO DEL DORSO")
+    sent = _submit_back(container, tenant, upload, session_id)
+
+    assert sent.steps["cross_field_validation"] == str(StepState.NEGATIVE)
+    assert sent.mrz_valid is False
+
+
+def test_only_the_dates_of_the_mrz_are_forgiven(
+    container: Container, tenant: TenantId, upload: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Una petición mal formada o un error del lector que no es de lectura siguen dando 400."""
+    session_id = _start(container).session_id
+    with pytest.raises(ValidationError):
+        SubmitDocument(container).execute(
+            _document_command(tenant, session_id, "NOPE", "k", "0" * 64, 1)
+        )
+
+    def _rejects(*args: Any, **kwargs: Any) -> Any:
+        raise ValidationError("referencia inválida", field="ref")
+
+    monkeypatch.setattr(type(container.mrz), "read", _rejects)
+    with pytest.raises(ValidationError, match="referencia inválida"):
+        _submit_document(container, tenant, upload, session_id)
