@@ -133,7 +133,9 @@ class ResolveDecision:
             engine = DecisionEngine(
                 thresholds,
                 issuer=self._c.config.get_decision_issuer(tenant_id),
-                required_kinds=_required_kinds(session, require_mrz=bool(thresholds.require_mrz)),
+                required_kinds=_required_kinds(
+                    session, require_mrz=thresholds.require_mrz is not False
+                ),
                 # El interruptor se consulta también al decidir: apagarlo alcanza a las altas
                 # abiertas que ya superaron el cotejo.
                 confirm_face_pass=not self._c.settings.document_face_auto_match,

@@ -299,3 +299,23 @@ def test_bolivia_rule_ignores_case_and_spaces(
     )
     with pytest.raises(ConfigurationError):
         config.get_decision_issuer(TENANT)
+
+
+@pytest.mark.parametrize(
+    ("stored", "expected"),
+    [
+        (False, False),
+        (True, True),
+        (0, True),
+        (0.0, True),
+        ("0", True),
+        ("false", True),
+        (None, True),
+        ([], True),
+    ],
+)
+def test_only_a_real_false_turns_off_the_mrz_requirement(
+    db: _Firestore, config: FirestoreConfigProvider, stored: Any, expected: bool
+) -> None:
+    config.put_tenant_config(TENANT, {"thresholds": {"require_mrz": stored}})
+    assert config.get_thresholds(TENANT)["require_mrz"] is expected

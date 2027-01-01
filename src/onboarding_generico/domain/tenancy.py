@@ -129,6 +129,18 @@ def merge_tenant_config(*layers: Mapping[str, Any]) -> dict[str, Any]:
     return merged
 
 
+def read_thresholds(stored: Mapping[str, Any]) -> dict[str, float]:
+    """Umbrales guardados tal como los lee el motor de decisión, en cualquier almacén.
+
+    `require_mrz` solo se apaga con un `False` booleano: cualquier otro valor escrito a mano
+    (`0`, `"false"`, nulo, una lista) deja el control encendido sin impedir la decisión.
+    """
+    return {
+        str(name): value is not False if name == "require_mrz" else float(value)
+        for name, value in stored.items()
+    }
+
+
 __all__ = [
     "DEDICATED_TIERS",
     "DEFAULT_TENANT_CONFIG",

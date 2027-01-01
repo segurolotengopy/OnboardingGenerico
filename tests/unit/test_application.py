@@ -3939,3 +3939,37 @@ def test_a_partial_threshold_configuration_still_requires_the_mrz(
         "MISSING_REQUIRED_EVIDENCE",
         EvidenceKind.MRZ,
     )
+
+
+#: Valores escritos a mano que no son el `False` booleano: no apagan el control.
+_NOT_A_REAL_FALSE = [0, 0.0, "0", "false", None, []]
+
+
+@pytest.mark.parametrize("stored", _NOT_A_REAL_FALSE, ids=repr)
+def test_only_a_real_false_turns_off_the_mrz_requirement(
+    container: Container, tenant: TenantId, upload: Any, stored: Any
+) -> None:
+    _middleware(container, tenant, require_mrz=stored)
+    assert container.config.get_thresholds(tenant)["require_mrz"] is True
+    session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id, mrz_text=_NO_MRZ_TEXT)
+    _assert_review_for(
+        _decide_after_selfie(container, tenant, upload, session_id),
+        "MISSING_REQUIRED_EVIDENCE",
+        EvidenceKind.MRZ,
+    )
+
+
+@pytest.mark.parametrize("tolerance", [0, 1, 5])
+def test_an_uncompared_document_number_goes_to_review_whatever_else_differs(
+    container: Container, tenant: TenantId, upload: Any, tolerance: int
+) -> None:
+    _middleware(container, tenant, max_cross_field_discrepancies=tolerance)
+    session_id = _start(container).session_id
+    changed = {**CLAIMS, "id_number": "", "last_name": "OTRO"}
+    sent = _submit_document(container, tenant, upload, session_id, claims=changed)
+    assert sent.steps["cross_field_validation"] == str(StepState.SKIPPED)
+    assert "last_name" in sent.discrepancies
+    state, _, reasons = _decide_after_selfie(container, tenant, upload, session_id)
+    assert state == str(SessionState.PENDING_REVIEW)
+    assert ("INCONCLUSIVE_STEP", str(EvidenceKind.CROSS_FIELD)) in reasons
