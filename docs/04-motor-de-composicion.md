@@ -129,7 +129,7 @@ proveedores:
 
 ### 3.2 Catálogo inicial
 
-El **estado** de cada capacidad es información de plataforma, no de marketing: el validador rechaza una especificación que referencie una capacidad `planificada`, y admite con advertencia una `en construcción` solo en entornos distintos de producción. La columna se mantiene sincronizada con las fases de [19 — Roadmap](19-roadmap.md) §2, y su valor a **2026-08-21** es el siguiente.
+El **estado** de cada capacidad es información de plataforma, no de marketing: el validador rechaza, en cualquier entorno, una especificación que declare una capacidad que ningún caso de uso ejecuta (regla V2), y admite las demás sin distinguir entornos; no emite advertencias por estado. La columna se mantiene sincronizada con las fases de [19 — Roadmap](19-roadmap.md) §2, y su valor a **2026-08-21** es el siguiente.
 
 | Capacidad | Qué hace | Estado | Fase | Idempotente | Coste | Nota crítica |
 |---|---|---|---|---|---|---|
@@ -154,8 +154,8 @@ El **estado** de cada capacidad es información de plataforma, no de marketing: 
 | Estado | Significado operativo | Qué hace el validador |
 |---|---|---|
 | ✅ **Disponible** | Implementada, con adaptador productivo y suite de contrato en verde | Admite la referencia sin restricción |
-| 🚧 **En construcción** | Puerto definido y adaptador en curso o pendiente de proveedor | Admite con advertencia fuera de producción; **rechaza** en `prd` |
-| 📋 **Planificada** | Solo existe el contrato en el catálogo | **Rechaza** la publicación en cualquier entorno |
+| 🚧 **En construcción** | Puerto definido y adaptador en curso o pendiente de proveedor | Si tiene ejecutor, la admite en cualquier entorno, sin advertencia: el validador no distingue entornos. Si no lo tiene, la **rechaza** (regla V2) |
+| 📋 **Planificada** | Solo existe el contrato en el catálogo | **Rechaza** la especificación en cualquier entorno (regla V2): no tiene ejecutor |
 
 ### 3.3 Compatibilidad de versiones
 
