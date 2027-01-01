@@ -1,12 +1,15 @@
 # ---------------------------------------------------------------------------
 # Red privada para el middleware de onboarding.
 #
-# Diseño: no hay subredes publicas ni Internet Gateway. Todo el computo
-# serverless corre en subredes privadas y alcanza los servicios de AWS a traves
-# de VPC endpoints. Si un adaptador necesita salir a Internet (proveedor SaaS de
-# liveness, buro de credito) se agrega un NAT Gateway de forma explicita con
-# `var.enable_nat_gateway`, para que el egreso a Internet sea una decision
-# consciente y auditable, nunca el valor por defecto.
+# Diseño: no hay subredes publicas ni Internet Gateway. La red esta preparada
+# para que el computo serverless corra en subredes privadas y alcance los
+# servicios de AWS a traves de VPC endpoints, con NAT Gateway explicito
+# (`var.enable_nat_gateway`) si un adaptador necesita salir a Internet.
+#
+# Estado actual (01/01/2027): ningun entorno pasa `vpc_config` a las funciones,
+# asi que hoy NO corren dentro de esta VPC y salen por la red de AWS. Las
+# conexiones de interfaz estan apagadas en dev, stg y prd por decision del
+# titular. Poner las funciones en la VPC es una decision pendiente.
 # ---------------------------------------------------------------------------
 
 locals {
@@ -26,11 +29,17 @@ locals {
 }
 
 resource "aws_vpc" "this" {
+  # checkov:skip=CKV2_AWS_11:Registros de flujo pagados; decision del titular del 01/01/2027: activar antes de usar datos reales.
   cidr_block           = var.vpc_cidr
   enable_dns_support   = true
   enable_dns_hostnames = true # requisito de los endpoints de tipo Interface
 
   tags = merge(var.tags, { Name = "${local.name}-vpc" })
+}
+
+# El grupo por defecto de la VPC queda sin reglas: nada debe comunicarse a traves de el.
+resource "aws_default_security_group" "this" {
+  vpc_id = aws_vpc.this.id
 }
 
 # Subredes privadas, una por zona de disponibilidad.
@@ -113,6 +122,7 @@ resource "aws_route" "private_to_nat" {
 
 # SG de las funciones Lambda y de cualquier ENI de computo dentro de la VPC.
 resource "aws_security_group" "compute" {
+  # checkov:skip=CKV2_AWS_5:Ninguna funcion usa la red hoy (docs/16 §4.7).
   name        = "${local.name}-sg-compute"
   description = "ENIs de computo serverless: solo egreso HTTPS"
   vpc_id      = aws_vpc.this.id

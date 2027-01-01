@@ -172,20 +172,18 @@ El depósito se crea fuera de este árbol, antes de `terraform init`, con versio
 
 > **Decisión requerida: `destroy_scheduled_duration`.**
 >
-> El valor por defecto es **30 días**. La organización puede forzar un mínimo con una restricción de política.
+> El valor por defecto es **30 días**; el mínimo es de **24 horas** y el máximo de **120 días**. Se fija al crear la clave y no puede cambiarse después ([estados de las versiones de clave](https://docs.cloud.google.com/kms/docs/key-states), consultada el 01/01/2027). La organización puede forzar un mínimo con una restricción de política.
 >
-> **Diferencia con AWS:** AWS tiene un rango de 7 a 30 días con mínimo de 7. GCP permite en principio ventanas más cortas, lo que sería una ventaja para el crypto-shredding, pero **el valor por defecto de 30 días es más conservador**.
+> **Diferencia con AWS:** AWS tiene un rango de 7 a 30 días con mínimo de 7. GCP permite ventanas más cortas, lo que sería una ventaja para el crypto-shredding, pero **el valor por defecto de 30 días es más conservador**.
 >
-> <!-- PENDIENTE DE VERIFICAR: el valor mínimo configurable de `destroy_scheduled_duration`. Se cita habitualmente 24 h, pero la documentación oficial de destrucción y restauración no lo indica. Verifíquelo antes de comprometer un SLA de borrado. -->
->
-> **Recomendación mientras no se verifique el mínimo:** deje 30 días y comprometa el plazo de borrado de **35 días naturales** de [12](12-retencion-y-borrado.md) §6.5.
+> **Recomendación:** deje 30 días y comprometa el plazo de borrado de **35 días naturales** de [12](12-retencion-y-borrado.md) §6.5.
 
 ```hcl
 resource "google_kms_crypto_key" "root" {
   name                       = "og-${var.env}-${var.region}-root"
   key_ring                   = google_kms_key_ring.main.id
-  rotation_period            = "7776000s"   # 90 días
-  destroy_scheduled_duration = "2592000s"   # 30 días — verifique el mínimo antes de reducirlo
+  rotation_period            = "31536000s"   # 365 días (docs/06 §9)
+  destroy_scheduled_duration = "2592000s"   # 30 días — se fija al crear la clave
   purpose                    = "ENCRYPT_DECRYPT"
 }
 ```
@@ -678,7 +676,7 @@ Con lo que hay hoy, un despliegue en Google **no atiende altas reales**.
 - **Posible bloqueo previo al primer despliegue (misma página, no verificado en un proyecto real):** la cuota de bases con CMEK por proyecto es **0 por defecto** y se pide por formulario. Ya afectaba a la primera base; con dos bases (más las de inquilinos premium) hay que pedir las suficientes.
 - **Permiso de Vertex AI, sin verificar en un proyecto real que el permiso único baste:** la cuenta de la API invoca el modelo con un rol propio que solo tiene `aiplatform.endpoints.predict` (§4.3); no recibe ningún rol predefinido de Vertex AI. El estado de Terraform va además en otro proyecto (§4.0).
 - **Límite conocido del registro de cambios** (anotado el 23/12/2026; mismo responsable): un `chain_break` falsificado sin hueco de numeración sigue mostrando una alteración solo como «reconocida».
-- **Prueba de vida y comparación de rostro:** la comparación (`InsightFaceMatch`) tampoco está configurada en Google. Por decisión del titular, Google queda «solo documento» hasta contratar un proveedor; un flujo con selfie no puede completarse. Un flujo solo documento puede terminar `APPROVED`, también con emisor `MIDDLEWARE`, sin comparar ningún rostro si el flujo publicado así lo define: es la consecuencia aceptada de «Google solo documento» y es política del núcleo, igual que en AWS.
+- **Prueba de vida y comparación de rostro:** la comparación (`InsightFaceMatch`) tampoco está configurada en Google. Por decisión del titular, Google queda «solo documento» hasta contratar un proveedor; un flujo con selfie no puede completarse. Un flujo solo documento puede terminar `APPROVED`, también con emisor `MIDDLEWARE`, sin comparar ningún rostro si el flujo publicado así lo define: es la consecuencia aceptada de «Google solo documento» y es política del núcleo, igual que en AWS. Antes de activar el cotejo facial en Google hay que definir la medición de calidad del rostro (`InsightFaceMatch.assess_quality`, en `src/onboarding_generico/adapters/providers/cv_providers.py`), que hoy lanza `NotImplementedError`.
 - **Barridos programados:** apagados por defecto. Cada entorno los enciende con `gcp_enable_retention_sweep` y `gcp_enable_expiry_sweep`, solo cuando todos los inquilinos de `tenants` tengan su alta aplicada en ese entorno (el alta escribe la concesión de `svc-gdpr`; un inquilino sin alta hace fallar el barrido). La alerta de fallos cubre los jobs de purga y `expire`.
 - **Solicitudes de supresión:** `/internal/erasure-requested` no existe, así que `enable_eventarc_trigger` debe seguir apagado; el barrido de retención no lee solicitudes. Una supresión se atiende ejecutando el job de la API con `purge --tenant-id T [--session-id S]`. La baja completa de un inquilino suspendido se pide con `purge --tenant-id T --shred-tenant-key` (no admite `--session-id`); mientras el barrido de retención siga apagado, se completa repitiendo el pedido pasadas 2 horas y vencido el último plazo ([12 §5.3](12-retencion-y-borrado.md)). **Es irreversible.**
 - **Retención legal:** el job de purga termina con código distinto de cero solo si quedó algo en `failed`; un expediente conservado por ley (`retained`) no es un error. Un simulacro (`purge --dry-run`) registra las cantidades y los identificadores de sesión que no pudo evaluar y termina con código 0; solo termina con error si no produjo informe. En `prd` los documentos no vencen por edad: el plazo lo aplica solo la purga, así que no corre mientras el barrido de retención siga apagado.

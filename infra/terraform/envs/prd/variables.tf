@@ -318,7 +318,7 @@ variable "gcp_image_names" {
 # ---------------------------------------------------------------------------
 
 variable "enable_internet_egress" {
-  description = "Crea NAT Gateway para permitir salida a Internet desde las subredes privadas. Manteniendolo en false, el egreso a Internet es imposible por construccion; actívelo solo si algun adaptador llama a un proveedor SaaS externo."
+  description = "Crea NAT Gateway para permitir salida a Internet desde las subredes privadas. En false, las subredes privadas no tienen salida a Internet. Hoy las funciones no corren dentro de la VPC (ningun entorno les pasa vpc_config), asi que este valor todavia no limita su egreso; actívelo solo si algun adaptador dentro de la VPC llama a un proveedor SaaS externo."
   type        = bool
   default     = false
 }

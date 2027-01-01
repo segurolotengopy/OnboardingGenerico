@@ -43,6 +43,9 @@ locals {
 # ---------------------------------------------------------------------------
 
 data "aws_iam_policy_document" "platform_key" {
+  # checkov:skip=CKV_AWS_109:En una politica de clave, el recurso * es esa misma clave (guia de AWS KMS, Key policies).
+  # checkov:skip=CKV_AWS_111:En una politica de clave, el recurso * es esa misma clave (guia de AWS KMS, Key policies).
+  # checkov:skip=CKV_AWS_356:En una politica de clave, el recurso * es esa misma clave (guia de AWS KMS, Key policies).
   # Sin esta sentencia la llave queda huerfana: IAM no puede conceder permisos
   # sobre ella y no hay forma de recuperarla.
   statement {
@@ -158,6 +161,9 @@ resource "aws_kms_alias" "platform" {
 # ---------------------------------------------------------------------------
 
 data "aws_iam_policy_document" "tenant_key" {
+  # checkov:skip=CKV_AWS_109:En una politica de clave, el recurso * es esa misma clave (guia de AWS KMS, Key policies).
+  # checkov:skip=CKV_AWS_111:En una politica de clave, el recurso * es esa misma clave (guia de AWS KMS, Key policies).
+  # checkov:skip=CKV_AWS_356:En una politica de clave, el recurso * es esa misma clave (guia de AWS KMS, Key policies).
   for_each = local.dedicated_tenants
 
   statement {

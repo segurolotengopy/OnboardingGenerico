@@ -227,6 +227,7 @@ resource "aws_iam_role_policy" "purge" {
 # ---------------------------------------------------------------------------
 
 resource "aws_scheduler_schedule" "retention_sweep" {
+  # checkov:skip=CKV_AWS_297:El mensaje programado solo lleva el modo y el origen, sin datos personales.
   count = var.enable_retention_sweep ? 1 : 0
 
   name        = "${local.name}-retention-sweep"

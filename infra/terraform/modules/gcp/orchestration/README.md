@@ -26,9 +26,12 @@ servicio y los tiempos de espera son variables y no cadenas cableadas.
   Step Functions permite 256 KiB por payload sin acumulado. Por eso el workflow transporta
   exclusivamente punteros `gs://` y jamas resultados de OCR.
 - 🔴 **El callback tiene 12 horas por defecto y UN SOLO SLOT pendiente por endpoint** (un segundo
-  callback recibe HTTP 429), y **no hay heartbeat**. **PENDIENTE DE VERIFICAR:** no esta documentado un
-  maximo por encima de las 12 horas. Una revision manual que cruce un fin de semana o escale a
-  compliance **no cabe**. El patron alternativo, sin techo, es: persistir el estado en Firestore,
+  callback recibe HTTP 429), y **no hay heartbeat**. El plazo por defecto es de 43.200 s y la ejecucion
+  completa dura hasta 1 año
+  ([`await_callback`](https://docs.cloud.google.com/workflows/docs/reference/stdlib/events/await_callback) y
+  [cuotas de Workflows](https://docs.cloud.google.com/workflows/quotas), consultadas el 01/01/2027). Con el valor por
+  defecto, una revision manual que cruce un fin de semana o escale a compliance **no cabe**. El patron
+  alternativo, sin techo, es: persistir el estado en Firestore,
   terminar el workflow, y lanzar una ejecucion nueva con `executions.run` cuando llegue la decision.
   Cuota adicional: **1.500 peticiones de callback por minuto y ubicacion**.
 - **No hay tier Express.** El equivalente a los hijos Express se construye con Cloud Tasks (deadline
