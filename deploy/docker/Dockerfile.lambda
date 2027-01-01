@@ -17,7 +17,7 @@
 # `api_sessions` para medir la calidad de la foto del documento.
 # =============================================================================
 
-FROM public.ecr.aws/lambda/python:3.14 AS builder
+FROM public.ecr.aws/lambda/python:3.15 AS builder
 
 ENV PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1
@@ -40,7 +40,7 @@ RUN extras=aws; \
 
 # La imagen base de Lambda trae su propio comprobador de vida: no hay HEALTHCHECK.
 #checkov:skip=CKV_DOCKER_2:Lambda no usa HEALTHCHECK
-FROM public.ecr.aws/lambda/python:3.14 AS runtime
+FROM public.ecr.aws/lambda/python:3.15 AS runtime
 
 LABEL org.opencontainers.image.title="onboarding-generico-lambda" \
       org.opencontainers.image.source="https://github.com/segurolotengopy/OnboardingGenerico" \
