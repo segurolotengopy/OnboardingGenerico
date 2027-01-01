@@ -182,6 +182,20 @@ def test_rotation_keeps_old_data_readable_and_the_index_stable(gcp: _Gcp) -> Non
     assert gcp.versions("acme") == ["0000000001", "0000000002"]
 
 
+def test_destroying_one_tenant_key_leaves_the_other_readable(gcp: _Gcp) -> None:
+    cipher = AesGcmFieldCipher(_provider())
+    destroyed = cipher.encrypt_item(TENANT, {"id_number": "1"}, record_id="s")
+    kept = cipher.encrypt_item(OTHER, {"id_number": "2"}, record_id="s")
+    assert _provider().shred_tenant_key(TENANT)
+    # Un proveedor nuevo, sin caché: lo que abre sale del almacén.
+    reader = AesGcmFieldCipher(_provider())
+    with pytest.raises(KeyDestroyedError):
+        reader.decrypt_item(TENANT, destroyed, record_id="s")
+    assert reader.decrypt_item(OTHER, kept, record_id="s") == {"id_number": "2"}
+    assert gcp.versions("acme") == ["DESTROYED"]
+    assert gcp.versions("otro") != ["DESTROYED"]
+
+
 def test_destruction_reaches_a_warm_instance_after_the_ttl(gcp: _Gcp) -> None:
     clock = _Clock()
     warm, other = _provider(clock), _provider()
