@@ -62,6 +62,42 @@ def test_failed_check_digit_is_reported_without_personal_data() -> None:
     _assert_without_personal_data(result)
 
 
+def test_issuing_state_is_not_printed_for_lines_out_of_order() -> None:
+    result = _run(
+        "I<UTOD231458907<<<<<<<<<<<<<<<",
+        "ERIKSSON<<ANNA<MARIA<<<<<<<<<<",
+        "7408122F1204159UTO<<<<<<<<<<<6",
+    )
+    swapped = _run(
+        "ERIKSSON<<ANNA<MARIA<<<<<<<<<<",
+        "I<UTOD231458907<<<<<<<<<<<<<<<",
+        "7408122F1204159UTO<<<<<<<<<<<6",
+    )
+
+    for attempt in (result, swapped):
+        assert attempt.returncode == 1, attempt.stderr
+        assert "Estado emisor" not in attempt.stdout
+        _assert_without_personal_data(attempt)
+    # Con la línea de nombres primero, el campo del emisor son letras del apellido.
+    assert "KSS" not in swapped.stdout
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ("-ERIKSSON<<ANNA<MARIA",),
+        ("--ejemplo", "L898902C36UTO7408122F1204159ZE184226B<<<<<10"),
+    ],
+    ids=["leading_dash", "invalid_example"],
+)
+def test_rejected_arguments_are_not_echoed(arguments: tuple[str, ...]) -> None:
+    result = _run(*arguments)
+
+    assert result.returncode == 2
+    assert result.stderr
+    _assert_without_personal_data(result)
+
+
 def test_unreadable_input_is_not_echoed() -> None:
     result = _run("P<UTOERIKSSON<<ANNA<MARIA", "L898902C36UTO7408122F1204159")
 
