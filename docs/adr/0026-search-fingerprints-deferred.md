@@ -21,8 +21,8 @@
 | Fuerza | Implicación |
 |---|---|
 | La longitud de una huella no se puede cambiar sin recalcular lo ya escrito | Conviene fijarla recién cuando se sepa qué campo se busca y con qué población |
-| Una huella determinista revela qué registros comparten un valor | Cada campo buscado necesita su propio análisis de fuga |
-| Una huella corta produce falsos positivos | La consulta que la use tiene que descartarlos después de descifrar |
+| Una huella determinista revela qué registros comparten un valor | A 128 bits la huella revela toda igualdad y frecuencia de valores dentro del comercio (no entre comercios: la clave es por comercio); cada campo buscado necesita su propio análisis de fuga |
+| Truncar la huella limita esa fuga y produce falsos positivos | La longitud equilibra ambas cosas y la consulta tiene que descartar los falsos positivos después de descifrar |
 | El criterio de salida de F0 pide las longitudes registradas en un ADR | Hay que dejar escrito el estado real, no uno que el código no cumple |
 
 ## Opciones consideradas
@@ -50,8 +50,8 @@
 Se adopta la opción B.
 
 1. **Hoy el producto no busca por datos cifrados.**
-2. La huella de 128 bits se conserva tal como está. Una prueba fija su longitud en los dos cifradores.
-3. Antes del primer uso de búsqueda por un campo cifrado se exige **un ADR por campo** que fije su longitud, con su análisis de fuga de información y de falsos positivos, la normalización del valor y la prueba que verifica la longitud desplegada.
+2. El cálculo de 128 bits se conserva tal como está en el código, pero **esa huella no debe escribirse en un índice tal cual**: a esa longitud revela toda igualdad y frecuencia de valores dentro del comercio. Una prueba fija su longitud en los dos cifradores.
+3. Antes del primer uso de búsqueda por un campo cifrado se exige **un ADR por campo** que fije su longitud truncada, con su análisis de fuga de información y de falsos positivos, la normalización del valor y la prueba que verifica la longitud desplegada. Truncar no solo introduce falsos positivos: es lo que limita la fuga. Rige además la exclusión de campos de [06](../06-criptografia-y-gestion-de-claves.md) §6.5.
 
 ## Consecuencias
 
