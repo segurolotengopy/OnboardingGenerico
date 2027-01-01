@@ -123,6 +123,7 @@ La espera del orquestador se resuelve con `SagaPort.suspend_until(correlation_id
 - **Si el tiempo medio de resolución excede el horizonte sostenible en GCP**, hay que consolidar el patrón de relanzamiento como modelo principal en ambas nubes.
 - **Si un cliente exige integrar su propio BPM**, se admite siempre que el registro de decisión se emita igualmente a la cadena de auditoría del middleware: el BPM sería interfaz, no sistema de registro.
 - **Si el máximo real del `timeout` de `events.await_callback` resulta superior a 12 h** —dato hoy **no verificado**—, procede revisar si el relanzamiento sigue siendo necesario para revisiones cortas.
+  - *Nota del 01/01/2027* (D-07): 43 200 s es el valor por defecto de la espera ([referencia de `await_callback`](https://docs.cloud.google.com/workflows/docs/reference/stdlib/events/await_callback), consultada el 01/01/2027) y una ejecución dura hasta 1 año ([cuotas de Workflows](https://docs.cloud.google.com/workflows/quotas), consultada el 01/01/2027).
 
 ## Referencias
 

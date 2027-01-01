@@ -302,19 +302,9 @@ Ambas mitades de la frase son críticas y ambas se malinterpretan con frecuencia
 
 Ejemplo con población de 100.000 valores únicos: rango recomendado **8–15 bits**; a 15 bits ≈ **1,5 falsos positivos por valor** y 66 % de probabilidad de mismo valor; a 14 bits ≈ **6,1 falsos positivos** y 33 %; a 8 bits ≈ **316 falsos positivos**, que es el máximo recomendado.
 
-Dimensionado adoptado en este producto, por campo y por población estimada **dentro de un tenant** (la población relevante es la del tenant, no la global, porque el beacon lleva el tenant en el campo virtual):
+**Estado en este producto ([ADR-0026](adr/0026-search-fingerprints-deferred.md)):** hoy no se busca por datos cifrados y **no hay longitudes por campo adoptadas**. El código calcula la huella completa de **128 bits** (`EnvelopeFieldCipher.beacon` y `AesGcmFieldCipher.beacon`), nada en el producto la usa y el índice `GSI3-beacon` no se escribe. Antes del primer uso de búsqueda por un campo cifrado se exige un ADR por campo que fije su longitud, con su análisis de fuga de información y de falsos positivos, y la prueba que verifica la longitud desplegada.
 
-| Campo | Población estimada por tenant grande | Longitud | Colisiones esperadas |
-|---|---|---|---|
-| `correo_normalizado` | 10⁶ | **19 bits** | ≈ 1,9 |
-| `numero_documento_normalizado` | 10⁶ | **19 bits** | ≈ 1,9 |
-| `telefono_normalizado` | 10⁵ | **16 bits** | ≈ 1,5 |
-| `referencia_externa` | 10⁶ | **19 bits** | ≈ 1,9 |
-| `nacionalidad` | ~200 | **no se indexa** | Ver §6.5 |
-| `condicion_pep` | 2 | **no se indexa** | Ver §6.5 |
-| `nivel_riesgo_aml` | 4 | **no se indexa** | Ver §6.5 |
-
-> Copiar el `length(15)` de los ejemplos de la documentación de forma uniforme, como hace el material introductorio, es un valor de demostración. En este diseño se calcula por campo, y la decisión queda registrada en un ADR porque no se puede revisar después.
+> Las fórmulas anteriores sirven de insumo para ese ADR. Copiar el `length(15)` de los ejemplos de la documentación, como hace el material introductorio, es usar un valor de demostración.
 
 ### 6.4 El conflicto con el aislamiento de tenant, y su resolución
 
@@ -332,7 +322,7 @@ VirtualField tenantEmail = VirtualField.builder()
     .build();
 
 StandardBeacon tenantEmailBeacon = StandardBeacon.builder()
-    .name("TenantEmail").length(19).build();   // 19 BITS, decisión irreversible
+    .name("TenantEmail").length(bits).build(); // en BITS; la fija el ADR de cada campo
 ```
 
 Consecuencias que se aceptan explícitamente:
@@ -357,7 +347,7 @@ Para campos de **baja cardinalidad y alta sensibilidad**, el beacon revela más 
 - No hay búsqueda por prefijo sobre un campo cifrado individual sin compound beacon.
 - No hay comparaciones de orden (`>`, `<`) sobre valores cifrados.
 - No hay búsqueda de texto libre.
-- Cualquier campo que **pueda** necesitar búsqueda en el futuro debe tener beacon **desde el inicio**, aunque no se use, porque no se aplican retroactivamente. Esto obliga a un ejercicio de previsión incómodo pero necesario en la fase de diseño.
+- No se aplican retroactivamente: habilitar la búsqueda de un campo después exige calcular la huella de los registros ya escritos. Hoy no se escribe ninguna y ese costo queda aceptado ([ADR-0026](adr/0026-search-fingerprints-deferred.md)).
 
 ## 7. Ausencia de DB-ESDK en GCP y la alternativa
 
@@ -456,11 +446,11 @@ Este es el punto donde muchos compromisos contractuales se rompen: **ninguna de 
 
 Cita de la documentación de Cloud KMS: *"Cloud KMS doesn't let you destroy key versions immediately. Instead, you schedule a key version for destruction. The key version remains in the scheduled for destruction state for a configurable time."*
 
-<!-- PENDIENTE DE VERIFICAR: el valor mínimo configurable de `destroy_scheduled_duration` en Cloud KMS. Se cita habitualmente 24 h, pero la documentación oficial de destrucción y restauración no lo indica. Verificar antes de comprometer cualquier SLA de borrado. -->
+La ventana de Cloud KMS admite un mínimo de **24 horas** y un máximo de **120 días**, y queda fija desde la creación de la clave ([documentación de Cloud KMS](https://docs.cloud.google.com/kms/docs/key-states), consultada el 01/01/2027; D-08, cerrada). El mínimo de 24 h no rige para claves de solo importación, que admiten 0; este producto no usa claves importadas.
 
 **Consecuencias contractuales directas:**
 
-1. Un compromiso de "borrado en 24 horas" **es incumplible con destrucción de clave** en AWS (mínimo 7 días) y probablemente también en GCP con la configuración por defecto (30 días).
+1. Un compromiso de "borrado en 24 horas" **es incumplible con destrucción de clave** en AWS (mínimo 7 días) y también en GCP con la configuración por defecto (30 días).
 2. La política de privacidad debe prometer un plazo `X ≥ ventana_de_destrucción + margen operativo`. El plazo comprometido por este producto es de **35 días naturales** desde la solicitud efectiva, lo que acomoda los 30 días de la configuración por defecto de GCP con margen.
 3. Para plazos más cortos, el mecanismo **no es la destrucción de clave del KMS** sino la destrucción de la DEK envuelta —que está bajo control de la aplicación y puede borrarse de la tabla de inmediato— combinada con el borrado directo de los objetos. La destrucción de la branch key queda como garantía de segundo nivel. Con este esquema, el borrado efectivo es **inmediato para el almacén primario** y de hasta 35 días para las trazas residuales.
 
@@ -481,7 +471,7 @@ flowchart TD
 
 - **Copias de seguridad del propio KMS.** El proveedor de nube conserva el material según sus propias políticas internas. El compromiso contractual con el cliente se limita a lo que el proveedor documenta.
 - **Datos exportados a terceros.** Si un subencargado recibió datos, su borrado se rige por su propio DPA. Por eso el registro de subencargados y sus SLA de borrado forman parte del paquete contractual ([11](11-cumplimiento-normativo.md) §4).
-- **Derivados no cifrados.** Métricas agregadas, contadores y logs operativos. Por eso ningún log contiene PII ([13](13-observabilidad-y-sre.md) §2): un log con PII es un dato que el crypto-shredding no alcanza.
+- **Derivados no cifrados.** Métricas agregadas, contadores y logs operativos. Por eso ningún log contiene PII, salvo la excepción declarada en [12](12-retencion-y-borrado.md) §2 ([13](13-observabilidad-y-sre.md) §2): un log con PII es un dato que el crypto-shredding no alcanza.
 - **El índice determinista.** El HMAC de un valor sigue en el índice tras destruir la clave de cifrado. No revela el valor (es un HMAC truncado con clave), pero conviene borrar las entradas de índice del titular en el paso 3.
 
 ## 9. Rotación de claves
@@ -530,7 +520,7 @@ Por eso el núcleo tiene **dos puertos distintos**: `SecretPort` y `ConfigPort`.
 4. **Cada proveedor externo tiene su propio secreto**, no un secreto compartido. Rotar la credencial de un proveedor no debe obligar a reiniciar todo.
 5. **Rotación cada 90 días** por defecto, con doble credencial activa durante la ventana de transición para evitar cortes.
 6. **El acceso a secretos se audita.** Un acceso a la credencial de un proveedor desde un componente que no debería usarla es una señal de compromiso.
-7. **Las claves de firma de webhooks se rotan con solapamiento**: el requirente acepta ambas firmas durante la ventana, publicada con antelación en el contrato de API.
+7. **Las claves de firma de webhooks se rotan con solapamiento** (el webhook, `notify.webhook.v1`, está planificado y no construido): el requirente acepta ambas firmas durante la ventana, publicada con antelación en el contrato de API.
 
 ---
 

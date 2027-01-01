@@ -59,12 +59,12 @@ gantt
 | Núcleo hexagonal con puertos y adaptadores en memoria | La suite de contrato pasa contra los adaptadores en memoria; las pruebas de arquitectura están en verde |
 | Modelo de dominio y máquina de estados | Recorrido completo de una sesión en local, con evidencia por paso |
 | **Esquema de claves definitivo** | Tabla desplegada con `TENANT#` en la clave de partición y en todos sus índices |
-| **Longitudes de beacon decididas y registradas en ADR** | ADR aprobado; prueba que verifica la longitud desplegada |
+| **Longitudes de beacon decididas y registradas en ADR** | **Cumplido** con [ADR-0026](adr/0026-search-fingerprints-deferred.md): hoy no se busca por datos cifrados, la huella se conserva en 128 bits y una prueba fija esa longitud |
 | Cifrado de sobre por tenant con AAD | **Prueba A-06 en verde**: descifrado cruzado entre tenants falla |
 | IaC de AWS aplicable de extremo a extremo | `terraform apply` limpio en un entorno nuevo |
 | Verificación de humo | El recorrido de [16](16-guia-de-despliegue-aws.md) §8 completo, incluido el paso 8 de aislamiento |
 
-> **Por qué las decisiones irreversibles van en F0.** Las longitudes de beacon **no pueden cambiarse tras escribir registros**, y `dynamodb:LeadingKeys` **no es retrofit-able** sin migración de datos. Equivocarse aquí es el error más caro posible del proyecto.
+> **Por qué las decisiones irreversibles van en F0.** Las longitudes de beacon **no pueden cambiarse tras escribir registros** (hoy no se escribe ninguno), y `dynamodb:LeadingKeys` **no es retrofit-able** sin migración de datos. Equivocarse aquí es el error más caro posible del proyecto.
 
 ---
 
@@ -189,7 +189,7 @@ Escala: probabilidad y impacto de 1 (muy bajo) a 5 (muy alto). Exposición = pro
 
 | # | Riesgo | P | I | Exp. | Mitigación | Dueño |
 |---|---|---|---|---|---|---|
-| R-09 | **Longitud de beacon mal dimensionada** (irreversible) | 2 | 5 | **10** | Decisión en F0 con ADR; cálculo por campo y por población de tenant; prueba que verifica la longitud desplegada. **Si se descubre tarde, la solución es reescribir todos los registros** | Arquitectura |
+| R-09 | **Longitud de beacon mal dimensionada** (irreversible) | 2 | 5 | **10** | Sin búsqueda por datos cifrados hasta que cada campo tenga su ADR ([ADR-0026](adr/0026-search-fingerprints-deferred.md)), con cálculo por población de comercio y prueba de la longitud desplegada. **Si se descubre tarde, la solución es reescribir todos los registros** | Arquitectura |
 | R-10 | **Fuga entre tenants en GCP por ausencia de barrera de plataforma** | 2 | 5 | **10** | Cuatro controles compensatorios; A-06 como control determinante; auditoría con alerta; prueba de penetración específica en F2 | Seguridad |
 | R-11 | **La caché de material criptográfico no funciona y el sistema no escala** | 3 | 4 | **12** | Escenario C-4 obligatorio antes de cada promoción mayor; métrica `crypto.unique_data_keys_ratio` con alarma; **no usar `CachingCryptoMaterialsManager`** | Arquitectura |
 | R-12 | **Arranque en frío con red privada en GCP incompatible con el SLA de latencia** | 3 | 3 | 9 | Medirlo en F2 antes de comprometer SLA; instancias mínimas; evaluar si la ruta síncrona necesita red privada | SRE |
@@ -237,9 +237,9 @@ Decisiones que **no** se han cerrado y que deben resolverse con dueño y fecha.
 | **D-03** | Plazo de retención KYC en México: ¿confirma la fuente primaria los 10 años? | Configuración de la política de retención | Cierre de F1 | Cumplimiento |
 | **D-04** | Plazo de conservación del expediente KYC en Bolivia (art. 66 del Instructivo UIF) | Configuración de la política; el suelo del GAFI es de 5 años | Cierre de F3 | Cumplimiento |
 | **D-05** | Combinaciones de evidencia para IAL2 en la revisión 4 de la norma | Qué nivel de aseguramiento puede reclamarse contractualmente | Cierre de F2 | Arquitectura |
-| **D-06** | Rango exacto del dígito compuesto de TD1 | Corrección de la implementación MRZ | Cierre de F1 | Ingeniería |
-| **D-07** | ¿Admite el timeout de callback de GCP valores por encima de 12 h? | Marginal: el patrón de relanzamiento se adopta igualmente por el límite de un slot | Cierre de F2 | Arquitectura |
-| **D-08** | Valor mínimo configurable de la ventana de destrucción en Cloud KMS | Permitiría reducir el plazo de borrado comprometido por debajo de 35 días | Cierre de F2 | Arquitectura |
+| **D-06** | Rango exacto del dígito compuesto de TD1 — **cerrada** el 01/01/2027: confirmado en OACI, Doc 9303, 8.ª edición, 2021, [parte 5](https://www.icao.int/sites/default/files/publications/DocSeries/9303_p5_cons_en.pdf), §4.2.4, pág. 19 | Corrección de la implementación MRZ | Cierre de F1 | Ingeniería |
+| **D-07** | ¿Admite el timeout de callback de GCP valores por encima de 12 h? — **cerrada**: 43 200 s es el valor por defecto ([referencia de `await_callback`](https://docs.cloud.google.com/workflows/docs/reference/stdlib/events/await_callback), consultada el 01/01/2027) y una ejecución dura hasta 1 año ([cuotas de Workflows](https://docs.cloud.google.com/workflows/quotas), consultada el 01/01/2027). El patrón de relanzamiento no cambia | Marginal: el patrón de relanzamiento se adopta igualmente por el límite de un slot | Cierre de F2 | Arquitectura |
+| **D-08** | Valor mínimo configurable de la ventana de destrucción en Cloud KMS — **cerrada**: mínimo 24 h y máximo 120 días, fijo desde la creación de la clave ([documentación de Cloud KMS](https://docs.cloud.google.com/kms/docs/key-states), consultada el 01/01/2027). El plazo comprometido de 35 días no cambia | Permitiría reducir el plazo de borrado comprometido por debajo de 35 días | Cierre de F2 | Arquitectura |
 | **D-09** | ¿Se elimina formalmente ACER en la edición de 2023 de la norma PAD? | Redacción de las fichas de proveedor; la posición ya es no aceptar ACER | Cierre de F2 | Cumplimiento |
 | **D-10** | Estado normativo de la parte 4 de la norma sobre ataques de inyección | Base de certificación para el requisito mexicano | Cierre de F3 | Cumplimiento |
 | **D-11** | Fechas de transición entre los formatos de imagen facial | Roadmap del lector de chip, si se incorpora | Antes de comprometer lectura de chip | Producto |

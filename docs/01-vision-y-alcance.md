@@ -247,18 +247,20 @@ sequenceDiagram
     R->>API: 6. GET .../decision (verificación por consulta)
 ```
 
+> El webhook (`notify.webhook.v1`) está **planificado**, no construido.
+
 | Canal | Qué transporta | Por qué separado |
 |---|---|---|
 | **API REST** | Comandos y consultas: crear sesión, confirmar artefactos, consultar estado y veredicto, gestionar tenants y especificaciones, ejercer derechos | Superficie autenticada, con validación completa y limitación por tenant |
 | **Carga directa con URL prefirmada** | Los artefactos binarios | Evita el techo de payload del gateway y de la función de cómputo, reduce la superficie de la API, y permite fijar cifrado y tamaño en la propia política de la URL |
-| **Webhook firmado** | Notificación asíncrona del veredicto y de eventos de sesión | El flujo es asíncrono por naturaleza; obligar a sondeo desperdicia recursos de ambos lados |
+| **Webhook firmado** (planificado, no construido) | Notificación asíncrona del veredicto y de eventos de sesión | El flujo es asíncrono por naturaleza; obligar a sondeo desperdicia recursos de ambos lados |
 
 Reglas del contrato que conviene fijar desde el principio:
 
 | Regla | Motivo |
 |---|---|
 | Toda operación de creación acepta `Idempotency-Key` | El requirente puede reintentar sin duplicar sesiones |
-| Los webhooks son **at-least-once** y llevan `event_id` | El requirente deduplica; se documenta explícitamente en el contrato |
+| Los webhooks (planificados, no construidos) son **at-least-once** y llevan `event_id` | El requirente deduplica; se documenta explícitamente en el contrato |
 | Consultar una sesión ajena devuelve `404`, no `403` | Un `403` confirmaría la existencia del recurso |
 | El `tenant_id` **nunca** se acepta en el cuerpo de la petición | Se toma del contexto autenticado; aceptarlo del cuerpo sería una escalada trivial |
 | Los errores usan una taxonomía cerrada, sin trazas internas | Evita filtrar detalle de implementación y de datos |
@@ -290,7 +292,7 @@ Identificadores estables. Cada RF indica el caso de uso que lo origina y el docu
 | **RF-12** | El sistema suspende la ejecución durante esperas humanas o de proveedor externo sin consumir cómputo, y la reanuda con correlación explícita. | CU-02 | [07 §4](07-orquestacion.md) |
 | **RF-13** | El sistema aplica `fallback_provider` cuando el primario falla o su disyuntor está abierto, y deriva a revisión humana si no hay alternativa apta. | CU-09 | [04 §9](04-motor-de-composicion.md) |
 | **RF-14** | El sistema emite exactamente una `Decision` por sesión, con sus motivos estructurados y su manifiesto de evidencias. | CU-01 | [03 §2.1](03-modelo-de-dominio.md), I5 |
-| **RF-15** | El sistema notifica el veredicto por webhook firmado con semántica *at-least-once* y `event_id` para deduplicación. | CU-01 | [02 §7](02-arquitectura.md) |
+| **RF-15** | El sistema notifica el veredicto por webhook firmado con semántica *at-least-once* y `event_id` para deduplicación. **Planificada** (`notify.webhook.v1`): no está construida. | CU-01 | [02 §7](02-arquitectura.md) |
 | **RF-16** | El sistema ejecuta el flujo alternativo de verificación por presentación de credencial EUDI sin capturar biometría ni leer MRZ. | CU-03 | [11 §3.1](11-cumplimiento-normativo.md) |
 
 ### 8.3 Verificación de identidad
@@ -346,7 +348,7 @@ Dos consecuencias de este orden que aparecen en todo el diseño:
 | **RNF-05** | Latencia de creación de sesión | **p95 ≤ 400 ms** | SLI-2 |
 | **RNF-06** | Latencia del sub-flujo automatizado completo | **p95 ≤ 25 s** desde el *commit* de artefactos | SLI-3 |
 | **RNF-07** | Tiempo hasta veredicto automático | **p95 ≤ 90 s**, excluyendo sesiones derivadas a revisión | SLI-4 |
-| **RNF-08** | Frescura de la notificación del veredicto | **p95 ≤ 30 s** desde `DECIDED` hasta webhook con 2xx | SLI-6 |
+| **RNF-08** | Frescura de la notificación del veredicto | **p95 ≤ 30 s** desde `DECIDED` hasta webhook con 2xx (webhook planificado, no construido) | SLI-6 |
 | **RNF-09** | Tasa de éxito del pipeline | **≥ 99,5 %** de sesiones que alcanzan estado terminal sin fallo técnico | SLI-5 |
 | **RNF-10** | Recuperación ante desastre, datos de dominio | **RPO** segundos con réplica, 1 h con exportación programada; **RTO** minutos a horas según tier | [10 §6.3](10-multicloud-aws-gcp.md) |
 | **RNF-11** | Recuperación ante desastre, sesiones en vuelo | **No se replican.** Las sesiones suspendidas sobreviven por el patrón de continuación; las que están dentro del sub-flujo automatizado se reinician | [10 §6.3](10-multicloud-aws-gcp.md), [07 §7.2](07-orquestacion.md) |
