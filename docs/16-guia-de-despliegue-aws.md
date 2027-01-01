@@ -803,6 +803,9 @@ El paso 8 es el más importante de la verificación. **Debe devolver 404, no 403
 ### Observabilidad
 
 - [ ] Eventos de datos de CloudTrail habilitados sobre el almacén de objetos y el de dominio
+- [ ] **Registro de acceso de los depósitos S3** (o eventos de datos de CloudTrail para S3, §4.6): hoy apagado por decisión del titular (01/01/2027); actívelo antes de procesar datos reales. Excepción en `infra/terraform/modules/aws/storage` (`aws_s3_bucket.this` y `aws_s3_bucket.evidence`)
+- [ ] **Registro de la Web ACL (WAF)**: hoy apagado por decisión del titular (01/01/2027); actívelo antes de procesar datos reales. Excepción en `infra/terraform/modules/aws/api` (`aws_wafv2_web_acl.this`)
+- [ ] **Registros de flujo de la VPC**: hoy apagados por decisión del titular (01/01/2027); actívelos antes de procesar datos reales. Excepción en `infra/terraform/modules/aws/networking` (`aws_vpc.this`)
 - [ ] Prueba A-18 (sin PII en telemetría) en verde, y detector continuo activo
 - [ ] Alarmas configuradas para los seis runbooks de [13](13-observabilidad-y-sre.md) §5.2
 - [ ] `crypto.decrypt_failures_by_context` con alarma en **cualquier valor > 0** (esa métrica no existe; `aws_observability` crea la alarma sobre la señal `decryption_failed` de los registros: comprobar que dispara y que hay un destinatario confirmado)
