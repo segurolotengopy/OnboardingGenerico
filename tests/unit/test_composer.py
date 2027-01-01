@@ -321,8 +321,19 @@ def test_v4_accepts_the_mrz_step_with_the_cross_validation(
     assert FlowSpecValidator().validate(FlowSpec.parse(flow_spec_document)).ok
 
 
-def test_v4_accepts_a_flow_without_the_mrz_step(flow_spec_document: dict[str, Any]) -> None:
+@pytest.mark.parametrize("keeps_cross", [True, False], ids=["con-cruce", "sin-cruce"])
+def test_v4_accepts_a_flow_without_the_mrz_step(
+    flow_spec_document: dict[str, Any], keeps_cross: bool
+) -> None:
     document = without_mrz(copy.deepcopy(flow_spec_document))
+    if not keeps_cross:
+        document["steps"] = [s for s in document["steps"] if s["id"] != "cross_field_validation"]
+        document["decision_policy"]["rules"] = []
+        for step in document["steps"]:
+            step["depends_on"] = [
+                "semantic_extraction" if d == "cross_field_validation" else d
+                for d in step.get("depends_on", [])
+            ]
     assert FlowSpecValidator().validate(FlowSpec.parse(document)).ok
 
 
