@@ -1,0 +1,12 @@
+# Exclusiones del escaneo de imágenes (.github/workflows/imagenes.yml). Toda entrada lleva
+# rutas, motivo y vencimiento: al llegar `expired_at` Trivy la descarta y la puerta vuelve
+# a fallar.
+# Formato vigente en Trivy 0.70.0 (las rutas usan comodines de doublestar):
+# https://github.com/aquasecurity/trivy/blob/v0.70.0/docs/guide/configuration/filtering.md
+# https://github.com/aquasecurity/trivy/blob/v0.70.0/pkg/result/ignore.go
+secrets:
+  - id: gcp-service-account
+    paths:
+      - "/opt/venv/lib/python3.*/site-packages/anthropic/**"
+    expired_at: 2027-04-01
+    statement: "Literal de documentacion del SDK, sin clave. Revisar al vencer."

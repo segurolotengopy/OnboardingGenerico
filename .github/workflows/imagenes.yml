@@ -88,9 +88,35 @@ jobs:
           format: sarif
           output: trivy.sarif
           severity: CRITICAL,HIGH
+          # Sin esto la acción ignora `severity` en SARIF y publica todas.
+          limit-severities-for-sarif: true
+          # El panel muestra solo lo que se puede corregir; lo demás queda en la bitácora.
+          ignore-unfixed: true
+          trivyignores: .trivyignore.yaml
       - uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         # `category` separa los resultados por imagen. Sin él, la segunda carga
         # sustituye a la primera en Code Scanning y solo se vería una de las dos.
         with:
           sarif_file: trivy.sarif
           category: trivy-${{ matrix.imagen }}
+      - name: Informe de fallas graves, con y sin arreglo
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.IMAGEN }}
+          format: table
+          severity: CRITICAL,HIGH
+          ignore-unfixed: false
+          trivyignores: .trivyignore.yaml
+          exit-code: "0"
+          skip-setup-trivy: true
+      - name: Puerta de fallas graves con arreglo
+        # Falla si algo grave ya tiene parche o si venció una excepción.
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.IMAGEN }}
+          format: table
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          trivyignores: .trivyignore.yaml
+          exit-code: "1"
+          skip-setup-trivy: true
