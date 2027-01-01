@@ -187,7 +187,7 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
-        '409': { $ref: '#/components/responses/Conflict' }
+        '409': { $ref: '#/components/responses/AuditedConflict' }
 
   /sessions/{sessionId}/artifacts:
     parameters:
@@ -218,7 +218,7 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
-        '409': { $ref: '#/components/responses/Conflict' }
+        '409': { $ref: '#/components/responses/AuditedConflict' }
         '500':
           description: El `sha256` declarado no coincide con el objeto almacenado (`OG_INTEGRITY`).
           content:
@@ -257,7 +257,7 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
-        '409': { $ref: '#/components/responses/Conflict' }
+        '409': { $ref: '#/components/responses/AuditedConflict' }
         '502': { $ref: '#/components/responses/BadGateway' }
 
   /sessions/{sessionId}/selfie:
@@ -319,8 +319,8 @@ paths:
         '409':
           description: |
             La sesión no admite la operación (`OG_DOMAIN`, `OG_INVALID_TRANSITION`), hubo un
-            cambio simultáneo (`OG_CONCURRENCY`) o el documento aún no se procesó (`OG_DOMAIN`,
-            «el documento debe procesarse antes de la prueba de vida»).
+            cambio simultáneo (`OG_CONCURRENCY`, `OG_AUDIT_SEQUENCE_CONFLICT`) o el documento aún
+            no se procesó (`OG_DOMAIN`, «el documento debe procesarse antes de la prueba de vida»).
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorEnvelope' }
@@ -369,7 +369,7 @@ paths:
             Quedan pasos requeridos abiertos, la sesión no admite la decisión en su estado
             actual (`OG_DOMAIN`, `OG_INVALID_TRANSITION`; por ejemplo, ya espera revisión humana)
             o hubo un cambio simultáneo
-            (`OG_CONCURRENCY`).
+            (`OG_CONCURRENCY`, `OG_AUDIT_SEQUENCE_CONFLICT`).
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorEnvelope' }
@@ -397,6 +397,7 @@ paths:
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/AuditedConflict' }
 
   /reviews:resolve:
     post:
@@ -424,7 +425,7 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
-        '409': { $ref: '#/components/responses/Conflict' }
+        '409': { $ref: '#/components/responses/AuditedConflict' }
 
   /healthz:
     get:
@@ -514,8 +515,8 @@ paths:
         '409':
           description: |
             La fecha es anterior a la registrada (`OG_DOMAIN`; no cambia nada), o hubo un cambio
-            simultáneo (`OG_CONCURRENCY`; puede haber quedado aplicada en parte: repita el aviso
-            completo).
+            simultáneo (`OG_CONCURRENCY`, `OG_AUDIT_SEQUENCE_CONFLICT`; puede haber quedado
+            aplicada en parte: repita el aviso completo).
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorEnvelope' }
@@ -880,6 +881,9 @@ components:
       content: { application/json: { schema: { $ref: '#/components/schemas/ErrorEnvelope' } } }
     Conflict:
       description: El estado actual no admite la operación (`OG_DOMAIN`, `OG_INVALID_TRANSITION`) o hubo un cambio simultáneo (`OG_CONCURRENCY`).
+      content: { application/json: { schema: { $ref: '#/components/schemas/ErrorEnvelope' } } }
+    AuditedConflict:
+      description: El estado actual no admite la operación (`OG_DOMAIN`, `OG_INVALID_TRANSITION`) o hubo un cambio simultáneo, en la sesión (`OG_CONCURRENCY`) o en su traza de auditoría (`OG_AUDIT_SEQUENCE_CONFLICT`).
       content: { application/json: { schema: { $ref: '#/components/schemas/ErrorEnvelope' } } }
     UnprocessableEntity:
       description: Ninguna especificación de flujo aplica o la aplicable no es válida (`OG_NO_APPLICABLE_FLOW_SPEC`, `OG_AMBIGUOUS_FLOW_SPEC`, `OG_CAPABILITY_NOT_PROVISIONED`, `OG_SPEC_INVALID`).

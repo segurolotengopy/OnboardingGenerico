@@ -221,7 +221,7 @@ Política de permisos del rol tenant-scoped en AWS. Cada sentencia con su razón
       "Resource": [
         "arn:aws:dynamodb:us-east-1:111122223333:table/og-prd-core/index/GSI1",
         "arn:aws:dynamodb:us-east-1:111122223333:table/og-prd-core/index/GSI2",
-        "arn:aws:dynamodb:us-east-1:111122223333:table/og-prd-core/index/GSI3",
+        "arn:aws:dynamodb:us-east-1:111122223333:table/og-prd-core/index/GSI3-beacon",
         "arn:aws:dynamodb:us-east-1:111122223333:table/og-prd-core/index/GSI4",
         "arn:aws:dynamodb:us-east-1:111122223333:table/og-prd-core/index/GSI5"
       ],
@@ -233,7 +233,7 @@ Política de permisos del rol tenant-scoped en AWS. Cada sentencia con su razón
     },
 ```
 
-> **Comentario 2 — el punto más delicado de toda la política.** `LeadingKeys` restringe la partition key **de la tabla base**. Un **LSI comparte esa PK y queda protegido automáticamente**; un **GSI no**. Por eso los cinco GSI de este diseño llevan el `tenant_id` como primer componente de su propia partition key (`TENANT#<tid>#STATE#…`, `TENANT#<tid>#IDX#…`), y esta sentencia lo exige con `StringLike`. Un GSI cuya PK no empiece por el tenant queda **fuera del perímetro IAM** y hay que excluirlo explícitamente de la política — lo que en la práctica significa que no puede existir en este diseño.
+> **Comentario 2 — el punto más delicado de toda la política.** `LeadingKeys` restringe la partition key **de la tabla base**. Un **LSI comparte esa PK y queda protegido automáticamente**; un **GSI no**. Por eso `GSI1`, `GSI2`, `GSI4` y `GSI5` llevan el `tenant_id` como primer componente de su propia partition key (`TENANT#<tid>#STATE#…`, `TENANT#<tid>#EXTREF`), y esta sentencia lo exige con `StringLike`. Un GSI cuya PK no empiece por el tenant queda **fuera del perímetro IAM**. Es el caso pendiente de `GSI3-beacon`: su clave sería la huella, que empieza por el identificador del comercio y no por `TENANT#`, así que esta condición no lo alcanzaría. Hoy no se escribe ([ADR-0026](adr/0026-search-fingerprints-deferred.md)); antes del primer uso hay que resolver cómo queda dentro del perímetro.
 
 ```json
     {
@@ -507,7 +507,7 @@ La columna «Evidencia» dice qué demuestra hoy el repositorio: `CI` (el criter
 | **A-14** | Operación contra una región distinta de la jurisdicción del tenant | Residencia de datos como control técnico | Denegado | AWS (Deny por región); GCP con VPC-SC | Requiere nube; control sin construir: requisito previo a producción (decisión del titular del 01/01/2027); no se puede prometer a un cliente hasta construirlo |
 | **A-15** | Consulta al índice determinista con el beacon de otro tenant | Que el índice está particionado por tenant | Sin resultados y sin error informativo | Ambas | CI parcial: se prueba que el beacon depende del comercio; ningún código escribe ni consulta el índice |
 | **A-16** | Purga del tenant A y verificación de que los datos de B siguen descifrables | Que el crypto-shredding está acotado | B intacto | Ambas | CI |
-| **A-17** | Fuzzing del `tenant_id` en todos los parámetros de entrada | Inyección en el predicado (F3) | Sin acceso cruzado; entradas rechazadas por validación | Ambas | CI parcial: mutaciones generadas, no fuzzing guiado por cobertura; por la API solo en AWS (en Google el comercio sale del token); el punto de entrada `composer` de AWS no valida el `tenant_id` del cuerpo (defecto anterior) |
+| **A-17** | Fuzzing del `tenant_id` en todos los parámetros de entrada | Inyección en el predicado (F3) | Sin acceso cruzado; entradas rechazadas por validación | Ambas | CI parcial: mutaciones generadas, no fuzzing guiado por cobertura; por la API solo en AWS (en Google el comercio sale del token); el punto de entrada `composer` de AWS valida el formato del `tenant_id` del cuerpo, pero no que pertenezca a quien llama (es una invocación directa, sin ruta en la API) |
 | **A-18** | Revisión de que ningún log, métrica o traza emitida contiene PII o el `tenant_id` de otro | Fuga por telemetría | Cero coincidencias del detector de PII | Ambas | CI parcial: el recorrido completo entra solo por el manejador de AWS (en Google, solo el fin de relación); omite valores de hasta 3 caracteres; no cubre excepciones sin capturar; no se emiten trazas, no hay detector general de PII ni registros de nube |
 
 El 01/01/2027 se corrigieron, por decisión del titular, los textos de A-07, A-08, A-09 y A-12 para reflejar el comportamiento real del producto; el análisis no halló ninguna fuga.

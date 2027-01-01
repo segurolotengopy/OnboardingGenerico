@@ -26,7 +26,7 @@ PYTHONPATH=src python3 tests/run_smoke.py    # 23 comprobaciones, sin dependenci
 Si tiene `pytest` disponible:
 
 ```bash
-PYTHONPATH=src python3 -m pytest tests -q    # 362 pruebas
+PYTHONPATH=src python3 -m pytest tests -q
 ```
 
 Y una comprobación que vale la pena hacer, porque demuestra que la parte más delicada del dominio funciona de verdad:

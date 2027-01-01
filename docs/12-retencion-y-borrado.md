@@ -29,10 +29,12 @@ Toda pieza de dato del sistema pertenece a exactamente una clase, y la clase det
 | **`BIOMETRICO`** | Selfie, **foto de referencia de liveness (`LIVENESS_REFERENCE`)**, frames de liveness, vídeo de sesión, **plantilla biométrica**, embeddings | **Categoría especial** | Consentimiento o art. 9.2 del GDPR | **Mínima posible.** Purga tras la decisión, salvo necesidad acreditada por el responsable |
 | **`EVIDENCIA`** | Registro sellado del resultado de cada paso, sin la muestra biométrica | Alta | Con el expediente | Retención del expediente |
 | **`AUDITORIA`** | Quién hizo qué, cuándo, sobre qué sesión. **Sin PII** | Media | Responsabilidad proactiva (art. 5.2) + bitácoras exigidas por CNBV | ≥ retención del expediente |
-| **`OPERACIONAL`** | Logs de aplicación, métricas, trazas. **Sin PII por construcción** | Baja | Operación | 30–90 días |
+| **`OPERACIONAL`** | Logs de aplicación, métricas, trazas. **Sin PII por construcción**, salvo la IP de origen del registro de acceso (ver abajo) | Baja | Operación | 30–90 días |
 | **`EFIMERO`** | Payloads intermedios, respuestas crudas de proveedor, artefactos de trabajo, claves de idempotencia | Variable | Ninguna | Horas a días |
 | **`CONFIGURACION`** | Especificaciones de flujo, catálogo, configuración de tenant | Baja (sin PII) | Trazabilidad de qué proceso se aplicó | Mientras exista un expediente que la referencie |
 | **`MATERIAL_CRIPTOGRAFICO`** | Branch keys, DEK envueltas, claves de índice | Crítica | Habilita el descifrado del expediente | Con el expediente; su destrucción **es** el borrado |
+
+**Excepción: la IP de origen en el registro de acceso de la API (AWS).** El registro de acceso de la pasarela guarda la dirección IP de origen, que es un dato personal, con fines de seguridad y de atribución de ataques o abusos a su origen. Se guarda solo en ese registro, no en los registros de la aplicación, y en producción se conserva 90 días como máximo. Decisión del titular del proyecto (01/01/2027).
 
 ### 2.1 La distinción `EXPEDIENTE_KYC` / `BIOMETRICO` es la clave de todo
 
@@ -410,7 +412,7 @@ Detalle completo en [06 — Criptografía](06-criptografia-y-gestion-de-claves.m
 
 **Plazo comprometido con el cliente: 35 días naturales** desde la solicitud efectiva, lo que acomoda la configuración por defecto de GCP con margen. El borrado del almacén primario es **inmediato**; los 35 días cubren las trazas residuales y la destrucción del material de segundo nivel cuando aplica.
 
-<!-- PENDIENTE DE VERIFICAR: el valor mínimo configurable de `destroy_scheduled_duration` en Cloud KMS. Si se confirmara un mínimo de 24 h, el plazo comprometido podría reducirse. La documentación oficial de destrucción y restauración no lo indica. -->
+La ventana de destrucción de Cloud KMS se puede configurar entre **24 horas** y **120 días**, y queda fija desde la creación de la clave ([documentación de Cloud KMS](https://docs.cloud.google.com/kms/docs/key-states), consultada el 01/01/2027; D-08, cerrada). El mínimo de 24 h no rige para claves de solo importación, que admiten 0; este producto no usa claves importadas. El plazo comprometido de 35 días no cambia.
 
 En AWS ([ADR-0019](adr/0019-cifrado-de-campos-propio-en-aws.md)) la clave del inquilino se borra de `og-{env}-keystore` de inmediato y queda una lápida que impide recrearla; las instancias con la clave en caché dejan de usarla en 300 s como máximo. La tabla `keystore` no tiene recuperación a un punto en el tiempo, por lo que **destruir la clave de un inquilino es definitivo**. Con CMK dedicada se programa además su borrado en KMS a 30 días.
 
@@ -420,7 +422,7 @@ En AWS ([ADR-0019](adr/0019-cifrado-de-campos-propio-en-aws.md)) la clave del in
 |---|---|
 | Copias de seguridad del propio KMS del proveedor | Se rige por las políticas del proveedor; el compromiso contractual se limita a lo documentado |
 | Datos en poder de subencargados | Su borrado se rige por su propio DPA. Por eso el registro de subencargados incluye su SLA de borrado, y la purga dispara la solicitud correspondiente |
-| Logs operativos | **No contienen PII por construcción** ([13](13-observabilidad-y-sre.md) §2). Un log con PII sería un dato que el crypto-shredding no alcanza |
+| Logs operativos | **No contienen PII por construcción** ([13](13-observabilidad-y-sre.md) §2), salvo la IP de origen del registro de acceso de la API (§2). Un log con PII sería un dato que el crypto-shredding no alcanza |
 | Métricas agregadas | Sin PII |
 | El hecho de que la sesión existió | Se conserva deliberadamente en la auditoría, sin PII, para poder demostrar la purga |
 
@@ -511,6 +513,6 @@ El resultado de estos controles alimenta el **certificado de borrado** que se en
 ## Referencias
 
 - [`docs/referencias/cumplimiento-normativo-y-estandares.md`](referencias/cumplimiento-normativo-y-estandares.md) — sección C completa: plazos de conservación por jurisdicción con su verificación, el art. 17.3(b) del GDPR y su equivalente paraguayo, los tres límites de la excepción, la separación entre expediente KYC y datos biométricos, la técnica de bloqueo, el cómputo desde el fin de la relación, la matriz operativa de retención, y la regla de que la política la fija el responsable.
-- [`docs/referencias/gcp-paridad-de-servicios.md`](referencias/gcp-paridad-de-servicios.md) — TTL de Firestore (borrado diferido, sin garantía, sin borrado de subcolecciones), ciclo de vida de objetos (retraso de hasta 24 h), **soft-delete activo por defecto en GCS con 7 días**, crypto-shredding en Cloud KMS (30 días por defecto, mínimo no verificado), Bucket Lock como equivalente WORM.
+- [`docs/referencias/gcp-paridad-de-servicios.md`](referencias/gcp-paridad-de-servicios.md) — TTL de Firestore (borrado diferido, sin garantía, sin borrado de subcolecciones), ciclo de vida de objetos (retraso de hasta 24 h), **soft-delete activo por defecto en GCS con 7 días**, crypto-shredding en Cloud KMS (30 días por defecto; el mínimo, que esta investigación no verificó, se confirmó después, ver §6), Bucket Lock como equivalente WORM.
 - [`docs/referencias/aws-arquitecturas-de-referencia.md`](referencias/aws-arquitecturas-de-referencia.md) — TTL de DynamoDB, bloqueo optimista y el fallo del indicador de bloqueo huérfano, incompatibilidad de un TTL corto con los plazos KYC.
 - [03 — Modelo de dominio](03-modelo-de-dominio.md) · [06 — Criptografía](06-criptografia-y-gestion-de-claves.md) · [08 — IA y extracción semántica](08-ia-y-extraccion-semantica.md) · [11 — Cumplimiento normativo](11-cumplimiento-normativo.md) · [13 — Observabilidad](13-observabilidad-y-sre.md)

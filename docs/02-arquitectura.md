@@ -438,6 +438,8 @@ sequenceDiagram
     R->>API: GET /v1/sessions/{id}/decision (verificación pull)
 ```
 
+> El webhook al requirente (`notify.webhook.v1`) está **planificado**, no construido.
+
 **Recaptura.** Las claves de carga son de una sola escritura. Para volver a capturar una ranura no aceptada, el requirente pide una dirección nueva con `POST /v1/sessions/{id}/uploads`. El contrato vigente de la API es [`api/openapi.yaml`](../api/openapi.yaml).
 
 ### 7.1 Puntos de control transaccional
@@ -449,7 +451,7 @@ sequenceDiagram
 | Avance de paso | At-least-once tolerado | `IdempotencyGuard` sobre `(session_id, step_id, attempt_key)` |
 | Llamada facturable a proveedor | A lo sumo N por sesión | Presupuesto por adaptador + `retry_enabled=false` para no idempotentes |
 | Emisión de veredicto | Exactly-once | Transición de estado con *optimistic locking* sobre `version` |
-| Webhook al requirente | At-least-once con firma y `event_id` | El requirente deduplica por `event_id`; se documenta en el contrato de API |
+| Webhook al requirente (planificado, no construido) | At-least-once con firma y `event_id` | El requirente deduplica por `event_id`; se documenta en el contrato de API |
 
 ### 7.2 Compensación
 

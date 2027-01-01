@@ -151,8 +151,10 @@ module "aws_networking" {
   aws_region      = var.aws_region
   private_subnets = var.aws_private_subnets
 
-  # Espejo de produccion: se validan aqui los endpoints antes de prd.
-  enable_interface_endpoints = true
+  # Apagados: las funciones no se conectan a la VPC (docs/16 §4.7), asi que los endpoints de
+  # interfaz se pagarian sin uso. Vuelva a `true`, aqui y en prd, cuando se pase `vpc_config`
+  # al modulo de computo.
+  enable_interface_endpoints = false
   enable_nat_gateway         = false
 }
 

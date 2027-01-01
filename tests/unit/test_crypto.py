@@ -209,6 +209,13 @@ def test_beacon_is_deterministic_and_tenant_scoped(
     assert "a@b.c" not in first
 
 
+def test_beacon_keeps_128_bits(field_cipher: EnvelopeFieldCipher, tenant: TenantId) -> None:
+    """Longitud fijada por el ADR-0026: cambiarla exige un ADR nuevo."""
+    owner, digest = field_cipher.beacon(tenant, "email", "a@example.com").split("#")
+    assert owner == tenant.value
+    assert len(bytes.fromhex(digest)) * 8 == 128
+
+
 def test_beacon_differs_per_field(field_cipher: EnvelopeFieldCipher, tenant: TenantId) -> None:
     assert field_cipher.beacon(tenant, "email", "x") != field_cipher.beacon(tenant, "phone", "x")
 

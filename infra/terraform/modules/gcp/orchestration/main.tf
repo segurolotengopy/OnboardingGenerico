@@ -192,10 +192,14 @@ locals {
         {
           # ADVERTENCIA CRITICA: el callback tiene un tiempo de espera por
           # defecto de 43.200 s (12 h) y SOLO UN SLOT pendiente por endpoint (un
-          # segundo callback recibe HTTP 429). No hay heartbeat. Para revisiones
-          # que puedan cruzar un fin de semana, use el patron alternativo:
-          # persistir el estado en Firestore, terminar el workflow, y lanzar una
-          # ejecucion nueva con executions.run cuando llegue la decision.
+          # segundo callback recibe HTTP 429). No hay heartbeat. La ejecucion
+          # completa dura hasta 1 ano. Fuentes, consultadas el 01/01/2027:
+          # https://docs.cloud.google.com/workflows/docs/reference/stdlib/events/await_callback
+          # https://docs.cloud.google.com/workflows/quotas
+          # Para revisiones que puedan cruzar un fin de semana, use el patron
+          # alternativo: persistir el estado en Firestore, terminar el workflow,
+          # y lanzar una ejecucion nueva con executions.run cuando llegue la
+          # decision.
           await_human_decision = {
             steps = [
               {

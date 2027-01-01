@@ -36,6 +36,7 @@ El formato es **Michael Nygard extendido**: a la plantilla original (Contexto / 
 | [0023](0023-segunda-base-de-firestore-para-la-plataforma-en-google.md) | Segunda base de Firestore para la configuración de plataforma en Google | Aceptada | 2026-12-23 | Seguridad |
 | [0024](0024-destruccion-automatica-de-la-clave-del-comercio.md) | Destrucción automática de la clave del comercio dado de baja y protocolo `closing` | Aceptada | 2026-12-23 | Cumplimiento / Seguridad |
 | [0025](0025-vencimiento-por-fecha-con-indice-disperso.md) | Vencimiento por fecha con un índice disperso por comercio | Aceptada | 2026-12-25 | Persistencia |
+| [0026](0026-search-fingerprints-deferred.md) | Sin búsqueda por datos cifrados; la huella se conserva en 128 bits | Aceptada | 2027-01-01 | Seguridad |
 
 ## Reglas del proceso
 

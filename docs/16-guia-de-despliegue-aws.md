@@ -220,7 +220,7 @@ graph TB
     style M3 fill:#5a2020,color:#fff
 ```
 
-Los dos módulos marcados contienen las decisiones irreversibles, y por eso `aws_kms` va **primero**: la CMK raíz y las longitudes de índice deben existir y estar bien antes de que se escriba el primer registro.
+Los dos módulos marcados contienen las decisiones irreversibles, y por eso `aws_kms` va **primero**: la CMK raíz debe existir y estar bien antes de que se escriba el primer registro.
 
 `aws_gdpr` merece una nota: adjunta al rol propio de la función de purga los permisos de supresión (datos, claves y versiones de objetos), y añade tres alarmas de cumplimiento (cola de fallos no vacía, errores de la función, y retraso del consumo del stream). Es el módulo que materializa [12 — Retención y borrado](12-retencion-y-borrado.md).
 
@@ -232,16 +232,9 @@ terraform apply -target=module.aws_kms          # primero: contiene decisiones i
 terraform apply -target=module.aws_networking
 ```
 
-> **Decisión requerida:** ¿VPC privada con endpoints, o funciones sin VPC?
->
-> | Opción | A favor | En contra |
-> |---|---|---|
-> | **Sin VPC** | Sin arranque en frío adicional; sin coste de endpoints; más simple | El tráfico hacia servicios de AWS sale por la red pública de AWS (cifrado, pero sin perímetro privado) |
-> | **Con VPC y endpoints** | Perímetro privado demostrable ante auditoría; control de egreso hacia proveedores | Coste de los endpoints de interfaz; NAT para el egreso a internet; más piezas |
->
-> **Recomendación:** con VPC y endpoints para producción. La capacidad de demostrar que el tráfico hacia el almacén de datos y hacia KMS no atraviesa internet es un argumento de auditoría que se pide con frecuencia. Para `dev`, sin VPC.
+> **Estado actual:** las funciones no corren dentro de la VPC (ningún entorno les pasa `vpc_config`) y las conexiones privadas de interfaz están apagadas en `dev`, `stg` y `prd` (`enable_interface_endpoints = false`). El módulo de red crea la VPC y los endpoints de tipo gateway para S3 y DynamoDB.
 
-Endpoints necesarios si elige VPC: gateway para el almacén de objetos y para el almacén de dominio; interfaz para KMS, gestor de secretos, registro de imágenes (API y Docker), logs y el orquestador.
+Poner las funciones en la VPC es una decisión pendiente, y encender las conexiones de interfaz forma parte de ella: se hace con `enable_interface_endpoints` en el módulo de red, que crea las de KMS, Secrets Manager, ECR (API y Docker), Logs, Step Functions y STS. El egreso a internet se decide aparte, con `enable_nat_gateway`.
 
 ### 4.2 `aws_kms` — decisiones irreversibles
 
@@ -249,47 +242,27 @@ Endpoints necesarios si elige VPC: gateway para el almacén de objetos y para el
 terraform apply -target=module.aws_kms
 ```
 
-Crea la CMK de plataforma, una CMK por cada inquilino del plan dedicado (`premium`, `dedicated` o `dedicado`), sus alias, grants y políticas de clave. La tabla de claves por inquilino la crea `aws_data`, sin recuperación a un punto en el tiempo ([ADR-0019](adr/0019-cifrado-de-campos-propio-en-aws.md)). Las decisiones sobre beacons de esta sección no afectan hoy al Terraform, que no tiene esa variable.
+Crea la CMK de plataforma, una CMK por cada inquilino del plan dedicado (`premium`, `dedicated` o `dedicado`), sus alias, grants y políticas de clave. La tabla de claves por inquilino la crea `aws_data`, sin recuperación a un punto en el tiempo ([ADR-0019](adr/0019-cifrado-de-campos-propio-en-aws.md)).
 
-> **Decisión requerida (1/3): ¿rotación automática de la CMK raíz?**
+> **Decisión requerida (1/2): ¿rotación automática de la CMK raíz?**
 >
 > **Sí, siempre.** `enable_key_rotation = true`. La rotación es anual (365 días), el material antiguo se retiene para descifrar el histórico, y el sobrecoste es del orden de 1 USD al mes por clave. No hay argumento en contra.
 
-> **Decisión requerida (2/3): ¿ventana de espera para la destrucción de claves?**
+> **Decisión requerida (2/2): ¿ventana de espera para la destrucción de claves?**
 >
 > El rango es de **7 a 30 días**, con mínimo de 7. Consecuencias:
 > - Una ventana **corta (7 días)** acelera el crypto-shredding, y deja menos margen para revertir una destrucción errónea.
 > - Una ventana **larga (30 días)** es más segura operativamente y alarga el plazo de borrado comprometible.
 >
-> **Recomendación: 7 días para las branch keys de tenant y 30 días para la CMK raíz.** La destrucción de una branch key es una operación prevista (fin de contrato); la de una CMK raíz sería catastrófica y merece el máximo margen.
+> **Recomendación: 30 días en `prd`**, el valor que ya fija `infra/terraform/envs/prd/main.tf`. La variable `deletion_window_in_days` del módulo rige para la clave de plataforma y para las CMK dedicadas. Las claves envueltas por comercio no son claves de KMS: se borran de `keystore` de inmediato ([12](12-retencion-y-borrado.md) §6). Al dar de baja a un comercio con CMK dedicada, el código programa su borrado a 30 días (`PENDING_WINDOW_DAYS`), sea cual sea esta variable.
 >
 > Ver [12](12-retencion-y-borrado.md) §6.5 sobre el plazo comprometido de 35 días.
 
-> **Decisión requerida (3/3) — LA MÁS IMPORTANTE: longitudes de beacon.**
->
-> 🔴 **Esta decisión es IRREVERSIBLE.** La longitud del beacon se mide **en bits** y **no puede cambiarse después de escribir registros**. Los beacons solo se calculan para registros nuevos: no hay migración barata.
->
-> Antes de aplicar este módulo:
-> 1. Estime la población de valores únicos **por tenant grande**, no global, para cada campo indexable.
-> 2. Aplique `2 ≤ colisiones < √(Población)` con `colisiones = Población × 2^(−longitud)`; la regla simple es `b = log₂(p) − 1`.
-> 3. Recuerde el mínimo de **16 valores únicos** de población.
-> 4. **No indexe campos de baja cardinalidad y alta sensibilidad** (nacionalidad, condición de PEP, nivel de riesgo): el beacon filtra la distribución.
-> 5. Registre la decisión en un ADR.
->
-> Valores propuestos por defecto (ver [06](06-criptografia-y-gestion-de-claves.md) §6.3): `correo_normalizado` 19 bits, `numero_documento_normalizado` 19 bits, `telefono_normalizado` 16 bits, `referencia_externa` 19 bits.
->
-> **Y todo beacon debe llevar el `tenant_id` como primera parte de su campo virtual**, o el índice queda fuera del perímetro IAM.
+> **Longitudes de beacon: hoy no hay nada que decidir ni configurar** ([ADR-0026](adr/0026-search-fingerprints-deferred.md)). El producto no busca por datos cifrados y el Terraform no tiene ninguna variable de longitud. Antes del primer uso de búsqueda por un campo cifrado se exige un ADR por campo que fije su longitud.
 
 ```hcl
-# infra/terraform/envs/prd/terraform.tfvars — extracto
-beacon_lengths = {
-  correo_normalizado           = 19
-  numero_documento_normalizado = 19
-  telefono_normalizado         = 16
-  referencia_externa           = 19
-}
-kms_root_deletion_window_days   = 30
-kms_branch_deletion_window_days = 7
+# infra/terraform/envs/prd/main.tf — extracto del módulo de KMS
+deletion_window_in_days = 30
 ```
 
 ### 4.3 `aws_data` y `aws_storage` — la otra decisión irreversible
@@ -319,7 +292,7 @@ aws dynamodb describe-table --table-name "og-${OG_ENV}-core" \
     }'
 ```
 
-**Compruebe que las cuatro claves de partición de los GSI empiezan por `TENANT#`.** Si alguna no lo hace, deténgase aquí.
+**Compruebe que las claves de partición de `GSI1`, `GSI2`, `GSI4` y `GSI5` empiezan por `TENANT#`.** Si alguna no lo hace, deténgase aquí. El quinto índice, `GSI3-beacon`, usa como clave el atributo del beacon, que no lleva ese prefijo y que el código actual no escribe.
 
 > **Decisión requerida: ¿modo de capacidad bajo demanda o aprovisionada?**
 >
@@ -792,7 +765,7 @@ El paso 8 es el más importante de la verificación. **Debe devolver 404, no 403
 - [ ] El hook de token **falla cerrado**: un principal sin tenant no obtiene token (§4.4)
 - [ ] La *trust policy* permite **ambas** acciones: `sts:AssumeRoleWithWebIdentity` **y** `sts:TagSession`
 - [ ] La política ABAC usa `ForAllValues:` con `dynamodb:LeadingKeys`
-- [ ] **Los cinco GSI tienen `TENANT#` en su partition key**
+- [ ] **`GSI1`, `GSI2`, `GSI4` y `GSI5` tienen `TENANT#` en su partition key**; el quinto, `GSI3-beacon`, está vacío
 - [ ] Existe sentencia separada para `s3:ListBucket` con condición sobre `s3:prefix`
 - [ ] `Deny` por región activo, con la lista de acciones globales exentas verificada
 - [ ] `Deny` de transporte inseguro activo
@@ -802,9 +775,9 @@ El paso 8 es el más importante de la verificación. **Debe devolver 404, no 403
 ### Criptografía
 
 - [ ] Rotación automática activa en la CMK raíz
-- [ ] Ventanas de destrucción configuradas y documentadas (7 / 30 días)
-- [ ] **Longitudes de beacon registradas en un ADR** y verificadas contra el despliegue
-- [ ] **Todos los beacons llevan el `tenant_id` en su campo virtual**
+- [ ] Ventana de destrucción de las CMK configurada y documentada (30 días en `prd`)
+- [ ] **Sin búsqueda por datos cifrados** ([ADR-0026](adr/0026-search-fingerprints-deferred.md)): no hay longitud que configurar; antes del primer uso, un ADR por campo
+- [ ] La huella de búsqueda se deriva con clave por comercio y lleva el identificador del comercio como prefijo; hoy no se escribe en ningún índice
 - [ ] Prueba de ida y vuelta con contexto de cifrado desalineado: **falla**
 - [ ] Caché de material criptográfico con carga atómica verificada bajo carga (escenario C-4)
 - [ ] `crypto.unique_data_keys_ratio` por debajo de 0,05 en la prueba de carga
@@ -830,6 +803,9 @@ El paso 8 es el más importante de la verificación. **Debe devolver 404, no 403
 ### Observabilidad
 
 - [ ] Eventos de datos de CloudTrail habilitados sobre el almacén de objetos y el de dominio
+- [ ] **Registro de acceso de los depósitos S3** (o eventos de datos de CloudTrail para S3, §4.6): hoy apagado por decisión del titular (01/01/2027); actívelo antes de procesar datos reales. Excepción en `infra/terraform/modules/aws/storage` (`aws_s3_bucket.this` y `aws_s3_bucket.evidence`)
+- [ ] **Registro de la Web ACL (WAF)**: hoy apagado por decisión del titular (01/01/2027); actívelo antes de procesar datos reales. Excepción en `infra/terraform/modules/aws/api` (`aws_wafv2_web_acl.this`)
+- [ ] **Registros de flujo de la VPC**: hoy apagados por decisión del titular (01/01/2027); actívelos antes de procesar datos reales. Excepción en `infra/terraform/modules/aws/networking` (`aws_vpc.this`)
 - [ ] Prueba A-18 (sin PII en telemetría) en verde, y detector continuo activo
 - [ ] Alarmas configuradas para los seis runbooks de [13](13-observabilidad-y-sre.md) §5.2
 - [ ] `crypto.decrypt_failures_by_context` con alarma en **cualquier valor > 0** (esa métrica no existe; `aws_observability` crea la alarma sobre la señal `decryption_failed` de los registros: comprobar que dispara y que hay un destinatario confirmado)
@@ -866,7 +842,7 @@ El paso 8 es el más importante de la verificación. **Debe devolver 404, no 403
 | Latencia p95 alta y errática | Arranque en frío | `compute.cold_starts` | Concurrencia aprovisionada en la ruta síncrona; reducir dependencias |
 | Ejecuciones abortadas por historial | Bucles o reintentos excesivos | Causa de la ejecución abortada | Patrón de continuación; revisar la estimación del compilador |
 | Sesiones atascadas en un paso con espera | Webhook perdido | Registro de callbacks; `get_result(provider_ref)` | Consultar por la vía alternativa y señalar la saga. Runbook RB-05 |
-| El webhook al requirente falla | Certificado, red o firma | Cola de fallidos | Verificar la clave de firma y la rotación con solapamiento |
+| El webhook al requirente falla (la notificación `notify.webhook.v1` está planificada y hoy no existe) | Certificado, red o firma | Cola de fallidos | Verificar la clave de firma y la rotación con solapamiento |
 | `ThrottlingException` intermitente en KMS | Caché de material no efectiva | `crypto.cache_hit_ratio` | Revisar el TTL y la carga atómica. Runbook RB-03 |
 | El aislamiento funciona en `dev` y no en `prod` | Políticas divergentes entre entornos | Comparar políticas con el simulador de IAM | Aplicar el mismo módulo; investigar la desviación |
 | Terraform quiere recrear la tabla | Cambio en el esquema de claves o en los índices | `terraform plan` con detalle | **Deténgase.** Recrear la tabla destruye los datos. Evalúe migración |
