@@ -192,6 +192,7 @@ classDiagram
         +datetime sla_vence_en
         +str token_reanudacion
         +list~Reason~ motivos_derivacion
+        +list~ReviewReason~ detalle_motivos
     }
 
     class AuditEvent {
@@ -228,6 +229,8 @@ classDiagram
     Session "1" --> "1" SubjectKeyBinding
     AuditEvent ..> Session : referencia
 ```
+
+**`detalle_motivos` (`reason_details` en el código) dice a qué se refiere cada motivo de un `ReviewCase`:** código, tipo de evidencia, capacidad no ejecutada y, cuando difiere el número de documento, el nombre de ese campo. Solo admite valores cerrados, nunca datos del documento. Los casos abiertos antes de que existiera el campo lo traen vacío.
 
 **`IdentityClaimSet` es el resultado del producto, no un detalle de la extracción.** Es el conjunto consolidado de afirmaciones de identidad en su forma canónica —`nombre_completo`, `fecha_nacimiento`, `numero_documento`, `sexo`, `nacionalidad`, más el mapa `identificadores_pais` con CURP, clave de elector, cédula o RUC según corresponda ([08 §4.7](08-ia-y-extraccion-semantica.md))—. Cada `Claim` conserva su **procedencia**: si vino de la MRZ, de la extracción semántica, del registro gubernamental o del propio requirente, con qué confianza y si fue verificado contra fuente autoritativa. Esa procedencia es lo que permite responder en una auditoría a "¿de dónde salió esta fecha de nacimiento?", y es también lo que hace posible la regla de precedencia MRZ > LLM sin perder el valor descartado.
 

@@ -494,6 +494,8 @@ El caso de revisión presenta, sin obligar a descifrar más de lo necesario:
 
 **No** se le presenta una recomendación del sistema. Un revisor al que se le muestra "el sistema sugiere aprobar" confirma la sugerencia en la gran mayoría de casos, lo que anula el valor de la revisión. Se le presentan los hechos y la discrepancia.
 
+**Lo construido hoy** es menos que esta lista: el caso entrega los códigos (`reasons`), a qué se refiere cada uno (`reason_details`) y URL firmadas de corta vida de los artefactos de la sesión. `reason_details` indica el tipo de evidencia, la capacidad que no se ejecutó o que lo distinto es el número de documento, sin mostrar valores; el evento `REVIEW_OPENED` registra lo mismo. Las cajas superpuestas, la comparación de valores, los bloques de OCR, la confianza por campo y el histórico no están construidos.
+
 ## 7. Evaluación del modelo
 
 ### 7.1 Conjunto dorado
