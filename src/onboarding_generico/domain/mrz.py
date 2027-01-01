@@ -481,6 +481,10 @@ def _document_number_parts(mrz_format: MrzFormat, lines: Sequence[str]) -> tuple
     campo, `<` en lugar del dígito de control y el resto, seguido de su dígito y
     de `<`, al inicio de los datos opcionales (Doc 9303, partes 5 y 6, nota j).
     Si la continuación está mal formada, el número no se recompone.
+
+    La norma no distingue un número de exactamente 9 caracteres con control `<`
+    seguido de opcionales con forma de continuación: se aplica la nota j y se lee
+    como número largo, porque un número de 9 debe llevar su dígito de control.
     """
     if mrz_format is MrzFormat.TD1:
         number, check, optional = lines[0][5:14], lines[0][14], lines[0][15:30]

@@ -381,6 +381,19 @@ def test_td2_long_document_number(case: str) -> None:
     _assert_document_number([_LONG_TD2_LINE1, line2], number, digit, optional, valid)
 
 
+def test_ambiguous_continuation_is_read_as_a_long_document_number() -> None:
+    """Un número de 9 con control `<` y opcionales `7349<` se lee según la norma: es largo."""
+    line1, composite, number, *_ = _LONG_TD1_CASES["official"]
+    record = parse_mrz([line1, _LONG_TD1_LINE2 + composite, _LONG_TD1_LINE3])
+
+    assert record.document_number == number
+    assert record.optional_data_1 == ""
+
+    short = IdentityClaimSet.create(id_number=number[:9], source="ocr")
+    result = cross_check(record, short)
+    assert "id_number" in result.discrepancies + result.minor_discrepancies
+
+
 def test_cross_check_matches_the_whole_long_document_number() -> None:
     line1, composite, number, *_ = _LONG_TD1_CASES["official"]
     record = parse_mrz([line1, _LONG_TD1_LINE2 + composite, _LONG_TD1_LINE3])
