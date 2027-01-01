@@ -810,8 +810,10 @@ components:
         reason_details:
           type: array
           description: |
-            A qué se refiere cada motivo, sin repetidos y solo con valores cerrados. Vacío en los
-            casos abiertos antes de que existiera el campo.
+            A qué se refiere cada motivo, solo con valores cerrados. Vacío en los casos abiertos
+            antes de que existiera el campo. `reasons` puede repetir códigos y `reason_details` no
+            repite entradas: no se emparejan por posición. Si difieren el número de documento y
+            además otro dato, el detalle señala el número.
           items:
             type: object
             required: [code, kind, capability, field_name]
