@@ -166,7 +166,10 @@ module "aws_networking" {
   aws_region      = var.aws_region
   private_subnets = var.aws_private_subnets
 
-  enable_interface_endpoints = true
+  # Apagados: las funciones no se conectan a la VPC (docs/16 §4.7), asi que los endpoints de
+  # interfaz se pagarian sin uso. Vuelva a `true` cuando se pase `vpc_config` al modulo de
+  # computo.
+  enable_interface_endpoints = false
   # Solo si algun adaptador llama a un proveedor SaaS externo. Manteniendolo en
   # false, el egreso a Internet es imposible por construccion.
   enable_nat_gateway = var.enable_internet_egress
@@ -392,8 +395,9 @@ module "gcp_kms" {
   runtime_service_account_email = module.gcp_identity[0].runtime_service_account_email
   tenant_service_account_emails = module.gcp_identity[0].tenant_service_account_emails
 
-  # 30 dias, el valor por defecto de Cloud KMS. PENDIENTE DE VERIFICAR el
-  # minimo configurable antes de comprometer cualquier SLA de borrado.
+  # 30 dias, el valor por defecto de Cloud KMS. El plazo admite de 24 horas a 120 dias y queda
+  # fijo desde la creacion de la clave (https://docs.cloud.google.com/kms/docs/key-states,
+  # consultada el 01/01/2027).
   destroy_scheduled_duration = "2592000s"
   labels                     = local.common_labels
 }

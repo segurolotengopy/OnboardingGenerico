@@ -8,7 +8,7 @@ from __future__ import annotations
 import re
 
 import pytest
-from test_terraform_wiring import _attribute, _aws, _block
+from test_terraform_wiring import _attribute, _aws, _block, _env_module
 
 
 def test_the_default_security_group_has_no_rules() -> None:
@@ -67,3 +67,24 @@ def test_every_bucket_blocks_public_access_and_encrypts_with_kms(name: str) -> N
 def test_the_only_buckets_are_the_shared_set_and_the_evidence_one() -> None:
     names = re.findall(r'resource "aws_s3_bucket" "(\w+)"', _aws("storage"))
     assert sorted(names) == ["evidence", "this"]
+
+
+def test_the_web_acl_blocks_known_bad_inputs_with_unique_priorities() -> None:
+    acl = _block(_aws("api"), 'resource "aws_wafv2_web_acl" "this"')
+    rules = [_block(acl[match.start() :], "rule") for match in re.finditer(r"(?m)^  rule \{", acl)]
+    priorities = [_attribute(rule, "priority") for rule in rules]
+    assert len(priorities) == len(set(priorities))
+    (rule,) = [r for r in rules if '"AWSManagedRulesKnownBadInputsRuleSet"' in r]
+    assert _attribute(_block(rule, "managed_rule_group_statement"), "vendor_name") == '"AWS"'
+    assert _block(rule, "override_action").split() == ["none", "{}"]
+    visibility = _block(rule, "visibility_config")
+    assert _attribute(visibility, "sampled_requests_enabled").split()[0] == "false"
+    assert _attribute(visibility, "metric_name") == '"KnownBadInputs"'
+
+
+@pytest.mark.parametrize("env", ["stg", "prd"])
+def test_unused_interface_endpoints_stay_off(env: str) -> None:
+    networking = _env_module(env, "aws_networking")
+    assert _attribute(networking, "enable_interface_endpoints") == "false"
+    # Si el cómputo entra en la VPC, los endpoints vuelven a hacer falta.
+    assert "vpc_config" not in _env_module(env, "aws_compute")
