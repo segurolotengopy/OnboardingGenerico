@@ -137,7 +137,7 @@ El **estado** de cada capacidad es información de plataforma, no de marketing: 
 | `mrz.parse.v1` | Parseo TD1/TD2/TD3 y dígitos de control 7-3-1 | ✅ **Disponible** | F0 | Sí | Nulo | Implementación propia; sin dependencia de nube ni de proveedor |
 | `validation.crossfield.v1` | Coherencia frontal ↔ MRZ ↔ campos extraídos | ✅ **Disponible** | F0 | Sí | Nulo | En proceso; su coste es despreciable |
 | `decision.aggregate.v1` | Agregación de señales según política del tenant | ✅ **Disponible** | F0 | Sí | Nulo | La política es dato del tenant, no código |
-| `notify.webhook.v1` | Notificación firmada al requirente | ✅ **Disponible** | F0 | Sí (con `event_id`) | Nulo | Semántica *at-least-once* declarada en el contrato |
+| `notify.webhook.v1` | Notificación firmada al requirente | 📋 **Planificada** | F0 | Sí (con `event_id`) | Nulo | Semántica *at-least-once* prevista. Hoy solo existen su nombre y su salida declarada: nada la ejecuta y el validador todavía no rechaza una especificación que la use |
 | `ocr.document.v1` | Texto + geometría normalizada | 🚧 **En construcción** | F1 | Sí | Bajo | `AnalyzeID` y los procesadores de identidad de Document AI **cubren esencialmente EE. UU.** y no sirven para LATAM |
 | `extraction.semantic.v1` | Campos estructurados desde OCR + imagen con LLM multimodal | 🚧 **En construcción** | F1 | Sí | Medio | El patrón portable para documentos no estadounidenses. Bloqueado por el conjunto dorado por país |
 | `biometrics.facematch.v1` | Cotejo 1:1 selfie ↔ retrato del documento | 🚧 **En construcción** | F1 | Sí | Medio | Umbrales conformes a SP 800-63A-4; pendiente de calibración por población |

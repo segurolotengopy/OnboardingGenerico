@@ -866,7 +866,7 @@ El paso 8 es el más importante de la verificación. **Debe devolver 404, no 403
 | Latencia p95 alta y errática | Arranque en frío | `compute.cold_starts` | Concurrencia aprovisionada en la ruta síncrona; reducir dependencias |
 | Ejecuciones abortadas por historial | Bucles o reintentos excesivos | Causa de la ejecución abortada | Patrón de continuación; revisar la estimación del compilador |
 | Sesiones atascadas en un paso con espera | Webhook perdido | Registro de callbacks; `get_result(provider_ref)` | Consultar por la vía alternativa y señalar la saga. Runbook RB-05 |
-| El webhook al requirente falla | Certificado, red o firma | Cola de fallidos | Verificar la clave de firma y la rotación con solapamiento |
+| El webhook al requirente falla (la notificación `notify.webhook.v1` está planificada y hoy no existe) | Certificado, red o firma | Cola de fallidos | Verificar la clave de firma y la rotación con solapamiento |
 | `ThrottlingException` intermitente en KMS | Caché de material no efectiva | `crypto.cache_hit_ratio` | Revisar el TTL y la carga atómica. Runbook RB-03 |
 | El aislamiento funciona en `dev` y no en `prod` | Políticas divergentes entre entornos | Comparar políticas con el simulador de IAM | Aplicar el mismo módulo; investigar la desviación |
 | Terraform quiere recrear la tabla | Cambio en el esquema de claves o en los índices | `terraform plan` con detalle | **Deténgase.** Recrear la tabla destruye los datos. Evalúe migración |
