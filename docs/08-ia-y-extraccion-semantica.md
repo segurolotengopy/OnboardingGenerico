@@ -144,7 +144,7 @@ El compuesto se calcula **sobre la concatenación de subcadenas que ya incluyen 
 | MRZ presente, todos los dígitos válidos | Fuente de verdad para sus campos. Confianza 1,0 |
 | MRZ presente, un dígito de campo inválido | Ese campo queda marcado como sospechoso; el resto sigue siendo válido. Señal de riesgo de nivel medio |
 | MRZ presente, dígito **compuesto** inválido con los individuales válidos | **Señal fuerte de manipulación**: alguien alteró campos y recalculó parcialmente. Derivación a revisión humana |
-| MRZ ausente o ilegible | Se prosigue solo con la extracción semántica; el paso queda `SKIPPED` si `obligatorio: false` |
+| MRZ ausente o ilegible | Se prosigue con la extracción semántica y el paso queda `SKIPPED`. Si el flujo declara el paso de MRZ, aunque sea `obligatorio: false`, la sesión va a revisión humana (`MISSING_REQUIRED_EVIDENCE`). El inquilino que acepte documentos sin MRZ lo apaga en su alta con `thresholds.require_mrz: false` |
 | MRZ discrepante con el frontal | Derivación a revisión humana con la discrepancia señalada |
 
 ## 4. Diseño del prompt de extracción
@@ -461,6 +461,7 @@ Datos de contexto de la alternativa Gemini, por si el puerto tuviera que soporta
 | Coherencia de `bbox` con la plantilla | Todas plausibles | Una fuera de región | Varias fuera de región |
 | `contenido_sospechoso` | `false` | — | `true` → revisión obligatoria y alerta de seguridad |
 | Vigencia del documento | Vigente | Vence en < 30 días | Vencido |
+| MRZ declarada en el flujo | Leída | Ausente o ilegible (salvo `require_mrz: false`), o número de documento vacío o sin comparar (siempre) | No aplica |
 
 Los umbrales concretos son **valores por defecto de la plantilla base**; cada tenant los ajusta en su especificación de flujo, y el cambio es un despliegue de especificación con su propio ciclo de aprobación ([04](04-motor-de-composicion.md) §8).
 

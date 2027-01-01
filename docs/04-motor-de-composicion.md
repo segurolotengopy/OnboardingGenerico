@@ -231,6 +231,8 @@ pasos:
     dependencias: [ocr_reverso]
     entrada: {bloques: "${pasos.ocr_reverso.salida.bloques}", formato_esperado: TD1}
     obligatorio: false          # no todos los INE presentan MRZ legible
+    # `obligatorio: false` no evita la revisión: sin lectura de la MRZ la sesión va a una
+    # persona, salvo que el inquilino tenga `thresholds.require_mrz: false` (08 §3.3)
 
   - id: extraccion
     capacidad: "extraction.semantic.v1@^2.1"
@@ -621,7 +623,7 @@ pasos:
   - id: mrz
     capacidad: "mrz.parse.v1@^1.2"
     dependencias: [ocr_frontal, ocr_reverso]
-    obligatorio: false
+    obligatorio: false          # no evita la revisión si falta la lectura (08 §3.3)
     entrada:
       bloques: "${pasos.ocr_reverso.salida.bloques ?? pasos.ocr_frontal.salida.bloques}"
       formato_esperado: "${sesion.tipo_documento == 'PASAPORTE' ? 'TD3' : 'TD1'}"
