@@ -21,11 +21,13 @@ COPY pyproject.toml README.md ./
 COPY src/ ./src/
 
 # El extra se elige en tiempo de construcción para no arrastrar los SDK de las
-# dos nubes en la misma imagen.
+# dos nubes en la misma imagen. Al final se quita `pip`: la aplicación no instala
+# paquetes en ejecución y así no viaja en la imagen final.
 ARG CLOUD_EXTRA=gcp
 RUN python -m venv /opt/venv \
     && /opt/venv/bin/pip install --upgrade pip \
-    && /opt/venv/bin/pip install ".[api,${CLOUD_EXTRA},aws-vision]"
+    && /opt/venv/bin/pip install ".[api,${CLOUD_EXTRA},aws-vision]" \
+    && /opt/venv/bin/pip uninstall -y pip
 
 # -----------------------------------------------------------------------------
 
@@ -42,9 +44,12 @@ ENV PATH="/opt/venv/bin:$PATH" \
     OG_CLOUD_PROVIDER=gcp \
     OG_REDACT_PII=true
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl \
-    && rm -rf /var/lib/apt/lists/* \
+# No se instalan paquetes del sistema y se quita el `pip` del intérprete base, junto
+# con `ensurepip`, cuyo instalador empaquetado permitiría reponerlo: menos superficie
+# de ataque y menos alertas en el escaneo de la imagen. Sin `-f`: si la ruta cambia
+# con la base, la construcción falla.
+RUN /usr/local/bin/python -m pip uninstall -y pip \
+    && rm -r /usr/local/lib/python3.14/ensurepip \
     && useradd --create-home --uid 10001 appuser
 
 COPY --from=builder /opt/venv /opt/venv
@@ -55,7 +60,7 @@ USER appuser
 EXPOSE 8080
 
 HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
-    CMD curl -fsS http://localhost:8080/healthz || exit 1
+    CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=2)"]
 
 CMD ["uvicorn", "--factory", "onboarding_generico.handlers.gcp.entrypoints:create_app", \
      "--host", "0.0.0.0", "--port", "8080", "--workers", "2"]
