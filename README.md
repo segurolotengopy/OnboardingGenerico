@@ -39,7 +39,7 @@ El middleware no implementa la verificación: la **orquesta**. Cada capacidad es
 | `biometric_matching` | Comparación facial 1:1 documento ↔ selfie | Adaptador Rekognition implementado; el de InsightFace (GCP) está incompleto y sus pesos no admiten uso comercial |
 | `liveness_check` | Detección de vivacidad y de ataques de presentación | Adaptadores Rekognition y SaaS implementados (en el SaaS falta la imagen auditada); ver [ADR-0009](docs/adr/0009-liveness-mediante-proveedor-certificado-unico.md) |
 | `forgery_detection` | Detección de manipulación digital del documento | Puerto definido, planificada |
-| `manual_review` | Derivación a analista de cumplimiento con log WORM | Servicio propio, con adaptadores DynamoDB y Firestore; ver [ADR-0010](docs/adr/0010-revision-humana-construida-a-medida.md) |
+| `manual_review` | Derivación a analista de cumplimiento, con auditoría encadenada (la copia WORM está sin construir) | Servicio propio, con adaptadores DynamoDB y Firestore; ver [ADR-0010](docs/adr/0010-revision-humana-construida-a-medida.md) |
 | `decision` | Agregación de evidencias y decisión auditable por umbrales del inquilino | **Implementado y probado** |
 | `gdpr_purge` | Purga asíncrona, mutex distribuido y destrucción criptográfica | **Implementado y probado** (núcleo) |
 
