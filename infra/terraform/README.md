@@ -131,11 +131,15 @@ produccion, en una cuenta o proyecto **distinto** del entorno.
 | Bucket Lock de Cloud Storage bloqueado | no | no | **si** |
 | `min_instances` de Cloud Run | 0 | 1 | 2 |
 | Concurrencia aprovisionada de Lambda | 0 | 0 | > 0 en el camino critico |
-| Endpoints de tipo Interface / PSC | no | si | si |
+| Endpoints de tipo Interface (AWS) | no | no | no |
+| Private Service Connect hacia las API de Google | no | si | si |
 | WAF | no | si | si |
 | `include_execution_data` en Step Functions | si | no | **no** |
 | Ventana de destruccion de llaves | 7 dias / 1 dia | 14 dias | 30 dias |
 | MFA en Cognito | OPTIONAL | ON | ON + seguridad avanzada ENFORCED |
+
+Los endpoints de tipo Interface de AWS estan apagados porque hoy ninguna funcion usa la red privada.
+Se encienden con `enable_interface_endpoints = true` en el modulo de red de `envs/<env>/main.tf`.
 
 En `prd`, las variables con consecuencias irreversibles o regulatorias (`biometric_retention_days`, `evidence_retention_years`, `key_administrator_arns`) **no tienen valor por
 defecto**: hay que declararlas de forma explicita para que la decision quede registrada en el control
