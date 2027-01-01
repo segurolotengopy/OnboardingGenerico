@@ -251,26 +251,25 @@ terraform apply -target=module.aws_kms
 
 Crea la CMK de plataforma, una CMK por cada inquilino del plan dedicado (`premium`, `dedicated` o `dedicado`), sus alias, grants y políticas de clave. La tabla de claves por inquilino la crea `aws_data`, sin recuperación a un punto en el tiempo ([ADR-0019](adr/0019-cifrado-de-campos-propio-en-aws.md)).
 
-> **Decisión requerida (1/3): ¿rotación automática de la CMK raíz?**
+> **Decisión requerida (1/2): ¿rotación automática de la CMK raíz?**
 >
 > **Sí, siempre.** `enable_key_rotation = true`. La rotación es anual (365 días), el material antiguo se retiene para descifrar el histórico, y el sobrecoste es del orden de 1 USD al mes por clave. No hay argumento en contra.
 
-> **Decisión requerida (2/3): ¿ventana de espera para la destrucción de claves?**
+> **Decisión requerida (2/2): ¿ventana de espera para la destrucción de claves?**
 >
 > El rango es de **7 a 30 días**, con mínimo de 7. Consecuencias:
 > - Una ventana **corta (7 días)** acelera el crypto-shredding, y deja menos margen para revertir una destrucción errónea.
 > - Una ventana **larga (30 días)** es más segura operativamente y alarga el plazo de borrado comprometible.
 >
-> **Recomendación: 7 días para las branch keys de tenant y 30 días para la CMK raíz.** La destrucción de una branch key es una operación prevista (fin de contrato); la de una CMK raíz sería catastrófica y merece el máximo margen.
+> **Recomendación: 30 días en `prd`**, el valor que ya fija `infra/terraform/envs/prd/main.tf`. La variable `deletion_window_in_days` del módulo rige para la clave de plataforma y para las CMK dedicadas. Las claves envueltas por comercio no son claves de KMS: se borran de `keystore` de inmediato ([12](12-retencion-y-borrado.md) §6). Al dar de baja a un comercio con CMK dedicada, el código programa su borrado a 30 días (`PENDING_WINDOW_DAYS`), sea cual sea esta variable.
 >
 > Ver [12](12-retencion-y-borrado.md) §6.5 sobre el plazo comprometido de 35 días.
 
 > **Longitudes de beacon: hoy no hay nada que decidir ni configurar** ([ADR-0026](adr/0026-search-fingerprints-deferred.md)). El producto no busca por datos cifrados y el Terraform no tiene ninguna variable de longitud. Antes del primer uso de búsqueda por un campo cifrado se exige un ADR por campo que fije su longitud.
 
 ```hcl
-# infra/terraform/envs/prd/terraform.tfvars — extracto
-kms_root_deletion_window_days   = 30
-kms_branch_deletion_window_days = 7
+# infra/terraform/envs/prd/main.tf — extracto del módulo de KMS
+deletion_window_in_days = 30
 ```
 
 ### 4.3 `aws_data` y `aws_storage` — la otra decisión irreversible
@@ -783,7 +782,7 @@ El paso 8 es el más importante de la verificación. **Debe devolver 404, no 403
 ### Criptografía
 
 - [ ] Rotación automática activa en la CMK raíz
-- [ ] Ventanas de destrucción configuradas y documentadas (7 / 30 días)
+- [ ] Ventana de destrucción de las CMK configurada y documentada (30 días en `prd`)
 - [ ] **Sin búsqueda por datos cifrados** ([ADR-0026](adr/0026-search-fingerprints-deferred.md)): no hay longitud que configurar; antes del primer uso, un ADR por campo
 - [ ] La huella de búsqueda se deriva con clave por comercio y lleva el identificador del comercio como prefijo; hoy no se escribe en ningún índice
 - [ ] Prueba de ida y vuelta con contexto de cifrado desalineado: **falla**

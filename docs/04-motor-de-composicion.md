@@ -151,12 +151,10 @@ El **estado** de cada capacidad es información de plataforma, no de marketing: 
 | `kyb.entity.verify.v1` | Verificación de persona jurídica y registro mercantil | 📋 **Planificada** | F5 | Sí | Alto | CU-04 |
 | `kyb.ubo.resolve.v1` | Resolución de beneficiarios finales | 📋 **Planificada** | F5 | Sí | Alto | Umbral de participación >10 % en Paraguay |
 
-> **En construcción** aquí significa que la capacidad todavía no está verificada en una nube real; «implementado», en el [README](../README.md), significa que el adaptador está escrito y probado con dobles. No toda capacidad en construcción tiene ya un adaptador.
-
 | Estado | Significado operativo | Qué hace el validador |
 |---|---|---|
 | ✅ **Disponible** | Implementada, con adaptador productivo y suite de contrato en verde | Admite la referencia sin restricción |
-| 🚧 **En construcción** | Puerto definido y adaptador en curso o pendiente de proveedor | Admite con advertencia fuera de producción; **rechaza** en `prd` |
+| 🚧 **En construcción** | Puerto definido y capacidad sin verificar en una nube real; el adaptador puede estar en curso, pendiente de proveedor o escrito y probado con dobles (lo que el [README](../README.md) llama «implementado») | Admite con advertencia fuera de producción; **rechaza** en `prd` |
 | 📋 **Planificada** | Solo existe el contrato en el catálogo | **Rechaza** la publicación en cualquier entorno |
 
 ### 3.3 Compatibilidad de versiones
