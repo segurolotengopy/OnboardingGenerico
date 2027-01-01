@@ -4,7 +4,7 @@
 
 Actúa como intermediario entre sistemas **requirentes** de onboarding (fintechs, neobancos, marketplaces, banca regulada) y **proveedores** de capacidades de verificación de identidad —SaaS corporativos, componentes de código abierto y modelos de IA—, componiendo dinámicamente los pasos de cada transacción según el inquilino, el país y el tipo de documento.
 
-> **Estado:** andamiaje de arquitectura y base de implementación. La documentación, la infraestructura como código y el núcleo del dominio están completos y probados; los adaptadores de nube y de proveedores externos son esqueletos con la firma y el mapeo definidos. Ver [`docs/19-roadmap.md`](docs/19-roadmap.md).
+> **Estado:** andamiaje de arquitectura y base de implementación. La documentación, la infraestructura como código y el núcleo del dominio están completos y probados; los adaptadores de AWS, GCP y proveedores externos están en su mayoría implementados y se prueban sin nube real; nada está desplegado todavía y lo que falta figura en la tabla de capacidades. Ver [`docs/19-roadmap.md`](docs/19-roadmap.md).
 
 ---
 
@@ -31,15 +31,15 @@ El middleware no implementa la verificación: la **orquesta**. Cada capacidad es
 
 | Capacidad | Qué hace | Estado |
 |---|---|---|
-| `document_alignment` | Rectificación de perspectiva de capturas móviles | Núcleo listo, adaptador OpenCV esqueleto |
-| `data_extraction_ocr` | OCR espacial del documento de identidad | Puerto listo, adaptadores Textract / Document AI / Tesseract esqueleto |
-| `semantic_extraction` | Normalización multipaís del texto crudo a un esquema canónico mediante LLM multimodal | Puerto listo, adaptadores Bedrock / Claude en Vertex esqueleto |
+| `document_alignment` | Rectificación de perspectiva de capturas móviles | **Implementado** (adaptador OpenCV) |
+| `data_extraction_ocr` | OCR espacial del documento de identidad | Adaptadores Textract, Document AI y Tesseract implementados |
+| `semantic_extraction` | Normalización multipaís del texto crudo a un esquema canónico mediante LLM multimodal | Adaptadores Bedrock y Claude en Vertex implementados |
 | `mrz_reading` | Lectura y validación matemática de la zona de lectura mecánica ICAO 9303 | **Implementado y probado** (TD1/TD2/TD3, dígitos 7-3-1 y compuesto) |
 | `cross_field_validation` | Validación cruzada OCR ↔ MRZ ↔ datos declarados | **Implementado y probado** |
-| `biometric_matching` | Comparación facial 1:1 documento ↔ selfie | Puerto listo, adaptadores esqueleto |
-| `liveness_check` | Detección de vivacidad y de ataques de presentación | Puerto listo; ver [ADR-0009](docs/adr/0009-liveness-mediante-proveedor-certificado-unico.md) |
+| `biometric_matching` | Comparación facial 1:1 documento ↔ selfie | Adaptador Rekognition implementado; el de InsightFace (GCP) está incompleto y sus pesos no admiten uso comercial |
+| `liveness_check` | Detección de vivacidad y de ataques de presentación | Adaptadores Rekognition y SaaS implementados (en el SaaS falta la imagen auditada); ver [ADR-0009](docs/adr/0009-liveness-mediante-proveedor-certificado-unico.md) |
 | `forgery_detection` | Detección de manipulación digital del documento | Puerto definido, planificada |
-| `manual_review` | Derivación a analista de cumplimiento con log WORM | Puerto listo, servicio propio; ver [ADR-0010](docs/adr/0010-revision-humana-construida-a-medida.md) |
+| `manual_review` | Derivación a analista de cumplimiento con log WORM | Servicio propio, con adaptadores DynamoDB y Firestore; ver [ADR-0010](docs/adr/0010-revision-humana-construida-a-medida.md) |
 | `decision` | Agregación de evidencias y decisión auditable por umbrales del inquilino | **Implementado y probado** |
 | `gdpr_purge` | Purga asíncrona, mutex distribuido y destrucción criptográfica | **Implementado y probado** (núcleo) |
 
@@ -93,7 +93,7 @@ Tres reglas estructurales gobiernan el diseño y explican casi todo lo demás:
 ├── api/                    Contratos: OpenAPI y esquemas JSON
 ├── deploy/docker/          Imágenes de contenedor y compose local
 ├── docs/                   Documentación de arquitectura, cumplimiento y operación
-│   ├── adr/                Registros de decisión de arquitectura (ADR-0001..0015)
+│   ├── adr/                Registros de decisión de arquitectura (índice en README.md)
 │   └── referencias/        Investigación verificada que respalda las decisiones
 ├── infra/terraform/        IaC para AWS y GCP (módulos + entornos dev/stg/prd)
 ├── scripts/                Utilidades de desarrollo y operación
@@ -119,7 +119,7 @@ git clone https://github.com/segurolotengopy/OnboardingGenerico.git
 cd OnboardingGenerico
 
 make install          # entorno virtual + dependencias de desarrollo
-make test             # 362 pruebas sobre el núcleo y los adaptadores en memoria
+make test             # pruebas sobre el núcleo y los adaptadores
 make lint             # ruff + mypy estricto sobre el núcleo
 ```
 
