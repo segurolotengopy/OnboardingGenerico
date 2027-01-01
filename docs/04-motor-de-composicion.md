@@ -387,6 +387,8 @@ El validador ejecuta siete comprobaciones en orden. Un fallo detiene la publicac
 
 Regla de V2 sobre ejecutores: una capacidad que ningún caso de uso ejecuta (`capture.quality.v1`, `forgery.detection.v1`, `registry.verify.v1`, `aml.screening.v1`, `review.human.v1` y `notify.webhook.v1`) se rechaza en cualquier entorno, con el mensaje `«{capability}» todavía no se puede usar en un flujo: ningún caso de uso la ejecuta`.
 
+Regla de V4 sobre la MRZ: un flujo que declare `mrz.parse.v1` sin `validation.crossfield.v1` se rechaza en cualquier entorno, porque el número de documento de la MRZ nunca se compararía con el extraído. El mensaje es `un flujo con lectura de MRZ debe incluir la validación cruzada: sin ella el número de documento de la MRZ no se compara con el extraído`.
+
 V7 merece énfasis: colocar un paso no compensable temprano en el DAG significa gastar dinero y consumir cuota antes de saber si la sesión va a completarse. El planificador lo señala como advertencia si el paso podría moverse más tarde sin romper dependencias.
 
 ### 6.1 Validación de capacidades frente a la configuración del tenant
