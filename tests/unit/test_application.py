@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 from offboarding_support import requested_long_ago, suspend
+from provisioning_support import without_mrz
 from test_flow_variants import _two_face_variants
 
 from onboarding_generico.application import (
@@ -38,6 +39,7 @@ from onboarding_generico.domain.enums import (
     Capability,
     DecisionOutcome,
     EventType,
+    EvidenceKind,
     SessionState,
     StepState,
 )
@@ -51,6 +53,7 @@ from onboarding_generico.errors import (
     CapabilityNotProvisionedError,
     ConcurrencyError,
     DomainError,
+    MrzParseError,
     NoApplicableFlowSpecError,
     ProviderUnavailableError,
     ValidationError,
@@ -3758,3 +3761,181 @@ def test_the_manual_review_requires_the_genesis_event(
 
     assert container.sessions.get(tenant, SessionId(session_id)) == before
     assert container.sessions.audit_trail(tenant, SessionId(session_id)) == events
+
+
+# --------------------------------------------------------------------------
+# MRZ ilegible con el paso declarado: nunca se aprueba sola
+# --------------------------------------------------------------------------
+
+#: Texto que el lector no reconoce como zona de lectura mecánica.
+_NO_MRZ_TEXT = "SIN ZONA DE LECTURA"
+
+
+def _middleware(container: Container, tenant: TenantId, **thresholds: Any) -> None:
+    """Emisor propio: así una sesión sin reparos termina aprobada y no solo señalada."""
+    config: dict[str, Any] = {"jurisdiction": "MX", "decision_issuer": "MIDDLEWARE"}
+    if thresholds:
+        config["thresholds"] = thresholds
+    container.config.register_tenant(tenant, config)
+
+
+def _publish_variant(container: Container, document: dict[str, Any]) -> None:
+    document["metadata"]["version"] = "9.0.0"
+    container.spec_registry.publish(FlowSpec.parse(document))
+
+
+def _decide_after_selfie(
+    container: Container, tenant: TenantId, upload: Any, session_id: str
+) -> tuple[str, str, list[tuple[str, str | None]]]:
+    _submit_selfie(container, tenant, upload, session_id)
+    result = _resolve(container, tenant, session_id)
+    return result.state, result.outcome, [(r["code"], r["kind"]) for r in result.reasons]
+
+
+def _assert_review_for(
+    outcome: tuple[str, str, list[tuple[str, str | None]]], code: str, kind: EvidenceKind
+) -> None:
+    state, verdict, reasons = outcome
+    assert state == str(SessionState.PENDING_REVIEW)
+    assert verdict == str(DecisionOutcome.MANUAL_REVIEW)
+    assert reasons == [(code, str(kind))]
+
+
+def test_an_unreadable_front_mrz_goes_to_review_with_a_single_reason(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    _middleware(container, tenant)
+    session_id = _start(container).session_id
+    sent = _submit_document(container, tenant, upload, session_id, mrz_text=_NO_MRZ_TEXT)
+    assert sent.steps["mrz_parse"] == str(StepState.SKIPPED)
+    _assert_review_for(
+        _decide_after_selfie(container, tenant, upload, session_id),
+        "MISSING_REQUIRED_EVIDENCE",
+        EvidenceKind.MRZ,
+    )
+
+
+def test_an_unreadable_back_mrz_goes_to_review_with_a_single_reason(
+    container: Container, tenant: TenantId, upload: Any, flow_spec_document: dict[str, Any]
+) -> None:
+    _middleware(container, tenant)
+    _publish_variant(
+        container, dict(_two_face_variants(flow_spec_document))["dos caras TrueFalseTrueTrueTrue"]
+    )
+    session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id)
+    back, _, _ = upload(container, tenant, f"sessions/{session_id}/DOC_BACK", b"imagen-dorso")
+    container.ocr.script(back, "TEXTO DEL DORSO")
+    sent = _submit_back(container, tenant, upload, session_id)
+    assert sent.steps["mrz_parse"] == str(StepState.SKIPPED)
+    _assert_review_for(
+        _decide_after_selfie(container, tenant, upload, session_id),
+        "MISSING_REQUIRED_EVIDENCE",
+        EvidenceKind.MRZ,
+    )
+
+
+def test_an_optional_back_that_never_arrives_goes_to_review(
+    container: Container, tenant: TenantId, upload: Any, flow_spec_document: dict[str, Any]
+) -> None:
+    _middleware(container, tenant)
+    document = dict(_two_face_variants(flow_spec_document))["dos caras TrueFalseTrueTrueTrue"]
+    for step in document["steps"]:
+        if step["id"] in {"data_extraction_ocr_back", "mrz_parse", "cross_field_validation"}:
+            step["required"] = False
+    _publish_variant(container, document)
+    session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id)
+    _assert_review_for(
+        _decide_after_selfie(container, tenant, upload, session_id),
+        "MISSING_REQUIRED_EVIDENCE",
+        EvidenceKind.MRZ,
+    )
+
+
+@pytest.mark.parametrize("require_mrz", [True, False])
+def test_a_failed_reread_leaves_no_cross_check_and_goes_to_review(
+    container: Container,
+    tenant: TenantId,
+    upload: Any,
+    flow_spec_document: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    require_mrz: bool,
+) -> None:
+    """La MRZ del anverso se leyó, pero al cruzarla con el dorso ya no se puede releer."""
+    _middleware(container, tenant, require_mrz=require_mrz)
+    document = dict(_two_face_variants(flow_spec_document))["dos caras TrueFalseTrueTrueTrue"]
+    steps = {s["id"]: s for s in document["steps"]}
+    steps["mrz_parse"]["depends_on"] = ["data_extraction_ocr"]
+    steps["cross_field_validation"]["depends_on"].append("data_extraction_ocr_back")
+    _publish_variant(container, document)
+    session_id = _start(container).session_id
+    sent = _submit_document(container, tenant, upload, session_id)
+    assert sent.steps["mrz_parse"] == str(StepState.SUCCEEDED)
+    assert "cross_field_validation" not in sent.steps
+
+    def _unreadable(*_args: Any, **_kwargs: Any) -> Any:
+        raise MrzParseError("no se localizó una MRZ en la imagen")
+
+    monkeypatch.setattr(container.mrz, "read", _unreadable)
+    back, _, _ = upload(container, tenant, f"sessions/{session_id}/DOC_BACK", b"imagen-dorso")
+    container.ocr.script(back, "TEXTO DEL DORSO")
+    sent = _submit_back(container, tenant, upload, session_id)
+    assert sent.steps["cross_field_validation"] == str(StepState.SKIPPED)
+    _assert_review_for(
+        _decide_after_selfie(container, tenant, upload, session_id),
+        "MISSING_REQUIRED_EVIDENCE",
+        EvidenceKind.CROSS_FIELD,
+    )
+
+
+@pytest.mark.parametrize("require_mrz", [True, False])
+@pytest.mark.parametrize("number", ["", "---"])
+def test_a_document_number_that_was_not_compared_goes_to_review(
+    container: Container, tenant: TenantId, upload: Any, number: str, require_mrz: bool
+) -> None:
+    _middleware(container, tenant, require_mrz=require_mrz)
+    session_id = _start(container).session_id
+    sent = _submit_document(
+        container, tenant, upload, session_id, claims={**CLAIMS, "id_number": number}
+    )
+    assert sent.steps["cross_field_validation"] == str(StepState.SKIPPED)
+    _assert_review_for(
+        _decide_after_selfie(container, tenant, upload, session_id),
+        "INCONCLUSIVE_STEP",
+        EvidenceKind.CROSS_FIELD,
+    )
+
+
+def test_a_merchant_that_turns_the_requirement_off_approves_an_unreadable_mrz(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    _middleware(container, tenant, require_mrz=False)
+    session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id, mrz_text=_NO_MRZ_TEXT)
+    _, verdict, _ = _decide_after_selfie(container, tenant, upload, session_id)
+    assert verdict == str(DecisionOutcome.APPROVED)
+
+
+def test_a_flow_without_the_mrz_step_is_approved_as_before(
+    container: Container, tenant: TenantId, upload: Any, flow_spec_document: dict[str, Any]
+) -> None:
+    _middleware(container, tenant)
+    _publish_variant(container, without_mrz(flow_spec_document))
+    session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id)
+    _, verdict, _ = _decide_after_selfie(container, tenant, upload, session_id)
+    assert verdict == str(DecisionOutcome.APPROVED)
+
+
+def test_a_partial_threshold_configuration_still_requires_the_mrz(
+    container: Container, tenant: TenantId, upload: Any
+) -> None:
+    _middleware(container, tenant, liveness_min=0.95)
+    session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id, mrz_text=_NO_MRZ_TEXT)
+    _assert_review_for(
+        _decide_after_selfie(container, tenant, upload, session_id),
+        "MISSING_REQUIRED_EVIDENCE",
+        EvidenceKind.MRZ,
+    )

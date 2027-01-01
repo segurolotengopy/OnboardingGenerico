@@ -228,6 +228,19 @@ def test_a_different_hash_writes_nothing(db: ProvisioningFirestore) -> None:
     assert not db.commits
 
 
+def test_turning_off_the_mrz_requirement_is_recorded_and_read_back(
+    db: ProvisioningFirestore,
+) -> None:
+    _onboard()
+    _onboard(config={"thresholds": {"require_mrz": False}}, overwrite=True)
+    record = db.docs["platform_provisioning_changes/0000000002"]
+    (entry,) = [e for e in json.loads(record["changes"]) if e["type"] == "TenantConfigChange"]
+    assert entry["before"]["thresholds"]["require_mrz"] is True
+    assert entry["after"]["thresholds"]["require_mrz"] is False
+    thresholds = tenant_config.FirestoreConfigProvider(SETTINGS).get_thresholds(ACME)
+    assert not thresholds["require_mrz"]
+
+
 def test_a_new_onboarding_a_repeated_one_and_one_with_changes(db: ProvisioningFirestore) -> None:
     _onboard()
     assert len(db.commits) == 1  # todo en una sola transacción

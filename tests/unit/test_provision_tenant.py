@@ -596,3 +596,25 @@ def test_onboarding_a_suspended_tenant_renews_the_suspension_and_reactivating_dr
     assert kept.accepted and _config_after(kept)["suspension_id"] == "r9"
     assert woken.accepted and "suspension_id" not in _config_after(woken)
     assert _config_after(woken)["active"] is True
+
+
+def test_the_mrz_requirement_is_on_by_default_and_a_merchant_can_turn_it_off() -> None:
+    assert _plan(_state()).effective_thresholds["require_mrz"] is True
+    plan = _plan(_state(), config={"thresholds": {"require_mrz": False}})
+    assert plan.accepted, plan.blockers
+    assert plan.effective_thresholds["require_mrz"] is False
+
+
+@pytest.mark.parametrize(
+    "thresholds",
+    [
+        {"require_mrz": 0},
+        {"require_mrz": 0.5},
+        {"require_mrz": "false"},
+        {"require_mrz": None},
+        {"liveness_min": True},
+    ],
+)
+def test_the_mrz_requirement_only_admits_a_boolean(thresholds: dict[str, Any]) -> None:
+    with pytest.raises(ValidationError):
+        _plan(_state(), config={"thresholds": thresholds})

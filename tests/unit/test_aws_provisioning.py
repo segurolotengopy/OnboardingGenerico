@@ -180,6 +180,18 @@ def test_the_record_keeps_the_values_that_changed(aws: Aws) -> None:
     assert entry["after"]["thresholds"]["liveness_min"] == 0.5
 
 
+def test_turning_off_the_mrz_requirement_is_recorded_and_read_back(aws: Aws) -> None:
+    _onboard()
+    _onboard(config={"thresholds": {"require_mrz": False}}, overwrite=True)
+    (entry,) = [
+        e for e in json.loads(_records(aws)[-1]["changes"]) if e["type"] == "TenantConfigChange"
+    ]
+    assert entry["before"]["thresholds"]["require_mrz"] is True
+    assert entry["after"]["thresholds"]["require_mrz"] is False
+    thresholds = DynamoDbConfigProvider(SETTINGS).get_thresholds(TenantId("acme"))
+    assert not thresholds["require_mrz"]
+
+
 _FIRST = ("PLATFORM#PROVISIONING", "CHANGE#0000000001")
 _HEAD = ("PLATFORM#PROVISIONING", "REVISION")
 
