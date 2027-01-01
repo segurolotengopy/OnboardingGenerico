@@ -42,7 +42,7 @@ from ..domain.enums import (
     Verdict,
 )
 from ..domain.identity import IdentityClaimSet
-from ..domain.mrz import MrzCrossCheckResult, cross_check
+from ..domain.mrz import MrzCrossCheckResult, MrzRecord, cross_check
 from ..domain.session import MAX_UPLOAD_REQUESTS, OnboardingSession
 from ..domain.value_objects import (
     Artifact,
@@ -547,7 +547,7 @@ class SubmitDocument:
             record = self._c.mrz.read(tenant_id, front)
         except MrzParseError:
             return None
-        return cross_check(record, claims)
+        return _cross_check_mrz(record, claims)[0]
 
     def _run_mrz(
         self,
@@ -575,25 +575,29 @@ class SubmitDocument:
             steps[step_id] = str(StepState.SKIPPED)
             return None, session
 
-        result = cross_check(record, claims)
+        result, dates_readable = _cross_check_mrz(record, claims)
+        valid = dates_readable and record.is_valid
         evidence = Evidence.create(
             step_id=step_id,
             kind=EvidenceKind.MRZ,
             provider=provider,
-            verdict=Verdict.PASS if record.is_valid else Verdict.FAIL,
+            verdict=Verdict.PASS if valid else Verdict.FAIL,
             scores={
                 "checks_passed": float(sum(1 for ok in record.check_results.values() if ok)),
                 "checks_failed": float(len(record.failed_checks)),
             },
         )
-        state = StepState.SUCCEEDED if record.is_valid else StepState.NEGATIVE
+        state = StepState.SUCCEEDED if valid else StepState.NEGATIVE
         session = self._advance(session, step_id, provider, state, evidence)
         steps[step_id] = str(state)
         evidences.append(evidence)
-        self._audit_step(audit, command, step_id, evidence, extra=record.audit_summary())
+        summary = record.audit_summary()
+        if not dates_readable:
+            summary = {**summary, "is_valid": False, "reason": "unreadable_date"}
+        self._audit_step(audit, command, step_id, evidence, extra=summary)
 
         # Lo leído del dorso solo se contrasta: nunca se guarda como identidad.
-        if not back:
+        if not back and dates_readable:
             self._store_claims(audit, tenant_id, session.session_id, record.to_claims().as_dict())
         return result, session
 
@@ -632,15 +636,19 @@ class SubmitDocument:
             # La evidencia inconclusa lleva a revisión; el paso se cierra como omitido para
             # no impedir el cotejo facial que dependa de él.
             verdict, state = Verdict.INCONCLUSIVE, StepState.SKIPPED
+        scores = {
+            "discrepancies": float(len(mrz_result.discrepancies)),
+            "minor_discrepancies": float(len(mrz_result.minor_discrepancies)),
+        }
+        if "id_number" in mrz_result.discrepancies:
+            # Aparte del recuento: la decisión no lo somete a ninguna tolerancia.
+            scores["document_number_mismatch"] = 1.0
         evidence = Evidence.create(
             step_id=step_id,
             kind=EvidenceKind.CROSS_FIELD,
             provider=provider,
             verdict=verdict,
-            scores={
-                "discrepancies": float(len(mrz_result.discrepancies)),
-                "minor_discrepancies": float(len(mrz_result.minor_discrepancies)),
-            },
+            scores=scores,
             thresholds={"max_discrepancies": 0.0},
         )
         session = self._advance(session, step_id, provider, state, evidence)
@@ -858,6 +866,28 @@ class SubmitDocument:
 _DOCUMENT_SLOTS: frozenset[ArtifactSlot] = frozenset(
     {ArtifactSlot.DOC_FRONT, ArtifactSlot.DOC_BACK}
 )
+
+
+def _cross_check_mrz(
+    record: MrzRecord, claims: IdentityClaimSet
+) -> tuple[MrzCrossCheckResult, bool]:
+    """Contrasta la MRZ; `False` si sus fechas no se pueden leer.
+
+    Las fechas se convierten recién al contrastar. Una ilegible cuenta como MRZ inválida, no
+    como ausente: omitirla dejaría el documento sin ese control. Aquí solo puede fallar lo
+    leído de la imagen; los atributos ya vienen construidos.
+    """
+    try:
+        return cross_check(record, claims), True
+    except ValidationError:
+        unreadable = MrzCrossCheckResult(
+            mrz_valid=False,
+            failed_check_digits=record.failed_checks,
+            discrepancies=(),
+            minor_discrepancies=(),
+            compared=False,
+        )
+        return unreadable, False
 
 
 def _coerce_slot(value: str) -> ArtifactSlot:

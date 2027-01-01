@@ -215,7 +215,8 @@ def composer(event: Mapping[str, Any], context: Any) -> dict[str, Any]:
     body = _body(event)
     with correlation_scope(correlation_id=_correlation_id(event)):
         resolved = container.spec_registry.resolve(
-            tenant_id=str(body["tenant_id"]),
+            # Validado antes de usarlo; el error no repite el valor recibido.
+            tenant_id=TenantId(str(body["tenant_id"])).value,
             country=str(body["country"]),
             document_type=str(body["document_type"]),
             tier=str(body.get("tier", "IAL2")),
@@ -599,7 +600,7 @@ def api_sessions(event: Mapping[str, Any], context: Any) -> dict[str, Any]:
                         object_key=str(body["object_key"]),
                         sha256=str(body["sha256"]),
                         content_type=str(body.get("content_type", "image/jpeg")),
-                        size_bytes=int(body.get("size_bytes", 0)),
+                        size_bytes=_int_field(body, "size_bytes"),
                         principal=principal,
                         correlation_id=correlation_id,
                     )
@@ -625,7 +626,7 @@ def api_sessions(event: Mapping[str, Any], context: Any) -> dict[str, Any]:
                         object_key=str(body["object_key"]),
                         sha256=str(body["sha256"]),
                         liveness_session_id=body.get("liveness_session_id"),
-                        size_bytes=int(body.get("size_bytes", 0)),
+                        size_bytes=_int_field(body, "size_bytes"),
                         principal=principal,
                         correlation_id=correlation_id,
                     )
@@ -673,7 +674,9 @@ def api_sessions(event: Mapping[str, Any], context: Any) -> dict[str, Any]:
 
             return _error_response(404, "OG_NOT_FOUND", "ruta no encontrada")
     except OnboardingError as exc:
-        _logger.warning("error de dominio", code=exc.code, http_status=exc.http_status)
+        # El alcance de la petición ya se cerró: se vuelve a abrir para atribuir la línea.
+        with correlation_scope(correlation_id=correlation_id, tenant_id=tenant_id):
+            _logger.warning("error de dominio", code=exc.code, http_status=exc.http_status)
         return _error_response(exc.http_status, exc.code, exc.message, exc.details)
     except KeyError as exc:
         return _error_response(400, "OG_VALIDATION", f"falta el campo {exc}")
@@ -702,6 +705,18 @@ def _body(event: Mapping[str, Any]) -> dict[str, Any]:
         return dict(raw)
     parsed = json.loads(raw)
     return dict(parsed) if isinstance(parsed, dict) else {}
+
+
+def _int_field(body: Mapping[str, Any], name: str) -> int:
+    """Entero del cuerpo; 0 si falta. El error nombra el campo, nunca su contenido.
+
+    El mensaje de la excepción de la biblioteca repite el valor, y Lambda lo registraría
+    tal cual si escapara: por eso se descarta.
+    """
+    try:
+        return int(body.get(name, 0))
+    except (TypeError, ValueError, OverflowError):
+        raise ValidationError(f"{name} debe ser un número entero", field=name) from None
 
 
 def _notice_body(raw: bytes | None) -> dict[str, Any]:

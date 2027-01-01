@@ -136,12 +136,28 @@ def test_compare_ignores_name_particles() -> None:
 
 
 def test_compare_flags_single_character_difference_as_minor() -> None:
-    left = IdentityClaimSet.create(id_number="D23145890")
-    right = IdentityClaimSet.create(id_number="D23145891")
+    left = IdentityClaimSet.create(first_name="ANNA MARIA")
+    right = IdentityClaimSet.create(first_name="ANNA MARIE")
     discrepancies = compare_claims(left, right)
     assert len(discrepancies) == 1
     assert discrepancies[0].is_minor is True
-    assert discrepancies[0].field_name == "id_number"
+    assert discrepancies[0].field_name == "first_name"
+
+
+@pytest.mark.parametrize("other", ["D23145891", "D2314589", "D231458900"])
+def test_any_difference_in_the_document_number_is_major(other: str) -> None:
+    left = IdentityClaimSet.create(id_number="D23145890")
+    right = IdentityClaimSet.create(id_number=other)
+    (discrepancy,) = compare_claims(left, right)
+    assert discrepancy.edit_distance == 1
+    assert discrepancy.is_minor is False
+
+
+@pytest.mark.parametrize("written", ["d23145890", "D-231.458 90", "D23145890<<<", " D 23145890 "])
+def test_a_document_number_that_differs_only_in_format_is_not_a_discrepancy(written: str) -> None:
+    left = IdentityClaimSet.create(id_number="D23145890")
+    right = IdentityClaimSet.create(id_number=written)
+    assert compare_claims(left, right) == ()
 
 
 def test_discrepancy_carries_no_values() -> None:

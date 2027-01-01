@@ -20,7 +20,7 @@ from onboarding_generico.application import StartSession, StartSessionCommand
 from onboarding_generico.container import Container, provision_demo_tenant
 from onboarding_generico.domain.enums import SessionState
 from onboarding_generico.domain.value_objects import SessionId, TenantId
-from onboarding_generico.errors import ConfigurationError
+from onboarding_generico.errors import ConfigurationError, ValidationError
 from onboarding_generico.handlers.aws import lambda_handlers as aws
 from onboarding_generico.handlers.gcp import entrypoints as gcp
 from onboarding_generico.observability import configure_logging
@@ -543,3 +543,82 @@ def test_a_128_character_correlation_header_is_kept(
 ) -> None:
     assert _create_with_correlation_id(cloud, tenant, "c" * 128) == 201
     assert _logged_correlation_ids(log) == {"c" * 128}
+
+
+_PERSONAL = "Juana Perez 4567890"
+
+
+@pytest.mark.parametrize("suffix", ["artifacts", "selfie"])
+@pytest.mark.parametrize(
+    "size", [_PERSONAL, None, [_PERSONAL], {"v": _PERSONAL}, float("inf"), float("nan")]
+)
+def test_aws_a_malformed_size_is_a_400_that_does_not_repeat_it(
+    suffix: str, size: Any, tenant: TenantId, log: io.StringIO
+) -> None:
+    body = {"slot": "DOC_FRONT", "object_key": "k", "sha256": "0" * 64, "size_bytes": size}
+    status, payload = _aws(
+        "POST",
+        f"/v1/sessions/{'0' * 32}/{suffix}",
+        body,
+        {"tenant_id": tenant.value, "principal": PRINCIPAL},
+    )
+    assert status == 400, payload
+    assert payload["error"]["code"] == "OG_VALIDATION"
+    assert payload["error"]["details"] == {"field": "size_bytes"}
+    assert _PERSONAL not in json.dumps(payload) + log.getvalue()
+
+
+def _compose(tenant_id: Any) -> dict[str, Any]:
+    """Invocación directa del compositor: el evento es el cuerpo."""
+    return aws.composer(
+        {"tenant_id": tenant_id, "country": "MX", "document_type": "INE_2019"}, None
+    )
+
+
+@pytest.mark.parametrize(
+    "hostile", ["TENANT#acme", "ac/../me", " OR 1=1", "acme\n", "a" * 64, "", None]
+)
+def test_aws_composer_rejects_a_malformed_tenant_without_repeating_it(
+    hostile: Any, log: io.StringIO
+) -> None:
+    with pytest.raises(ValidationError) as excinfo:
+        _compose(hostile)
+    assert excinfo.value.details == {"field": "tenant_id"}
+    if hostile:
+        assert hostile not in str(excinfo.value) + log.getvalue()
+
+
+def test_aws_composer_still_answers_a_valid_tenant(tenant: TenantId) -> None:
+    response = _compose(tenant.value)
+    assert response["statusCode"] == 200
+    assert json.loads(response["body"])["spec"]["version"] == "1.0.0"
+
+
+@pytest.mark.parametrize("suffix", ["artifacts", "selfie"])
+@pytest.mark.parametrize("size", [_PERSONAL, None, [_PERSONAL], {"v": _PERSONAL}])
+def test_gcp_a_malformed_size_is_a_400_that_does_not_repeat_it(
+    suffix: str, size: Any, tenant: TenantId, log: io.StringIO
+) -> None:
+    body = {"slot": "DOC_FRONT", "object_key": "k", "sha256": "0" * 64, "size_bytes": size}
+    status, payload = _gcp(f"/v1/sessions/{'0' * 32}/{suffix}", body, _auth(tenant))
+    assert status == 400, payload
+    assert payload["error"]["code"] == "OG_VALIDATION"
+    assert _PERSONAL not in json.dumps(payload) + log.getvalue()
+
+
+@pytest.mark.parametrize("name", ["country", "tier"])
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+def test_free_text_in_the_new_session_body_never_reaches_the_log(
+    cloud: str, name: str, container: Container, tenant: TenantId, log: io.StringIO
+) -> None:
+    body = {**_CREATE_BODY, name: _PERSONAL}
+    if cloud == "gcp":
+        status, payload = _gcp("/v1/sessions", body, _auth(tenant))
+    else:
+        status, payload = _aws(
+            "POST", "/v1/sessions", body, {"tenant_id": tenant.value, "principal": PRINCIPAL}
+        )
+    assert status == 400, payload
+    assert payload["error"]["details"] == {"field": name}
+    assert _PERSONAL not in json.dumps(payload) + log.getvalue()
+    assert _PERSONAL not in repr(container.telemetry._counters)  # type: ignore[attr-defined]

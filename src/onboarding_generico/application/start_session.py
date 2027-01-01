@@ -22,11 +22,11 @@ from typing import TYPE_CHECKING, Any
 
 from ..composer.spec import back_face_steps
 from ..domain.enums import ArtifactSlot, Capability, DocumentType, EventType, SessionState
-from ..domain.events import AuditChain
 from ..domain.session import OnboardingSession, Step
-from ..domain.value_objects import SessionId, SubjectRef, TenantId
+from ..domain.value_objects import CountryCode, SessionId, SubjectRef, TenantId
 from ..errors import CapabilityNotProvisionedError, ValidationError
 from ..observability import correlation_scope, get_logger
+from .pending_audit import PendingAudit
 from .tenant_state import assert_tenant_operational
 
 if TYPE_CHECKING:  # pragma: no cover - solo para tipado
@@ -34,6 +34,9 @@ if TYPE_CHECKING:  # pragma: no cover - solo para tipado
     from ..container import Container
 
 _logger = get_logger("application.start_session")
+
+#: Niveles que se pueden pedir; el comodín `*` es solo de las specs.
+_REQUESTABLE_TIERS = frozenset({"IAL1", "IAL2", "IAL3"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,6 +118,8 @@ class StartSession:
             self._c.authorization.assert_authorized(command.principal, tenant_id, "session:create")
             assert_tenant_operational(self._c, tenant_id)
 
+            # País y nivel van a registros y métricas: nunca texto libre.
+            _assert_country_and_tier(command.country, command.tier)
             document_type = _coerce_document_type(command.document_type)
             resolved = self._c.spec_registry.resolve(
                 tenant_id=tenant_id.value,
@@ -160,10 +165,9 @@ class StartSession:
                 },
                 back_face_steps(spec.steps),
             )
-            self._c.sessions.save(session, expected_version=0)
-
-            chain = AuditChain(tenant_id.value, session.session_id.value)
-            event = chain.append(
+            # Sesión y evento génesis son un solo acto: no queda una sesión sin su evento.
+            audit = PendingAudit(self._c.sessions, tenant_id, session.session_id)
+            audit.append(
                 EventType.SESSION_CREATED,
                 actor=command.principal,
                 attributes={
@@ -174,7 +178,7 @@ class StartSession:
                     "spec_version": resolved.ref.version,
                 },
             )
-            self._c.sessions.append_audit_event(event)
+            audit.commit(session, expected_version=0)
 
             targets = self._upload_targets(tenant_id, session.session_id, spec)
             self._c.telemetry.increment(
@@ -253,6 +257,14 @@ class StartSession:
                 )
             )
         return tuple(targets)
+
+
+def _assert_country_and_tier(country: str, tier: str) -> None:
+    """Rechaza un país o un nivel fuera de su forma, sin repetir el valor recibido."""
+    if CountryCode(country).is_wildcard:
+        raise ValidationError("se espera un país ISO 3166-1 alfa-2", field="country")
+    if tier not in _REQUESTABLE_TIERS:
+        raise ValidationError("nivel inválido: se espera IAL1, IAL2 o IAL3", field="tier")
 
 
 def _coerce_document_type(value: str) -> DocumentType:

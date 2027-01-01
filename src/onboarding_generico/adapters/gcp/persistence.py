@@ -381,7 +381,12 @@ class FirestoreSessionRepository(SessionRepository):
         return self._decode(tenant_id, results[0])
 
     def append_audit_event(self, event: AuditEvent) -> AuditEvent:
-        """Append-only con `create()`: falla si el documento ya existe."""
+        """Escritura con `create()`: falla si el documento ya existe.
+
+        IAM **no** impide modificar ni borrar eventos: el rol de datos de la aplicación lo
+        permite. Hoy protegen solo esta creación condicional y el encadenamiento de hash. Negar
+        esos permisos y la copia inalterable son requisito previo a producción (ADR-0015).
+        """
         db = self._db()
         reference = (
             _tenant_root(db, TenantId(event.tenant_id))

@@ -154,8 +154,10 @@ def main() -> int:
     #    resultado de este script y el del middleware nunca divergen.
     try:
         from onboarding_generico.composer.spec import FlowSpec
+        from onboarding_generico.composer.validator import FlowSpecValidator
 
         parsed = FlowSpec.parse(spec)
+        errores.extend(str(issue) for issue in FlowSpecValidator().validate(parsed).errors)
     except ImportError:
         print("AVISO: no se pudo importar el validador del núcleo; se omite la verificación estructural.")
     except Exception as error:  # noqa: BLE001 - se reporta al usuario

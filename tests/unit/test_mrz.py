@@ -290,16 +290,17 @@ def test_cross_check_consistent(mrz_samples: dict[str, Any]) -> None:
 def test_cross_check_detects_major_and_minor(mrz_samples: dict[str, Any]) -> None:
     record = parse_mrz(mrz_samples["canonical"]["td1"]["lines"])
     claims = IdentityClaimSet.create(
-        first_name="ANNA MARIA",
+        first_name="ANNA MARIE",  # una sola diferencia: típico error de OCR
         last_name="ERIKSSON",
-        id_number="D23145891",  # una sola diferencia: típico error de OCR
+        id_number="D23145891",  # una sola diferencia, pero en el número no se tolera
         birth_date=date(1980, 1, 1),  # discrepancia mayor
         source="ocr",
     )
     result = cross_check(record, claims)
     assert result.is_consistent is False
     assert "birth_date" in result.discrepancies
-    assert "id_number" in result.minor_discrepancies
+    assert "id_number" in result.discrepancies
+    assert result.minor_discrepancies == ("first_name",)
     assert "D23145890" not in str(result.as_dict())
 
 
