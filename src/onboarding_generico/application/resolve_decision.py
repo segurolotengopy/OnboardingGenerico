@@ -133,7 +133,7 @@ class ResolveDecision:
             engine = DecisionEngine(
                 thresholds,
                 issuer=self._c.config.get_decision_issuer(tenant_id),
-                required_kinds=_required_kinds(session),
+                required_kinds=_required_kinds(session, require_mrz=bool(thresholds.require_mrz)),
                 # El interruptor se consulta también al decidir: apagarlo alcanza a las altas
                 # abiertas que ya superaron el cotejo.
                 confirm_face_pass=not self._c.settings.document_face_auto_match,
@@ -354,11 +354,17 @@ class ResolveDecision:
         )
 
 
-def _required_kinds(session: OnboardingSession) -> tuple[EvidenceKind, ...]:
+def _required_kinds(
+    session: OnboardingSession, *, require_mrz: bool
+) -> tuple[EvidenceKind, ...]:
     """Evidencias sin las cuales la sesión nunca se aprueba sola.
 
     Una prueba de vida abandonada, o un flujo con comparación facial y sin liveness, no deja la
     evidencia que el flujo prometía: el vacío no puede leerse como «nada que objetar».
+
+    Lo mismo vale para la MRZ de un flujo que declara ese paso (aunque sea opcional), salvo que
+    el inquilino apague `require_mrz`. Con la MRZ leída, la validación cruzada declarada se
+    exige siempre: la opción solo perdona la MRZ ausente.
     """
     has_liveness = any(s.capability is Capability.BIOMETRICS_LIVENESS for s in session.steps)
     has_face_match = any(s.capability is Capability.BIOMETRICS_FACEMATCH for s in session.steps)
@@ -371,6 +377,13 @@ def _required_kinds(session: OnboardingSession) -> tuple[EvidenceKind, ...]:
     # Si el liveness se rechazó, la comparación se omite a propósito: no es evidencia faltante.
     if has_face_match and not liveness_rejected:
         required.append(EvidenceKind.FACE_MATCH)
+    capabilities = {s.capability for s in session.steps}
+    if require_mrz and Capability.MRZ_PARSE in capabilities:
+        required.append(EvidenceKind.MRZ)
+    if Capability.VALIDATION_CROSSFIELD in capabilities and any(
+        e.kind is EvidenceKind.MRZ for e in session.evidences
+    ):
+        required.append(EvidenceKind.CROSS_FIELD)
     return tuple(required)
 
 
