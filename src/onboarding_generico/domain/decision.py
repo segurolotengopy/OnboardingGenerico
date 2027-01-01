@@ -332,6 +332,19 @@ class DecisionEngine:
                     )
                 )
                 worst = self._worse(worst, DecisionOutcome.MANUAL_REVIEW)
+            elif _raised(evidence, "document_number_mismatch"):
+                # Piso que ningún umbral del inquilino relaja: otro número puede ser otro
+                # documento.
+                reasons.append(
+                    DecisionReason(
+                        code=REASON_DOC_INCOHERENT,
+                        kind=EvidenceKind.CROSS_FIELD,
+                        observed=1.0,
+                        threshold=0.0,
+                        detail="el número de documento de la MRZ no coincide con el extraído",
+                    )
+                )
+                worst = self._worse(worst, DecisionOutcome.MANUAL_REVIEW)
             elif minor > self.thresholds.max_minor_discrepancies:
                 reasons.append(
                     DecisionReason(

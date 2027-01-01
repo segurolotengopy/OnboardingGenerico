@@ -3585,3 +3585,36 @@ def test_manual_review_resolves_a_session_with_an_intact_chain(
     session_id, case_id = _case_assigned_to_ana(container, tenant, upload)
     assert _resolve_case(container, tenant, case_id, outcome).outcome == outcome
     verify_chain(container.sessions.audit_trail(tenant, SessionId(session_id)))
+
+
+# --------------------------------------------------------------------------
+# El número de documento no cabe en ninguna tolerancia
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("tolerance", [1, 2])
+@pytest.mark.parametrize(
+    ("changed", "state"),
+    [
+        ({"id_number": "D23145891"}, SessionState.PENDING_REVIEW),
+        ({"birth_date": "1974-08-13"}, SessionState.RETAINED),
+    ],
+    ids=["document-number", "other-field"],
+)
+def test_no_tolerance_admits_a_different_document_number(
+    container: Container,
+    tenant: TenantId,
+    upload: Any,
+    tolerance: int,
+    changed: dict[str, str],
+    state: SessionState,
+) -> None:
+    thresholds = {"max_cross_field_discrepancies": tolerance, "max_minor_discrepancies": tolerance}
+    container.config.register_tenant(
+        tenant,
+        {"jurisdiction": "MX", "decision_issuer": "MIDDLEWARE", "thresholds": thresholds},
+    )
+    session_id = _start(container).session_id
+    _submit_document(container, tenant, upload, session_id, claims={**CLAIMS, **changed})
+    _submit_selfie(container, tenant, upload, session_id)
+    assert _resolve(container, tenant, session_id).state == str(state)

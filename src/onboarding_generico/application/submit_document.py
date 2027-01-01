@@ -636,15 +636,19 @@ class SubmitDocument:
             # La evidencia inconclusa lleva a revisión; el paso se cierra como omitido para
             # no impedir el cotejo facial que dependa de él.
             verdict, state = Verdict.INCONCLUSIVE, StepState.SKIPPED
+        scores = {
+            "discrepancies": float(len(mrz_result.discrepancies)),
+            "minor_discrepancies": float(len(mrz_result.minor_discrepancies)),
+        }
+        if "id_number" in mrz_result.discrepancies:
+            # Aparte del recuento: la decisión no lo somete a ninguna tolerancia.
+            scores["document_number_mismatch"] = 1.0
         evidence = Evidence.create(
             step_id=step_id,
             kind=EvidenceKind.CROSS_FIELD,
             provider=provider,
             verdict=verdict,
-            scores={
-                "discrepancies": float(len(mrz_result.discrepancies)),
-                "minor_discrepancies": float(len(mrz_result.minor_discrepancies)),
-            },
+            scores=scores,
             thresholds={"max_discrepancies": 0.0},
         )
         session = self._advance(session, step_id, provider, state, evidence)
