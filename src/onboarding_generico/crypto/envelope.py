@@ -372,10 +372,12 @@ class EnvelopeFieldCipher(FieldCipher):
     ) -> dict[str, Any]:
         stored_signature = item.get(self.SIGNATURE_FIELD)
         body = {k: v for k, v in item.items() if k != self.SIGNATURE_FIELD}
-        if stored_signature is not None:
-            expected = self._sign(tenant_id, body, record_id)
-            if not hmac.compare_digest(str(stored_signature), expected):
-                raise DecryptionError("la firma del registro no verifica para este tenant")
+        # Sin firma no hay nada que compruebe los campos en claro ni qué sobres había.
+        if stored_signature is None:
+            raise DecryptionError("el registro no lleva firma y metadatos")
+        expected = self._sign(tenant_id, body, record_id)
+        if not hmac.compare_digest(str(stored_signature), expected):
+            raise DecryptionError("la firma del registro no verifica para este tenant")
 
         result: dict[str, Any] = {}
         for name, value in body.items():

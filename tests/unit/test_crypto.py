@@ -587,4 +587,27 @@ def test_a_record_id_binds_the_item_to_its_record(
             field_cipher.decrypt_item(tenant, encrypted, record_id=record_id)
     unsigned = {k: v for k, v in encrypted.items() if k != "__og_signature"}
     with pytest.raises(DecryptionError):
-        field_cipher.decrypt_item(tenant, unsigned, record_id="s-2")
+        field_cipher.decrypt_item(tenant, unsigned, record_id="s-1")
+
+
+@pytest.mark.parametrize(
+    "alter",
+    [
+        {},
+        {"state": "APPROVED"},
+        {"extra": "agregado"},
+        {"__og_env__id_number": None, "id_number": "en claro"},
+    ],
+    ids=["solo-sin-firma", "campo-cambiado", "campo-agregado", "sobre-por-texto-claro"],
+)
+def test_a_record_without_signature_is_rejected(
+    field_cipher: EnvelopeFieldCipher, tenant: TenantId, alter: dict[str, str | None]
+) -> None:
+    encrypted = field_cipher.encrypt_item(
+        tenant, {"state": "CREATED", "id_number": "X"}, record_id="s-1"
+    )
+    assert "__og_env__id_number" in encrypted
+    del encrypted["__og_signature"]
+    altered = {k: v for k, v in {**encrypted, **alter}.items() if v is not None}
+    with pytest.raises(DecryptionError, match="no lleva firma"):
+        field_cipher.decrypt_item(tenant, altered, record_id="s-1")
