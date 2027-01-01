@@ -3493,3 +3493,32 @@ def test_only_the_dates_of_the_mrz_are_forgiven(
     monkeypatch.setattr(type(container.mrz), "read", _rejects)
     with pytest.raises(ValidationError, match="referencia inválida"):
         _submit_document(container, tenant, upload, session_id)
+
+
+# --------------------------------------------------------------------------
+# Número de documento distinto entre la MRZ y lo extraído
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("changed", "cross", "state"),
+    [
+        ({"id_number": "D23145891"}, StepState.NEGATIVE, SessionState.PENDING_REVIEW),
+        ({"first_name": "ANNA MARIE"}, StepState.SUCCEEDED, SessionState.RETAINED),
+        ({"id_number": "d23145890<<<"}, StepState.SUCCEEDED, SessionState.RETAINED),
+    ],
+    ids=["number-one-character", "name-one-character", "number-format-only"],
+)
+def test_one_different_character_in_the_document_number_goes_to_review(
+    container: Container,
+    tenant: TenantId,
+    upload: Any,
+    changed: dict[str, str],
+    cross: StepState,
+    state: SessionState,
+) -> None:
+    session_id = _start(container).session_id
+    sent = _submit_document(container, tenant, upload, session_id, claims={**CLAIMS, **changed})
+    assert sent.steps["cross_field_validation"] == str(cross)
+    _submit_selfie(container, tenant, upload, session_id)
+    assert _resolve(container, tenant, session_id).state == str(state)
