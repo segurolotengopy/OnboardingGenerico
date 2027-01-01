@@ -458,14 +458,14 @@ Datos de contexto de la alternativa Gemini, por si el puerto tuviera que soporta
 | Confianza global de extracción | ≥ 0,90 | 0,70–0,90 | < 0,70 |
 | Confianza de campo obligatorio | ≥ 0,85 | 0,60–0,85 | < 0,60 |
 | Dígitos de control del MRZ | Todos válidos | Un dígito de campo inválido | Dígito compuesto inválido con individuales válidos |
-| Coherencia frontal ↔ MRZ | 0 discrepancias | 1 discrepancia en campo no crítico | Discrepancia en número de documento o fecha de nacimiento |
+| Coherencia frontal ↔ MRZ | 0 discrepancias | 1 discrepancia en campo no crítico, o discrepancia en número de documento | Discrepancia en fecha de nacimiento |
 | Formato de identificador nacional | Válido | — | Inválido (no cumple el patrón de la plantilla) |
 | Coherencia de `bbox` con la plantilla | Todas plausibles | Una fuera de región | Varias fuera de región |
 | `contenido_sospechoso` | `false` | — | `true` → revisión obligatoria y alerta de seguridad |
 | Vigencia del documento | Vigente | Vence en < 30 días | Vencido |
 | MRZ declarada en el flujo | Leída | Ausente o ilegible (salvo `require_mrz: false`), o número de documento vacío o sin comparar (siempre) | No aplica |
 
-Los umbrales concretos son **valores por defecto de la plantilla base**; cada tenant los ajusta en su especificación de flujo, y el cambio es un despliegue de especificación con su propio ciclo de aprobación ([04](04-motor-de-composicion.md) §8).
+Los umbrales concretos son **valores por defecto de la plantilla base**; cada tenant los ajusta en su especificación de flujo, y el cambio es un despliegue de especificación con su propio ciclo de aprobación ([04](04-motor-de-composicion.md) §8), salvo `require_mrz`, que se fija en el alta ([16](16-guia-de-despliegue-aws.md) §5.1).
 
 ### 6.2 Economía de la derivación
 
