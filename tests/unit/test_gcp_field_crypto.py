@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import logging
 from typing import Any
 
@@ -9,7 +10,8 @@ import gcp_firestore_fake
 import pytest
 from gcp_field_crypto_fake import RING, ContendedFirestore, FailedPrecondition, FakeKms, State
 
-from onboarding_generico.adapters.aead import AesGcmFieldCipher
+from onboarding_generico.adapters import aead
+from onboarding_generico.adapters.aead import AesGcmFieldCipher, TenantKey
 from onboarding_generico.adapters.gcp import field_crypto
 from onboarding_generico.adapters.gcp.field_crypto import FirestoreKeyProvider
 from onboarding_generico.adapters.inmemory import InMemoryConfigProvider
@@ -180,6 +182,49 @@ def test_rotation_keeps_old_data_readable_and_the_index_stable(gcp: _Gcp) -> Non
     assert cipher.decrypt_item(TENANT, before, record_id="s") == {"id_number": "1"}
     assert cipher.beacon(TENANT, "id_number", "1") == index
     assert gcp.versions("acme") == ["0000000001", "0000000002"]
+
+
+def test_the_aad_alone_binds_data_to_its_tenant(gcp: _Gcp, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Mismo material y misma derivación para los dos: solo cambian los datos asociados."""
+    same = TenantKey(1, b"k" * 32)
+    monkeypatch.setattr(FirestoreKeyProvider, "current_key", lambda *_: same)
+    monkeypatch.setattr(FirestoreKeyProvider, "key_for_version", lambda *_: same)
+    for module in (aead, field_crypto):
+        monkeypatch.setattr(module, "key_info", lambda *a, **k: b"la-misma-derivacion")
+    provider = _provider()
+    plaintext, wrapped = provider.data_key_for(TENANT)
+    assert provider.unwrap(TENANT, wrapped) == plaintext
+    with pytest.raises(DecryptionError):
+        provider.unwrap(OTHER, wrapped)
+
+    cipher = AesGcmFieldCipher(provider)
+    record = cipher.encrypt_item(TENANT, {"id_number": "1"}, record_id="s")
+    assert cipher.decrypt_item(TENANT, record, record_id="s") == {"id_number": "1"}
+    with pytest.raises(DecryptionError, match="firma"):
+        cipher.decrypt_item(OTHER, record, record_id="s")
+    body = {k: v for k, v in record.items() if k != aead.SIGNATURE_FIELD}
+    salt = base64.b64decode(body[aead.META_FIELD]["salt"])
+    forged = {**body, aead.SIGNATURE_FIELD: cipher._sign(OTHER, same, salt, "s", body)}
+    with pytest.raises(DecryptionError, match="campo"):
+        cipher.decrypt_item(OTHER, forged, record_id="s")
+
+
+def test_the_beacon_digest_differs_between_tenants(gcp: _Gcp) -> None:
+    cipher = AesGcmFieldCipher(_provider())
+    own, foreign = (
+        cipher.beacon(current, "email", "persona@example.com").partition("#")[2]
+        for current in (TENANT, OTHER)
+    )
+    assert own and foreign and own != foreign
+
+
+def test_the_kms_aad_alone_binds_the_branch_key(gcp: _Gcp, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Los dos usan la misma llave de KMS: solo cambian los datos autenticados."""
+    monkeypatch.setattr(FirestoreKeyProvider, "_key_name", lambda *_: KEY)
+    _provider().current_key(TENANT)
+    gcp.db.docs["tenants/otro/keys/0000000001"] = dict(gcp.db.docs["tenants/acme/keys/0000000001"])
+    with pytest.raises(DecryptionError):
+        _provider().current_key(OTHER)
 
 
 def test_destroying_one_tenant_key_leaves_the_other_readable(gcp: _Gcp) -> None:

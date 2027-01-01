@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import base64
 import logging
 import secrets
 from typing import Any
 
 import pytest
 
-from onboarding_generico.adapters.aead import AesGcmFieldCipher
+from onboarding_generico.adapters import aead
+from onboarding_generico.adapters.aead import AesGcmFieldCipher, TenantKey
 from onboarding_generico.adapters.aws import field_crypto
 from onboarding_generico.adapters.aws.field_crypto import KmsBranchKeyProvider
 from onboarding_generico.adapters.inmemory import InMemoryConfigProvider
@@ -219,6 +221,49 @@ def test_rotation_keeps_old_data_readable_and_the_index_stable(aws: _Aws) -> Non
     assert provider.unwrap(TENANT, wrapped)
     assert cipher.beacon(TENANT, "id_number", "1") == index
     assert aws.versions("acme") == ["V#0000000001", "V#0000000002"]
+
+
+def test_the_aad_alone_binds_data_to_its_tenant(aws: _Aws, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Mismo material y misma derivación para los dos: solo cambian los datos asociados."""
+    same = TenantKey(1, b"k" * 32)
+    monkeypatch.setattr(KmsBranchKeyProvider, "current_key", lambda *_: same)
+    monkeypatch.setattr(KmsBranchKeyProvider, "key_for_version", lambda *_: same)
+    for module in (aead, field_crypto):
+        monkeypatch.setattr(module, "key_info", lambda *a, **k: b"la-misma-derivacion")
+    provider = _provider()
+    plaintext, wrapped = provider.data_key_for(TENANT)
+    assert provider.unwrap(TENANT, wrapped) == plaintext
+    with pytest.raises(DecryptionError):
+        provider.unwrap(OTHER, wrapped)
+
+    cipher = AesGcmFieldCipher(provider)
+    record = cipher.encrypt_item(TENANT, {"id_number": "1"}, record_id="s")
+    assert cipher.decrypt_item(TENANT, record, record_id="s") == {"id_number": "1"}
+    with pytest.raises(DecryptionError, match="firma"):
+        cipher.decrypt_item(OTHER, record, record_id="s")
+    body = {k: v for k, v in record.items() if k != aead.SIGNATURE_FIELD}
+    salt = base64.b64decode(body[aead.META_FIELD]["salt"])
+    forged = {**body, aead.SIGNATURE_FIELD: cipher._sign(OTHER, same, salt, "s", body)}
+    with pytest.raises(DecryptionError, match="campo"):
+        cipher.decrypt_item(OTHER, forged, record_id="s")
+
+
+def test_the_beacon_digest_differs_between_tenants(aws: _Aws) -> None:
+    cipher = AesGcmFieldCipher(_provider())
+    own, foreign = (
+        cipher.beacon(current, "email", "persona@example.com").partition("#")[2]
+        for current in (TENANT, OTHER)
+    )
+    assert own and foreign and own != foreign
+
+
+def test_the_encryption_context_alone_binds_the_branch_key(aws: _Aws) -> None:
+    """La fila copiada conserva la CMK de plataforma: solo cambia el contexto de cifrado."""
+    _provider().current_key(TENANT)
+    ((_, version), item) = next(iter(aws.items.items()))
+    aws.items[("otro", version)] = {**item, "branch-key-id": "otro"}
+    with pytest.raises(DecryptionError):
+        _provider().current_key(OTHER)
 
 
 def test_destroying_one_tenant_key_leaves_the_other_readable(aws: _Aws) -> None:
