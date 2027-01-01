@@ -7,6 +7,7 @@
 - VPC endpoints de tipo **Gateway** para S3 y DynamoDB (sin coste por hora).
 - VPC endpoints de tipo **Interface** para KMS, Secrets Manager, ECR (`api` y `dkr`), CloudWatch Logs, Step Functions y STS.
 - Grupos de seguridad para el computo (`sg-compute`, solo egreso 443) y para los endpoints (`sg-vpce`, ingreso 443 solo desde el computo).
+- El grupo de seguridad por defecto de la VPC, sin reglas.
 - Opcionalmente Internet Gateway + NAT Gateway, apagados por defecto.
 
 ## Como se usa
@@ -38,6 +39,8 @@ Las funciones Lambda que deban correr dentro de la VPC reciben
 - **Los endpoints de tipo Interface cuestan por hora y por ENI**, y se multiplican por zona de
   disponibilidad. Siete servicios en dos zonas son catorce ENIs facturadas de forma continua. En `dev`
   conviene poner `enable_interface_endpoints = false` y aceptar la salida por NAT o el uso fuera de VPC.
+  Hoy `stg` y `prd` tambien los tienen apagados, porque las funciones no se conectan a la VPC: vuelva a
+  `true` cuando se pase `vpc_config` al modulo de computo.
 - **Meter una Lambda en la VPC solo es necesario si accede a recursos privados.** DynamoDB, S3 y KMS
   son alcanzables desde fuera de la VPC; poner la funcion dentro de la VPC sin necesidad agrega ENIs,
   complejidad y limites de direcciones IP sin beneficio de seguridad real.
