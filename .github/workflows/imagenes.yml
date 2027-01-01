@@ -9,6 +9,10 @@ on:
       - "deploy/docker/**"
       - "src/**"
       - "pyproject.toml"
+  schedule:
+    # Vuelve a escanear la imagen publicada: las fallas y sus parches aparecen
+    # después de la última integración.
+    - cron: "37 6 * * 1"
   workflow_dispatch:
 
 permissions:
@@ -18,6 +22,8 @@ permissions:
 jobs:
   construir:
     name: Construir ${{ matrix.imagen }}
+    # La ejecución programada solo escanea; no publica imágenes.
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -59,7 +65,8 @@ jobs:
   escanear:
     name: Escaneo de vulnerabilidades de ${{ matrix.imagen }}
     needs: construir
-    if: github.event_name != 'pull_request'
+    # `!cancelled()` permite escanear cuando `construir` se omite por ser programada.
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && (needs.construir.result == 'success' || github.event_name == 'schedule') }}
     runs-on: ubuntu-latest
     permissions: { contents: read, security-events: write }
     strategy:
@@ -79,18 +86,46 @@ jobs:
         # del repositorio no pueda inyectar comandos.
         env:
           REPOSITORIO: ${{ github.repository }}
-          REVISION: ${{ github.sha }}
+          # La programada usa la etiqueta de `main`, la última imagen publicada de
+          # esa rama; las demás usan la del commit recién construido.
+          ETIQUETA: ${{ github.event_name == 'schedule' && 'main' || format('sha-{0}', github.sha) }}
           NOMBRE: ${{ matrix.imagen }}
-        run: echo "IMAGEN=ghcr.io/${REPOSITORIO,,}/${NOMBRE}:sha-${REVISION}" >> "$GITHUB_ENV"
+        run: echo "IMAGEN=ghcr.io/${REPOSITORIO,,}/${NOMBRE}:${ETIQUETA}" >> "$GITHUB_ENV"
       - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: ${{ env.IMAGEN }}
           format: sarif
           output: trivy.sarif
           severity: CRITICAL,HIGH
+          # Sin esto la acción ignora `severity` en SARIF y publica todas.
+          limit-severities-for-sarif: true
+          # El panel muestra solo lo que se puede corregir; lo demás queda en la bitácora.
+          ignore-unfixed: true
+          trivyignores: .trivyignore.yaml
       - uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         # `category` separa los resultados por imagen. Sin él, la segunda carga
         # sustituye a la primera en Code Scanning y solo se vería una de las dos.
         with:
           sarif_file: trivy.sarif
           category: trivy-${{ matrix.imagen }}
+      - name: Informe de fallas graves, con y sin arreglo
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.IMAGEN }}
+          format: table
+          severity: CRITICAL,HIGH
+          ignore-unfixed: false
+          trivyignores: .trivyignore.yaml
+          exit-code: "0"
+          skip-setup-trivy: true
+      - name: Puerta de fallas graves con arreglo
+        # Falla si algo grave ya tiene parche o si venció una excepción.
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.IMAGEN }}
+          format: table
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          trivyignores: .trivyignore.yaml
+          exit-code: "1"
+          skip-setup-trivy: true
