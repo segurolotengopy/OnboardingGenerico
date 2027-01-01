@@ -26,6 +26,7 @@ DEFAULT_TENANT_CONFIG: dict[str, Any] = {
         "liveness_min": 0.90,
         "ocr_min_field_confidence": 0.85,
         "forgery_max_score": 0.30,
+        "require_mrz": True,
     },
     "retention": {"inherits_from": "jurisdiction", "min_years": 5},
 }
@@ -126,6 +127,18 @@ def merge_tenant_config(*layers: Mapping[str, Any]) -> dict[str, Any]:
         merged.update(copy.deepcopy(dict(layer)))
         merged["thresholds"] = thresholds
     return merged
+
+
+def read_thresholds(stored: Mapping[str, Any]) -> dict[str, float]:
+    """Umbrales guardados tal como los lee el motor de decisión, en cualquier almacén.
+
+    `require_mrz` solo se apaga con un `False` booleano: cualquier otro valor escrito a mano
+    (`0`, `"false"`, nulo, una lista) deja el control encendido sin impedir la decisión.
+    """
+    return {
+        str(name): value is not False if name == "require_mrz" else float(value)
+        for name, value in stored.items()
+    }
 
 
 __all__ = [

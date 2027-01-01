@@ -146,7 +146,7 @@ El compuesto se calcula **sobre la concatenación de subcadenas que ya incluyen 
 | MRZ presente, todos los dígitos válidos | Fuente de verdad para sus campos. Confianza 1,0 |
 | MRZ presente, un dígito de campo inválido | Ese campo queda marcado como sospechoso; el resto sigue siendo válido. Señal de riesgo de nivel medio |
 | MRZ presente, dígito **compuesto** inválido con los individuales válidos | **Señal fuerte de manipulación**: alguien alteró campos y recalculó parcialmente. Derivación a revisión humana |
-| MRZ ausente o ilegible | Se prosigue solo con la extracción semántica; el paso queda `SKIPPED` si `obligatorio: false` |
+| MRZ ausente o ilegible | Se prosigue con la extracción semántica y el paso queda `SKIPPED`. Si el flujo declara el paso de MRZ, aunque sea `obligatorio: false`, la sesión va a revisión humana (`MISSING_REQUIRED_EVIDENCE`). El inquilino que acepte documentos sin MRZ lo apaga en su alta con `thresholds.require_mrz: false` |
 | MRZ discrepante con el frontal | Derivación a revisión humana con la discrepancia señalada |
 
 ## 4. Diseño del prompt de extracción
@@ -458,13 +458,14 @@ Datos de contexto de la alternativa Gemini, por si el puerto tuviera que soporta
 | Confianza global de extracción | ≥ 0,90 | 0,70–0,90 | < 0,70 |
 | Confianza de campo obligatorio | ≥ 0,85 | 0,60–0,85 | < 0,60 |
 | Dígitos de control del MRZ | Todos válidos | Un dígito de campo inválido | Dígito compuesto inválido con individuales válidos |
-| Coherencia frontal ↔ MRZ | 0 discrepancias | 1 discrepancia en campo no crítico | Discrepancia en número de documento o fecha de nacimiento |
+| Coherencia frontal ↔ MRZ | 0 discrepancias, o hasta 2 menores (un solo carácter), nunca en el número de documento | Discrepancia en el número de documento (siempre), cualquier otra de más de un carácter, o más de 2 menores | — (el cruce no rechaza por sí solo: deriva a revisión humana) |
 | Formato de identificador nacional | Válido | — | Inválido (no cumple el patrón de la plantilla) |
 | Coherencia de `bbox` con la plantilla | Todas plausibles | Una fuera de región | Varias fuera de región |
 | `contenido_sospechoso` | `false` | — | `true` → revisión obligatoria y alerta de seguridad |
 | Vigencia del documento | Vigente | Vence en < 30 días | Vencido |
+| MRZ declarada en el flujo | Leída | Ausente o ilegible (salvo `require_mrz: false`), o número de documento vacío o sin comparar (siempre) | No aplica |
 
-Los umbrales concretos son **valores por defecto de la plantilla base**; cada tenant los ajusta en su especificación de flujo, y el cambio es un despliegue de especificación con su propio ciclo de aprobación ([04](04-motor-de-composicion.md) §8).
+Los umbrales concretos son **valores por defecto de la plantilla base**; cada tenant los ajusta en su especificación de flujo, y el cambio es un despliegue de especificación con su propio ciclo de aprobación ([04](04-motor-de-composicion.md) §8), salvo `require_mrz`, que se fija en el alta ([16](16-guia-de-despliegue-aws.md) §5.1).
 
 ### 6.2 Economía de la derivación
 

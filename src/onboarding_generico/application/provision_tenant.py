@@ -406,10 +406,13 @@ def _check_config_input(config: Mapping[str, Any]) -> None:
         DEFAULT_TENANT_CONFIG["thresholds"]
     ):
         raise ValidationError("hay umbrales con nombre desconocido", field="config.thresholds")
+    if not isinstance(thresholds.get("require_mrz", True), bool):
+        raise ValidationError("'require_mrz' debe ser verdadero o falso", field="config.thresholds")
     # `NaN` e infinito no cumplen el intervalo.
     if not all(
         isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v <= 1
-        for v in thresholds.values()
+        for name, v in thresholds.items()
+        if name != "require_mrz"
     ):
         raise ValidationError(
             "los umbrales deben ser números entre 0 y 1", field="config.thresholds"

@@ -445,6 +445,10 @@ def test_no_accepted_flow_leaves_a_session_without_a_way_out(
     for name, document in _two_face_variants(flow_spec_document):
         spec = FlowSpec.parse(document)
         report = FlowSpecValidator().validate(spec)
+        ids = set(spec.step_ids)
+        if MRZ_STEP in ids and CROSS not in ids:
+            assert not report.ok, name
+            continue
         assert report.ok, report
         two_face += 1
         _check(settings, tenant, name, spec, failures)
@@ -456,10 +460,10 @@ def test_no_accepted_flow_leaves_a_session_without_a_way_out(
     assert failures == []
     assert reduced == REDUCED_VARIANTS
     assert accepted == ACCEPTED_VARIANTS
-    assert two_face == 32
+    assert two_face == 24
 
 
 #: Variantes de la plantilla que el validador acepta.
-ACCEPTED_VARIANTS = 432
+ACCEPTED_VARIANTS = 328
 #: Variantes con ranuras quitadas que el validador acepta.
 REDUCED_VARIANTS = 6

@@ -103,7 +103,9 @@ class DecisionThresholds:
     max_cross_field_discrepancies: int = 0
     max_minor_discrepancies: int = 2
     aml_review_on_hits: int = 1
-    require_mrz: bool = False
+    #: Lo aplica `ResolveDecision`, que conoce el flujo: si declara el paso de MRZ y no hay
+    #: lectura, la sesión va a revisión. El inquilino puede apagarlo en su alta.
+    require_mrz: bool = True
     require_registry_match: bool = False
 
     def __post_init__(self) -> None:
@@ -305,20 +307,8 @@ class DecisionEngine:
     def _rule_mrz(
         self, by_kind: Mapping[EvidenceKind, tuple[Evidence, ...]], reasons: list[DecisionReason]
     ) -> DecisionOutcome:
-        items = by_kind.get(EvidenceKind.MRZ, ())
-        if not items:
-            if self.thresholds.require_mrz:
-                reasons.append(
-                    DecisionReason(
-                        code=REASON_MISSING_EVIDENCE,
-                        kind=EvidenceKind.MRZ,
-                        detail="el tenant exige MRZ legible",
-                    )
-                )
-                return DecisionOutcome.MANUAL_REVIEW
-            return DecisionOutcome.APPROVED
         worst = DecisionOutcome.APPROVED
-        for evidence in items:
+        for evidence in by_kind.get(EvidenceKind.MRZ, ()):
             if evidence.verdict is Verdict.FAIL:
                 reasons.append(
                     DecisionReason(
