@@ -290,7 +290,7 @@ Identificadores estables. Cada RF indica el caso de uso que lo origina y el docu
 | **RF-12** | El sistema suspende la ejecución durante esperas humanas o de proveedor externo sin consumir cómputo, y la reanuda con correlación explícita. | CU-02 | [07 §4](07-orquestacion.md) |
 | **RF-13** | El sistema aplica `fallback_provider` cuando el primario falla o su disyuntor está abierto, y deriva a revisión humana si no hay alternativa apta. | CU-09 | [04 §9](04-motor-de-composicion.md) |
 | **RF-14** | El sistema emite exactamente una `Decision` por sesión, con sus motivos estructurados y su manifiesto de evidencias. | CU-01 | [03 §2.1](03-modelo-de-dominio.md), I5 |
-| **RF-15** | El sistema notifica el veredicto por webhook firmado con semántica *at-least-once* y `event_id` para deduplicación. | CU-01 | [02 §7](02-arquitectura.md) |
+| **RF-15** | El sistema notifica el veredicto por webhook firmado con semántica *at-least-once* y `event_id` para deduplicación. **Planificada** (`notify.webhook.v1`): no está construida. | CU-01 | [02 §7](02-arquitectura.md) |
 | **RF-16** | El sistema ejecuta el flujo alternativo de verificación por presentación de credencial EUDI sin capturar biometría ni leer MRZ. | CU-03 | [11 §3.1](11-cumplimiento-normativo.md) |
 
 ### 8.3 Verificación de identidad

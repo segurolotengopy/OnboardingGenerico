@@ -169,7 +169,7 @@ graph TD
     S --> P8["step.aml"]
     S --> W3["review.case<br/><i>span largo, opcional</i>"]
     S --> D["decision.emit"]
-    R --> N["notify.webhook"]
+    R --> N["notify.webhook (planificada)"]
 
     style W1 fill:#4a2c1a,color:#fff
     style W2 fill:#4a2c1a,color:#fff
@@ -196,7 +196,7 @@ Puntos de diseño:
 | **SLI-3** | **Latencia del pipeline automatizado** | p95 desde el *commit* de artefactos hasta el fin del sub-flujo | Traza |
 | **SLI-4** | **Tiempo hasta el veredicto (automático)** | p95 desde el *commit* hasta `DECIDED`, excluyendo sesiones derivadas | Dominio |
 | **SLI-5** | **Tasa de éxito del pipeline** | Sesiones que alcanzan estado terminal sin `FAILED` / total | Dominio |
-| **SLI-6** | **Frescura del veredicto notificado** | p95 desde `DECIDED` hasta webhook entregado con 2xx | Dominio |
+| **SLI-6** | **Frescura del veredicto notificado** | p95 desde `DECIDED` hasta webhook entregado con 2xx. El webhook (`notify.webhook.v1`) está **planificado** y no construido | Dominio |
 | **SLI-7** | **Corrección del aislamiento** | Ejecuciones exitosas de la suite de aislamiento en producción / esperadas | Prueba sintética |
 | **SLI-8** | **Cumplimiento de purga** | Titulares purgados dentro de plazo / titulares con `purgable_desde` vencido | Dominio |
 
