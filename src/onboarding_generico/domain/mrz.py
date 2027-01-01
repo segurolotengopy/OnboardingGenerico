@@ -521,7 +521,7 @@ class MrzCrossCheckResult:
     failed_check_digits: tuple[str, ...]
     discrepancies: tuple[str, ...]
     minor_discrepancies: tuple[str, ...]
-    #: `False` si ningún dato identificativo estaba en las dos fuentes.
+    #: `False` si el número de documento no estaba en las dos fuentes.
     compared: bool = True
 
     @property
@@ -550,10 +550,7 @@ def cross_check(record: MrzRecord, claims: IdentityClaimSet) -> MrzCrossCheckRes
     """
     read = record.to_claims()
     discrepancies = compare_claims(read, claims)
-    compared = any(
-        getattr(read, name) and getattr(claims, name)
-        for name in ("id_number", "birth_date", "first_name", "last_name")
-    )
+    compared = bool(read.id_number and claims.id_number)
     major = tuple(d.field_name for d in discrepancies if not d.is_minor)
     minor = tuple(d.field_name for d in discrepancies if d.is_minor)
     return MrzCrossCheckResult(
