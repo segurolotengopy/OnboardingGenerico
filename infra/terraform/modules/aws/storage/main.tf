@@ -76,6 +76,10 @@ locals {
 # ---------------------------------------------------------------------------
 
 resource "aws_s3_bucket" "this" {
+  # checkov:skip=CKV_AWS_144:Replica entre regiones prevista en docs/10 §6.3 y no construida; duplicaria datos que la purga debe borrar.
+  # checkov:skip=CKV2_AWS_62:Ningun componente consume eventos de estos depositos.
+  # checkov:skip=CKV_AWS_18:Registro de acceso pagado; decision del titular del 01/01/2027: activar antes de usar datos reales, con CloudTrail (docs/16 §4.6).
+  # checkov:skip=CKV_AWS_21:Solo staging queda sin versionado, a proposito: temporales que expiran en pocos dias (7 en stg y prd).
   # checkov:skip=CKV2_AWS_6:Falso positivo por for_each: el bloqueo publico esta en aws_s3_bucket_public_access_block.this.
   # checkov:skip=CKV_AWS_145:Falso positivo por for_each: cifrado aws:kms en aws_s3_bucket_server_side_encryption_configuration.this.
   for_each = local.buckets
@@ -228,6 +232,9 @@ resource "aws_s3_bucket_lifecycle_configuration" "this" {
 # ---------------------------------------------------------------------------
 
 resource "aws_s3_bucket" "evidence" {
+  # checkov:skip=CKV_AWS_144:Replica entre regiones prevista en docs/10 §6.3 y no construida; duplicaria datos personales en otra region.
+  # checkov:skip=CKV2_AWS_62:Ningun componente consume eventos de este deposito.
+  # checkov:skip=CKV_AWS_18:Registro de acceso pagado; decision del titular del 01/01/2027: activar antes de usar datos reales, con CloudTrail (docs/16 §4.6).
   bucket = "${local.name}-evidence-${local.suffix}"
 
   # Solo se puede fijar al crear el bucket. Cambiar este valor obliga a recrear.

@@ -215,6 +215,7 @@ resource "aws_lambda_permission" "api" {
 # ---------------------------------------------------------------------------
 
 resource "aws_cloudwatch_log_group" "access" {
+  # checkov:skip=CKV_AWS_338:Registros operacionales: docs/12 §2 fija de 30 a 90 dias; prd usa 400.
   name              = "/aws/apigateway/${local.name}-api/access"
   retention_in_days = var.log_retention_days
   kms_key_id        = var.log_kms_key_arn
@@ -243,6 +244,8 @@ resource "aws_api_gateway_deployment" "this" {
 }
 
 resource "aws_api_gateway_stage" "this" {
+  # checkov:skip=CKV_AWS_120:La cache guardaria respuestas con datos personales; el unico GET es la sonda de salud, que no la necesita.
+  # checkov:skip=CKV2_AWS_77:La regla exige AWSManagedRulesAnonymousIpList, que bloquea rangos de proveedores de nube, posible origen de los comercios.
   # checkov:skip=CKV2_AWS_51:El certificado de cliente autentica ante un servidor de destino; aqui el destino es Lambda (AWS_PROXY).
   rest_api_id   = aws_api_gateway_rest_api.this.id
   deployment_id = aws_api_gateway_deployment.this.id
@@ -274,6 +277,7 @@ resource "aws_api_gateway_stage" "this" {
 }
 
 resource "aws_api_gateway_method_settings" "all" {
+  # checkov:skip=CKV_AWS_225:La cache guardaria respuestas con datos personales; las rutas de negocio no se almacenan.
   rest_api_id = aws_api_gateway_rest_api.this.id
   stage_name  = aws_api_gateway_stage.this.stage_name
   method_path = "*/*"
@@ -344,6 +348,7 @@ resource "aws_api_gateway_usage_plan_key" "tenant" {
 # ---------------------------------------------------------------------------
 
 resource "aws_wafv2_web_acl" "this" {
+  # checkov:skip=CKV2_AWS_31:Registro pagado; decision del titular del 01/01/2027: activar antes de usar datos reales.
   count = var.enable_waf ? 1 : 0
 
   name        = "${local.name}-api-waf"

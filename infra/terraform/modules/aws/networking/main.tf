@@ -26,6 +26,7 @@ locals {
 }
 
 resource "aws_vpc" "this" {
+  # checkov:skip=CKV2_AWS_11:Registros de flujo pagados; decision del titular del 01/01/2027: activar antes de usar datos reales.
   cidr_block           = var.vpc_cidr
   enable_dns_support   = true
   enable_dns_hostnames = true # requisito de los endpoints de tipo Interface
@@ -118,6 +119,7 @@ resource "aws_route" "private_to_nat" {
 
 # SG de las funciones Lambda y de cualquier ENI de computo dentro de la VPC.
 resource "aws_security_group" "compute" {
+  # checkov:skip=CKV2_AWS_5:Ninguna funcion usa la red hoy (docs/16 §4.7).
   name        = "${local.name}-sg-compute"
   description = "ENIs de computo serverless: solo egreso HTTPS"
   vpc_id      = aws_vpc.this.id
