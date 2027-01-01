@@ -144,9 +144,9 @@ Leyenda: **S**poofing, **T**ampering, **R**epudiation, **I**nformation disclosur
 
 | STRIDE | Amenaza | Control |
 |---|---|---|
-| T | Modificación de eventos de auditoría | `Deny` explícito sobre modificación y borrado del rango de auditoría; encadenamiento de hash; copia en WORM |
-| T | Alteración de atributos firmados-no-cifrados (estado, umbrales, versión) | Firma HMAC propia del registro en AWS ([ADR-0019](adr/0019-cifrado-de-campos-propio-en-aws.md)) o MAC sobre serialización canónica (GCP), **verificada en cada lectura** |
-| R | Manipulación del expediente sin traza | Encadenamiento + WORM |
+| T | Modificación de eventos de auditoría | **Existe:** encadenamiento de hash SHA-256 sin clave, que se verifica al resolver la decisión automática. **Sin construir** (requisito previo a producción, [ADR-0015](adr/0015-cadena-de-auditoria-con-hash-encadenado.md)): copia en WORM y verificación periódica. No hay `Deny` sobre modificación ni borrado del rango de auditoría |
+| T | Alteración de atributos firmados-no-cifrados (estado, umbrales, versión) | **Sin control hoy:** la sesión no lleva firma. La firma HMAC cubre solo los datos de identidad cifrados y ninguna lectura del producto la verifica todavía. Requisito previo a producción |
+| R | Manipulación del expediente sin traza | **Existe:** encadenamiento. **Sin construir** (requisito previo a producción, [ADR-0015](adr/0015-cadena-de-auditoria-con-hash-encadenado.md)): WORM y verificación periódica |
 | I | **Lectura cruzada entre tenants** | Tres capas: ABAC, repositorio con alcance, y **cifrado con `tenant_id` como AAD** ([05](05-multitenancy-y-aislamiento.md)) |
 | I | Fuga de distribución por índices deterministas | No se indexan campos de baja cardinalidad y alta sensibilidad ([06](06-criptografia-y-gestion-de-claves.md) §6.5) |
 | D | Partición caliente por un tenant | Dispersión en la PK de ítems de alta frecuencia; capacidad bajo demanda; limitación por tenant |
@@ -237,8 +237,8 @@ Consecuencia honesta para el discurso comercial: el producto **eleva sustancialm
 | Validación de dígitos de control MRZ | E-06 | [08](08-ia-y-extraccion-semantica.md) §3 |
 | Cotejo contra registro gubernamental | E-05, E-06 | [04](04-motor-de-composicion.md) §10 |
 | Defensa D1–D8 contra inyección de prompt | E-12 | [08](08-ia-y-extraccion-semantica.md) §8 |
-| Log de auditoría encadenado en WORM | R de todos los componentes, E-09, E-10 | [03](03-modelo-de-dominio.md) §4.2 |
-| Firma de registro verificada en lectura | T de 3.5 | [06](06-criptografia-y-gestion-de-claves.md) §7.3 |
+| Log de auditoría encadenado en WORM: el encadenamiento existe; WORM y verificación periódica, sin construir (requisito previo a producción, ADR-0015) | R de todos los componentes, E-09, E-10 | [03](03-modelo-de-dominio.md) §4.2 |
+| Firma de registro verificada en lectura. **Sin control hoy:** la sesión no lleva firma. La firma HMAC cubre solo los datos de identidad cifrados y ninguna lectura del producto la verifica todavía. Requisito previo a producción | T de 3.5 | [06](06-criptografia-y-gestion-de-claves.md) §7.3 |
 | **Protección antiautomatización**: detección de bots, analítica de comportamiento, WAF, análisis de tráfico | E-07, D de 3.1 | Exigido por NIST SP 800-63A-4 |
 | Limitación en tres niveles y presupuesto por sesión | E-07, D de 3.1, D de 3.3 | [05](05-multitenancy-y-aislamiento.md) §7.2 |
 | Doble aprobación en publicación de especificaciones | E-09, T de 3.8 | [04](04-motor-de-composicion.md) §8 |
