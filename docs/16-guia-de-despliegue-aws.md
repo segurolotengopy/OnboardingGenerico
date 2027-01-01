@@ -220,7 +220,7 @@ graph TB
     style M3 fill:#5a2020,color:#fff
 ```
 
-Los dos módulos marcados contienen las decisiones irreversibles, y por eso `aws_kms` va **primero**: la CMK raíz y las longitudes de índice deben existir y estar bien antes de que se escriba el primer registro.
+Los dos módulos marcados contienen las decisiones irreversibles, y por eso `aws_kms` va **primero**: la CMK raíz debe existir y estar bien antes de que se escriba el primer registro.
 
 `aws_gdpr` merece una nota: adjunta al rol propio de la función de purga los permisos de supresión (datos, claves y versiones de objetos), y añade tres alarmas de cumplimiento (cola de fallos no vacía, errores de la función, y retraso del consumo del stream). Es el módulo que materializa [12 — Retención y borrado](12-retencion-y-borrado.md).
 
@@ -249,7 +249,7 @@ Endpoints necesarios si elige VPC: gateway para el almacén de objetos y para el
 terraform apply -target=module.aws_kms
 ```
 
-Crea la CMK de plataforma, una CMK por cada inquilino del plan dedicado (`premium`, `dedicated` o `dedicado`), sus alias, grants y políticas de clave. La tabla de claves por inquilino la crea `aws_data`, sin recuperación a un punto en el tiempo ([ADR-0019](adr/0019-cifrado-de-campos-propio-en-aws.md)). Las decisiones sobre beacons de esta sección no afectan hoy al Terraform, que no tiene esa variable.
+Crea la CMK de plataforma, una CMK por cada inquilino del plan dedicado (`premium`, `dedicated` o `dedicado`), sus alias, grants y políticas de clave. La tabla de claves por inquilino la crea `aws_data`, sin recuperación a un punto en el tiempo ([ADR-0019](adr/0019-cifrado-de-campos-propio-en-aws.md)).
 
 > **Decisión requerida (1/3): ¿rotación automática de la CMK raíz?**
 >
@@ -265,29 +265,10 @@ Crea la CMK de plataforma, una CMK por cada inquilino del plan dedicado (`premiu
 >
 > Ver [12](12-retencion-y-borrado.md) §6.5 sobre el plazo comprometido de 35 días.
 
-> **Decisión requerida (3/3) — LA MÁS IMPORTANTE: longitudes de beacon.**
->
-> 🔴 **Esta decisión es IRREVERSIBLE.** La longitud del beacon se mide **en bits** y **no puede cambiarse después de escribir registros**. Los beacons solo se calculan para registros nuevos: no hay migración barata.
->
-> Antes de aplicar este módulo:
-> 1. Estime la población de valores únicos **por tenant grande**, no global, para cada campo indexable.
-> 2. Aplique `2 ≤ colisiones < √(Población)` con `colisiones = Población × 2^(−longitud)`; la regla simple es `b = log₂(p) − 1`.
-> 3. Recuerde el mínimo de **16 valores únicos** de población.
-> 4. **No indexe campos de baja cardinalidad y alta sensibilidad** (nacionalidad, condición de PEP, nivel de riesgo): el beacon filtra la distribución.
-> 5. Registre la decisión en un ADR.
->
-> Valores propuestos por defecto (ver [06](06-criptografia-y-gestion-de-claves.md) §6.3): `correo_normalizado` 19 bits, `numero_documento_normalizado` 19 bits, `telefono_normalizado` 16 bits, `referencia_externa` 19 bits.
->
-> **Y todo beacon debe llevar el `tenant_id` como primera parte de su campo virtual**, o el índice queda fuera del perímetro IAM.
+> **Longitudes de beacon: hoy no hay nada que decidir ni configurar** ([ADR-0026](adr/0026-search-fingerprints-deferred.md)). El producto no busca por datos cifrados y el Terraform no tiene ninguna variable de longitud. Antes del primer uso de búsqueda por un campo cifrado se exige un ADR por campo que fije su longitud.
 
 ```hcl
 # infra/terraform/envs/prd/terraform.tfvars — extracto
-beacon_lengths = {
-  correo_normalizado           = 19
-  numero_documento_normalizado = 19
-  telefono_normalizado         = 16
-  referencia_externa           = 19
-}
 kms_root_deletion_window_days   = 30
 kms_branch_deletion_window_days = 7
 ```
@@ -803,8 +784,8 @@ El paso 8 es el más importante de la verificación. **Debe devolver 404, no 403
 
 - [ ] Rotación automática activa en la CMK raíz
 - [ ] Ventanas de destrucción configuradas y documentadas (7 / 30 días)
-- [ ] **Longitudes de beacon registradas en un ADR** y verificadas contra el despliegue
-- [ ] **Todos los beacons llevan el `tenant_id` en su campo virtual**
+- [ ] **Sin búsqueda por datos cifrados** ([ADR-0026](adr/0026-search-fingerprints-deferred.md)): no hay longitud que configurar; antes del primer uso, un ADR por campo
+- [ ] La huella de búsqueda se deriva con clave por comercio y lleva el identificador del comercio como prefijo; hoy no se escribe en ningún índice
 - [ ] Prueba de ida y vuelta con contexto de cifrado desalineado: **falla**
 - [ ] Caché de material criptográfico con carga atómica verificada bajo carga (escenario C-4)
 - [ ] `crypto.unique_data_keys_ratio` por debajo de 0,05 en la prueba de carga
