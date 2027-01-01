@@ -232,16 +232,9 @@ terraform apply -target=module.aws_kms          # primero: contiene decisiones i
 terraform apply -target=module.aws_networking
 ```
 
-> **Decisión requerida:** ¿VPC privada con endpoints, o funciones sin VPC?
->
-> | Opción | A favor | En contra |
-> |---|---|---|
-> | **Sin VPC** | Sin arranque en frío adicional; sin coste de endpoints; más simple | El tráfico hacia servicios de AWS sale por la red pública de AWS (cifrado, pero sin perímetro privado) |
-> | **Con VPC y endpoints** | Perímetro privado demostrable ante auditoría; control de egreso hacia proveedores | Coste de los endpoints de interfaz; NAT para el egreso a internet; más piezas |
->
-> **Recomendación:** con VPC y endpoints para producción. La capacidad de demostrar que el tráfico hacia el almacén de datos y hacia KMS no atraviesa internet es un argumento de auditoría que se pide con frecuencia. Para `dev`, sin VPC.
+> **Estado actual:** las funciones no corren dentro de la VPC (ningún entorno les pasa `vpc_config`) y las conexiones privadas de interfaz están apagadas en `dev`, `stg` y `prd` (`enable_interface_endpoints = false`). El módulo de red crea la VPC y los endpoints de tipo gateway para S3 y DynamoDB.
 
-Endpoints necesarios si elige VPC: gateway para el almacén de objetos y para el almacén de dominio; interfaz para KMS, gestor de secretos, registro de imágenes (API y Docker), logs y el orquestador.
+Poner las funciones en la VPC es una decisión pendiente, y encender las conexiones de interfaz forma parte de ella: se hace con `enable_interface_endpoints` en el módulo de red, que crea las de KMS, Secrets Manager, ECR (API y Docker), Logs, Step Functions y STS. El egreso a internet se decide aparte, con `enable_nat_gateway`.
 
 ### 4.2 `aws_kms` — decisiones irreversibles
 
