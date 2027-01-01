@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any, Final
 from ..domain.enums import EventType
 from ..domain.events import AuditChain
 from ..domain.value_objects import SessionId, TenantId
-from ..errors import AuditSequenceConflictError
+from ..errors import AuditChainError, AuditSequenceConflictError
 
 if TYPE_CHECKING:
     from ..domain.session import OnboardingSession
@@ -21,6 +21,25 @@ if TYPE_CHECKING:
 
 #: Intentos totales ante una secuencia ocupada por otro escritor.
 MAX_SEQUENCE_ATTEMPTS: Final[int] = 3
+
+
+def verified_session_chain(
+    sessions: SessionRepository, tenant_id: TenantId, session_id: SessionId
+) -> AuditChain:
+    """Cadena de una sesión que se va a decidir; `AuditChainError` si no sirve.
+
+    Además de la integridad, exige que empiece por la creación de la sesión: toda sesión la
+    tiene, así que una cadena vacía o sin ese inicio es una auditoría borrada. No detecta el
+    recorte del final.
+    """
+    chain = AuditChain(
+        tenant_id.value, session_id.value, sessions.audit_trail(tenant_id, session_id)
+    )
+    chain.verify()
+    events = chain.events
+    if not events or events[0].event_type is not EventType.SESSION_CREATED:
+        raise AuditChainError("la auditoría no empieza por la creación de la sesión")
+    return chain
 
 
 class PendingAudit:
@@ -108,4 +127,4 @@ class PendingAudit:
         )
 
 
-__all__ = ["PendingAudit"]
+__all__ = ["PendingAudit", "verified_session_chain"]

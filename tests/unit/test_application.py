@@ -3704,3 +3704,57 @@ def test_a_flow_with_only_executable_steps_is_decided_as_before(
     assert [reason["code"] for reason in decision.reasons] == ["DEFAULT_POLICY"]
     trail = container.sessions.audit_trail(tenant, SessionId(session_id))
     assert [str(e.event_type) for e in trail[before:]] == ["DECISION_ISSUED", "RETENTION_APPLIED"]
+
+
+# --------------------------------------------------------------------------
+# Auditoría borrada o sin su evento inicial
+# --------------------------------------------------------------------------
+
+
+def _damage_start(container: Container, tenant: TenantId, session_id: str, damage: str) -> None:
+    """Borra la auditoría entera, o su inicio dejando un resto bien encadenado."""
+    trail = container.sessions._audit[(tenant.value, session_id)]  # type: ignore[attr-defined]
+    rest = [] if damage == "empty" else trail[1:]
+    trail.clear()
+    chain = AuditChain(tenant.value, session_id)
+    trail.extend(
+        chain.append(e.event_type, actor=e.actor, attributes=dict(e.attributes)) for e in rest
+    )
+
+
+@pytest.mark.parametrize("damage", ["empty", "without-genesis"])
+def test_the_automatic_decision_requires_the_genesis_event(
+    container: Container, tenant: TenantId, upload: Any, damage: str
+) -> None:
+    session_id = _ready_to_decide(container, tenant, upload)
+    _to_processing(container, tenant, session_id)
+    _damage_start(container, tenant, session_id, damage)
+    before = container.sessions.get(tenant, SessionId(session_id))
+    events = container.sessions.audit_trail(tenant, SessionId(session_id))
+
+    with pytest.raises(AuditChainError) as excinfo:
+        ResolveDecision(container).execute(
+            ResolveDecisionCommand(
+                tenant_id=tenant.value, session_id=session_id, principal=TEST_PRINCIPAL
+            )
+        )
+
+    assert excinfo.value.code == "OG_AUDIT_CHAIN"
+    assert container.sessions.get(tenant, SessionId(session_id)) == before
+    assert container.sessions.audit_trail(tenant, SessionId(session_id)) == events
+
+
+@pytest.mark.parametrize("damage", ["empty", "without-genesis"])
+def test_the_manual_review_requires_the_genesis_event(
+    container: Container, tenant: TenantId, upload: Any, damage: str
+) -> None:
+    session_id, case_id = _case_assigned_to_ana(container, tenant, upload)
+    _damage_start(container, tenant, session_id, damage)
+    before = container.sessions.get(tenant, SessionId(session_id))
+    events = container.sessions.audit_trail(tenant, SessionId(session_id))
+
+    with pytest.raises(AuditChainError):
+        _resolve_case(container, tenant, case_id, "APPROVED")
+
+    assert container.sessions.get(tenant, SessionId(session_id)) == before
+    assert container.sessions.audit_trail(tenant, SessionId(session_id)) == events

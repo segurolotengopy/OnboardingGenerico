@@ -38,7 +38,7 @@ from ..domain.value_objects import SessionId, TenantId
 from ..errors import DomainError
 from ..observability import correlation_scope, get_logger
 from ..ports.events_bus import IntegrationEvent
-from .pending_audit import PendingAudit
+from .pending_audit import PendingAudit, verified_session_chain
 from .tenant_state import assert_tenant_operational
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -145,9 +145,8 @@ class ResolveDecision:
                     if not step.is_terminal and step.capability not in EXECUTABLE_CAPABILITIES
                 ],
             )
-            trail = self._c.sessions.audit_trail(tenant_id, session_id)
-            chain = AuditChain(tenant_id.value, session_id.value, trail)
-            chain.verify()  # I8: si la cadena está rota, no se decide.
+            # I8: si la cadena está rota o le falta el inicio, no se decide.
+            chain = verified_session_chain(self._c.sessions, tenant_id, session_id)
 
             decision = engine.evaluate(
                 session.evidences,

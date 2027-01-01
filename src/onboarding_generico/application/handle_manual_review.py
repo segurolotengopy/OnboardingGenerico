@@ -21,13 +21,12 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from ..domain.enums import DecisionOutcome, EventType, SessionState
-from ..domain.events import AuditChain
 from ..domain.session import TERMINAL_STATES
 from ..domain.value_objects import SessionId, TenantId
 from ..errors import ConcurrencyError, DomainError, ValidationError
 from ..observability import correlation_scope, get_logger
 from ..ports.saga import ResumeToken
-from .pending_audit import PendingAudit
+from .pending_audit import PendingAudit, verified_session_chain
 from .tenant_state import assert_tenant_operational
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -222,8 +221,7 @@ class HandleManualReview:
                 )
 
             # I8, igual que la decisión automática: con la cadena rota no se resuelve.
-            trail = self._c.sessions.audit_trail(tenant_id, session_id)
-            AuditChain(tenant_id.value, session_id.value, trail).verify()
+            verified_session_chain(self._c.sessions, tenant_id, session_id)
 
             read_version = session.version
             if session.state is SessionState.PENDING_REVIEW:
