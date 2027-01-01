@@ -108,7 +108,7 @@ class SaasLivenessClient(LivenessPort):
         )
         try:
             # El esquema ya se validó como https más arriba.
-            with urllib.request.urlopen(request, timeout=self._timeout) as response:  # noqa: S310
+            with urllib.request.urlopen(request, timeout=self._timeout) as response:  # nosec B310 # URL https validada arriba  # noqa: S310
                 parsed: dict[str, Any] = json.loads(response.read().decode("utf-8"))
                 return parsed
         except urllib.error.HTTPError as exc:
