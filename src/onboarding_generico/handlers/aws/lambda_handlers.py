@@ -673,7 +673,9 @@ def api_sessions(event: Mapping[str, Any], context: Any) -> dict[str, Any]:
 
             return _error_response(404, "OG_NOT_FOUND", "ruta no encontrada")
     except OnboardingError as exc:
-        _logger.warning("error de dominio", code=exc.code, http_status=exc.http_status)
+        # El alcance de la petición ya se cerró: se vuelve a abrir para atribuir la línea.
+        with correlation_scope(correlation_id=correlation_id, tenant_id=tenant_id):
+            _logger.warning("error de dominio", code=exc.code, http_status=exc.http_status)
         return _error_response(exc.http_status, exc.code, exc.message, exc.details)
     except KeyError as exc:
         return _error_response(400, "OG_VALIDATION", f"falta el campo {exc}")
