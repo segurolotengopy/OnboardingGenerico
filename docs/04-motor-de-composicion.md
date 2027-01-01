@@ -133,20 +133,20 @@ El **estado** de cada capacidad es información de plataforma, no de marketing: 
 
 | Capacidad | Qué hace | Estado | Fase | Idempotente | Coste | Nota crítica |
 |---|---|---|---|---|---|---|
-| `capture.quality.v1` | Evalúa calidad de imagen antes de gastar en pasos caros | ✅ **Disponible** | F0 | Sí | Nulo | Ejecutar siempre primero: evita llamadas facturables sobre basura |
+| `capture.quality.v1` | Evalúa calidad de imagen antes de gastar en pasos caros | 📋 **Planificada, el validador la rechaza** | F0 | Sí | Nulo | Ejecutar siempre primero: evita llamadas facturables sobre basura |
 | `mrz.parse.v1` | Parseo TD1/TD2/TD3 y dígitos de control 7-3-1 | ✅ **Disponible** | F0 | Sí | Nulo | Implementación propia; sin dependencia de nube ni de proveedor |
 | `validation.crossfield.v1` | Coherencia frontal ↔ MRZ ↔ campos extraídos | ✅ **Disponible** | F0 | Sí | Nulo | En proceso; su coste es despreciable |
 | `decision.aggregate.v1` | Agregación de señales según política del tenant | ✅ **Disponible** | F0 | Sí | Nulo | La política es dato del tenant, no código |
-| `notify.webhook.v1` | Notificación firmada al requirente | ✅ **Disponible** | F0 | Sí (con `event_id`) | Nulo | Semántica *at-least-once* declarada en el contrato |
+| `notify.webhook.v1` | Notificación firmada al requirente | 📋 **Planificada, el validador la rechaza** | F0 | Sí (con `event_id`) | Nulo | Semántica *at-least-once* declarada en el contrato |
 | `ocr.document.v1` | Texto + geometría normalizada | 🚧 **En construcción** | F1 | Sí | Bajo | `AnalyzeID` y los procesadores de identidad de Document AI **cubren esencialmente EE. UU.** y no sirven para LATAM |
 | `extraction.semantic.v1` | Campos estructurados desde OCR + imagen con LLM multimodal | 🚧 **En construcción** | F1 | Sí | Medio | El patrón portable para documentos no estadounidenses. Bloqueado por el conjunto dorado por país |
 | `biometrics.facematch.v1` | Cotejo 1:1 selfie ↔ retrato del documento | 🚧 **En construcción** | F1 | Sí | Medio | Umbrales conformes a SP 800-63A-4; pendiente de calibración por población |
 | `biometrics.liveness.v2` | Sesión de prueba de vida con PAD | 🚧 **En construcción** | F1 | **No** (crea sesión externa) | Alto | Incluye SDK de cliente; `compensable: false`. **Bloqueada por la selección de proveedor certificado** ([09 §7](09-biometria-y-liveness.md)) |
-| `aml.screening.v1` | Listas de sanciones, PEP y adversos | 🚧 **En construcción** | F1 | Sí | Medio | Pendiente de contrato con proveedor de listas |
-| `review.human.v1` | Derivación a revisión humana | 🚧 **En construcción** | F1 | **No** | Alto | Espera larga; solo en el orquestador padre. Construcción propia en ambas nubes |
-| `registry.verify.v1` (MX) | Cotejo contra registro gubernamental mexicano | 🚧 **En construcción** | F1 | **No** (llamada facturable y auditada) | Alto | Adaptador por país: INE/SRE/SAT |
-| `document.tamper.v1` | Señales de manipulación del documento | 📋 **Planificada** | F2 | Sí | Medio | Atención a la licencia de los **pesos** del modelo ([15 §5](15-catalogo-de-proveedores-y-licencias.md)) |
-| `registry.verify.v1` (BO, PY) | Cotejo contra registro gubernamental boliviano y paraguayo | 📋 **Planificada** | F3 | **No** | Alto | SEGIP en Bolivia |
+| `aml.screening.v1` | Listas de sanciones, PEP y adversos | 📋 **Planificada, el validador la rechaza** | F1 | Sí | Medio | Pendiente de contrato con proveedor de listas |
+| `review.human.v1` | Derivación a revisión humana | 📋 **Planificada, el validador la rechaza** | F1 | **No** | Alto | Espera larga; solo en el orquestador padre. Construcción propia en ambas nubes |
+| `registry.verify.v1` (MX) | Cotejo contra registro gubernamental mexicano | 📋 **Planificada, el validador la rechaza** | F1 | **No** (llamada facturable y auditada) | Alto | Adaptador por país: INE/SRE/SAT |
+| `document.tamper.v1` (en el código, `forgery.detection.v1`) | Señales de manipulación del documento | 📋 **Planificada, el validador la rechaza** | F2 | Sí | Medio | Atención a la licencia de los **pesos** del modelo ([15 §5](15-catalogo-de-proveedores-y-licencias.md)) |
+| `registry.verify.v1` (BO, PY) | Cotejo contra registro gubernamental boliviano y paraguayo | 📋 **Planificada, el validador la rechaza** | F3 | **No** | Alto | SEGIP en Bolivia |
 | `wallet.presentation.v1` | Verificación OpenID4VP de credencial EUDI | 📋 **Planificada** | F4 | Sí | Bajo | Flujo alternativo completo, no paso adicional. Fecha dura: 6 de diciembre de 2027 |
 | `kyb.entity.verify.v1` | Verificación de persona jurídica y registro mercantil | 📋 **Planificada** | F5 | Sí | Alto | CU-04 |
 | `kyb.ubo.resolve.v1` | Resolución de beneficiarios finales | 📋 **Planificada** | F5 | Sí | Alto | Umbral de participación >10 % en Paraguay |
@@ -175,6 +175,8 @@ Una especificación referencia la capacidad con rango (`ocr.document.v1: "^1.4"`
 ## 4. Especificación de flujo
 
 ### 4.1 Esquema
+
+> **Nota.** `capture.quality.v1`, `registry.verify.v1` y `aml.screening.v1` están en el catálogo como planificadas: todavía no tienen ejecutor y el validador rechaza un flujo que las declare (regla V2, §6).
 
 ```yaml
 apiVersion: og.flow/v1
@@ -381,6 +383,8 @@ El validador ejecuta siete comprobaciones en orden. Un fallo detiene la publicac
 | V6 | La **política de veredicto es total**: existe una regla o un `por_defecto` para toda combinación de resultados posible | Ninguna rama cubre `facematch = INCONCLUSIVE` sin banda gris definida |
 | V7 | **Reglas de cumplimiento**: `emisor_del_veredicto` compatible con las jurisdicciones; los pasos `compensable: false` no preceden a pasos que puedan fallar y forzar abandono | `MIDDLEWARE` con `pais: [BO]`; llamada facturable a registro oficial antes del liveness |
 
+Regla de V2 sobre ejecutores: una capacidad que ningún caso de uso ejecuta (`capture.quality.v1`, `forgery.detection.v1`, `registry.verify.v1`, `aml.screening.v1`, `review.human.v1` y `notify.webhook.v1`) se rechaza en cualquier entorno, con el mensaje `«{capability}» todavía no se puede usar en un flujo: ningún caso de uso la ejecuta`.
+
 V7 merece énfasis: colocar un paso no compensable temprano en el DAG significa gastar dinero y consumir cuota antes de saber si la sesión va a completarse. El planificador lo señala como advertencia si el paso podría moverse más tarde sin romper dependencias.
 
 ### 6.1 Validación de capacidades frente a la configuración del tenant
@@ -567,6 +571,8 @@ El disyuntor es **por (proveedor, capacidad, región)**, no global: un proveedor
 ## 10. Ejemplo completo: flujo LATAM multipaís
 
 Especificación global que cubre tres países con un solo documento de política, apoyándose en la aplicabilidad de capacidades y en pasos condicionales.
+
+> **Nota.** `capture.quality.v1`, `document.tamper.v1`, `registry.verify.v1` y `aml.screening.v1` están en el catálogo como planificadas: todavía no tienen ejecutor y el validador rechaza un flujo que las declare (regla V2, §6).
 
 ```yaml
 apiVersion: og.flow/v1
