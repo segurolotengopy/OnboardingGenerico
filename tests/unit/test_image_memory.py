@@ -289,7 +289,7 @@ def test_a_progressive_jpeg_with_tables_per_scan_and_thumbnail_is_accepted() -> 
 
 
 _PEAK = """
-import resource, sys
+import sys
 from onboarding_generico.adapters.providers.cv_providers import OpenCvAlignment
 from onboarding_generico.domain.value_objects import ObjectRef, TenantId
 
@@ -306,7 +306,9 @@ try:
     outcome = str(OpenCvAlignment(Storage()).align(TenantId("acme"), ref).detected)
 except Exception as exc:
     outcome = type(exc).__name__
-print(outcome, resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // 1024)
+# `VmHWM` y no `ru_maxrss`: en Linux este último hereda el pico del proceso padre.
+status = open("/proc/self/status").read()
+print(outcome, int(status.split("VmHWM:")[1].split()[0]) // 1024)
 """
 
 
