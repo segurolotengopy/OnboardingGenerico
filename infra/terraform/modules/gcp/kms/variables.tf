@@ -30,7 +30,7 @@ variable "rotation_period" {
 }
 
 variable "destroy_scheduled_duration" {
-  description = "Ventana durante la que una version programada para destruccion puede restaurarse. El valor por defecto de Cloud KMS son 30 dias. PENDIENTE DE VERIFICAR: el minimo configurable no esta documentado en la pagina de destruccion y restauracion; verifiquelo antes de comprometer un SLA de borrado. La organizacion puede ademas imponer un minimo con la restriccion constraints/cloudkms.minimumDestroyScheduledDuration."
+  description = "Ventana durante la que una version programada para destruccion puede restaurarse. El valor por defecto de Cloud KMS son 30 dias; el minimo es de 24 horas y el maximo de 120 dias. Se fija al crear la llave y no puede cambiarse despues (https://docs.cloud.google.com/kms/docs/key-states, consultada el 01/01/2027). La organizacion puede ademas imponer un minimo con la restriccion constraints/cloudkms.minimumDestroyScheduledDuration."
   type        = string
   default     = "2592000s"
 }

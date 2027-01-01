@@ -12,7 +12,8 @@
 - **Etapa** con logs de acceso en formato JSON que incluyen `tenant_id`, y `method_settings` con
   throttling.
 - **Un plan de uso y una clave de API por tenant**, con cuota y throttling por tier.
-- **WAFv2 opcional** con el conjunto de reglas comunes de AWS y limite de tasa por IP.
+- **WAFv2 opcional** con las reglas administradas de AWS
+  `AWSManagedRulesCommonRuleSet` y `AWSManagedRulesKnownBadInputsRuleSet`, y limite de tasa por IP.
 
 ## Como se usa
 

@@ -131,11 +131,15 @@ produccion, en una cuenta o proyecto **distinto** del entorno.
 | Bucket Lock de Cloud Storage bloqueado | no | no | **si** |
 | `min_instances` de Cloud Run | 0 | 1 | 2 |
 | Concurrencia aprovisionada de Lambda | 0 | 0 | > 0 en el camino critico |
-| Endpoints de tipo Interface / PSC | no | si | si |
+| Endpoints de tipo Interface (AWS) | no | no | no |
+| Private Service Connect hacia las API de Google | no | si | si |
 | WAF | no | si | si |
 | `include_execution_data` en Step Functions | si | no | **no** |
 | Ventana de destruccion de llaves | 7 dias / 1 dia | 14 dias | 30 dias |
 | MFA en Cognito | OPTIONAL | ON | ON + seguridad avanzada ENFORCED |
+
+Los endpoints de tipo Interface de AWS estan apagados porque hoy ninguna funcion usa la red privada.
+Se encienden con `enable_interface_endpoints = true` en el modulo de red de `envs/<env>/main.tf`.
 
 En `prd`, las variables con consecuencias irreversibles o regulatorias (`biometric_retention_days`, `evidence_retention_years`, `key_administrator_arns`) **no tienen valor por
 defecto**: hay que declararlas de forma explicita para que la decision quede registrada en el control
@@ -212,16 +216,20 @@ El detalle esta en `modules/gcp/identity/README.md` y `modules/gcp/data/README.m
 
 Puntos que no se pudieron confirmar contra documentacion oficial y que estan marcados en el codigo:
 
-- **Minimo configurable de `destroy_scheduled_duration` en Cloud KMS.** Se cita habitualmente 24 horas,
-  pero la pagina de destruccion y restauracion no lo indica. Verifiquelo antes de comprometer un SLA de
-  borrado (`modules/gcp/kms`).
-- **Maximo del tiempo de espera de `events.await_callback` en Cloud Workflows** por encima de las 12
-  horas por defecto. El parametro es configurable pero no hay techo documentado
-  (`modules/gcp/orchestration`).
 - **Inconsistencia documental en Cloud Run**: el maximo de memoria por instancia es 32 GiB, pero la GPU
   RTX PRO 6000 Blackwell exige 80 GiB minimos (`modules/gcp/compute`).
 - **Cuotas por consumidor en GCP API Gateway**: no consta un recurso de Terraform que las configure, ni
   esta documentado el timeout de peticion del servicio (`modules/gcp/api`).
+
+Confirmado contra documentacion oficial:
+
+- **`destroy_scheduled_duration` en Cloud KMS** (`modules/gcp/kms`): minimo 24 horas, maximo 120 dias;
+  se fija al crear la llave y no puede cambiarse despues
+  (<https://docs.cloud.google.com/kms/docs/key-states>, consultada el 01/01/2027).
+- **Espera de `events.await_callback` en Cloud Workflows** (`modules/gcp/orchestration`): 43.200 s por
+  defecto (<https://docs.cloud.google.com/workflows/docs/reference/stdlib/events/await_callback>) y la ejecucion completa
+  dura hasta 1 año (<https://docs.cloud.google.com/workflows/quotas>), ambas consultadas el
+  01/01/2027. El patron de persistir y relanzar se mantiene.
 
 ---
 
