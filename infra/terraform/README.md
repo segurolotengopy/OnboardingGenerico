@@ -212,9 +212,6 @@ El detalle esta en `modules/gcp/identity/README.md` y `modules/gcp/data/README.m
 
 Puntos que no se pudieron confirmar contra documentacion oficial y que estan marcados en el codigo:
 
-- **Maximo del tiempo de espera de `events.await_callback` en Cloud Workflows** por encima de las 12
-  horas por defecto. El parametro es configurable pero no hay techo documentado
-  (`modules/gcp/orchestration`).
 - **Inconsistencia documental en Cloud Run**: el maximo de memoria por instancia es 32 GiB, pero la GPU
   RTX PRO 6000 Blackwell exige 80 GiB minimos (`modules/gcp/compute`).
 - **Cuotas por consumidor en GCP API Gateway**: no consta un recurso de Terraform que las configure, ni
@@ -225,6 +222,10 @@ Confirmado contra documentacion oficial:
 - **`destroy_scheduled_duration` en Cloud KMS** (`modules/gcp/kms`): minimo 24 horas, maximo 120 dias;
   se fija al crear la llave y no puede cambiarse despues
   (<https://docs.cloud.google.com/kms/docs/key-states>, consultada el 01/01/2027).
+- **Espera de `events.await_callback` en Cloud Workflows** (`modules/gcp/orchestration`): 43.200 s por
+  defecto (<https://docs.cloud.google.com/workflows/docs/reference/stdlib/events/await_callback>) y la ejecucion completa
+  dura hasta 1 año (<https://docs.cloud.google.com/workflows/quotas>), ambas consultadas el
+  01/01/2027. El patron de persistir y relanzar se mantiene.
 
 ---
 
