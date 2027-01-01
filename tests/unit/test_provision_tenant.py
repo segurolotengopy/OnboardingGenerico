@@ -13,6 +13,7 @@ from provisioning_support import (
     snapshot,
     spec_document,
     tenant_record,
+    without_mrz,
 )
 
 from onboarding_generico.application.provision_tenant import (
@@ -472,22 +473,16 @@ def test_a_global_publication_shows_the_change_for_another_tenant() -> None:
 
 
 def test_a_global_publication_that_breaks_an_unlisted_tenant_blocks() -> None:
-    unlisted = tenant_record("globex", registered=False)
-    state = _state(unlisted, specs=(spec_document(),), coverage=rows())
+    partial = {c: p for c, p in PROVIDERS.items() if c is not Capability.MRZ_PARSE}
+    unlisted = tenant_record("globex", registered=False, providers=partial)
+    state = _state(unlisted, specs=(without_mrz(spec_document()),), coverage=rows())
     tied = PlanGlobalPublication(_Stub(state)).execute(spec_document(name="Tied"))
     assert not tied.accepted
     assert any(note.startswith("globex tiene configuración") for note in tied.notes)
     stronger = spec_document(name="Signals", priority=200)
-    stronger["steps"].append(
-        {
-            "id": "forgery",
-            "capability": "forgery.detection.v1",
-            "provider": "trufor_forgery",
-            "depends_on": ["document_alignment"],
-        }
-    )
     missing = PlanGlobalPublication(_Stub(state)).execute(stronger)
     assert any(reason.startswith("globex ") for reason in missing.blockers)
+    assert not any(reason.startswith("especificación inválida") for reason in missing.blockers)
 
 
 def test_only_a_global_document_can_be_published_globally() -> None:

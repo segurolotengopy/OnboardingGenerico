@@ -448,7 +448,6 @@ def provision_demo_tenant(
         (Capability.MRZ_PARSE, "local_mrz", ()),
         (Capability.EXTRACTION_SEMANTIC, "claude_primary", ("claude_secondary",)),
         (Capability.VALIDATION_CROSSFIELD, "internal_crossfield", ()),
-        (Capability.FORGERY_DETECTION, "trufor_forgery", ()),
         (Capability.BIOMETRICS_LIVENESS, "saas_liveness", ()),
         (Capability.BIOMETRICS_FACEMATCH, "insightface_match", ("rekognition_facematch",)),
     )

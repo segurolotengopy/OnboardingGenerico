@@ -14,7 +14,7 @@ from typing import Any
 
 import pytest
 from provisioning_aws_fake import Aws, CutError, install
-from provisioning_support import PROVIDERS, spec_document
+from provisioning_support import PROVIDERS, spec_document, without_mrz
 
 from onboarding_generico.adapters.aws.persistence import (
     DynamoDbCapabilityRegistry,
@@ -483,7 +483,7 @@ def test_limit_names_are_published_and_resolved_by_the_runtime(aws: Aws, name: s
 # -- Propiedad: ningún plan aceptado empeora a otro inquilino --------------------
 
 _COUNTRIES = ("BO", "MX", "PY", "*")
-_EXTRA = {Capability.OCR_DOCUMENT: "tesseract_ocr", Capability.FORGERY_DETECTION: "trufor_forgery"}
+_EXTRA = {Capability.OCR_DOCUMENT: "tesseract_ocr"}
 
 
 def _random_providers(rng: random.Random) -> tuple[ProviderRequest, ...]:
@@ -502,16 +502,8 @@ def _random_spec(rng: random.Random, scope: str) -> dict[str, Any]:
         priority=rng.choice((10, 100)),
     )
     document["metadata"]["tenant"] = scope
-    if rng.random() < 0.3:
-        document["steps"].append(
-            {
-                "id": "forgery",
-                "capability": "forgery.detection.v1",
-                "provider": "trufor_forgery",
-                "depends_on": ["document_alignment"],
-            }
-        )
-    return document
+    # La mayoría exige una capacidad menos, para que las que piden MRZ puedan empeorar a otro.
+    return document if rng.random() < 0.3 else without_mrz(document)
 
 
 def _random_operation(rng: random.Random) -> ProvisioningPlan:

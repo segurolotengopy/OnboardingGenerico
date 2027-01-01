@@ -53,6 +53,16 @@ def spec_document(
     return document
 
 
+def without_mrz(document: dict[str, Any]) -> dict[str, Any]:
+    """La misma spec sin el paso de MRZ: exige una capacidad menos."""
+    document["steps"] = [step for step in document["steps"] if step["id"] != "mrz_parse"]
+    for step in document["steps"]:
+        if step["id"] == "cross_field_validation":
+            step["depends_on"] = ["semantic_extraction"]
+            del step["inputs"]["mrz_claims"]
+    return document
+
+
 def published(document: Mapping[str, Any]) -> PublishedSpec:
     spec = FlowSpec.parse(document)
     frozen = copy.deepcopy(dict(document))

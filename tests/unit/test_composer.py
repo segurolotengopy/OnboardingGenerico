@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import copy
+import dataclasses
 import json
 from typing import Any
 
 import pytest
+from test_provision_tenant import _state, _Stub
 
+from onboarding_generico.application import StartSession, StartSessionCommand
+from onboarding_generico.application.provision_tenant import PlanGlobalPublication
 from onboarding_generico.composer.compiler import (
     MAX_ASL_DEFINITION_BYTES,
     MAX_WORKFLOWS_PARALLEL_BRANCHES,
@@ -30,7 +34,10 @@ from onboarding_generico.composer.validator import (
     FlowSpecValidator,
     assert_tenant_provisioned,
 )
-from onboarding_generico.domain.enums import Capability, WaitClass
+from onboarding_generico.container import Container
+from onboarding_generico.domain.enums import Capability, DecisionIssuer, WaitClass
+from onboarding_generico.domain.session import EXECUTABLE_CAPABILITIES
+from onboarding_generico.domain.value_objects import ProviderRef, TenantId
 from onboarding_generico.errors import (
     AmbiguousFlowSpecError,
     CapabilityNotProvisionedError,
@@ -614,3 +621,91 @@ def test_compiler_warns_when_a_wave_exceeds_ten_branches(
     # Y el YAML agrupa la ola en bloques `parallel` de como mucho 10 ramas.
     yaml = emit_cloud_workflows(plan)
     assert yaml.count("parallel:") >= 2
+
+
+# --------------------------------------------------------------------------
+# V2: capacidades sin ejecutor
+# --------------------------------------------------------------------------
+
+_WITHOUT_EXECUTOR = sorted(set(Capability) - EXECUTABLE_CAPABILITIES)
+
+
+def _with_step_of(document: dict[str, Any], capability: Capability) -> dict[str, Any]:
+    changed = copy.deepcopy(document)
+    changed["steps"].append(
+        {
+            "id": "extra_control",
+            "capability": f"{capability}@^1.0",
+            "provider": "extra_provider",
+            "depends_on": ["semantic_extraction"],
+        }
+    )
+    return changed
+
+
+@pytest.mark.parametrize("issuer", [str(issuer) for issuer in DecisionIssuer])
+@pytest.mark.parametrize("capability", _WITHOUT_EXECUTOR, ids=str)
+def test_v2_rejects_a_capability_that_no_use_case_runs(
+    flow_spec_document: dict[str, Any], capability: Capability, issuer: str
+) -> None:
+    document = _with_step_of(flow_spec_document, capability)
+    document["decision_policy"]["issuer"] = issuer
+    index = len(document["steps"]) - 1
+    report = FlowSpecValidator().validate(FlowSpec.parse(document))
+    message = f"«{capability}» todavía no se puede usar en un flujo: ningún caso de uso la ejecuta"
+    assert [
+        (issue.severity, issue.path, issue.message)
+        for issue in report.errors
+        if issue.check == "V2"
+    ] == [("error", f"$.steps[{index}].capability", message)]
+    assert "extra_control" not in report.resolved_capabilities
+
+
+def test_v2_keeps_the_reference_spec_valid(flow_spec: FlowSpec) -> None:
+    assert FlowSpecValidator().validate(flow_spec).errors == ()
+
+
+def test_a_flow_with_aml_screening_cannot_be_published(
+    flow_spec_document: dict[str, Any],
+) -> None:
+    document = _with_step_of(flow_spec_document, Capability.AML_SCREENING)
+    plan = PlanGlobalPublication(_Stub(_state())).execute(document)
+    assert not plan.accepted
+    assert any("ningún caso de uso la ejecuta" in blocker for blocker in plan.blockers)
+
+
+@pytest.mark.parametrize("environment", ["test", "prod"])
+def test_a_flow_with_aml_screening_cannot_start_a_session(
+    container: Container,
+    tenant: TenantId,
+    flow_spec_document: dict[str, Any],
+    environment: str,
+) -> None:
+    object.__setattr__(
+        container, "settings", dataclasses.replace(container.settings, environment=environment)
+    )
+    document = _with_step_of(flow_spec_document, Capability.AML_SCREENING)
+    document["metadata"]["version"] = "1.1.0"
+    container.spec_registry.publish(FlowSpec.parse(document))
+    container.capabilities.register_provider(
+        Capability.AML_SCREENING,
+        ProviderRef(provider_id="extra_provider", version="1.0.0"),
+        countries=["*"],
+        document_types=["*"],
+        active=True,
+    )
+    container.capabilities.bind_tenant(
+        tenant, Capability.AML_SCREENING, primary="extra_provider", fallbacks=[]
+    )
+    with pytest.raises(SpecValidationError) as excinfo:
+        StartSession(container).execute(
+            StartSessionCommand(
+                tenant_id=tenant.value,
+                subject_ref="subj-1",
+                country="MX",
+                document_type="INE_2019",
+                principal="svc-requester",
+            )
+        )
+    assert (excinfo.value.http_status, excinfo.value.code) == (422, "OG_SPEC_INVALID")
+    assert container.sessions.list_session_ids(tenant) == ()
