@@ -592,3 +592,15 @@ def test_aws_composer_still_answers_a_valid_tenant(tenant: TenantId) -> None:
     response = _compose(tenant.value)
     assert response["statusCode"] == 200
     assert json.loads(response["body"])["spec"]["version"] == "1.0.0"
+
+
+@pytest.mark.parametrize("suffix", ["artifacts", "selfie"])
+@pytest.mark.parametrize("size", [_PERSONAL, None, [_PERSONAL], {"v": _PERSONAL}])
+def test_gcp_a_malformed_size_is_a_400_that_does_not_repeat_it(
+    suffix: str, size: Any, tenant: TenantId, log: io.StringIO
+) -> None:
+    body = {"slot": "DOC_FRONT", "object_key": "k", "sha256": "0" * 64, "size_bytes": size}
+    status, payload = _gcp(f"/v1/sessions/{'0' * 32}/{suffix}", body, _auth(tenant))
+    assert status == 400, payload
+    assert payload["error"]["code"] == "OG_VALIDATION"
+    assert _PERSONAL not in json.dumps(payload) + log.getvalue()
