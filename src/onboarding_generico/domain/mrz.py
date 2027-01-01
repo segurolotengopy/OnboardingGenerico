@@ -339,12 +339,13 @@ def composite_check_position(mrz_format: MrzFormat) -> tuple[int, int]:
 def _parse_td1(lines: Sequence[str]) -> dict[str, Any]:
     line1, line2, line3 = lines
     surname, given = _split_names(line3)
+    number, number_check, optional = _document_number_parts(MrzFormat.TD1, lines)
     return {
         "document_code": line1[0:2],
         "issuing_state": line1[2:5].rstrip(FILLER),
-        "document_number": line1[5:14].rstrip(FILLER),
-        "document_number_check": line1[14],
-        "optional_data_1": line1[15:30].rstrip(FILLER),
+        "document_number": number.rstrip(FILLER),
+        "document_number_check": number_check,
+        "optional_data_1": optional,
         "birth_date_raw": line2[0:6],
         "birth_date_check": line2[6],
         "sex_raw": line2[7],
@@ -361,18 +362,19 @@ def _parse_td1(lines: Sequence[str]) -> dict[str, Any]:
 def _parse_td2(lines: Sequence[str]) -> dict[str, Any]:
     line1, line2 = lines
     surname, given = _split_names(line1[5:36])
+    number, number_check, optional = _document_number_parts(MrzFormat.TD2, lines)
     return {
         "document_code": line1[0:2],
         "issuing_state": line1[2:5].rstrip(FILLER),
-        "document_number": line2[0:9].rstrip(FILLER),
-        "document_number_check": line2[9],
+        "document_number": number.rstrip(FILLER),
+        "document_number_check": number_check,
         "nationality": line2[10:13].rstrip(FILLER),
         "birth_date_raw": line2[13:19],
         "birth_date_check": line2[19],
         "sex_raw": line2[20],
         "expiry_date_raw": line2[21:27],
         "expiry_date_check": line2[27],
-        "optional_data_1": line2[28:35].rstrip(FILLER),
+        "optional_data_1": optional,
         "composite_check": line2[35],
         "surname": surname,
         "given_names": given,
@@ -437,7 +439,7 @@ def parse_mrz(
     fields = _PARSERS[detected](lines)
     checks: dict[str, bool] = {
         "document_number": verify_check_digit(
-            _padded_document_number(detected, lines), fields["document_number_check"]
+            _document_number_parts(detected, lines)[0], fields["document_number_check"]
         ),
         "birth_date": verify_check_digit(fields["birth_date_raw"], fields["birth_date_check"]),
         "expiry_date": verify_check_digit(fields["expiry_date_raw"], fields["expiry_date_check"]),
@@ -469,15 +471,27 @@ def parse_mrz(
     return record
 
 
-def _padded_document_number(mrz_format: MrzFormat, lines: Sequence[str]) -> str:
-    """Devuelve el campo de número de documento **con su relleno**.
+def _document_number_parts(mrz_format: MrzFormat, lines: Sequence[str]) -> tuple[str, str, str]:
+    """Número (base del dígito), dígito de control y datos opcionales restantes.
 
-    El dígito de control se calcula sobre los 9 caracteres del campo,
-    incluidos los `<` de relleno, no sobre el valor recortado.
+    El dígito de control se calcula sobre el campo **con su relleno**: un número
+    corto conserva los `<` hasta completar los 9 caracteres.
+
+    En TD1 y TD2, un número de más de 9 caracteres pone los 9 principales en su
+    campo, `<` en lugar del dígito de control y el resto, seguido de su dígito y
+    de `<`, al inicio de los datos opcionales (Doc 9303, partes 5 y 6, nota j).
+    Si la continuación está mal formada, el número no se recompone.
     """
     if mrz_format is MrzFormat.TD1:
-        return lines[0][5:14]
-    return lines[1][0:9]
+        number, check, optional = lines[0][5:14], lines[0][14], lines[0][15:30]
+    else:
+        number, check = lines[1][0:9], lines[1][9]
+        optional = lines[1][28:35] if mrz_format is MrzFormat.TD2 else ""
+    if check == FILLER and not number.endswith(FILLER):
+        extension, separator, rest = optional.partition(FILLER)
+        if separator and len(extension) >= 2 and extension[-1] in "0123456789":
+            return number + extension[:-1], extension[-1], rest.rstrip(FILLER)
+    return number, check, optional.rstrip(FILLER)
 
 
 # --------------------------------------------------------------------------
