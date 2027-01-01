@@ -27,6 +27,8 @@ por separado.
 
 from __future__ import annotations
 
+import urllib.error
+import urllib.request
 from typing import Any
 
 from ...config import Settings
@@ -40,6 +42,13 @@ from ...ports.secrets import SecretsProvider
 API_KEY_SECRET_NAME: str = "og/liveness/api-key"  # noqa: S105 - nombre del secreto, no la credencial
 
 DEFAULT_TIMEOUT_SECONDS: float = 10.0
+
+
+class _NoRedirects(urllib.request.HTTPRedirectHandler):
+    """Nunca sigue un 3xx: `urllib` reenviaría `Authorization` al destino, incluso por HTTP."""
+
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None
 
 
 class SaasLivenessClient(LivenessPort):
@@ -78,8 +87,6 @@ class SaasLivenessClient(LivenessPort):
         de la función y esta es la única llamada HTTP saliente del proceso.
         """
         import json
-        import urllib.error
-        import urllib.request
 
         if not self._base_url:
             raise ProviderUnavailableError(
@@ -106,9 +113,9 @@ class SaasLivenessClient(LivenessPort):
                 "User-Agent": f"onboarding-generico/{self._settings.environment}",
             },
         )
+        opener = urllib.request.build_opener(_NoRedirects)
         try:
-            # El esquema ya se validó como https más arriba.
-            with urllib.request.urlopen(request, timeout=self._timeout) as response:  # nosec B310 # URL https validada arriba  # noqa: S310
+            with opener.open(request, timeout=self._timeout) as response:  # nosec B310 # URL https validada arriba
                 parsed: dict[str, Any] = json.loads(response.read().decode("utf-8"))
                 return parsed
         except urllib.error.HTTPError as exc:
