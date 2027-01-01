@@ -354,9 +354,7 @@ class ResolveDecision:
         )
 
 
-def _required_kinds(
-    session: OnboardingSession, *, require_mrz: bool
-) -> tuple[EvidenceKind, ...]:
+def _required_kinds(session: OnboardingSession, *, require_mrz: bool) -> tuple[EvidenceKind, ...]:
     """Evidencias sin las cuales la sesión nunca se aprueba sola.
 
     Una prueba de vida abandonada, o un flujo con comparación facial y sin liveness, no deja la
