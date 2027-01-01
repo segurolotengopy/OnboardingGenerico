@@ -172,20 +172,18 @@ El depósito se crea fuera de este árbol, antes de `terraform init`, con versio
 
 > **Decisión requerida: `destroy_scheduled_duration`.**
 >
-> El valor por defecto es **30 días**. La organización puede forzar un mínimo con una restricción de política.
+> El valor por defecto es **30 días**; el mínimo es de **24 horas** y el máximo de **120 días**. Se fija al crear la clave y no puede cambiarse después ([estados de las versiones de clave](https://docs.cloud.google.com/kms/docs/key-states), consultada el 01/01/2027). La organización puede forzar un mínimo con una restricción de política.
 >
-> **Diferencia con AWS:** AWS tiene un rango de 7 a 30 días con mínimo de 7. GCP permite en principio ventanas más cortas, lo que sería una ventaja para el crypto-shredding, pero **el valor por defecto de 30 días es más conservador**.
+> **Diferencia con AWS:** AWS tiene un rango de 7 a 30 días con mínimo de 7. GCP permite ventanas más cortas, lo que sería una ventaja para el crypto-shredding, pero **el valor por defecto de 30 días es más conservador**.
 >
-> <!-- PENDIENTE DE VERIFICAR: el valor mínimo configurable de `destroy_scheduled_duration`. Se cita habitualmente 24 h, pero la documentación oficial de destrucción y restauración no lo indica. Verifíquelo antes de comprometer un SLA de borrado. -->
->
-> **Recomendación mientras no se verifique el mínimo:** deje 30 días y comprometa el plazo de borrado de **35 días naturales** de [12](12-retencion-y-borrado.md) §6.5.
+> **Recomendación:** deje 30 días y comprometa el plazo de borrado de **35 días naturales** de [12](12-retencion-y-borrado.md) §6.5.
 
 ```hcl
 resource "google_kms_crypto_key" "root" {
   name                       = "og-${var.env}-${var.region}-root"
   key_ring                   = google_kms_key_ring.main.id
   rotation_period            = "31536000s"   # 365 días (docs/06 §9)
-  destroy_scheduled_duration = "2592000s"   # 30 días — verifique el mínimo antes de reducirlo
+  destroy_scheduled_duration = "2592000s"   # 30 días — se fija al crear la clave
   purpose                    = "ENCRYPT_DECRYPT"
 }
 ```

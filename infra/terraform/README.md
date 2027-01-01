@@ -212,9 +212,6 @@ El detalle esta en `modules/gcp/identity/README.md` y `modules/gcp/data/README.m
 
 Puntos que no se pudieron confirmar contra documentacion oficial y que estan marcados en el codigo:
 
-- **Minimo configurable de `destroy_scheduled_duration` en Cloud KMS.** Se cita habitualmente 24 horas,
-  pero la pagina de destruccion y restauracion no lo indica. Verifiquelo antes de comprometer un SLA de
-  borrado (`modules/gcp/kms`).
 - **Maximo del tiempo de espera de `events.await_callback` en Cloud Workflows** por encima de las 12
   horas por defecto. El parametro es configurable pero no hay techo documentado
   (`modules/gcp/orchestration`).
@@ -222,6 +219,12 @@ Puntos que no se pudieron confirmar contra documentacion oficial y que estan mar
   RTX PRO 6000 Blackwell exige 80 GiB minimos (`modules/gcp/compute`).
 - **Cuotas por consumidor en GCP API Gateway**: no consta un recurso de Terraform que las configure, ni
   esta documentado el timeout de peticion del servicio (`modules/gcp/api`).
+
+Confirmado contra documentacion oficial:
+
+- **`destroy_scheduled_duration` en Cloud KMS** (`modules/gcp/kms`): minimo 24 horas, maximo 120 dias;
+  se fija al crear la llave y no puede cambiarse despues
+  (<https://docs.cloud.google.com/kms/docs/key-states>, consultada el 01/01/2027).
 
 ---
 

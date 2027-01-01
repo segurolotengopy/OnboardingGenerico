@@ -49,11 +49,9 @@ resource "google_kms_crypto_key" "platform" {
 
   rotation_period = var.rotation_period
 
-  # Ventana antes de la destruccion efectiva de una version.
-  # PENDIENTE DE VERIFICAR: el valor minimo configurable no aparece documentado
-  # en la pagina de destruccion y restauracion de Cloud KMS. Se cita
-  # habitualmente 24 h, pero no esta confirmado. Verifiquelo antes de
-  # comprometer cualquier SLA de borrado.
+  # Ventana antes de la destruccion efectiva de una version: minimo 24 h y
+  # maximo 120 dias. Se fija al crear la llave y no puede cambiarse despues.
+  # Fuente: https://docs.cloud.google.com/kms/docs/key-states (consultada el 01/01/2027).
   destroy_scheduled_duration = var.destroy_scheduled_duration
 
   version_template {

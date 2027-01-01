@@ -34,8 +34,8 @@ Esa es la propiedad que hace portable el multi-tenancy a GCP. Trátela como requ
 - **Cada tenant tiene su propia llave de KMS**, tambien los del plan estandar.
 - 🔴 **Crypto-shredding no es inmediato.** Cloud KMS **no permite destruccion inmediata**: se programa y
   la version queda restaurable durante `destroy_scheduled_duration`, con **30 dias por defecto**.
-  **PENDIENTE DE VERIFICAR:** el minimo configurable no aparece en la documentacion de destruccion y
-  restauracion (se cita habitualmente 24 h, sin confirmar). Verifiquelo antes de comprometer un SLA. La
+  El minimo es de 24 horas y el maximo de 120 dias; el plazo se fija al crear la llave y no puede
+  cambiarse despues (https://docs.cloud.google.com/kms/docs/key-states, consultada el 01/01/2027). La
   organizacion puede ademas imponer un minimo con
   `constraints/cloudkms.minimumDestroyScheduledDuration`.
 - **Los keyrings y las llaves de Cloud KMS no se pueden borrar.** Existen para siempre en el proyecto.
