@@ -250,7 +250,7 @@ Política de permisos del rol tenant-scoped en AWS. Cada sentencia con su razón
     },
 ```
 
-> **Comentario 3.** El log de auditoría es *append-only*. El `Deny` explícito sobre modificación y borrado del rango `AUDIT#` prevalece sobre cualquier `Allow`. La inmutabilidad real la aporta el almacén WORM; esta sentencia evita la manipulación accidental por la ruta principal. <!-- PENDIENTE DE VERIFICAR: la aplicabilidad exacta de `dynamodb:Attributes` sobre patrones de sort key en esta forma; la referencia AWS documenta `LeadingKeys` pero no esta combinación concreta. Validar contra el simulador de políticas de IAM antes de desplegar. -->
+> **Comentario 3.** El log de auditoría es *append-only*. **Requisito previo a producción, sin construir** ([ADR-0015](adr/0015-cadena-de-auditoria-con-hash-encadenado.md)): un `Deny` explícito sobre modificación y borrado del rango `AUDIT#`, que prevalecería sobre cualquier `Allow`. Hoy no existe: en Terraform, las políticas `CoreTableAccess` y `EraseTenantData` conceden escritura y borrado sobre toda la tabla, y el único `Deny` de escritura cubre `PLATFORM#*` y `SPEC#*`. La inmutabilidad real la aportará el almacén WORM; esta sentencia solo evitaría la manipulación accidental por la ruta principal. <!-- PENDIENTE DE VERIFICAR: la aplicabilidad exacta de `dynamodb:Attributes` sobre patrones de sort key en esta forma; la referencia AWS documenta `LeadingKeys` pero no esta combinación concreta. Validar contra el simulador de políticas de IAM antes de desplegar. -->
 
 ```json
     {
@@ -323,7 +323,7 @@ Política de permisos del rol tenant-scoped en AWS. Cada sentencia con su razón
 }
 ```
 
-> **Comentario 6.** El `Deny` por región convierte la residencia de datos en un control técnico, no en una convención de despliegue. Un tenant con `Jurisdiction=eu-west-1` no puede operar contra recursos de otra región ni por error de configuración ni por un adaptador mal parametrizado. <!-- PENDIENTE DE VERIFICAR: `aws:RequestedRegion` no aplica a acciones globales (IAM, STS global, algunas de S3); la sentencia debe complementarse con una lista de acciones exentas para no bloquear operaciones legítimas. Validar con el simulador de políticas. -->
+> **Comentario 6.** Un `Deny` por región convertiría la residencia de datos en un control técnico, no en una convención de despliegue. **El control está sin construir:** hoy nada impide que un tenant con `Jurisdiction=eu-west-1` opere contra recursos de otra región por error de configuración o por un adaptador mal parametrizado. Es requisito previo a producción (decisión del titular del 01/01/2027). <!-- PENDIENTE DE VERIFICAR: `aws:RequestedRegion` no aplica a acciones globales (IAM, STS global, algunas de S3); la sentencia debe complementarse con una lista de acciones exentas para no bloquear operaciones legítimas. Validar con el simulador de políticas. -->
 
 ### 4.1 Grant de KMS por tenant (tier `DEDICADO`)
 
@@ -483,30 +483,34 @@ Emitir métricas de forma síncrona por tenant desde el camino de la petición a
 
 > *"Una frontera que no has intentado romper es una frontera de la que no sabes si funciona."*
 
-Estas pruebas son **bloqueantes en CI** y se ejecutan además contra el entorno desplegado en cada promoción.
+Las pruebas que hoy existen son **bloqueantes en CI** y corren sin nube, contra adaptadores en memoria y dobles escritos a mano. No hay todavía ninguna que se ejecute contra emuladores ni contra un entorno desplegado.
 
 ### 8.1 Suite de aislamiento
 
-| # | Prueba | Qué verifica | Resultado esperado | Nubes |
-|---|---|---|---|---|
-| **A-01** | Consulta con PK de otro tenant usando credenciales tenant-scoped | Perímetro IAM del plano de datos | `AccessDeniedException` | AWS |
-| **A-02** | Igual contra cada uno de los cinco GSI | Que ningún GSI escape del perímetro | `AccessDeniedException` en los cinco | AWS |
-| **A-03** | `s3:ListBucket` con prefijo de otro tenant | Enumeración de claves ajenas | `AccessDenied` | AWS |
-| **A-04** | `GetObject` sobre objeto de otro tenant | Lectura de artefacto ajeno | `AccessDenied` | AWS |
-| **A-05** | `Decrypt` con contexto de cifrado del tenant equivocado | Que el AAD ata el texto cifrado al tenant | `AccessDeniedException` / fallo de descifrado | Ambas |
-| **A-06** | Descifrar un blob del tenant A con la branch key de B | Aislamiento criptográfico efectivo | Excepción de autenticación (etiqueta inválida) | Ambas |
-| **A-07** | Invocar cada caso de uso con `TenantContext` que no corresponde al `session_id` | Comprobación de propiedad en el dominio | `SessionNotFound` (no `Forbidden`, para no filtrar existencia) | Ambas |
-| **A-08** | Petición sin claim `tenant_id` | Fail-closed | `401`, sin creación de recursos | Ambas |
-| **A-09** | Token válido de otro emisor o audiencia | Validación de emisor | `401` | Ambas |
-| **A-10** | Asunción de rol sin `sts:TagSession` en la trust policy | Que la ausencia de tags no degrada a permisivo | Todas las operaciones denegadas | AWS |
-| **A-11** | Prueba de arquitectura: importación del SDK de almacén fuera del adaptador | Que no hay rutas alternativas de acceso | Fallo de compilación de la prueba | Ambas |
-| **A-12** | Prueba de arquitectura: caso de uso sin parámetro `TenantContext` | Que todo caso de uso está en el perímetro | Fallo | Ambas |
-| **A-13** | Ejecución concurrente de 200 peticiones de 20 tenants distintos, verificando que ninguna respuesta contiene datos de otro | Confusión de contexto bajo concurrencia (F2) | Cero cruces | Ambas |
-| **A-14** | Operación contra una región distinta de la jurisdicción del tenant | Residencia de datos como control técnico | Denegado | AWS (Deny por región); GCP con VPC-SC |
-| **A-15** | Consulta al índice determinista con el beacon de otro tenant | Que el índice está particionado por tenant | Sin resultados y sin error informativo | Ambas |
-| **A-16** | Purga del tenant A y verificación de que los datos de B siguen descifrables | Que el crypto-shredding está acotado | B intacto | Ambas |
-| **A-17** | Fuzzing del `tenant_id` en todos los parámetros de entrada | Inyección en el predicado (F3) | Sin acceso cruzado; entradas rechazadas por validación | Ambas |
-| **A-18** | Revisión de que ningún log, métrica o traza emitida contiene PII o el `tenant_id` de otro | Fuga por telemetría | Cero coincidencias del detector de PII | Ambas |
+La columna «Evidencia» dice qué demuestra hoy el repositorio: `CI` (el criterio queda cubierto por pruebas sin nube), `CI parcial` (cubierto en parte; se indica qué falta) o `Requiere nube` (solo se puede demostrar contra la infraestructura real, y hoy no se ha hecho). La prueba [`test_isolation_acceptance.py`](../tests/unit/test_isolation_acceptance.py) ata cada fila a funciones de prueba concretas.
+
+| # | Prueba | Qué verifica | Resultado esperado | Nubes | Evidencia |
+|---|---|---|---|---|---|
+| **A-01** | Consulta con PK de otro tenant usando credenciales tenant-scoped | Perímetro IAM del plano de datos | `AccessDeniedException` | AWS | Requiere nube; rol definido en Terraform, sin uso por el producto: hoy no protege ninguna petición ([`CHANGELOG.md`](../CHANGELOG.md), «Defecto anterior, política por comercio que niega los índices») |
+| **A-02** | Igual contra cada uno de los cinco GSI | Que ningún GSI escape del perímetro | `AccessDeniedException` en los cinco | AWS | Requiere nube; rol definido en Terraform, sin uso por el producto: hoy no protege ninguna petición ([`CHANGELOG.md`](../CHANGELOG.md), «Defecto anterior, política por comercio que niega los índices») |
+| **A-03** | `s3:ListBucket` con prefijo de otro tenant | Enumeración de claves ajenas | `AccessDenied` | AWS | Requiere nube; rol definido en Terraform, sin uso por el producto: hoy no protege ninguna petición ([`CHANGELOG.md`](../CHANGELOG.md), «Defecto anterior, política por comercio que niega los índices») |
+| **A-04** | `GetObject` sobre objeto de otro tenant | Lectura de artefacto ajeno | `AccessDenied` | AWS | Requiere nube; rol definido en Terraform, sin uso por el producto: hoy no protege ninguna petición ([`CHANGELOG.md`](../CHANGELOG.md), «Defecto anterior, política por comercio que niega los índices») |
+| **A-05** | `Decrypt` con contexto de cifrado del tenant equivocado | Que el AAD ata el texto cifrado al tenant | `AccessDeniedException` / fallo de descifrado | Ambas | CI |
+| **A-06** | Descifrar un blob del tenant A con la branch key de B | Aislamiento criptográfico efectivo | Excepción de autenticación (etiqueta inválida) | Ambas | CI |
+| **A-07** | Invocar con el `tenant_id` de otro comercio cada caso de uso que recibe un `session_id` o un caso de revisión ajeno | Comprobación de propiedad en el dominio | Indistinguible de un identificador inexistente y sin efecto sobre la sesión ajena: carga, documento, prueba de vida, selfie y decisión responden `OG_SESSION_NOT_FOUND`; la purga, `OG_VALIDATION`; resolver el caso, un error de dominio, y pedir el siguiente caso no entrega ninguno | Ambas | CI |
+| **A-08** | Petición sin claim `tenant_id` (en Google, identidad sin comercio asociado) | Fail-closed | Sin creación de recursos. En Google el servicio responde `401`; en AWS, denegado por el autorizador; código por verificar en nube real | Ambas | CI parcial: el código que devuelve la pasarela de AWS ante la denegación; sin gateway desplegado |
+| **A-09** | Token válido de otro emisor o audiencia | Validación de emisor | Sin creación de recursos. En Google el servicio responde `401`; en AWS, denegado por el autorizador; código por verificar en nube real | Ambas | CI parcial: el código que devuelve la pasarela de AWS ante la denegación; sin proveedores de identidad reales |
+| **A-10** | Asunción de rol sin `sts:TagSession` en la trust policy | Que la ausencia de tags no degrada a permisivo | Todas las operaciones denegadas | AWS | Requiere nube; rol definido en Terraform, sin uso por el producto: hoy no protege ninguna petición ([`CHANGELOG.md`](../CHANGELOG.md), «Defecto anterior, política por comercio que niega los índices») |
+| **A-11** | Prueba de arquitectura: importación del SDK de almacén fuera del adaptador | Que no hay rutas alternativas de acceso | Fallo de compilación de la prueba | Ambas | CI |
+| **A-12** | Prueba de arquitectura: caso de uso que no exige `tenant_id` | Que todo caso de uso está en el perímetro | Fallo: todo caso de uso exige `tenant_id` sin valor por defecto. Excepciones nombradas en la prueba: publicación `GLOBAL`, aplicación de un plan y barrido de varios comercios | Ambas | CI |
+| **A-13** | Ejecución concurrente de 200 peticiones de 20 tenants distintos, verificando que ninguna respuesta contiene datos de otro | Confusión de contexto bajo concurrencia (F2) | Cero cruces | Ambas | CI parcial: con adaptadores en memoria y un solo proceso; no cubre clientes de nube ni varias instancias |
+| **A-14** | Operación contra una región distinta de la jurisdicción del tenant | Residencia de datos como control técnico | Denegado | AWS (Deny por región); GCP con VPC-SC | Requiere nube; control sin construir: requisito previo a producción (decisión del titular del 01/01/2027); no se puede prometer a un cliente hasta construirlo |
+| **A-15** | Consulta al índice determinista con el beacon de otro tenant | Que el índice está particionado por tenant | Sin resultados y sin error informativo | Ambas | CI parcial: se prueba que el beacon depende del comercio; ningún código escribe ni consulta el índice |
+| **A-16** | Purga del tenant A y verificación de que los datos de B siguen descifrables | Que el crypto-shredding está acotado | B intacto | Ambas | CI |
+| **A-17** | Fuzzing del `tenant_id` en todos los parámetros de entrada | Inyección en el predicado (F3) | Sin acceso cruzado; entradas rechazadas por validación | Ambas | CI parcial: mutaciones generadas, no fuzzing guiado por cobertura; por la API solo en AWS (en Google el comercio sale del token); el punto de entrada `composer` de AWS no valida el `tenant_id` del cuerpo (defecto anterior) |
+| **A-18** | Revisión de que ningún log, métrica o traza emitida contiene PII o el `tenant_id` de otro | Fuga por telemetría | Cero coincidencias del detector de PII | Ambas | CI parcial: el recorrido completo entra solo por el manejador de AWS (en Google, solo el fin de relación); omite valores de hasta 3 caracteres; no cubre excepciones sin capturar; una línea sin `tenant_id` no se atribuye a ningún comercio, y la de rechazo de AWS sale hoy así; no se emiten trazas, no hay detector general de PII ni registros de nube |
+
+El 01/01/2027 se corrigieron, por decisión del titular, los textos de A-07, A-08, A-09 y A-12 para reflejar el comportamiento real del producto; el análisis no halló ninguna fuga.
 
 ### 8.2 Prueba negativa de referencia
 
@@ -537,9 +541,9 @@ A-06 es la prueba más valiosa del conjunto porque **no depende de IAM**: pasa i
 
 ### 8.3 Verificación continua
 
-- La suite se ejecuta en cada *pull request* contra adaptadores en memoria y contra emuladores, y en cada promoción contra la infraestructura real de preproducción.
-- Una alarma vigila que las pruebas A-01 a A-05 y A-14 se hayan ejecutado con éxito en las últimas 24 horas en producción con un tenant sintético. Una política IAM puede quedar mal aplicada por un cambio de Terraform, y una prueba que solo corre en CI no lo detecta.
-- El detector de PII de A-18 se ejecuta también de forma continua sobre una muestra de logs de producción ([13](13-observabilidad-y-sre.md) §2).
+- Hoy la suite se ejecuta en cada *pull request*, solo contra adaptadores en memoria y dobles. La ejecución contra emuladores y contra la infraestructura de preproducción en cada promoción está pendiente: no hay nada desplegado.
+- Pendiente: una alarma que vigile que las pruebas A-01 a A-05 y A-14 se hayan ejecutado con éxito en las últimas 24 horas en producción con un tenant sintético. Una política IAM puede quedar mal aplicada por un cambio de Terraform, y una prueba que solo corre en CI no lo detecta.
+- Pendiente: ejecutar el detector de PII de A-18 de forma continua sobre una muestra de logs de producción ([13](13-observabilidad-y-sre.md) §2).
 
 ## 9. Cuadro de controles por nivel de garantía
 
@@ -554,24 +558,26 @@ Esta es la tabla que se lleva a una auditoría, y la que hay que leer antes de r
 
 | # | Control | Nivel | AWS | GCP | Prueba que lo verifica |
 |---|---|---|---|---|---|
-| **CI-01** | Prefijo de tenant en toda clave de partición | Aplicación + Plataforma | ✅ Aplicado por `dynamodb:LeadingKeys` | ⚠️ Solo aplicación: el prefijo existe, nadie lo impone | A-01, A-02 |
-| **CI-02** | `Deny` explícito de operaciones de barrido | Plataforma | ✅ `Deny` de `Scan` en la política del rol | ❌ Sin equivalente: la consulta sin filtro es legítima para IAM | A-01, en su variante de barrido |
-| **CI-03** | Etiqueta de sesión con el `tenant_id` en la identidad asumida | Plataforma | ✅ `sts:TagSession` + `aws:PrincipalTag/TenantID` | ⚠️ Parcial: WIF con `attribute.tenant` gobierna **recursos**, no filas | A-10 |
-| **CI-04** | Prefijo de tenant en el almacén de objetos | Plataforma | ✅ Condición sobre el prefijo de clave | ✅ IAM Conditions con `resource.name.startsWith` | A-03, A-04 |
-| **CI-05** | Cifrado de sobre con `tenant_id` como Associated Data | **Criptográfico** | ✅ DB-ESDK con contexto de cifrado | ✅ Cifrador propio con la misma AAD ([ADR-0022](adr/0022-cifrado-de-campos-propio-en-google.md)) | **A-06**, A-05 |
-| **CI-06** | Clave por tenant con destrucción programable | **Criptográfico** | ✅ *Branch key* por tenant sobre CMK | ✅ CryptoKey por tenant | A-16 |
-| **CI-07** | Restricción del uso de la clave al contexto del tenant | **Criptográfico** + Plataforma | ✅ *Grant* de KMS con `EncryptionContextEquals` | ⚠️ Sin condición equivalente sobre el contexto; se compensa con clave por tenant | A-05 |
+| **CI-01** | Prefijo de tenant en toda clave de partición | Aplicación + Plataforma | ⚠️ Definido, sin uso por el producto ([`CHANGELOG.md`](../CHANGELOG.md), «Defecto anterior, política por comercio que niega los índices»); hoy solo aplicación: el prefijo existe, nadie lo impone | ⚠️ Solo aplicación: el prefijo existe, nadie lo impone | A-01, A-02 |
+| **CI-02** | `Deny` explícito de operaciones de barrido | Plataforma | ⚠️ Definido, sin uso por el producto ([`CHANGELOG.md`](../CHANGELOG.md), «Defecto anterior, política por comercio que niega los índices»); los roles de las funciones no conceden `Scan` | ❌ Sin equivalente: la consulta sin filtro es legítima para IAM | A-01, en su variante de barrido |
+| **CI-03** | Etiqueta de sesión con el `tenant_id` en la identidad asumida | Plataforma | ⚠️ Definido, sin uso por el producto ([`CHANGELOG.md`](../CHANGELOG.md), «Defecto anterior, política por comercio que niega los índices») | ⚠️ Definido en Terraform (WIF con `attribute.tenant`), sin uso por el producto; además gobierna **recursos**, no filas | A-10 |
+| **CI-04** | Prefijo de tenant en el almacén de objetos | Plataforma | ⚠️ Definido, sin uso por el producto ([`CHANGELOG.md`](../CHANGELOG.md), «Defecto anterior, política por comercio que niega los índices»); el rol de la API alcanza todo `tenants/` | ⚠️ Condiciones definidas en Terraform, sin uso por el producto: la cuenta de ejecución accede a los depósitos completos | A-03, A-04 |
+| **CI-05** | Cifrado de sobre con `tenant_id` como Associated Data | **Criptográfico** | ✅ En el código, cifrador propio sobre los datos extraídos del documento ([ADR-0019](adr/0019-cifrado-de-campos-propio-en-aws.md)); las imágenes usan la clave de plataforma | ✅ En el código, cifrador propio con la misma AAD sobre los datos extraídos del documento ([ADR-0022](adr/0022-cifrado-de-campos-propio-en-google.md)); las imágenes usan la clave de plataforma | **A-06**, A-05 |
+| **CI-06** | Clave por tenant con destrucción programable | **Criptográfico** | ✅ En el código, clave por tenant sobre CMK; destruirla no alcanza a las imágenes | ✅ En el código, CryptoKey por tenant; destruirla no alcanza a las imágenes | A-16 |
+| **CI-07** | Restricción del uso de la clave al contexto del tenant | **Criptográfico** + Plataforma | ⚠️ *Grant* definido, sin uso por el producto; solo en las claves dedicadas el rol de la función exige el contexto del tenant, en la de plataforma no hay condición | ⚠️ Sin condición equivalente sobre el contexto; se compensa con clave por tenant | A-05 |
 | **CI-08** | Repositorio único con alcance de tenant | Aplicación | ✅ | ✅ **Es el control primario en GCP** | A-07, A-11 |
-| **CI-09** | `TenantContext` obligatorio en toda operación del núcleo | Aplicación | ✅ | ✅ | A-12 |
-| **CI-10** | `tenant_id` nunca aceptado del cuerpo de la petición | Aplicación | ✅ | ✅ | A-08, A-17 |
-| **CI-11** | Índices secundarios con el tenant en su clave de partición | Aplicación + Plataforma | ✅ Requisito duro; sin él, el índice queda fuera del perímetro IAM | ⚠️ Solo aplicación | A-02, A-15 |
-| **CI-12** | Recurso dedicado para tenants de alto valor | Plataforma | ✅ Tabla, bucket y CMK propios | ✅ Base de datos o proyecto propio (tope de 100 por proyecto) | Revisión de configuración |
-| **CI-13** | Perímetro contra exfiltración | Plataforma | ❌ Sin equivalente | ✅ **VPC Service Controls: ventaja de GCP** | Revisión de configuración |
-| **CI-14** | Auditoría del plano de datos con alerta de desalineación | Detección | ✅ Eventos de datos activados explícitamente | ✅ Data Access logs, **deshabilitados por defecto** | Verificación continua (§8.3) |
-| **CI-15** | Alarma sobre fallos de descifrado por contexto | Detección | ⚠️ Alarma definida en Terraform; sin probar en una cuenta real | ✅ | RB-04 en [13 §5.2](13-observabilidad-y-sre.md) |
-| **CI-16** | Ausencia de PII en telemetría | Aplicación + Detección | ✅ | ✅ | A-18 |
+| **CI-09** | `tenant_id` obligatorio en todo caso de uso, con las excepciones de A-12 | Aplicación | ✅ | ✅ | A-12 |
+| **CI-10** | `tenant_id` nunca aceptado del cuerpo de la petición | Aplicación | ⚠️ Salvo `composer`, que lo toma del cuerpo; hoy sin ruta ni función en Terraform de AWS | ✅ | A-08, A-17 |
+| **CI-11** | Índices secundarios con el tenant en su clave de partición | Aplicación + Plataforma | ✅ Las claves de los índices llevan el tenant; ⚠️ el perímetro IAM que lo aprovecharía está definido, sin uso por el producto | ⚠️ Solo aplicación | A-02, A-15 |
+| **CI-12** | Recurso dedicado para tenants de alto valor | Plataforma | ⚠️ Solo CMK dedicada; no hay tabla ni bucket por tenant | ⚠️ Base de datos por tenant declarada en Terraform, sin uso por el producto | Revisión de configuración |
+| **CI-13** | Perímetro contra exfiltración | Plataforma | ❌ Sin equivalente | ❌ Sin construir: el perímetro de VPC Service Controls está comentado en Terraform | Revisión de configuración |
+| **CI-14** | Auditoría del plano de datos con alerta de desalineación | Detección | ❌ Sin construir: Terraform no declara eventos de datos de CloudTrail | ⚠️ Data Access logs declarados en Terraform; sin desplegar | Verificación continua (§8.3) |
+| **CI-15** | Alarma sobre fallos de descifrado por contexto | Detección | ⚠️ Alarma definida en Terraform; sin probar en una cuenta real | ⚠️ Alarma definida en Terraform; sin probar en un proyecto real | RB-04 en [13 §5.2](13-observabilidad-y-sre.md) |
+| **CI-16** | Ausencia de PII en telemetría | Aplicación + Detección | ⚠️ Redacción en el código; evidencia parcial (A-18) | ⚠️ Redacción en el código; evidencia parcial (A-18) | A-18 |
 
-**Cómo se lee.** En AWS, el aislamiento cuenta con controles de los tres niveles y el criptográfico es redundante. En GCP, **los niveles de plataforma desaparecen para el plano de datos** (CI-01, CI-02, CI-03 y CI-11 degradan a aplicación) y CI-05 pasa de red de seguridad a **control principal**. De ahí la conclusión de §6.4: el puerto se diseña asumiendo el modelo GCP. Y de ahí también que A-06 sea la prueba más valiosa del conjunto: verifica CI-05, el único control que no cambia de nivel entre nubes.
+**Cómo se lee.** Hoy, en AWS, actúan en el código el nivel de aplicación (repositorio con alcance de tenant, `tenant_id` obligatorio y prefijos por comercio) y el criptográfico (cifrado por comercio de los datos extraídos del documento, no de las imágenes). El nivel de plataforma **no separa hoy un comercio de otro en el plano de datos**: el rol por comercio está definido y sin uso, y los roles de las funciones alcanzan a todos; la excepción es la condición por contexto de las claves dedicadas. La detección está definida en Terraform solo en parte (en AWS falta la auditoría del plano de datos) y sin probar. En GCP, **los niveles de plataforma desaparecen para el plano de datos** (CI-01, CI-02, CI-03 y CI-11 degradan a aplicación) y CI-05 pasa de red de seguridad a **control principal**. De ahí la conclusión de §6.4: el puerto se diseña asumiendo el modelo GCP. Y de ahí también que A-06 sea la prueba más valiosa del conjunto: verifica CI-05, el único control que no cambia de nivel entre nubes.
+
+*01/01/2027: esta tabla refleja el estado del código sin despliegue y no debe entregarse como evidencia de controles en operación.*
 
 ---
 

@@ -162,7 +162,7 @@ class EvidenceKind(StrEnum):
 class Verdict(StrEnum):
     """Resultado de una evidencia individual."""
 
-    PASS = "PASS"  # noqa: S105 - veredicto de una evidencia, no una contraseña
+    PASS = "PASS"  # nosec B105 # veredicto, no es contraseña  # noqa: S105 - veredicto de una evidencia, no una contraseña
     FAIL = "FAIL"
     INCONCLUSIVE = "INCONCLUSIVE"
     NOT_APPLICABLE = "NOT_APPLICABLE"
