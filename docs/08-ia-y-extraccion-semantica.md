@@ -135,7 +135,7 @@ El compuesto se calcula **sobre la concatenación de subcadenas que ya incluyen 
 >
 > El rango de TD1 de la tabla anterior está confirmado en fuente primaria: OACI, Doc 9303, 8.ª edición, 2021, [parte 5](https://www.icao.int/sites/default/files/publications/DocSeries/9303_p5_cons_en.pdf), §4.2.4, pág. 19 (D-06, cerrada).
 
-> **Número de documento largo en TD1** (OACI, Doc 9303, 8.ª edición, parte 5, §4.2.4, nota j): cuando el número supera 9 caracteres, la posición 15 de la línea superior lleva `<` en lugar del dígito de control, y el resto del número, con su dígito de control, va al inicio del campo opcional, desde la posición 16. El analizador debe reunir el número completo antes de validarlo y compararlo; leer solo las posiciones 6–14 lo trunca.
+> **Número de documento largo en TD1** (OACI, Doc 9303, 8.ª edición, parte 5, §4.2.2.3, nota j, y §4.2.4): cuando el número supera 9 caracteres, la posición 15 de la línea superior lleva `<` en lugar del dígito de control, y el resto del número, con su dígito de control, va al inicio del campo opcional, desde la posición 16, seguido de un carácter de relleno `<`. El analizador debe reunir el número completo antes de validarlo y compararlo; leer solo las posiciones 6–14 lo trunca.
 
 > **Nota de implementación en TD3:** cuando el campo de número personal está vacío (`<<<<<<<<<<<<<<`), Doc 9303 permite que el dígito de la posición 43 sea `<` en lugar de `0`. Un parser robusto **debe aceptar ambos**.
 
