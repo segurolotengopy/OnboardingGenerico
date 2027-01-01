@@ -111,9 +111,9 @@ Leyenda: **S**poofing, **T**ampering, **R**epudiation, **I**nformation disclosur
 | S | Uso de una URL prefirmada de otra sesión | La URL da acceso a **una clave de objeto única** derivada de `(tenant, session, slot)` |
 | T | Sustitución del artefacto tras el *commit* | Verificación del `sha256` antes de que ningún paso lo consuma (invariante I6); versionado del bucket |
 | T | Carga de contenido que no es una imagen | Validación de tipo real por contenido, no por extensión ni por cabecera declarada; límite de tamaño en la política de la URL |
-| I | Enumeración de objetos por nombre | Identificadores opacos; `s3:ListBucket` restringido por prefijo de tenant (prueba A-03) |
+| I | Enumeración de objetos por nombre | Identificadores opacos; `s3:ListBucket` restringido por prefijo de tenant (prueba A-03). **Parcial:** los identificadores son opacos; **sin control hoy** sobre el listado por comercio: el rol de la API lista `tenants/*` |
 | D | Carga masiva de objetos grandes | Tamaño máximo en la política; presupuesto de artefactos por sesión; ciclo de vida agresivo para artefactos sin *commit* |
-| E | Escritura fuera del prefijo del tenant | Política ABAC con `${aws:PrincipalTag/TenantID}` en el recurso |
+| E | Escritura fuera del prefijo del tenant | Política ABAC con `${aws:PrincipalTag/TenantID}` en el recurso. **Sin control hoy** en la plataforma: el rol por comercio está sin uso; actúa el prefijo por comercio en el código |
 
 ### 3.3 `step-workers` y adaptadores de proveedor
 
@@ -126,9 +126,11 @@ Leyenda: **S**poofing, **T**ampering, **R**epudiation, **I**nformation disclosur
 | I | Envío de más PII de la necesaria a un proveedor | Minimización explícita por adaptador: solo los campos que la capacidad requiere |
 | I | Fuga por logs del adaptador | Sanitización de excepciones; tipo `Redacted[T]`; prueba A-18 |
 | D | Agotamiento de la cuota contratada con un proveedor | Presupuesto por sesión y por tenant; disyuntor |
-| E | Worker con permisos excesivos | Un rol por capacidad, con acceso solo al secreto de su proveedor y a su prefijo de objetos |
+| E | Worker con permisos excesivos | Un rol por capacidad, con acceso solo al secreto de su proveedor y a su prefijo de objetos. **Sin control hoy** en AWS: un solo rol de la API reúne todas las capacidades |
 
 ### 3.4 Endpoint de callback
+
+**Sin control hoy:** el producto no expone ni procesa callbacks; los controles de toda esta tabla son diseño.
 
 | STRIDE | Amenaza | Control |
 |---|---|---|
@@ -147,7 +149,7 @@ Leyenda: **S**poofing, **T**ampering, **R**epudiation, **I**nformation disclosur
 | T | Modificación de eventos de auditoría | **Existe:** encadenamiento de hash SHA-256 sin clave, que se verifica al resolver la decisión automática. **Sin construir** (requisito previo a producción, [ADR-0015](adr/0015-cadena-de-auditoria-con-hash-encadenado.md)): copia en WORM y verificación periódica. No hay `Deny` sobre modificación ni borrado del rango de auditoría |
 | T | Alteración de atributos firmados-no-cifrados (estado, umbrales, versión) | **Sin control hoy:** la sesión no lleva firma. La firma HMAC cubre solo los datos de identidad cifrados y ninguna lectura del producto la verifica todavía. Requisito previo a producción |
 | R | Manipulación del expediente sin traza | **Existe:** encadenamiento. **Sin construir** (requisito previo a producción, [ADR-0015](adr/0015-cadena-de-auditoria-con-hash-encadenado.md)): WORM y verificación periódica |
-| I | **Lectura cruzada entre tenants** | Tres capas: ABAC, repositorio con alcance, y **cifrado con `tenant_id` como AAD** ([05](05-multitenancy-y-aislamiento.md)) |
+| I | **Lectura cruzada entre tenants** | Tres capas: ABAC, repositorio con alcance, y **cifrado con `tenant_id` como AAD** ([05](05-multitenancy-y-aislamiento.md)). **Parcial:** hoy actúan dos, repositorio con alcance y cifrado con `tenant_id` como AAD; ABAC está sin uso |
 | I | Fuga de distribución por índices deterministas | No se indexan campos de baja cardinalidad y alta sensibilidad ([06](06-criptografia-y-gestion-de-claves.md) §6.5) |
 | D | Partición caliente por un tenant | Dispersión en la PK de ítems de alta frecuencia; capacidad bajo demanda; limitación por tenant |
 | E | Uso de credenciales del plano de datos fuera del adaptador | Prueba de arquitectura A-11: la importación del SDK de almacén fuera del adaptador falla la compilación |
@@ -156,7 +158,7 @@ Leyenda: **S**poofing, **T**ampering, **R**epudiation, **I**nformation disclosur
 
 | STRIDE | Amenaza | Control |
 |---|---|---|
-| S | Uso del contexto de cifrado de otro tenant | El grant con `EncryptionContextEquals` y las condiciones de la política ABAC lo deniegan |
+| S | Uso del contexto de cifrado de otro tenant | El grant con `EncryptionContextEquals` y las condiciones de la política ABAC lo deniegan. **Parcial:** el *grant* apunta al rol por comercio, sin uso; actúa la condición por contexto de cifrado sobre las claves dedicadas |
 | T | Cambio de la política de clave | Cambios de política auditados; alarma sobre modificación de políticas de clave |
 | R | Acceso a PII sin traza | Cada operación criptográfica queda registrada; el contexto de cifrado aparece en la traza, dando trazabilidad **por propósito** |
 | I | **Volcado de memoria con claves de datos en claro** | TTL de material por tier de sensibilidad: 60 s en el tier dedicado, 900 s en el estándar. La ventana de exposición es un parámetro documentado, no un accidente |
@@ -168,8 +170,8 @@ Leyenda: **S**poofing, **T**ampering, **R**epudiation, **I**nformation disclosur
 | STRIDE | Amenaza | Control |
 |---|---|---|
 | S | Suplantación de un revisor | Autenticación fuerte; sesión corta; acceso desde red controlada cuando aplique |
-| T | Aprobación indebida de un caso | Log WORM de decisiones con actor, motivo y evidencia consultada; muestreo de calidad; segregación entre quien configura umbrales y quien revisa |
-| R | El revisor niega su decisión | Registro inmutable firmado |
+| T | Aprobación indebida de un caso | Log WORM de decisiones con actor, motivo y evidencia consultada; muestreo de calidad; segregación entre quien configura umbrales y quien revisa. **Sin control hoy** sobre WORM: sin construir ([ADR-0015](adr/0015-cadena-de-auditoria-con-hash-encadenado.md)) |
+| R | El revisor niega su decisión | Registro inmutable firmado. **Sin control hoy:** no hay WORM ni firma del registro; existe el encadenamiento de hash |
 | I | **Exfiltración de PII por el revisor** | Acceso mínimo: se muestra solo lo necesario para la discrepancia concreta; sin exportación masiva; marca de agua en la UI; registro de cada visualización |
 | I | Acaparamiento de casos para acceder a datos | Cuota de casos concurrentes por revisor; alerta sobre patrones anómalos |
 | D | Cola saturada | Ver runbook RB-02 |
@@ -179,8 +181,8 @@ Leyenda: **S**poofing, **T**ampering, **R**epudiation, **I**nformation disclosur
 
 | STRIDE | Amenaza | Control |
 |---|---|---|
-| T | **Publicación de una especificación maliciosa** que baja umbrales | Revisión de cambios obligatoria con doble aprobación; validación V1–V7; despliegue canario con métricas de reversión; auditoría del actor |
-| T | Compromiso del pipeline de construcción | Firma de artefactos y verificación en el despliegue; procedencia de la construcción; **exigencia de imágenes firmadas y atestadas antes de desplegar** |
+| T | **Publicación de una especificación maliciosa** que baja umbrales | Revisión de cambios obligatoria con doble aprobación; validación V1–V7; despliegue canario con métricas de reversión; auditoría del actor. **Parcial:** actúa la validación; **sin control hoy** de doble aprobación ni de canario |
+| T | Compromiso del pipeline de construcción | Firma de artefactos y verificación en el despliegue; procedencia de la construcción; **exigencia de imágenes firmadas y atestadas antes de desplegar**. **Parcial:** AWS exige firma solo a los paquetes zip de Lambda; sin firma ni atestación de imágenes |
 | T | Dependencia comprometida | Fijación de versiones con hash; inventario de componentes; escaneo continuo |
 | I | Secretos en el repositorio o en logs de construcción | Escaneo de secretos como puerta bloqueante; ningún secreto en el repositorio; `.env.example` con valores ficticios |
 | E | Credenciales de despliegue de larga vida | Federación de identidad de carga de trabajo desde el sistema de CI, sin claves estáticas |
@@ -209,8 +211,8 @@ Estas son las que no aparecen en un modelo STRIDE genérico y son el núcleo del
 | **E-05** | **Fraude de identidad sintética** | Identidad construida combinando datos reales y ficticios; el documento puede ser auténtico | Cotejo contra registro gubernamental; *screening* AML; coherencia entre identificadores nacionales; señales de comportamiento; derivación a revisión | 🔴 **Alto.** Es el vector menos resoluble técnicamente desde el middleware |
 | **E-06** | **Manipulación de documento** | Alteración de campos sobre un documento auténtico, o falsificación completa | Validación de dígitos de control MRZ (un compuesto inválido con individuales válidos es señal fuerte); `document.tamper.v1`; verificación de elementos de seguridad; cotejo contra la autoridad emisora | 🟡 Medio |
 | **E-07** | **Abuso de API** | Uso del servicio para validar documentos robados a escala, o como oráculo de verificación | Limitación por tenant; presupuesto por sesión; **detección de patrones**: alto volumen con alta tasa de rechazo es la firma de un atacante usando el servicio como oráculo | 🟡 Medio |
-| **E-08** | **Exfiltración entre tenants** | Un tenant accede a datos de otro | Tres capas de [05](05-multitenancy-y-aislamiento.md); suite A-01…A-18 | 🟢 Bajo en AWS; 🟡 medio en GCP (sin prevención en el plano de datos) |
-| **E-09** | **Envenenamiento de la política** | Alteración de umbrales o de la especificación de flujo | Doble aprobación; canario con métricas de reversión; auditoría del actor; **una caída brusca de la tasa de rechazo es alerta**, no una buena noticia |  🟢 Bajo |
+| **E-08** | **Exfiltración entre tenants** | Un tenant accede a datos de otro | Tres capas de [05](05-multitenancy-y-aislamiento.md); suite A-01…A-18 | 🟢 Bajo en AWS; 🟡 medio en GCP (sin prevención en el plano de datos). ⚠️ calificación supeditada a controles sin construir (ver §5); se recalifica antes de producción |
+| **E-09** | **Envenenamiento de la política** | Alteración de umbrales o de la especificación de flujo | Doble aprobación; canario con métricas de reversión; auditoría del actor; **una caída brusca de la tasa de rechazo es alerta**, no una buena noticia | 🟢 Bajo. ⚠️ calificación supeditada a controles sin construir (ver §5); se recalifica antes de producción |
 | **E-10** | **Compromiso del revisor** | Un revisor aprueba casos fraudulentos | Muestreo de calidad; segregación de funciones; log WORM; detección de anomalías por revisor | 🟡 Medio |
 | **E-11** | **Cadena de suministro de proveedor** | Un subencargado comprometido devuelve resultados falsos o exfiltra datos | Verificación de esquema de respuesta; segunda fuente; minimización de datos enviados; DPA con obligaciones de notificación; fijación de certificado | 🟡 Medio |
 | **E-12** | **Inyección de prompt desde el documento** | Texto dirigido al modelo, impreso o superpuesto | D1–D8 ([08](08-ia-y-extraccion-semantica.md) §8); el modelo nunca es la última línea de defensa | 🟢 Bajo |
@@ -230,23 +232,25 @@ Consecuencia honesta para el discurso comercial: el producto **eleva sustancialm
 | Repositorio único con alcance de tenant | E-08 | [05](05-multitenancy-y-aislamiento.md) §6.3 |
 | Fail-closed en la resolución de tenant | S de 3.1 | [05](05-multitenancy-y-aislamiento.md) §3.1 |
 | Verificación de firma y frescura de callbacks. **Sin control hoy:** el código no recibe ni verifica callbacks | E-03, S/T de 3.4 | [07](07-orquestacion.md) §4.2 |
-| Consumo único del token de espera | E-03 | [07](07-orquestacion.md) §4.2 |
-| Idempotencia por `(session, step, attempt_key)`. **Sin control hoy:** ningún caso de uso de verificación la aplica; el almacén solo se usa en el barrido y la baja | D de 3.3, integridad bajo at-least-once | [07](07-orquestacion.md) §6.2 |
-| PAD certificado con IAPAR < 0,07 | E-02, E-04 | [09](09-biometria-y-liveness.md) §4 |
+| Consumo único del token de espera. **Sin control hoy:** la API nunca pasa `resume_token`; lo que sí es de un solo uso es la prueba de vida | E-03 | [07](07-orquestacion.md) §4.2 |
+| Idempotencia por `(session, step, attempt_key)`. **Sin control hoy:** ningún caso de uso de verificación la aplica; el almacén solo guarda cursores de barrido, el estado de baja y los datos de identidad cifrados | D de 3.3, integridad bajo at-least-once | [07](07-orquestacion.md) §6.2 |
+| PAD certificado con IAPAR < 0,07. **Parcial:** depende del proveedor; sin evidencia en el repositorio | E-02, E-04 | [09](09-biometria-y-liveness.md) §4 |
 | Detección de inyección del proveedor. **Sin control en AWS:** Rekognition no informa inyección («no evaluada») | E-01 | [09](09-biometria-y-liveness.md) §5 |
 | Validación de dígitos de control MRZ | E-06 | [08](08-ia-y-extraccion-semantica.md) §3 |
 | Cotejo contra registro gubernamental. **Sin control hoy:** no hay adaptador ni caso de uso que lo ejecute | E-05, E-06 | [04](04-motor-de-composicion.md) §10 |
-| Defensa D1–D8 contra inyección de prompt. **Parcial:** D1 a D4 y D7 no están construidas; actúan la comprobación contra el texto OCR (D5) y el cruce con la MRZ (D6) | E-12 | [08](08-ia-y-extraccion-semantica.md) §8 |
+| Defensa D1–D8 contra inyección de prompt. **Parcial:** D1, D2, D3 y D7 no están construidas; actúan el rechazo de campos no previstos (D4), la comprobación contra el texto OCR (D5, sin posición ni patrón del identificador) y el cruce con la MRZ (D6). D8 parcial: el modelo no tiene herramientas de acción, pero la función de la API accede a datos de todos los comercios | E-12 | [08](08-ia-y-extraccion-semantica.md) §8 |
 | Log de auditoría encadenado en WORM: el encadenamiento existe; WORM y verificación periódica, sin construir (requisito previo a producción, ADR-0015) | R de todos los componentes, E-09, E-10 | [03](03-modelo-de-dominio.md) §4.2 |
 | Firma de registro verificada en lectura. **Sin control hoy:** la sesión no lleva firma. La firma HMAC cubre solo los datos de identidad cifrados y ninguna lectura del producto la verifica todavía. Requisito previo a producción | T de 3.5 | [06](06-criptografia-y-gestion-de-claves.md) §7.3 |
-| **Protección antiautomatización**: detección de bots, analítica de comportamiento, WAF, análisis de tráfico. **Parcial:** Terraform de AWS define WAF con reglas comunes y límite por IP; sin detección de bots ni analítica de comportamiento | E-07, D de 3.1 | Exigido por NIST SP 800-63A-4 |
-| Limitación en tres niveles y presupuesto por sesión. **Parcial:** plan de uso y concurrencia reservada en Terraform; sin cubeta de tokens en la aplicación ni presupuesto por sesión | E-07, D de 3.1, D de 3.3 | [05](05-multitenancy-y-aislamiento.md) §7.2 |
+| **Protección antiautomatización**: detección de bots, analítica de comportamiento, WAF, análisis de tráfico. **Parcial:** Terraform de AWS define WAF con reglas comunes y límite por IP, activo en stg y prd, no en dev; sin equivalente en Google; sin detección de bots ni analítica de comportamiento | E-07, D de 3.1 | Exigido por NIST SP 800-63A-4 |
+| Limitación en tres niveles y presupuesto por sesión. **Parcial:** plan de uso por comercio y límite por etapa en Terraform de AWS; la concurrencia reservada es opcional y está sin fijar; sin cubeta de tokens en la aplicación ni presupuesto por sesión | E-07, D de 3.1, D de 3.3 | [05](05-multitenancy-y-aislamiento.md) §7.2 |
 | Doble aprobación en publicación de especificaciones. **Sin control hoy:** la publicación no pide aprobador | E-09, T de 3.8 | [04](04-motor-de-composicion.md) §8 |
 | Canario con reversión por métricas. **Sin control hoy:** no hay canario ni reversión por métricas | E-09 | [04](04-motor-de-composicion.md) §8.2 |
 | Sin PII en telemetría | I de 3.9 | [13](13-observabilidad-y-sre.md) §2 |
-| Privilegio mínimo por capacidad | E de 3.3 | [02](02-arquitectura.md) §3 |
+| Privilegio mínimo por capacidad. **Parcial:** en AWS un solo rol, el de la función de la API, reúne todas las capacidades de verificación | E de 3.3 | [02](02-arquitectura.md) §3 |
 | Perímetro contra exfiltración (VPC-SC en GCP). **Sin control hoy:** el perímetro está comentado en Terraform | Exfiltración con credencial robada | [10](10-multicloud-aws-gcp.md) §5.9 |
 | Imágenes firmadas y atestadas antes de desplegar. **Sin control hoy para imágenes:** Terraform de AWS solo exige firma a los paquetes zip de Lambda | T de 3.8 | [16](16-guia-de-despliegue-aws.md), [17](17-guia-de-despliegue-gcp.md) |
+
+*01/01/2027: la tabla distingue lo que actúa hoy en el código de lo que es diseño; nada está desplegado.*
 
 ## 6. Gestión de vulnerabilidades
 
