@@ -17,7 +17,7 @@
 
 | # | Principio | Consecuencia |
 |---|---|---|
-| **T1** | **Ningún log contiene PII.** Ni en claro, ni parcialmente redactado, ni en un campo de excepción. | Un log con PII es un dato que el crypto-shredding no alcanza ([12](12-retencion-y-borrado.md) §6.6) |
+| **T1** | **Ningún log contiene PII.** Ni en claro, ni parcialmente redactado, ni en un campo de excepción. Única excepción: la IP de origen en el registro de acceso de la API en AWS ([12](12-retencion-y-borrado.md) §2). | Un log con PII es un dato que el crypto-shredding no alcanza ([12](12-retencion-y-borrado.md) §6.6) |
 | **T2** | **Toda señal lleva `tenant_id` y `session_id`.** | Un log sin `tenant_id` no sirve para investigar un incidente de aislamiento |
 | **T3** | **OpenTelemetry es la instrumentación única.** | Es el denominador común de ambas nubes; evita dos instrumentaciones y dos modelos de traza |
 | **T4** | **Las métricas por tenant se emiten embebidas en el log, sin llamadas API síncronas.** | Emitirlas de forma síncrona desde el camino de la petición añade latencia y consume cuota |

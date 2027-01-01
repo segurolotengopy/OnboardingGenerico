@@ -29,10 +29,12 @@ Toda pieza de dato del sistema pertenece a exactamente una clase, y la clase det
 | **`BIOMETRICO`** | Selfie, **foto de referencia de liveness (`LIVENESS_REFERENCE`)**, frames de liveness, vídeo de sesión, **plantilla biométrica**, embeddings | **Categoría especial** | Consentimiento o art. 9.2 del GDPR | **Mínima posible.** Purga tras la decisión, salvo necesidad acreditada por el responsable |
 | **`EVIDENCIA`** | Registro sellado del resultado de cada paso, sin la muestra biométrica | Alta | Con el expediente | Retención del expediente |
 | **`AUDITORIA`** | Quién hizo qué, cuándo, sobre qué sesión. **Sin PII** | Media | Responsabilidad proactiva (art. 5.2) + bitácoras exigidas por CNBV | ≥ retención del expediente |
-| **`OPERACIONAL`** | Logs de aplicación, métricas, trazas. **Sin PII por construcción** | Baja | Operación | 30–90 días |
+| **`OPERACIONAL`** | Logs de aplicación, métricas, trazas. **Sin PII por construcción**, salvo la IP de origen del registro de acceso (ver abajo) | Baja | Operación | 30–90 días |
 | **`EFIMERO`** | Payloads intermedios, respuestas crudas de proveedor, artefactos de trabajo, claves de idempotencia | Variable | Ninguna | Horas a días |
 | **`CONFIGURACION`** | Especificaciones de flujo, catálogo, configuración de tenant | Baja (sin PII) | Trazabilidad de qué proceso se aplicó | Mientras exista un expediente que la referencie |
 | **`MATERIAL_CRIPTOGRAFICO`** | Branch keys, DEK envueltas, claves de índice | Crítica | Habilita el descifrado del expediente | Con el expediente; su destrucción **es** el borrado |
+
+**Excepción: la IP de origen en el registro de acceso de la API (AWS).** El registro de acceso de la pasarela guarda la dirección IP de origen, que es un dato personal, con fines de seguridad y de atribución de ataques o abusos a su origen. Se guarda solo en ese registro, no en los registros de la aplicación, y en producción se conserva 90 días como máximo. Decisión del titular del proyecto (01/01/2027).
 
 ### 2.1 La distinción `EXPEDIENTE_KYC` / `BIOMETRICO` es la clave de todo
 
@@ -420,7 +422,7 @@ En AWS ([ADR-0019](adr/0019-cifrado-de-campos-propio-en-aws.md)) la clave del in
 |---|---|
 | Copias de seguridad del propio KMS del proveedor | Se rige por las políticas del proveedor; el compromiso contractual se limita a lo documentado |
 | Datos en poder de subencargados | Su borrado se rige por su propio DPA. Por eso el registro de subencargados incluye su SLA de borrado, y la purga dispara la solicitud correspondiente |
-| Logs operativos | **No contienen PII por construcción** ([13](13-observabilidad-y-sre.md) §2). Un log con PII sería un dato que el crypto-shredding no alcanza |
+| Logs operativos | **No contienen PII por construcción** ([13](13-observabilidad-y-sre.md) §2), salvo la IP de origen del registro de acceso de la API (§2). Un log con PII sería un dato que el crypto-shredding no alcanza |
 | Métricas agregadas | Sin PII |
 | El hecho de que la sesión existió | Se conserva deliberadamente en la auditoría, sin PII, para poder demostrar la purga |
 

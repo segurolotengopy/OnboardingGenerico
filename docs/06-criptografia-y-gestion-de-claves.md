@@ -467,7 +467,7 @@ flowchart TD
 
 - **Copias de seguridad del propio KMS.** El proveedor de nube conserva el material según sus propias políticas internas. El compromiso contractual con el cliente se limita a lo que el proveedor documenta.
 - **Datos exportados a terceros.** Si un subencargado recibió datos, su borrado se rige por su propio DPA. Por eso el registro de subencargados y sus SLA de borrado forman parte del paquete contractual ([11](11-cumplimiento-normativo.md) §4).
-- **Derivados no cifrados.** Métricas agregadas, contadores y logs operativos. Por eso ningún log contiene PII ([13](13-observabilidad-y-sre.md) §2): un log con PII es un dato que el crypto-shredding no alcanza.
+- **Derivados no cifrados.** Métricas agregadas, contadores y logs operativos. Por eso ningún log contiene PII, salvo la excepción declarada en [12](12-retencion-y-borrado.md) §2 ([13](13-observabilidad-y-sre.md) §2): un log con PII es un dato que el crypto-shredding no alcanza.
 - **El índice determinista.** El HMAC de un valor sigue en el índice tras destruir la clave de cifrado. No revela el valor (es un HMAC truncado con clave), pero conviene borrar las entradas de índice del titular en el paso 3.
 
 ## 9. Rotación de claves
