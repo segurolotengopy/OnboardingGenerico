@@ -137,7 +137,7 @@ El **estado** de cada capacidad es información de plataforma, no de marketing: 
 | `mrz.parse.v1` | Parseo TD1/TD2/TD3 y dígitos de control 7-3-1 | ✅ **Disponible** | F0 | Sí | Nulo | Implementación propia; sin dependencia de nube ni de proveedor |
 | `validation.crossfield.v1` | Coherencia frontal ↔ MRZ ↔ campos extraídos | ✅ **Disponible** | F0 | Sí | Nulo | En proceso; su coste es despreciable |
 | `decision.aggregate.v1` | Agregación de señales según política del tenant | ✅ **Disponible** | F0 | Sí | Nulo | La política es dato del tenant, no código |
-| `notify.webhook.v1` | Notificación firmada al requirente | 📋 **Planificada, el validador la rechaza** | F0 | Sí (con `event_id`) | Nulo | Semántica *at-least-once* declarada en el contrato |
+| `notify.webhook.v1` | Notificación firmada al requirente | 📋 **Planificada, el validador la rechaza** | F0 | Sí (con `event_id`) | Nulo | Semántica *at-least-once* prevista. Hoy solo existen su nombre y su salida declarada: nada la ejecuta |
 | `ocr.document.v1` | Texto + geometría normalizada | 🚧 **En construcción** | F1 | Sí | Bajo | `AnalyzeID` y los procesadores de identidad de Document AI **cubren esencialmente EE. UU.** y no sirven para LATAM |
 | `extraction.semantic.v1` | Campos estructurados desde OCR + imagen con LLM multimodal | 🚧 **En construcción** | F1 | Sí | Medio | El patrón portable para documentos no estadounidenses. Bloqueado por el conjunto dorado por país |
 | `biometrics.facematch.v1` | Cotejo 1:1 selfie ↔ retrato del documento | 🚧 **En construcción** | F1 | Sí | Medio | Umbrales conformes a SP 800-63A-4; pendiente de calibración por población |
@@ -154,7 +154,7 @@ El **estado** de cada capacidad es información de plataforma, no de marketing: 
 | Estado | Significado operativo | Qué hace el validador |
 |---|---|---|
 | ✅ **Disponible** | Implementada, con adaptador productivo y suite de contrato en verde | Admite la referencia sin restricción |
-| 🚧 **En construcción** | Puerto definido y adaptador en curso o pendiente de proveedor | Si tiene ejecutor, la admite en cualquier entorno, sin advertencia: el validador no distingue entornos. Si no lo tiene, la **rechaza** (regla V2) |
+| 🚧 **En construcción** | Puerto definido y capacidad sin verificar en una nube real; el adaptador puede estar en curso, pendiente de proveedor o escrito y probado con dobles (lo que el [README](../README.md) llama «implementado») | Si tiene ejecutor, la admite en cualquier entorno, sin advertencia: el validador no distingue entornos. Si no lo tiene, la **rechaza** (regla V2) |
 | 📋 **Planificada** | Solo existe el contrato en el catálogo | **Rechaza** la especificación en cualquier entorno (regla V2): no tiene ejecutor |
 
 ### 3.3 Compatibilidad de versiones
@@ -446,7 +446,7 @@ Restricciones que el compilador debe respetar y verificar:
 
 Además, el compilador emite el patrón alternativo de espera larga: cuando un paso declara `espera: LARGA`, en el destino GCP no genera un `await_callback` sin más, porque el **timeout por defecto es de 43.200 s (12 h)** y hay **un solo slot por endpoint** (un segundo callback recibe HTTP 429), sin heartbeat. Genera el patrón de **persistir estado, terminar la ejecución y relanzar una nueva con `executions.run`** cuando llegue la decisión. Ver [07 — Orquestación](07-orquestacion.md) §8.
 
-<!-- PENDIENTE DE VERIFICAR: si el parámetro `timeout` de `events.await_callback` admite valores documentados por encima de 43.200 s. La referencia de paridad GCP lo señala como no verificado. Si admitiera valores mayores, el patrón de relanzamiento seguiría siendo preferible por el límite de un solo slot. -->
+43 200 s es el valor **por defecto** de la espera del callback, no un techo ([referencia de `await_callback`](https://docs.cloud.google.com/workflows/docs/reference/stdlib/events/await_callback), consultada el 01/01/2027), y una ejecución puede durar hasta 1 año ([cuotas de Workflows](https://docs.cloud.google.com/workflows/quotas), consultada el 01/01/2027; D-07, cerrada). El patrón de relanzamiento se mantiene por el límite de un solo slot y la falta de heartbeat.
 
 ### 7.4 Plan de ejecución
 

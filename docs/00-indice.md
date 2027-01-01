@@ -80,8 +80,6 @@
 | [`../api/openapi.yaml`](../api/openapi.yaml) | Contrato de la API pública v1: rutas, esquemas, códigos de error e idempotencia | Producto y desarrollo |
 | [`../README.md`](../README.md) | Presentación del repositorio, arranque rápido y estructura de carpetas | Todos |
 
-<!-- PENDIENTE DE VERIFICAR: `api/openapi.yaml` y `README.md` raíz los generan otros equipos en esta misma entrega; si el enlace no resuelve, el archivo aún no ha aterrizado. -->
-
 ---
 
 ## 2. Rutas de lectura por rol
