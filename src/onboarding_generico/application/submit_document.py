@@ -632,11 +632,12 @@ class SubmitDocument:
             if session.step(step_id).is_terminal:
                 steps[step_id] = str(StepState.SKIPPED)
             return session
-        # Sin datos con qué comparar no hay coherencia que afirmar: revisión humana.
-        empty = mrz_result.is_consistent and not mrz_result.compared
+        # Sin el número en las dos fuentes no hay coherencia que afirmar, coincida o no el
+        # resto: revisión humana, que ningún umbral relaja. Una MRZ inválida ya va a revisión.
+        uncompared = mrz_result.mrz_valid and not mrz_result.compared
         verdict = Verdict.PASS if mrz_result.is_consistent else Verdict.FAIL
         state = StepState.SUCCEEDED if mrz_result.is_consistent else StepState.NEGATIVE
-        if empty:
+        if uncompared:
             # La evidencia inconclusa lleva a revisión; el paso se cierra como omitido para
             # no impedir el cotejo facial que dependa de él.
             verdict, state = Verdict.INCONCLUSIVE, StepState.SKIPPED
